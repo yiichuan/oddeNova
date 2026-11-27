@@ -906,6 +906,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       synthesize: task.needsSynthesis || !isDemoMode() && (Boolean(humming) || status === 'scope_conflict')
         ? receipt => answerUser(preparedHistory, preparedUserContent, {
           ...receipt,
+          task: task.instruction,
           scope: task.scope,
           terminationReason: result.terminationReason,
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
