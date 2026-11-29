@@ -75,14 +75,14 @@ describe('runAgentTurn', () => {
   it('adds the user message by default', async () => {
     const deps = makeDeps();
     await runAgentTurn(makeInput({ text: 'hello' }), deps);
-    expect(deps.addUserMessage).toHaveBeenCalledWith('hello');
+    expect(deps.addUserMessage).toHaveBeenCalledWith('hello', { codeAtSend: 'CURRENT' });
   });
 
   it('marks messages sent from a stepwise choice', async () => {
     const deps = makeDeps();
     const text = 'Add a bass line';
     await runAgentTurn(makeInput({ text, selectedChoice: true, entryPoint: 'suggestion' }), deps);
-    expect(deps.addUserMessage).toHaveBeenCalledWith(text, undefined, true);
+    expect(deps.addUserMessage).toHaveBeenCalledWith(text, { selectedChoice: true, codeAtSend: 'CURRENT' });
   });
 
   it('suppresses the user message when skipAddMessage is set', async () => {

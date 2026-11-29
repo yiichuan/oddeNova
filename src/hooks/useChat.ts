@@ -8,6 +8,13 @@ export type ChatRole = 'user' | 'assistant' | 'progress';
 export type InputMode = 'normal' | 'choice';
 export type ChatEntryPoint = 'text' | 'suggestion' | 'choice';
 
+export interface AddUserMessageOptions {
+  sessionId?: string;
+  images?: ImageAttachment[];
+  selectedChoice?: true;
+  codeAtSend?: string;
+}
+
 export type ProgressKind = 'tool_call' | 'tool_result' | 'commit' | 'warn' | 'iteration' | 'thinking' | 'reasoning';
 
 export interface ChatMessage {
@@ -16,6 +23,8 @@ export interface ChatMessage {
   content: string;
   /** User message sent directly from a stepwise choice button. */
   selectedChoice?: true;
+  /** Editor code at send time, when it differs from the last recorded version. */
+  manualEditCode?: string;
   images?: ImageAttachment[];
   code?: string;
   /** Immutable code boundary produced by this assistant turn. */
