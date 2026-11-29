@@ -772,7 +772,7 @@ export default function CodePanel({
     ? Boolean(guidePlay)
     : !engineReady || !hasPlayableCode || Boolean(guidePlay?.playDisabled);
   const playKeyLabel = isPlaying ? t('pause') : t('play');
-  const playKeyShortcut = !playKeyDisabled && !guidePlay ? t('spaceKey') : undefined;
+  const playKeyShortcut = !guidePlay ? t('spaceKey') : undefined;
   const actionDisabled = !engineReady || !hasPlayableCode || exportState.status === 'exporting';
   // Only a playing piece with an unheard edit has anything to update into.
   const canUpdate = isPlaying && isDirty;
@@ -941,7 +941,7 @@ export default function CodePanel({
               label={playKeyLabel}
               shortcutLabel={playKeyShortcut}
               hoverDelayMs={PLAY_KEY_TOOLTIP_DELAY_MS}
-              aria-keyshortcuts={playKeyShortcut ? 'Space' : undefined}
+              aria-keyshortcuts={!playKeyDisabled && playKeyShortcut ? 'Space' : undefined}
               aria-busy={isStarting || undefined}
               aria-disabled={isStarting || undefined}
             >
@@ -1184,7 +1184,7 @@ export default function CodePanel({
               label={playKeyLabel}
               shortcutLabel={playKeyShortcut}
               hoverDelayMs={PLAY_KEY_TOOLTIP_DELAY_MS}
-              aria-keyshortcuts={playKeyShortcut ? 'Space' : undefined}
+              aria-keyshortcuts={!playKeyDisabled && playKeyShortcut ? 'Space' : undefined}
               aria-busy={isStarting || undefined}
               aria-disabled={isStarting || undefined}
             >
