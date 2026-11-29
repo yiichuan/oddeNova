@@ -35,6 +35,7 @@ interface CodeDiffViewProps {
    * it, so it names itself differently and has no playback result to report.
    */
   variant?: 'turn' | 'draft';
+  animateOnMount?: boolean;
   /**
    * The first-run guide is pointing at this widget on a phone: its play key
    * reaches a thumb's 44px — round the key, without the widget changing size,
@@ -94,6 +95,7 @@ export function CodeDiffView({
   onStop,
   starting = false,
   variant = 'turn',
+  animateOnMount = true,
   guided,
 }: CodeDiffViewProps) {
   const [copied, setCopied] = useState(false);
@@ -137,7 +139,7 @@ export function CodeDiffView({
          `overflow-clip`, not `overflow-hidden`: a hidden box is a scroll
          container of its own, and the bar below could only stick inside it —
          which is to say never. A clip trims the same corners without one. */
-      className={`conversation-code-bar -ml-1 ${guided ? '' : 'overflow-clip '}rounded-md animate-fade-in${
+      className={`conversation-code-bar -ml-1 ${guided ? '' : 'overflow-clip '}rounded-md${animateOnMount ? ' animate-fade-in' : ''}${
         variant === 'draft' ? '' : ' mt-4'
       }${playing ? ' conversation-code-bar--sounding' : ''}`}
     >

@@ -1,7 +1,7 @@
 import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-context';
 import type { ImageAttachment } from '../lib/image-attachments';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChatMessage, InputMode, ProgressKind } from './useChat';
+import type { AddUserMessageOptions, ChatMessage, InputMode, ProgressKind } from './useChat';
 import {
   openDB,
   getAllSessions,
@@ -46,6 +46,7 @@ import {
   type PendingSessionOperations,
 } from '../lib/session-sync-storage';
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
+import { draftBaseCode } from '../lib/draft-diff';
 
 export interface ExternalSessionSource {
   type: 'oddenova-strudel-skill';
@@ -1141,7 +1142,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [getApply]);
 
   const addUserMessage = useCallback(
-    (content: string, sessionId?: string, images?: ImageAttachment[], selectedChoice?: true): {
+    (content: string, { sessionId, images, selectedChoice, codeAtSend }: AddUserMessageOptions = {}): {
       id: string;
       isFirstUserMessage: boolean;
     } => {
@@ -1159,6 +1160,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
       }
       const apply = getApply(sessionId);
       apply((s) => {
+        const baseCode = draftBaseCode(s.messages);
+        const manualEditCode = baseCode !== null && codeAtSend !== baseCode ? codeAtSend : undefined;
         const messages = [
           ...s.messages,
           {
@@ -1167,6 +1170,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
             images,
             content,
             ...(selectedChoice ? { selectedChoice } : {}),
+            ...(manualEditCode !== undefined ? { manualEditCode } : {}),
             timestamp: Date.now(),
           },
         ];

@@ -308,6 +308,29 @@ describe('useSessions', () => {
     expect(getHook().currentSession?.title).toBe('全新内容');
   });
 
+  it('persists the edit at send time once, even when the turn writes no code', async () => {
+    const { root, getHook } = await renderUseSessions();
+    roots.push(root);
+    const edited = '';
+
+    await act(async () => {
+      getHook().addAssistantMessage('鼓点', 's("bd")');
+      getHook().addUserMessage('解释一下', { codeAtSend: edited });
+      getHook().addAssistantMessage('解释');
+      getHook().addUserMessage('再解释一下', { codeAtSend: edited });
+    });
+
+    const session = getHook().currentSession!;
+    const userMessages = session.messages.filter(message => message.role === 'user');
+    expect(userMessages[0].manualEditCode).toBe(edited);
+    expect(userMessages[1].manualEditCode).toBeUndefined();
+    expect(storageMocks.putSession).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.arrayContaining([userMessages[0]]) }),
+      expect.any(String),
+      expect.any(Object),
+    );
+  });
+
   it('loads and writes sessions under the requested owner key', async () => {
     storageMocks.getAllSessions.mockResolvedValueOnce([
       makeSession({ id: 'account-session', title: 'Account', messages: [{ id: 'm', role: 'user', content: 'hi', timestamp: 1 }] }),
@@ -882,7 +905,7 @@ describe('useSessions', () => {
     const sessionId = getHook().currentId!;
 
     act(() => {
-      getHook().addUserMessage('来个简单的鼓点', sessionId);
+      getHook().addUserMessage('来个简单的鼓点', { sessionId });
     });
     act(() => {
       getHook().appendToLastReasoning('先构思四四拍鼓点。', sessionId);

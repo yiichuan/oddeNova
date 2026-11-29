@@ -1,5 +1,5 @@
 import MessageImages from './MessageImages';
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
@@ -9,7 +9,7 @@ import { useIsMobile } from '../../hooks/useIsMobile';
 import { Undo2 } from 'lucide-react';
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, PauseIcon, PlayIcon, PlayOutlineIcon, PlayStartingMark, RetryIcon, StopIcon } from '../icons';
 import { t, zh } from '../../lib/i18n';
-import { DRAFT_SEGMENT_ID, draftBaseCode } from '../../lib/draft-diff';
+import { DRAFT_SEGMENT_ID, draftBaseCode, manualEditRevisions } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
 import { parseStepwiseChoice } from '../../services/suggestions';
 
@@ -430,12 +430,32 @@ export interface GuidedReply {
  * allocate a large table on every keystroke. Arriving a fraction of a second
  * later costs the reading nothing.
  */
-function useSettled<T>(value: T, ms: number): T {
-  const [settled, setSettled] = useState(value);
+function useSettledDraft(
+  code: string,
+  base: string | null,
+  lastUserId: string | undefined,
+  messages: ChatMessage[],
+) {
+  const [settled, setSettled] = useState({ code, base, lastUserId, restored: false });
+  if (settled.base !== base || settled.lastUserId !== lastUserId) {
+    // A different turn can also replace the editor's code. Use both new sides
+    // together so a rollback never diffs the restored base against stale code.
+    const restored = settled.lastUserId !== undefined
+      && !messages.some(message => message.id === settled.lastUserId)
+      && base !== null
+      && code !== base;
+    setSettled({ code, base, lastUserId, restored });
+  } else if (settled.restored && code === base) {
+    setSettled({ ...settled, code, restored: false });
+  }
   useEffect(() => {
-    const timer = setTimeout(() => setSettled(value), ms);
+    const timer = setTimeout(() => {
+      setSettled(previous => previous.code === code || previous.base !== base || previous.lastUserId !== lastUserId
+        ? previous
+        : { ...previous, code });
+    }, DRAFT_DIFF_SETTLE_MS);
     return () => clearTimeout(timer);
-  }, [value, ms]);
+  }, [code, base, lastUserId]);
   return settled;
 }
 
@@ -591,25 +611,21 @@ export default function ConversationView({
   );
 
   const draftBase = useMemo(() => draftBaseCode(messages), [messages]);
-  const settledDraft = useSettled(draftCode, DRAFT_DIFF_SETTLE_MS);
+  const submittedEdits = useMemo(() => manualEditRevisions(messages), [messages]);
+  const { code: settledDraft, restored: restoredDraft } = useSettledDraft(draftCode, draftBase, lastUserMsgId, messages);
   /**
    * The manual edit, as a revision the widget beside a turn would recognise —
    * synthesised each render rather than stored, so it cannot fall out of step
    * with the editor.
    *
    * Absent when there is nothing to show: type a character and delete it again
-   * and the segment goes rather than sitting there claiming +0/−0. Absent for
-   * the length of a turn as well — the turn's own baseline was taken when it
-   * started (`useAgentRunner`), and once it lands its take becomes the new base
-   * and the difference closes on its own.
+   * and the segment goes rather than sitting there claiming +0/−0. At send
+   * time the edit moves into history before the corresponding user message.
    */
   const draftRevision = useMemo<CodeRevision | null>(() => {
     if (isLoading) return null;
     if (draftBase === null) return null;
-    // A commit updates the live draft and baseline together, while the
-    // debounced draft can still hold the previous take for 180ms. Do not let
-    // that stale value mount a phantom edit, move the filler, and scroll the
-    // reading away only to scroll it back when the debounce catches up.
+    // When the user types back to the baseline, hide the card immediately.
     if (draftCode === draftBase) return null;
     if (settledDraft === draftBase) return null;
     return {
@@ -640,19 +656,23 @@ export default function ConversationView({
    */
   const soundingSegmentId = useMemo(() => {
     if (!isPlaying) return null;
-    if (pressedSegmentId && pressedSegmentCode === playingCode) return pressedSegmentId;
     const widgets: { id: string; code: string }[] = [];
     for (const message of messages) {
+      const submittedEdit = submittedEdits.get(message.id);
+      if (submittedEdit) widgets.push({ id: submittedEdit.id, code: submittedEdit.afterCode });
       if (message.role !== 'assistant' || message.code == null) continue;
       const revision = message.revisionId ? revisionsById.get(message.revisionId) : undefined;
       widgets.push({ id: message.id, code: revision ? revision.afterCode : message.code });
     }
     if (draftRevision) widgets.push({ id: DRAFT_SEGMENT_ID, code: draftRevision.afterCode });
+    if (pressedSegmentId && pressedSegmentCode === playingCode && widgets.some(widget => widget.id === pressedSegmentId)) {
+      return pressedSegmentId;
+    }
     for (let index = widgets.length - 1; index >= 0; index--) {
       if (widgets[index].code === playingCode) return widgets[index].id;
     }
     return null;
-  }, [isPlaying, pressedSegmentId, pressedSegmentCode, playingCode, messages, revisionsById, draftRevision]);
+  }, [isPlaying, pressedSegmentId, pressedSegmentCode, playingCode, messages, revisionsById, submittedEdits, draftRevision]);
 
   // Detect manual user scroll relative to the current automatic target and
   // resume when scrolled back to it. Scroll events produced by our own
@@ -911,7 +931,7 @@ export default function ConversationView({
       anchorTargetRef.current = target;
       if (!userScrolledRef.current) {
         const auto = autoScrollRef.current;
-        if (turnJustStarted || draftJustAppeared) {
+        if (turnJustStarted || (draftJustAppeared && !restoredDraft)) {
           autoScrollRef.current = { target, until: performance.now() + 800 };
           el.scrollTo({ top: target, behavior: 'smooth' });
         } else if (auto && performance.now() < auto.until && Math.abs(auto.target - target) <= 1) {
@@ -930,7 +950,7 @@ export default function ConversationView({
       // streamed text is left where the reader put it, and the jump-to-latest
       // button below is what takes them to the live end when they want it.
     }
-  }, [messages, isLoading, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, reasoningCollapsed, reasoningViewportSize]);
+  }, [messages, isLoading, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, restoredDraft, reasoningCollapsed, reasoningViewportSize]);
 
   // Pre-process: attach each reasoning progress message to the next assistant message.
   const { absorbedReasoningIds } = useMemo(() => {
@@ -1277,6 +1297,23 @@ export default function ConversationView({
     );
   };
 
+  const renderManualEdit = (revision: CodeRevision, animateOnMount = true) => (
+    <div className="w-full rounded-xl px-2 pb-2">
+      <CodeDiffView
+        messageId={revision.id}
+        revision={revision}
+        variant="draft"
+        animateOnMount={animateOnMount}
+        expanded={expandedCode.has(revision.id)}
+        onToggle={() => toggleCode(revision.id)}
+        playing={soundingSegmentId === revision.id}
+        starting={startingSegmentId === revision.id}
+        onPlay={onPlaySegment ? () => onPlaySegment(revision.id, revision.afterCode) : undefined}
+        onStop={onStopCode}
+      />
+    </div>
+  );
+
   return (
     <div className="conversation-scroll-shell">
       {/* isolate scopes the z-indexes used inside the stream (the reasoning
@@ -1401,23 +1438,30 @@ export default function ConversationView({
               </button>
             </div>
           );
+          const submittedEdit = submittedEdits.get(msg.id);
           return (
-            <div
-              key={msg.id}
-              className="flex justify-end items-end gap-1.5 animate-fade-in group"
-            >
+            <Fragment key={msg.id}>
+              {submittedEdit && (
+                <div className="flex justify-start items-start">
+                  {renderManualEdit(submittedEdit)}
+                </div>
+              )}
               <div
-                className={`relative flex max-w-[85%] flex-col items-end gap-2 ${bodyText} text-text-primary${
-                  isMobile ? ' mobile-rollback-bubble-no-select' : ''
-                }`}
-                data-rollback-bubble={msg.id}
-                onCopy={handleUserBubbleCopy}
-                {...getMobileRollbackBubbleProps(msg.id)}
+                className="flex justify-end items-end gap-1.5 animate-fade-in group"
               >
-                {Boolean(msg.images?.length) && <div className="relative max-w-full"><div className="[&>div]:justify-end [&>div]:py-0"><MessageImages images={msg.images} /></div>{imageOnly && rollbackButton}</div>}
-                {hasText && <div className="relative max-w-full rounded-[6px] bg-message-user px-3 py-2"><UserMessageBubble content={msg.content} />{rollbackButton}</div>}
+                <div
+                  className={`relative flex max-w-[85%] flex-col items-end gap-2 ${bodyText} text-text-primary${
+                    isMobile ? ' mobile-rollback-bubble-no-select' : ''
+                  }`}
+                  data-rollback-bubble={msg.id}
+                  onCopy={handleUserBubbleCopy}
+                  {...getMobileRollbackBubbleProps(msg.id)}
+                >
+                  {Boolean(msg.images?.length) && <div className="relative max-w-full"><div className="[&>div]:justify-end [&>div]:py-0"><MessageImages images={msg.images} /></div>{imageOnly && rollbackButton}</div>}
+                  {hasText && <div className="relative max-w-full rounded-[6px] bg-message-user px-3 py-2"><UserMessageBubble content={msg.content} />{rollbackButton}</div>}
+                </div>
               </div>
-            </div>
+            </Fragment>
           );
         }
 
@@ -1597,32 +1641,12 @@ export default function ConversationView({
           ref={draftSegmentRef}
           // items-start holds the segment at the top of the row when the turn
           // filler stretches it — the same arrangement the assistant block uses.
-          className="flex justify-start items-start animate-fade-in"
+          className={`flex justify-start items-start${restoredDraft ? '' : ' animate-fade-in'}`}
           style={!isVideoMode && turnAnchorActive && !isLoading
             ? { minHeight: assistantFillerMinHeight }
             : undefined}
         >
-          {/* No top padding, and the widget inside drops its own top margin (see
-              CodeDiffView's draft variant). Standing on its own, the segment is
-              not a widget hung under a paragraph: it is a block of the reading,
-              and it should sit off the reply above it by exactly what a user
-              bubble sits off one — the collapsed margin between siblings, and
-              nothing added on top. */}
-          <div className="w-full rounded-xl px-2 pb-2">
-            <CodeDiffView
-              messageId={DRAFT_SEGMENT_ID}
-              revision={draftRevision}
-              variant="draft"
-              expanded={expandedCode.has(DRAFT_SEGMENT_ID)}
-              onToggle={() => toggleCode(DRAFT_SEGMENT_ID)}
-              playing={soundingSegmentId === DRAFT_SEGMENT_ID}
-              starting={startingSegmentId === DRAFT_SEGMENT_ID}
-              onPlay={onPlaySegment
-                ? () => onPlaySegment(DRAFT_SEGMENT_ID, draftRevision.afterCode)
-                : undefined}
-              onStop={onStopCode}
-            />
-          </div>
+          {renderManualEdit(draftRevision, !restoredDraft)}
         </div>
       )}
 

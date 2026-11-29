@@ -5,7 +5,7 @@ import type { useStrudel } from './useStrudel';
 import type { useSessions, CodeRevisionDraft } from './useSessions';
 import { runAgent } from '../services/llm-loader';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
-import type { InputMode } from './useChat';
+import type { AddUserMessageOptions, InputMode } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
 import { commitPlayback } from '../lib/playback-commit';
 import { isStepwiseChoice, parseNextSteps, stripNextSteps } from '../services/suggestions';
@@ -71,7 +71,7 @@ export interface AgentTurnDeps {
   isCurrentSession: (sessionId: string) => boolean;
   getCurrentCode: () => string;
   snapshotHistory: () => ConversationTurn[];
-  addUserMessage: (text: string, images?: ImageAttachment[], selectedChoice?: true) => {
+  addUserMessage: (text: string, options?: AddUserMessageOptions) => {
     id: string;
     isFirstUserMessage: boolean;
   } | undefined;
@@ -138,11 +138,11 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     : undefined;
 
   if (!input.skipAddMessage) {
-    const insertion = input.selectedChoice
-      ? deps.addUserMessage(input.text, undefined, true)
-      : input.images?.length
-        ? deps.addUserMessage(input.text, input.images)
-        : deps.addUserMessage(input.text);
+    const insertion = deps.addUserMessage(input.text, {
+      codeAtSend: beforeCode,
+      ...(input.selectedChoice ? { selectedChoice: input.selectedChoice } : {}),
+      ...(!input.selectedChoice && input.images?.length ? { images: input.images } : {}),
+    });
     if (insertion?.isFirstUserMessage) input.onFirstUserMessage?.(insertion.id);
   }
 
@@ -364,7 +364,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     isCurrentSession: (id) => id === currentIdRef.current,
     getCurrentCode: () => currentCode,
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
-    addUserMessage: (text, images, selectedChoice) => sessions.addUserMessage(text, undefined, images, selectedChoice),
+    addUserMessage: sessions.addUserMessage,
     addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId) =>
       sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId),
     finalizeLastAssistantMessage: (text, id, turnId) => sessions.finalizeLastAssistantMessage(text, id, turnId),

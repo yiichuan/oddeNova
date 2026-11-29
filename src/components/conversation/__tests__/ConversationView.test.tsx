@@ -1608,6 +1608,67 @@ describe('ConversationView manual draft segment', () => {
     expect(segment(container)).toBeNull();
   });
 
+  it('keeps the sent edit above the viewport while anchoring to the user message', () => {
+    setMobileViewport(false);
+    const { container, root, render } = renderConversationView(
+      committed, vi.fn(), false, revisions, { draftCode: edited },
+    );
+    roots.push(root);
+    const sent: ChatMessage[] = [
+      ...committed,
+      { id: 'u2', role: 'user', content: '再加个贝斯', manualEditCode: edited, timestamp: 2 },
+    ];
+    // Mount the sent row first so its layout can be supplied to Happy DOM.
+    render({}, sent);
+    const box = container.querySelector<HTMLElement>('.conversation-scroll')!;
+    const saved = segment(container)!;
+    const editRow = saved.closest<HTMLElement>('div.flex.justify-start')!;
+    const bubble = container.querySelector<HTMLElement>('[data-rollback-bubble="u2"]')!;
+    Object.defineProperties(box, {
+      clientHeight: { configurable: true, value: 500 },
+      scrollHeight: { configurable: true, value: 1500 },
+    });
+    box.style.paddingTop = '18px';
+    box.scrollTo = ((options: ScrollToOptions) => { box.scrollTop = options.top ?? 0; }) as typeof box.scrollTo;
+    Object.defineProperties(editRow, {
+      offsetParent: { configurable: true, value: box },
+      offsetTop: { configurable: true, value: 300 },
+      offsetHeight: { configurable: true, value: 40 },
+    });
+    Object.defineProperties(bubble, {
+      offsetParent: { configurable: true, value: box },
+      offsetTop: { configurable: true, value: 380 },
+    });
+
+    const reasoning: ChatMessage = {
+      id: 'r2', role: 'progress', content: '在鼓点上加贝斯', progressKind: 'reasoning', timestamp: 3,
+    };
+    render({ isLoading: true }, [...sent, reasoning]);
+    expect(box.scrollTop).toBe(362);
+    expect(editRow.offsetTop + editRow.offsetHeight).toBeLessThan(box.scrollTop);
+    expect(saved.textContent).toContain(t('yourEdits'));
+    expect(saved.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const reasoningWindow = box.querySelector<HTMLElement>('.reasoning-scroll')!;
+    Object.defineProperties(reasoningWindow, {
+      offsetParent: { configurable: true, value: box },
+      offsetTop: { configurable: true, value: 730 },
+      offsetHeight: { configurable: true, value: 160 },
+    });
+    render({ isLoading: true }, [...sent, { ...reasoning, content: '贝斯避开底鼓的落点' }]);
+    expect(reasoningWindow.parentElement?.style.maxHeight).toBe('160px');
+    expect(box.scrollTop).toBe(406);
+
+    const nextTake = 'stack(s("bd*4"), note("c2"))';
+    render({ draftCode: nextTake, isLoading: false }, [
+      ...sent,
+      { id: 'a2', role: 'assistant', content: '加好了', code: nextTake, timestamp: 3 },
+    ]);
+    expect(segment(container)).toBe(saved);
+    expect(box.scrollTop).toBe(362);
+    expect(container.querySelector(`[data-code-diff="${DRAFT_SEGMENT_ID}"]`)).toBeNull();
+  });
+
   it('never mounts a stale draft segment when an AI reply commits new code', async () => {
     vi.useFakeTimers();
     try {
@@ -1641,6 +1702,48 @@ describe('ConversationView manual draft segment', () => {
     }
   });
 
+  it('restores the correct manual diff on the rollback frame without replaying its entrance', async () => {
+    vi.useFakeTimers();
+    try {
+      setMobileViewport(false);
+      const nextTake = 'stack(s("bd*4"), note("c2"))';
+      const sent: ChatMessage[] = [
+        ...committed,
+        { id: 'u2', role: 'user', content: '再加个贝斯', manualEditCode: edited, timestamp: 2 },
+        { id: 'a2', role: 'assistant', content: '加好了', code: nextTake, timestamp: 3 },
+      ];
+      const onPlaySegment = vi.fn();
+      const { container, root, render } = renderConversationView(
+        sent, vi.fn(), false, revisions, { draftCode: nextTake, onPlaySegment },
+      );
+      roots.push(root);
+      const box = container.querySelector<HTMLElement>('.conversation-scroll')!;
+      box.scrollTo = vi.fn();
+
+      render({ draftCode: edited, onPlaySegment }, committed);
+      const restored = segment(container)!;
+      expect(container.querySelectorAll('[data-code-diff-variant="draft"]')).toHaveLength(1);
+      expect(restored.textContent).toContain('+1');
+      expect(restored.textContent).toContain('−1');
+      expect(restored.closest('.animate-fade-in')).toBeNull();
+      expect(box.scrollTo).not.toHaveBeenCalled();
+      act(() => restored.querySelector<HTMLButtonElement>('[data-code-diff-play]')!.click());
+      expect(onPlaySegment).toHaveBeenCalledWith(DRAFT_SEGMENT_ID, edited);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(segment(container)).toBe(restored);
+      expect(restored.closest('.animate-fade-in')).toBeNull();
+
+      render({ draftCode: base }, committed);
+      expect(segment(container)).toBeNull();
+      render({ draftCode: edited }, committed);
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(segment(container)?.classList.contains('animate-fade-in')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('goes again once the edit is typed back out', async () => {
     vi.useFakeTimers();
     try {
@@ -1652,7 +1755,7 @@ describe('ConversationView manual draft segment', () => {
       expect(segment(container)).not.toBeNull();
 
       render({ draftCode: base });
-      // The diff settles rather than tracks — see useSettled.
+      // The card stays gone after the draft diff settles.
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
       expect(segment(container)).toBeNull();
     } finally {

@@ -1106,7 +1106,7 @@ export default function App() {
     analyticsOwnerKey: ownerKey,
     strudel,
     sessions,
-    currentCode,
+    currentCode: preview ? (current?.code ?? '') : currentCode,
     abortControllersRef,
     currentIdRef,
     setLoadingSessions,
@@ -1933,7 +1933,7 @@ export default function App() {
      writers and the same thinking indicator as a real agent turn; its stop
      key aborts the controller registered here. */
   const creationWriter = useMemo((): CreationTurnWriter => ({
-    addUserMessage: (text, sessionId) => sessions.addUserMessage(text, sessionId),
+    addUserMessage: (text, sessionId) => sessions.addUserMessage(text, { sessionId }),
     appendReasoning: (delta, sessionId) => sessions.appendToLastReasoning(delta, sessionId),
     addProgress: (kind, content, opts) => sessions.addProgress(kind, content, opts),
     addAssistantMessage: (text, code, sessionId, revision) =>

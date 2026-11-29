@@ -107,6 +107,18 @@ describe('codeBeforeMessage', () => {
     expect(codeBeforeMessage(messages, [], second.id, 's("bd sd")')).toBe('s("bd")');
   });
 
+  it.each(['s("bd sd")', ''])('restores a sent manual edit (%j) when the turn committed nothing', (manualEditCode) => {
+    const sent = message({ role: 'user', content: 'add bass', manualEditCode });
+    const messages = [
+      message({ role: 'assistant', code: 's("bd")' }),
+      sent,
+      message({ role: 'assistant', content: 'interrupted' }),
+    ];
+
+    expect(codeBeforeMessage(messages, [], sent.id, 's("hh")')).toBe(manualEditCode);
+    expect(draftBaseCode(messages)).toBe(manualEditCode);
+  });
+
   it('leaves the user\'s own script when nothing in the reading wrote code', () => {
     const first = message({ role: 'user', content: 'add hats' });
     const messages = [first, message({ role: 'assistant', content: 'interrupted' })];
