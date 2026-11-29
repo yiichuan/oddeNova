@@ -764,6 +764,17 @@ describe('ChatInput humming recording controls', () => {
     expect(container.querySelector('[role="menu"]')).toBeNull();
   });
 
+  it('keeps humming input available after a numbered-choice reply', () => {
+    const humming = controller();
+    const { container, root } = renderChatInput({ humming, inputMode: 'choice' });
+    roots.push(root);
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click());
+    const items = container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    expect(items).toHaveLength(2);
+    act(() => items[1].click());
+    expect(humming.startRecording).toHaveBeenCalledOnce();
+  });
+
   it('puts cancel, level dots, and stop next to the disabled send button', () => {
     const humming = controller({ isRecording: true, recordingElapsedSeconds: 8, canRecord: false });
     const { container, root } = renderChatInput({ humming, prefill: '写入这段旋律' });

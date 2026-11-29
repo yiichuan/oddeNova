@@ -623,7 +623,9 @@ export default function ChatInput({
     } catch { /* use official proxy */ }
     void voiceSpeech.start(key);
   };
-  const hummingEnabled = recordingAvailable && Boolean(humming) && inputMode !== 'choice';
+  // Humming stays available after a numbered-choice reply: a hummed take is
+  // always a valid next instruction.
+  const hummingEnabled = recordingAvailable && Boolean(humming);
   const activeHumming = hummingEnabled && humming
     && (humming.isStarting || humming.isRecording || humming.isFinalizingRecording)
     ? humming : null;

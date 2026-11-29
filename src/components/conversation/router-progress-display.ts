@@ -38,6 +38,7 @@ export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIn
   const groups = new Map<string, RouterProcess>();
   let turn: ChatMessage[] = [];
   let hasUser = false;
+  let turnStartedAt: number | undefined;
 
   const finish = () => {
     const finalReply = hasUser || turn.some(message => message.routerProgress)
@@ -49,11 +50,14 @@ export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIn
     ));
     const first = rows[0];
     if (first) {
+      // The whole reply: from the user's message to the final answer, so the
+      // header never reads shorter than a step inside it.
+      const startedAt = turnStartedAt !== undefined && turnStartedAt <= first.timestamp ? turnStartedAt : first.timestamp;
       groups.set(first.id, {
         // Older turns saved both the Router's opening plan and Session's
         // rephrasing. Retain the later description without changing group IDs.
         entries: rows.filter((row, index) => !repeatsPlan(row, rows[index + 1])),
-        seconds: Math.max(1, Math.round(((finalReply?.timestamp ?? rows.at(-1)!.timestamp) - first.timestamp) / 1000)),
+        seconds: Math.max(1, Math.round(((finalReply?.timestamp ?? rows.at(-1)!.timestamp) - startedAt) / 1000)),
       });
       for (const row of rows) groupOf.set(row.id, first.id);
     }
@@ -64,6 +68,7 @@ export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIn
     if (message.role === 'user') {
       finish();
       hasUser = true;
+      turnStartedAt = message.timestamp;
     }
     if (liveAfterIndex !== undefined && index > liveAfterIndex) return;
     if (message.role !== 'user') turn.push(message);
