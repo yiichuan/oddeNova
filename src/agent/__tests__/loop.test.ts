@@ -20,7 +20,7 @@ import {
   type ProgressEvent,
 } from '../loop';
 import { validateCodeRuntime, validateCodeTranspiler } from '../../services/strudel';
-import { createScopeValidator } from '../session-scope';
+import { createScopeChecker } from '../session-scope';
 
 it('publishes completed tempo and layers while writing, then publishes repairs only after setCode succeeds', async () => {
   const tempo = 'setcps(0.5)';
@@ -90,7 +90,7 @@ it('reports removal of the authorized layer without reporting its surviving neig
   const onProgress = vi.fn();
   const result = await runAgentLoop({
     llm: { chatWithTools }, initialCode: baseline, instruction: 'Remove BASS', locale: 'en', systemPrompt: '',
-    editScope, validateScope: createScopeValidator(editScope, baseline), onProgress,
+    editScope, validateScope: createScopeChecker(editScope, baseline), onProgress,
   });
   expect(result).toMatchObject({ code: candidate, committed: true });
   expect(onProgress.mock.calls.flat().filter(event => event.kind === 'session_progress' && event.entry.kind === 'operation'))

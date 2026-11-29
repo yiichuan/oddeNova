@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createScopeValidator, describeEditTargets } from '../session-scope';
+import { createScopeChecker, createScopeValidator, describeEditTargets } from '../session-scope';
 
 const score = 'setcps(0.5)\nstack(/* @layer kick */ s("bd").gain(0.8).pan(0), /* @layer bass */ note("c2").s("sine"))';
 
@@ -37,6 +37,59 @@ describe('Session edit authorization', () => {
     const permits = createScopeValidator({ kind: 'add_layers' }, score);
     expect(permits(score.slice(0, -1) + ', s("hh"))')).toBe(true);
     expect(permits(score.slice(0, -1) + '.gain(0.5), s("hh"))')).toBe(false);
+  });
+
+  it('ignores trailing whitespace at the end of the score', () => {
+    const multiline = 'setcps(0.5)\n\nstack(\n  /* @layer kick */\n  s("bd")\n    .gain(0.8)\n)';
+    const added = multiline.replace('.gain(0.8)\n)', '.gain(0.8),\n\n  /* @layer hats */\n  s("hh")\n)');
+    expect(createScopeValidator({ kind: 'add_layers' }, multiline)(added + '\n')).toBe(true);
+    expect(createScopeValidator({ kind: 'add_layers' }, multiline + '\n')(added)).toBe(true);
+    const permits = createScopeValidator({ kind: 'parameter', targets: ['layer-1'], parameter: 'gain' }, score);
+    expect(permits(score.replace('gain(0.8)', 'gain(0.4)') + '\n\n')).toBe(true);
+  });
+
+  describe('rejection reasons', () => {
+    const baseline = '// Piano | BPM: 86\nsetcps(86/240)\n\nstack(\n  /* @layer MELODY */\n  note("e4 f4")\n    .s("gm_piano")\n)';
+    const reasonFor = (scope: Parameters<typeof createScopeChecker>[0], original: string, candidate: string) => {
+      const verdict = createScopeChecker(scope, original)(candidate);
+      return verdict.ok ? undefined : verdict.reason;
+    };
+    const cello = ',\n\n  /* @layer CELLO */\n  note("a2").s("gm_cello")\n)';
+
+    it('names the protected region an add_layers candidate changed', () => {
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline.replace('\n)', cello))).toBeUndefined();
+      expect(reasonFor({ kind: 'add_layers' }, baseline,
+        baseline.replace('// Piano', '// Orchestral').replace('\n)', cello)))
+        .toMatch(/before the stack.*line 1.*"\/\/ Piano \| BPM: 86".*"\/\/ Orchestral \| BPM: 86"/);
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline.replace('e4 f4', 'e4 g4').replace('\n)', cello)))
+        .toMatch(/Existing layer layer-1 \(MELODY\) changed.*line 6/);
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline.replace('\n)', cello + '.gain(0.8)')))
+        .toMatch(/after the last layer must stay exactly "\)"/);
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline + '\n\n/* @layer CELLO */\n$: note("a2")'))
+        .toMatch(/layer\(s\) outside the stack/);
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline)).toMatch(/Append at least one new layer/);
+      expect(reasonFor({ kind: 'add_layers' }, baseline, baseline.replace('\n)', ','))).toMatch(/does not parse/);
+    });
+
+    it('explains layer, parameter and tempo rejections', () => {
+      expect(reasonFor({ kind: 'layers', targets: ['layer-2'] }, score, score.replace('gain(0.8)', 'gain(0.4)')))
+        .toMatch(/outside layer-2 \(bass\) changed.*line 2.*gain\(0\.8\).*gain\(0\.4\)/);
+      expect(reasonFor({ kind: 'layers', targets: ['layer-2'] }, score, score.replace('))', '), s("hh"))')))
+        .toMatch(/layer count changed from 2 to 3/);
+      expect(reasonFor({ kind: 'parameter', targets: ['layer-1'], parameter: 'gain' }, score, score.replace('pan(0)', 'pan(1)')))
+        .toMatch(/only the \.gain\(\.\.\.\) value may change/);
+      expect(reasonFor({ kind: 'tempo' }, score, score.replace('0.5', 'speed()'))).toMatch(/must be a number/);
+    });
+
+    it('explains which surviving layer a removal changed', () => {
+      const three = 'stack(\n  /* @layer A */ s("bd"),\n  /* @layer B */ s("hh"),\n  /* @layer C */ s("sd")\n)';
+      const removed = three.replace('  /* @layer B */ s("hh"),\n', '');
+      const permits = createScopeChecker({ kind: 'remove_layers', targets: ['layer-2'] }, three);
+      expect(permits(removed)).toEqual({ ok: true });
+      expect(permits(removed.replace('"sd"', '"cp"'))).toMatchObject({ reason: expect.stringMatching(/layer-3 \(C\) changed.*remove only layer-2 \(B\)/) });
+      expect(permits(three.replace(',\n  /* @layer B */ s("hh"),\n  /* @layer C */ s("sd")', '')))
+        .toMatchObject({ reason: expect.stringMatching(/expected 2 remaining stack layers, found 1/) });
+    });
   });
 
   it('removes just the authorized stack layer without editing surrounding code', () => {

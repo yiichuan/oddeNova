@@ -945,7 +945,7 @@ describe('Router and Session integration', () => {
     }));
     runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
       expect(options.editScope).toEqual({ kind: 'remove_layers', targets: ['layer-2'] });
-      expect(options.validateScope?.(candidate)).toBe(true);
+      expect(options.validateScope?.(candidate)).toEqual({ ok: true });
       return { code: candidate, explanation: '', iterations: 2, committed: true };
     });
     await expect(runConversationTurn(request('去掉 bass 层', { current: { code: baseline } }))).resolves.toMatchObject({

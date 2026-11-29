@@ -4,7 +4,7 @@ import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
 import { answerWithSessionResult, routeConversation, type RouterDecision, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
-import { createScopeValidator, describeEditTargets, type EditScope } from '../agent/session-scope';
+import { createScopeChecker, describeEditTargets, type EditScope } from '../agent/session-scope';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
 import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
@@ -808,16 +808,16 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     let arrangingDetails = false;
     stage(waveform ? 'humming' : 'structure');
 
-    const permitsEdit = createScopeValidator(task.scope, current.code);
+    const checkScope = createScopeChecker(task.scope, current.code);
     let rejectedCandidate = false;
     const validateScope = (candidate: string) => {
-      const allowed = permitsEdit(candidate);
-      if (!allowed) {
+      const verdict = checkScope(candidate);
+      if (!verdict.ok) {
         rejectedCandidate = true;
         trace?.({ from: 'session', to: 'router', label: '候选版本超出授权范围', failed: true,
-          data: { scope: task.scope, candidate } });
+          data: { scope: task.scope, reason: verdict.reason, candidate } });
       }
-      return allowed;
+      return verdict;
     };
     const imageReference = images?.length && preparedUserContent.startsWith(instruction)
       ? preparedUserContent.slice(instruction.length).trim() : undefined;
@@ -897,7 +897,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     await progress?.finish();
     const changed = Boolean(result.code && result.code !== current.code);
-    const status = result.committed && changed && validateScope(result.code) ? 'candidate'
+    const status = result.committed && changed && validateScope(result.code).ok ? 'candidate'
       : rejectedCandidate ? 'scope_conflict'
       : changed || ['timeout', 'iteration_limit', 'validation_failed'].includes(result.terminationReason ?? '') ? 'failed'
       : 'no_change';

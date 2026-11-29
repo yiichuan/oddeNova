@@ -6,6 +6,7 @@
 import { FEATURE_OPTIONS } from '../lib/sample-search';
 import { parseSampleSearchInput, DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } from '../lib/sample-search-batch';
 import type { SessionProgress } from './progress';
+import type { ScopeVerdict } from './session-scope';
 import { parseScore } from './parser';
 import { analyzeScore, trackViewIssues, type TrackViewIssue } from './score-model';
 import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, compareTrackViews, inspectTracks } from '../services/strudel';
@@ -27,7 +28,7 @@ export interface AgentState {
 export interface ToolContext {
   state: AgentState;
   reportSession?: (entry: SessionProgress) => void;
-  validateScope?: (candidate: string) => boolean;
+  validateScope?: (candidate: string) => ScopeVerdict;
   isZh?: boolean;
   humming?: HummingAttachment;
   sampleSearch?: (input: SampleBatchQuery) => Promise<SampleSearchResult[]>;
@@ -500,8 +501,9 @@ export const TOOLS: ToolDef[] = [
       // canonical names (gm_piano) so the stored/validated/committed code stays
       // portable to vanilla strudel — oddeNova's runtime aliases are only a fallback.
       const code = normalizeGmSampleNames(ctx.validateScope ? args.code : args.code.trim());
-      if (ctx.validateScope && !ctx.validateScope(code)) return {
-        ok: false, error: 'Candidate exceeds the authorized edit scope. Preserve the baseline outside the assigned targets.',
+      const verdict = ctx.validateScope?.(code);
+      if (verdict && !verdict.ok) return {
+        ok: false, error: `Candidate exceeds the authorized edit scope; the draft was not saved. ${verdict.reason}`,
       };
       const zh = ctx.isZh ?? true;
       const sections = args.sections;
@@ -579,8 +581,9 @@ export const TOOLS: ToolDef[] = [
       // code blob, which would bypass setcps and other accumulated edits.
       // Normalize multiline strings so Strudel's evaluator doesn't choke.
       const normalized = normalizeCode(ctx.state.code);
-      if (ctx.validateScope && !ctx.validateScope(normalized)) return {
-        ok: false, error: 'Final code exceeds the authorized edit scope.',
+      const verdict = ctx.validateScope?.(normalized);
+      if (verdict && !verdict.ok) return {
+        ok: false, error: `Final code exceeds the authorized edit scope. ${verdict.reason}`,
       };
       throw new CommitSignal(normalized, ctx.state.sectionCode ? normalizeCode(ctx.state.sectionCode) : null);
     },

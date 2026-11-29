@@ -257,9 +257,9 @@ describe('reportArrangement', () => {
 
 describe('setCode', () => {
   it('reports an out-of-scope candidate and keeps the previous tool state', async () => {
-    const ctx = { ...makeCtx('s("bd")'), validateScope: () => false };
+    const ctx = { ...makeCtx('s("bd")'), validateScope: () => ({ ok: false as const, reason: 'Existing layer layer-1 changed.' }) };
     const result = await getHandler('setCode')({ code: 's("hh")' }, ctx);
-    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('authorized edit scope') });
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/authorized edit scope.*Existing layer layer-1 changed\./) });
     expect(ctx.state.code).toBe('s("bd")');
   });
 
@@ -339,9 +339,9 @@ stack(
 
 describe('commit', () => {
   it('does not commit a normalized candidate rejected by the scope validator', async () => {
-    const ctx = { ...makeCtx('s("bd")'), validateScope: () => false };
+    const ctx = { ...makeCtx('s("bd")'), validateScope: () => ({ ok: false as const, reason: 'Restore the tempo.' }) };
     await expect(getHandler('commit')({}, ctx)).resolves.toMatchObject({
-      ok: false, error: expect.stringContaining('authorized edit scope'),
+      ok: false, error: expect.stringMatching(/authorized edit scope.*Restore the tempo\./),
     });
   });
 

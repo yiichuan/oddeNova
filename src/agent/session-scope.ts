@@ -46,8 +46,8 @@ function describeScore(code: string, tokens?: Token[]) {
   let program;
   try {
     program = parse(code, { ecmaVersion: 'latest', sourceType: 'module', onToken: tokens });
-  } catch {
-    return { valid: false, layers, sections, tempos, stack, dollars };
+  } catch (error) {
+    return { valid: false, error: error instanceof Error ? error.message : String(error), layers, sections, tempos, stack, dollars };
   }
   let previousEnd = 0;
 
@@ -114,7 +114,7 @@ function describeScore(code: string, tokens?: Token[]) {
       layers.push({ id: 'layer-1', node: last.expression });
     }
   }
-  return { valid: true, layers, sections, tempos, stack, dollars };
+  return { valid: true, error: undefined, layers, sections, tempos, stack, dollars };
 }
 
 /** True when every layer is a `$:` track and there is no top-level stack. */
@@ -169,42 +169,100 @@ function stackSource(code: string, score: ReturnType<typeof describeScore>, toke
   return { prefix: code.slice(0, open.end), suffix: code.slice(close.start), args, trailing, tail: code.slice(cursor, close.start) };
 }
 
-function removeLayersValidator(original: string, targets: string[]): (candidate: string) => boolean {
+/** A scope check's outcome. A rejection says what to restore, so the model can repair the candidate. */
+export type ScopeVerdict = { ok: true } | { ok: false; reason: string };
+
+const accept: ScopeVerdict = { ok: true };
+const reject = (...parts: (string | undefined)[]): ScopeVerdict => ({ ok: false, reason: parts.filter(Boolean).join(' ') });
+
+const clip = (text: string, length = 120) => text.length > length ? text.slice(0, length) + '…' : text;
+
+/**
+ * Points at the first character where the candidate's `after` text departs from
+ * the baseline's `before` text. `base` is the offset of `before` in `source`,
+ * so the line number refers to the baseline.
+ */
+function difference(before: string, after: string, base = 0, source = before) {
+  let index = 0;
+  while (index < before.length && index < after.length && before[index] === after[index]) index++;
+  if (index === before.length && index === after.length) return undefined;
+  const line = source.slice(0, base + index).split('\n').length;
+  const lineAt = (text: string) => {
+    const start = text.lastIndexOf('\n', index - 1) + 1;
+    const end = text.indexOf('\n', index);
+    return text.slice(start, end < 0 ? text.length : end).trim();
+  };
+  const expected = index < before.length ? JSON.stringify(clip(lineAt(before))) : '(nothing more)';
+  const found = index < after.length ? JSON.stringify(clip(lineAt(after))) : '(nothing)';
+  return `First difference near baseline line ${line}: expected ${expected}, found ${found}.`;
+}
+
+const layerName = (layer: Target | undefined, index: number) =>
+  layer?.label ? `${layer.id} (${layer.label})` : layer?.id ?? `layer-${index + 1}`;
+
+function removeLayersValidator(original: string, targets: string[]): (candidate: string) => ScopeVerdict {
   const tokens: Token[] = [];
   const score = describeScore(original, tokens);
   const before = stackSource(original, score, tokens);
   const ids = new Set(targets);
-  if (!before || !ids.size || ids.size !== targets.length || ids.size >= before.args.length) return () => false;
+  const invalid = (reason: string) => () => reject('remove_layers cannot apply to this score:', reason);
+  if (!before) return invalid('it has no single supported stack(...).');
+  if (!ids.size || ids.size !== targets.length) return invalid('the target IDs are empty or repeated.');
+  if (ids.size >= before.args.length) return invalid('at least one layer must remain.');
   const retained = score.layers.flatMap(({ id }, index) => ids.has(id) ? [] : [index]);
-  if (before.args.length - retained.length !== ids.size) return () => false;
+  if (before.args.length - retained.length !== ids.size) return invalid('some target IDs do not exist.');
+  const removedNames = score.layers.filter(({ id }) => ids.has(id)).map(layerName).join(', ');
 
   return candidate => {
     const tokens: Token[] = [];
-    const after = stackSource(candidate, describeScore(candidate, tokens), tokens);
-    if (!after || after.args.length !== retained.length || before.prefix !== after.prefix || before.suffix !== after.suffix) return false;
+    const parsed = describeScore(candidate, tokens);
+    if (!parsed.valid) return reject('The candidate does not parse:', parsed.error);
+    const after = stackSource(candidate, parsed, tokens);
+    if (!after) return reject('Keep the remaining layers as plain arguments of the single existing stack(...).');
+    if (after.args.length !== retained.length) {
+      return reject(`Remove exactly ${removedNames}: expected ${retained.length} remaining stack layers, found ${after.args.length}.`);
+    }
+    if (before.prefix !== after.prefix) {
+      return reject('Code before the stack (header, tempo, shared definitions) changed; restore it.', difference(before.prefix, after.prefix));
+    }
+    if (before.suffix !== after.suffix) {
+      return reject('Code after the stack\'s closing parenthesis changed; restore it.',
+        difference(before.suffix, after.suffix, original.length - before.suffix.length, original));
+    }
     const removedLast = retained.at(-1) !== before.args.length - 1;
-    if (removedLast ? before.tail.trim() !== after.tail.trim() : before.trailing !== after.trailing || before.tail !== after.tail) return false;
+    if (removedLast ? before.tail.trim() !== after.tail.trim() : before.trailing !== after.trailing || before.tail !== after.tail) {
+      return reject('The comments or trailing comma after the last stack layer changed; restore them.');
+    }
 
-    return retained.every((oldIndex, newIndex) => {
+    for (const [newIndex, oldIndex] of retained.entries()) {
       const trimBefore = (retained[newIndex - 1] ?? -1) !== oldIndex - 1;
       const trimAfter = (retained[newIndex + 1] ?? before.args.length) !== oldIndex + 1;
       const atSeam = (text: string) => {
         if (trimBefore) text = text.trimStart();
         return trimAfter ? text.trimEnd() : text;
       };
-      return atSeam(before.args[oldIndex]) === atSeam(after.args[newIndex]);
-    });
+      const kept = atSeam(before.args[oldIndex]);
+      const found = atSeam(after.args[newIndex]);
+      if (kept !== found) {
+        return reject(`Remaining layer ${layerName(score.layers[oldIndex], oldIndex)} changed; keep it identical and remove only ${removedNames}.`,
+          difference(kept, found, original.indexOf(kept), original));
+      }
+    }
+    return accept;
   };
 }
 
 // Blank lines between `$:` tracks are layout, not music.
 const withoutBlankLines = (text: string) => text.replace(/\n[ \t]*(?=\n)/g, '').trim();
 
-function removeDollarTracksValidator(original: string, targets: string[]): (candidate: string) => boolean {
+function removeDollarTracksValidator(original: string, targets: string[]): (candidate: string) => ScopeVerdict {
   const score = describeScore(original);
   const ids = new Set(targets);
   const removed = score.layers.flatMap(({ id }, index) => ids.has(id) ? [score.dollars[index]] : []);
-  if (!ids.size || removed.length !== ids.size || ids.size >= score.dollars.length) return () => false;
+  if (!ids.size || removed.length !== ids.size || ids.size >= score.dollars.length) {
+    return () => reject('remove_layers cannot apply: the target IDs are invalid or no track would remain.');
+  }
+  const removedNames = score.layers.filter(({ id }) => ids.has(id)).map(layerName).join(', ');
   let expected = '';
   let cursor = 0;
   for (const slot of removed) {
@@ -212,34 +270,95 @@ function removeDollarTracksValidator(original: string, targets: string[]): (cand
     cursor = slot.end;
   }
   expected = withoutBlankLines(expected + original.slice(cursor));
-  return candidate => withoutBlankLines(candidate) === expected;
+  return candidate => {
+    const found = withoutBlankLines(candidate);
+    return found === expected ? accept : reject(
+      `Remove only the $: tracks ${removedNames}, with their @layer markers and comments; keep everything else identical.`,
+      difference(expected, found),
+    );
+  };
 }
 
 // New `$:` tracks go after the last existing one; everything up to it, and
 // whatever followed it (usually nothing), stays as it was.
-function addDollarTracksValidator(original: string, before: ReturnType<typeof describeScore>): (candidate: string) => boolean {
+function addDollarTracksValidator(original: string, before: ReturnType<typeof describeScore>): (candidate: string) => ScopeVerdict {
   const lastEnd = before.dollars[before.dollars.length - 1].end;
   const head = original.slice(0, lastEnd);
   const tail = original.slice(lastEnd).trim();
   return candidate => {
-    if (!candidate.startsWith(head) || !candidate.trimEnd().endsWith(tail)) return false;
+    if (!candidate.startsWith(head)) {
+      return reject('Everything up to and including the last existing $: track must stay unchanged; add new tracks only after it.',
+        difference(head, candidate.slice(0, head.length + 200)));
+    }
+    if (!candidate.trimEnd().endsWith(tail)) return reject('Code after the last existing $: track changed; keep it after the new tracks.');
     const after = describeScore(candidate);
-    return isDollarForm(after) && after.dollars.length > before.dollars.length
-      && after.dollars.slice(0, before.dollars.length).every((slot, index) => slot.end === before.dollars[index].end);
+    if (!after.valid) return reject('The candidate does not parse:', after.error);
+    if (!isDollarForm(after)) return reject('Keep the score in $: form: write each new layer as its own $: track, not inside stack(...).');
+    if (after.dollars.length <= before.dollars.length) return reject('Append at least one new $: track after the last existing one.');
+    return after.dollars.slice(0, before.dollars.length).every((slot, index) => slot.end === before.dollars[index].end)
+      ? accept : reject('An existing $: track changed; keep every existing track identical.');
   };
 }
 
-function outsideParts(code: string, ranges: Node[]): string[] {
-  let cursor = 0;
-  return [...ranges].sort((a, b) => a.start - b.start).map(node => {
-    const part = code.slice(cursor, node.start);
-    cursor = node.end;
-    return part;
-  }).concat(code.slice(cursor));
+function addStackLayers(original: string, candidate: string, before: ReturnType<typeof describeScore>, after: ReturnType<typeof describeScore>): ScopeVerdict {
+  const oldArgs = before.stack?.arguments;
+  if (!oldArgs?.length || before.layers.length !== oldArgs.length) {
+    return reject('add_layers cannot apply: the current score has no single stack(...) holding every layer.');
+  }
+  const newArgs = after.stack?.arguments;
+  if (!newArgs) {
+    return reject('Keep exactly one top-level stack(...) and add the new layers as its arguments;',
+      'do not add a second stack, move layers out of it, or write new layers as separate $: statements.');
+  }
+  if (after.layers.length !== newArgs.length) {
+    return reject(`Found ${after.layers.length - newArgs.length} layer(s) outside the stack; add every new layer as a stack argument.`);
+  }
+  if (newArgs.length <= oldArgs.length) {
+    return reject(`Append at least one new layer after the last existing one inside stack(...) (baseline has ${oldArgs.length}, candidate has ${newArgs.length}).`);
+  }
+  const stackStart = before.stack!.start;
+  const oldEnd = oldArgs[oldArgs.length - 1].end;
+  if (candidate.slice(0, oldEnd) !== original.slice(0, oldEnd)) {
+    const changed = difference(original.slice(0, oldEnd), candidate.slice(0, oldEnd), 0, original)!;
+    let index = 0;
+    while (original[index] === candidate[index]) index++;
+    const layerIndex = oldArgs.findIndex(arg => index < arg.end);
+    const where = index < stackStart
+      ? 'Code before the stack (header comment, tempo, shared let/const) changed; restore it exactly and put any helpers inside the new layers.'
+      : `Existing layer ${layerName(before.layers[layerIndex], layerIndex)} changed; keep every existing layer and its comments byte-for-byte.`;
+    return reject(where, changed);
+  }
+  const moved = oldArgs.findIndex((arg, index) => newArgs[index].start !== arg.start || newArgs[index].end !== arg.end);
+  if (moved >= 0) {
+    return reject(`Existing layer ${layerName(before.layers[moved], moved)} changed: it was extended or merged with new code.`,
+      'End it exactly where the baseline ends it, then add a comma and the new layers.');
+  }
+  const oldTail = original.slice(oldEnd);
+  const newTail = candidate.slice(newArgs[newArgs.length - 1].end);
+  if (newTail !== oldTail) {
+    return reject(`The code after the last layer must stay exactly ${JSON.stringify(clip(oldTail.trim() || ')'))}`,
+      '(the closing parenthesis plus any chained methods or later statements).',
+      difference(oldTail, newTail, oldEnd, original));
+  }
+  return accept;
 }
 
-function sameParts(before: string[], after: string[]) {
-  return before.length === after.length && before.every((part, index) => part === after[index]);
+function outsideParts(code: string, ranges: Node[]): { text: string; start: number }[] {
+  let cursor = 0;
+  return [...ranges].sort((a, b) => a.start - b.start).map(node => {
+    const part = { text: code.slice(cursor, node.start), start: cursor };
+    cursor = node.end;
+    return part;
+  }).concat({ text: code.slice(cursor), start: cursor });
+}
+
+/** The first protected region that differs between the scores, or undefined when all match. */
+function changedOutside(original: string, before: Node[], candidate: string, after: Node[]) {
+  const previous = outsideParts(original, before);
+  const next = outsideParts(candidate, after);
+  for (const [index, part] of previous.entries()) {
+    if (part.text !== next[index]?.text) return difference(part.text, next[index]?.text ?? '', part.start, original) ?? '';
+  }
 }
 
 function isNumber(node: Expression): boolean {
@@ -275,9 +394,23 @@ function withoutParameter(code: string, node: Expression, name: string, candidat
     : { source: codeSlice(code, node), offset: undefined };
 }
 
+// Whitespace after the last statement is layout, not music: a candidate that
+// only adds or drops a final newline must not read as an out-of-scope edit.
+export function createScopeChecker(scope: EditScope, original: string): (candidate: string) => ScopeVerdict {
+  const check = scopeChecker(scope, original.trimEnd());
+  return candidate => check(candidate.trimEnd());
+}
+
 export function createScopeValidator(scope: EditScope, original: string): (candidate: string) => boolean {
-  if (scope.kind === 'create') return () => !original.trim();
-  if (scope.kind === 'rewrite') return () => Boolean(original.trim());
+  const check = createScopeChecker(scope, original);
+  return candidate => check(candidate).ok;
+}
+
+function scopeChecker(scope: EditScope, original: string): (candidate: string) => ScopeVerdict {
+  if (scope.kind === 'create') {
+    return () => original.trim() ? reject('create applies only to an empty score; this session already has code.') : accept;
+  }
+  if (scope.kind === 'rewrite') return () => original.trim() ? accept : reject('rewrite needs an existing score.');
   const before = describeScore(original);
   if (scope.kind === 'remove_layers') {
     return isDollarForm(before) ? removeDollarTracksValidator(original, scope.targets) : removeLayersValidator(original, scope.targets);
@@ -285,36 +418,47 @@ export function createScopeValidator(scope: EditScope, original: string): (candi
   if (scope.kind === 'add_layers' && isDollarForm(before)) return addDollarTracksValidator(original, before);
   return candidate => {
     const after = describeScore(candidate);
-    if (!before.valid || !after.valid) return false;
-    if (scope.kind === 'add_layers') {
-      const oldArgs = before.stack?.arguments;
-      const newArgs = after.stack?.arguments;
-      if (!oldArgs?.length || !newArgs || newArgs.length <= oldArgs.length
-        || before.layers.length !== oldArgs.length || after.layers.length !== newArgs.length) return false;
-      const oldEnd = oldArgs[oldArgs.length - 1].end;
-      return oldArgs.every((arg, index) => newArgs[index].start === arg.start && newArgs[index].end === arg.end)
-        && candidate.slice(0, oldEnd) === original.slice(0, oldEnd)
-        && candidate.slice(newArgs[newArgs.length - 1].end) === original.slice(oldEnd);
-    }
+    if (!before.valid) return reject('The current score does not parse, so no scoped edit can be checked.');
+    if (!after.valid) return reject('The candidate does not parse:', after.error);
+    if (scope.kind === 'add_layers') return addStackLayers(original, candidate, before, after);
     if (scope.kind === 'tempo') {
-      return before.tempos.length === 1 && after.tempos.length === 1 && tempoNumber(after.tempos[0])
-        && sameParts(outsideParts(original, before.tempos), outsideParts(candidate, after.tempos));
+      if (before.tempos.length !== 1) return reject('tempo cannot apply: the current score has no single setcps/setcpm call.');
+      if (after.tempos.length !== 1) return reject(`Keep exactly one setcps(...) or setcpm(...) call (found ${after.tempos.length}).`);
+      if (!tempoNumber(after.tempos[0])) return reject('The tempo argument must be a number or simple arithmetic on numbers, such as 132/240.');
+      const changed = changedOutside(original, before.tempos, candidate, after.tempos);
+      return changed === undefined ? accept : reject('Only the tempo argument may change; restore the rest of the score.', changed);
     }
-    if (!('targets' in scope)) return false;
+    if (!('targets' in scope)) return reject(`Unsupported scope ${scope.kind}.`);
+    const noun = scope.kind === 'section' ? 'section' : 'layer';
     const previous = scope.kind === 'section' ? before.sections : before.layers;
     const next = scope.kind === 'section' ? after.sections : after.layers;
-    if (previous.length !== next.length) return false;
+    if (previous.length !== next.length) {
+      return reject(`The ${noun} count changed from ${previous.length} to ${next.length};`,
+        `this scope edits the targeted ${noun}s in place without adding, removing or merging any.`);
+    }
     const ids = new Set(scope.targets);
     const oldTargets = previous.filter(target => ids.has(target.id));
     const newTargets = next.filter(target => ids.has(target.id));
-    if (!ids.size || oldTargets.length !== ids.size || newTargets.length !== ids.size) return false;
-    if (!sameParts(outsideParts(original, oldTargets.map(t => t.node)), outsideParts(candidate, newTargets.map(t => t.node)))) return false;
-    if (scope.kind !== 'parameter') return true;
-    return oldTargets.every((target, index) => {
+    if (!ids.size || oldTargets.length !== ids.size || newTargets.length !== ids.size) {
+      return reject(`The targets ${scope.targets.join(', ')} do not all exist in the score.`);
+    }
+    const targetNames = oldTargets.map((target, index) => layerName(target, index)).join(', ');
+    const changed = changedOutside(original, oldTargets.map(t => t.node), candidate, newTargets.map(t => t.node));
+    if (changed !== undefined) {
+      return reject(`Code outside ${targetNames} changed; only the targeted ${noun}${oldTargets.length > 1 ? 's' : ''} may change.`,
+        scope.kind === 'section' ? 'Keep each section\'s duration too.' : undefined, changed);
+    }
+    if (scope.kind !== 'parameter') return accept;
+    for (const [index, target] of oldTargets.entries()) {
       const previous = withoutParameter(original, target.node, scope.parameter, false);
       const next = withoutParameter(candidate, newTargets[index].node, scope.parameter, true);
-      return previous !== null && next !== null && previous.source === next.source
-        && (previous.offset === undefined || next.offset === undefined || previous.offset === next.offset);
-    });
+      const name = layerName(target, index);
+      if (!next) return reject(`In ${name}, use a single .${scope.parameter}(<number>) call with a plain numeric argument.`);
+      if (!previous || previous.source !== next.source
+        || (previous.offset !== undefined && next.offset !== undefined && previous.offset !== next.offset)) {
+        return reject(`In ${name}, only the .${scope.parameter}(...) value may change; the rest of the layer changed or the call moved.`);
+      }
+    }
+    return accept;
   };
 }
