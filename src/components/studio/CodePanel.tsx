@@ -36,6 +36,8 @@ import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
 import type { LiveCodeDraft } from '../../agent/progress';
 import LiveCodePreview from './LiveCodePreview';
+import { CodeViewToggle, SectionCodeView, type CodeView } from './SectionCodeView';
+import { resolveSectionCode } from '../../lib/section-view';
 
 interface CodePanelProps {
   code: string;
@@ -465,6 +467,12 @@ export default function CodePanel({
     setLastEdit(current => current?.draft === settled ? undefined : current);
   }, []);
   const draft = previewing ? undefined : codeDraft ?? retainedEdit;
+  // The section view exists only for code the agent committed together with
+  // one; the choice of view is kept per session while that stays true.
+  const sectionCode = useMemo(() => resolveSectionCode(code, messages), [code, messages]);
+  const [viewChoice, setViewChoice] = useState<{ sessionId?: string; view: CodeView }>();
+  const showToggle = Boolean(sectionCode) && !draft;
+  const codeView: CodeView = showToggle && viewChoice?.sessionId === sessionId ? viewChoice!.view : 'tracks';
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const volumeButtonRef = useRef<HTMLButtonElement>(null);
@@ -756,6 +764,8 @@ export default function CodePanel({
           />
           {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
             onSettled={retainedEdit ? releaseEdit : undefined} />}
+          {codeView === 'sections' && sectionCode && <SectionCodeView code={sectionCode} />}
+          {showToggle && <CodeViewToggle view={codeView} onChange={view => setViewChoice({ sessionId, view })} />}
         </div>
 
         {error && (
@@ -764,7 +774,8 @@ export default function CodePanel({
             // Above CodeMirror's whole scale, top fade included: the banner
             // lands in exactly the strip the top mask covers, and an error is
             // never the thing that should be washed out.
-            className="absolute right-[8px] top-[8px] z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word"
+            // Below the view toggle when there is one: both live in the top-right corner.
+            className={`absolute right-[8px] ${showToggle ? 'top-[40px]' : 'top-[8px]'} z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word`}
             style={{ maxWidth: 'min(420px, calc(100% - 24px))' }}
           >
             {error}

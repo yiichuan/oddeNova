@@ -32,6 +32,9 @@ export interface ChatMessage {
   /** For an assistant turn that committed `code`: the agent's short note per layer
    * name. Printed only on the share card; hand-written code never has any. */
   layerNotes?: Record<string, string>;
+  /** For an assistant turn that committed `code`: the read-only section view
+   * (stack + arrange) of the same piece, when the agent wrote one. */
+  sectionCode?: string;
   /** Present only while an LLM stream attempt is incomplete. */
   agentAttemptId?: string;
   timestamp: number;

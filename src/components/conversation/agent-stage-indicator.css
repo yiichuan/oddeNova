@@ -82,15 +82,22 @@
   animation: agent-stage-draw-pen var(--drawing-cycle) linear infinite;
 }
 
+/* The stroke stays fully drawn and fades out while the pen returns to the
+   start; it only resets to undrawn once it is invisible, so it never retracts. */
 @keyframes agent-stage-draw-ink {
-  0%, 100% { stroke-dashoffset: 1; opacity: 0; }
+  0% { stroke-dashoffset: 1; opacity: 0; }
   12% { opacity: .65; }
-  72%, 85% { stroke-dashoffset: 0; opacity: .65; }
+  72% { stroke-dashoffset: 0; opacity: .65; }
+  92%, 100% { stroke-dashoffset: 0; opacity: 0; }
 }
 
+/* The pen writes along the curve, then returns on a straight line: it stays at
+   the curve's end and `translate` carries it back by the end-to-start vector,
+   (3.8, 12) − (13.6, 12.7) in the 20px box, so 100% lands exactly where 0% begins. */
 @keyframes agent-stage-draw-pen {
-  0%, 100% { offset-distance: 0%; }
-  72% { offset-distance: 100%; animation-timing-function: ease-in-out; }
+  0% { offset-distance: 0%; translate: 0 0; }
+  72% { offset-distance: 100%; translate: 0 0; animation-timing-function: ease-in-out; }
+  100% { offset-distance: 100%; translate: -9.8px -.7px; }
 }
 
 .agent-stage-indicator[data-agent-stage-animation="playback"] > svg {

@@ -57,6 +57,9 @@ const REASONING_FALLBACK_LINE = 23;          // px
 const TAKEOVER_GESTURE_EPS = 2;
 const TAKEOVER_IDLE_EPS = 80;
 const FOLLOW_RESUME_EPS = 4;
+// How far below the reader the live output must be before the jump-to-latest
+// button appears: past a line or two, not every pixel of drift.
+const JUMP_LATEST_EPS = 48;
 /* How long after a wheel/touch/press the reading is still considered to be
    under the reader's hand — one gesture spreads its scroll events over a good
    while (momentum, the browser's smooth-wheel interpolation, a scrollbar held
@@ -705,6 +708,13 @@ export default function ConversationView({
   // first layout pass and in video mode (falls back to the bottom-distance
   // test).
   const anchorTargetRef = useRef<number | null>(null);
+  // The reader scrolled away mid-turn and the live output has moved on below
+  // them. Shown as a jump-to-latest button; refs drive it, so it is state.
+  const [outputBelowView, setOutputBelowView] = useState(false);
+  const syncOutputBelowView = useCallback((el: HTMLElement) => {
+    const target = anchorTargetRef.current;
+    setOutputBelowView(userScrolledRef.current && target != null && target - el.scrollTop > JUMP_LATEST_EPS);
+  }, []);
   const reasoningScrollRef = useRef<HTMLDivElement>(null);
   const reasoningFollowRef = useRef<{ box: HTMLDivElement; top: number; following: boolean } | null>(null);
   const [expandedCode, setExpandedCode] = useState<Set<string>>(new Set());
@@ -856,6 +866,10 @@ export default function ConversationView({
     const el = scrollRef.current;
     if (!el) return;
     const handleScroll = () => {
+      followScroll();
+      syncOutputBelowView(el);
+    };
+    const followScroll = () => {
       if (liveScroll.current) return;
       const auto = autoScrollRef.current;
       if (auto) {
@@ -921,6 +935,24 @@ export default function ConversationView({
       el.removeEventListener('touchmove', handleUserScrollIntent);
       el.removeEventListener('pointerdown', handlePointerDown);
     };
+  }, [cancelLiveScroll, syncOutputBelowView]);
+
+  // Resume following: the next streamed output keeps the view on the live end.
+  const jumpToLatestOutput = useCallback(() => {
+    const el = scrollRef.current;
+    const target = anchorTargetRef.current;
+    if (!el || target == null) return;
+    userScrolledRef.current = false;
+    setOutputBelowView(false);
+    cancelLiveScroll();
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      autoScrollRef.current = null;
+      el.scrollTop = target;
+      return;
+    }
+    // Marked as our own move so its scroll events do not read as a new takeover.
+    autoScrollRef.current = { target, until: performance.now() + 800 };
+    el.scrollTo({ top: target, behavior: 'smooth' });
   }, [cancelLiveScroll]);
 
   const toggleCode = (id: string) => {
@@ -1193,8 +1225,9 @@ export default function ConversationView({
           el.scrollTop = target;
         }
       }
+      syncOutputBelowView(el);
     }
-  }, [messages, isLoading, turnInProgress, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, reasoningCollapsed, reasoningViewportSize, liveReply, batch.replyComplete, liveReplyMessageId, replyCodeMessageId, liveLayoutVersion, routedStream, cancelLiveScroll, glideLiveScroll]);
+  }, [messages, isLoading, turnInProgress, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, reasoningCollapsed, reasoningViewportSize, liveReply, batch.replyComplete, liveReplyMessageId, replyCodeMessageId, liveLayoutVersion, routedStream, cancelLiveScroll, glideLiveScroll, syncOutputBelowView]);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
@@ -2052,6 +2085,21 @@ export default function ConversationView({
         data-conversation-edge-fade="bottom"
         className="conversation-edge-fade conversation-edge-fade--bottom"
       />
+      {/* Offered while a turn is streaming and the reader has scrolled away
+          from the live output: one press resumes following it. Same disc as
+          the reasoning window's, above the bottom fade. */}
+      {turnInProgress && outputBelowView && !isVideoMode && (
+        <button
+          type="button"
+          data-conversation-jump-latest
+          onClick={jumpToLatestOutput}
+          aria-label={t('jumpToLatest')}
+          title={t('jumpToLatest')}
+          className="reasoning-jump-latest animate-fade-in absolute bottom-3 left-1/2 z-40 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border text-text-secondary shadow-[0_2px_8px_rgba(0,0,0,0.25)] transition-colors hover:text-text-primary"
+        >
+          <ChevronDownIcon size={18} />
+        </button>
+      )}
     </div>
   );
 }

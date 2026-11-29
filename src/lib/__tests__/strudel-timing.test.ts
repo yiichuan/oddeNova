@@ -201,6 +201,15 @@ $bass: note("<c g>").slow(2)`;
     expect(getStrudelLoopCycles('$: note("<a b c>").slow(2)')).toBe(6);
   });
 
+  it('treats a muted _$: track as its own voice', () => {
+    const tracks = `setcps(1)
+/* @layer lead */
+$: note("<a b c d>").slow(2)
+/* @layer pad */
+_$: note("<e f g a>").slow(2)`;
+    expect(getStrudelLoopCycles(tracks)).toBe(8);
+  });
+
   it('leaves LFO periods out of the loop but keeps a slow that reshapes the pattern', () => {
     // A filter sweep is texture: its period is picked for feel and would
     // otherwise multiply the loop out to something nobody hears repeating.

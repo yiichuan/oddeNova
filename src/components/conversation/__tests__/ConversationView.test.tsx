@@ -1463,6 +1463,44 @@ describe('ConversationView chat streaming', () => {
     expect(box.scrollTop).toBe(800);
   });
 
+  it('offers a jump to the latest output once the reader scrolls away mid-turn, and follows again after it', () => {
+    setMobileViewport(false);
+    const reasoning: ChatMessage = { id: 'r1', role: 'progress', content: '一段推理', timestamp: 2, progressKind: 'reasoning' };
+    const messages: ChatMessage[] = [{ id: 'u1', role: 'user', content: '来点好听的', timestamp: 1 }, reasoning];
+    const { container, root, render } = renderConversationView(messages, vi.fn(), true);
+    roots.push(root);
+    const box = container.querySelector<HTMLElement>('.conversation-scroll')!;
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 300 });
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, writable: true, value: 1000 });
+    box.scrollTo = ((options: { top: number }) => { box.scrollTop = options.top; }) as typeof box.scrollTo;
+    const delta = (content: string) => render(undefined, [messages[0], { ...reasoning, content }]);
+    const jump = () => container.querySelector<HTMLButtonElement>('[data-conversation-jump-latest]');
+
+    delta('一段推理，继续');
+    act(() => { box.dispatchEvent(new Event('scroll')); });
+    expect(jump()).toBeNull();
+
+    // A small drift is not "the output moved on below": no button yet.
+    act(() => { box.scrollTop = 660; box.dispatchEvent(new Event('wheel')); box.dispatchEvent(new Event('scroll')); });
+    expect(jump()).toBeNull();
+
+    // Scrolled well away while the stream runs on below.
+    act(() => { box.scrollTop = 400; box.dispatchEvent(new Event('wheel')); box.dispatchEvent(new Event('scroll')); });
+    delta('一段推理，继续，再继续');
+    expect(box.scrollTop).toBe(400);
+    expect(jump()).not.toBeNull();
+
+    act(() => jump()!.click());
+    expect(box.scrollTop).toBe(700);
+    expect(jump()).toBeNull();
+    act(() => { box.dispatchEvent(new Event('scroll')); });
+
+    // Following again: new output keeps the view on the live end.
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, writable: true, value: 1100 });
+    delta('一段推理，继续，再继续，收尾');
+    expect(box.scrollTop).toBe(800);
+  });
+
   it.each([998, 1000])('preserves manual outer scrolling at %ipx near the bottom while a turn is anchored above it', (scrollTop) => {
     setMobileViewport(false);
     const user: ChatMessage = { id: 'u1', role: 'user', content: '来点鼓', timestamp: 1 };

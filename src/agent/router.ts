@@ -12,6 +12,8 @@ export interface TurnRef {
 export interface SessionVersion {
   code: string;
   revisionId?: string;
+  /** Section view committed with `code`, if any. */
+  sectionCode?: string;
 }
 
 export type RouterDecision =

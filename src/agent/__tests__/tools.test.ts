@@ -5,10 +5,12 @@ vi.mock('../../services/strudel', () => ({
   validateCodeRuntime: vi.fn().mockReturnValue({ ok: true }),
   validateCodeTranspiler: vi.fn().mockReturnValue({ ok: true }),
   normalizeCode: vi.fn((code: string) => code),
+  compareTrackViews: vi.fn().mockResolvedValue({ ok: true }),
+  inspectTracks: vi.fn().mockResolvedValue([]),
 }));
 
 import { CommitSignal, TOOLS, getOpenAIToolSchemas, type AgentState, type ToolContext } from '../tools';
-import { validateCodeRuntime, validateCodeTranspiler } from '../../services/strudel';
+import { validateCodeRuntime, validateCodeTranspiler, compareTrackViews, inspectTracks } from '../../services/strudel';
 
 // Helper: find a tool handler by name
 function getHandler(name: string) {
@@ -161,12 +163,19 @@ stack(
   });
 
   it('运行时错误（幻觉 API）— 返回 ok: false，error 含"运行时错误"和 TidalCycles 提示', async () => {
-    vi.mocked(validateCodeRuntime).mockResolvedValueOnce({ ok: false, error: 'sometimesBy is not defined', kind: 'runtime' });
-    const ctx = makeCtx('s("bd").sometimesBy(0.5, fast(2))');
+    vi.mocked(validateCodeRuntime).mockResolvedValueOnce({ ok: false, error: 'by is not defined', kind: 'runtime' });
+    const ctx = makeCtx('s("bd").every(2, by(0.5, fast(2)))');
     const result = await validate({}, ctx);
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/运行时错误/);
     expect(result.error).toMatch(/TidalCycles/);
+  });
+
+  it('sometimesBy 在 Strudel 中存在 — 其报错不附加 TidalCycles 提示', async () => {
+    vi.mocked(validateCodeRuntime).mockResolvedValueOnce({ ok: false, error: 'sometimesBy is not defined', kind: 'runtime' });
+    const ctx = makeCtx('s("bd").sometimesBy(0.5, fast(2))');
+    const result = await validate({}, ctx);
+    expect(result.error).not.toMatch(/TidalCycles/);
   });
 
   it('运行时错误（与 TidalCycles 专有 API 无关）— 不附加误导性的 TidalCycles 提示', async () => {
@@ -193,6 +202,27 @@ stack(
     const result = await validate({}, ctx);
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/@layer bass/);
+  });
+
+  it('运行时错误（$: 轨道）— 单独运行每条轨道时保留共享绑定', async () => {
+    vi.mocked(validateCodeRuntime)
+      .mockResolvedValueOnce({ ok: false, error: 'Invalid argument', kind: 'runtime' })
+      .mockResolvedValueOnce({ ok: false, error: 'Invalid argument', kind: 'runtime' })
+      .mockResolvedValueOnce({ ok: true });
+    const ctx = makeCtx(`setcps(0.5)
+let form = "<0 1>"
+/* @layer drums */
+$: s("bd").mask(form).late("x")
+/* @layer bass */
+$: note("c2").mask(form)`);
+    const result = await validate({}, ctx);
+    expect(result.error).toMatch(/@layer drums/);
+    const calls = vi.mocked(validateCodeRuntime).mock.calls.slice(-2).map(([code]) => code);
+    expect(calls[0]).toContain('let form');
+    expect(calls[0]).toContain('s("bd")');
+    expect(calls[0]).not.toContain('note("c2")');
+    expect(calls[1]).toContain('let form');
+    expect(calls[1]).not.toContain('s("bd")');
   });
 
   it('运行时错误（多音层，隔离后无法复现）— 不猜测位置', async () => {
@@ -332,5 +362,93 @@ describe('commit', () => {
   it('当前状态代码合法时仍发出 CommitSignal', async () => {
     const ctx = makeCtx('stack(s("bd"), s("hh"))');
     await expect(commit({ explanation: 'done' }, ctx)).rejects.toThrow(CommitSignal);
+  });
+});
+
+describe('setCode / validate / commit — 段落写法', () => {
+  const tracks = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4"),\n  /* @layer bass */ note("c2")\n)';
+  const sections = 'let a = stack(/* @layer kick */ s("bd*4"), /* @layer bass */ note("c2"))\narrange([4, a])';
+  const setCode = getHandler('setCode');
+  const validate = getHandler('validate');
+  const commit = getHandler('commit');
+
+  it('保存段落写法，commit 时一起交出', async () => {
+    const ctx = makeCtx('');
+    expect((await setCode({ code: tracks, sections, explanation: 'x' }, ctx)).ok).toBe(true);
+    expect(ctx.state.sectionCode).toBe(sections);
+    expect((await validate({}, ctx)).ok).toBe(true);
+    expect(vi.mocked(compareTrackViews)).toHaveBeenCalledWith(tracks, sections, expect.any(Number));
+    await expect(commit({ explanation: 'x' }, ctx)).rejects.toMatchObject({ code: tracks, sectionCode: sections });
+  });
+
+  it('拒绝不是段落写法的 sections，以及不是轨道写法的 code', async () => {
+    const ctx = makeCtx('');
+    expect((await setCode({ code: tracks, sections: tracks, explanation: 'x' }, ctx)).error).toMatch(/段落写法/);
+    expect((await setCode({ code: 's("bd")', sections, explanation: 'x' }, ctx)).error).toMatch(/轨道写法/);
+  });
+
+  it('已有段落写法时改轨道写法必须同步更新或显式删除', async () => {
+    const ctx = makeCtx(tracks);
+    ctx.state.sectionCode = sections;
+    const edited = tracks.replace('note("c2")', 'note("eb2")');
+    expect((await setCode({ code: edited, explanation: 'x' }, ctx)).ok).toBe(false);
+    expect((await setCode({ code: edited, sections: '', explanation: 'x' }, ctx)).ok).toBe(true);
+    expect(ctx.state.sectionCode).toBeNull();
+  });
+
+  it('两种写法不等价时 validate 指出轨道和 cycle', async () => {
+    vi.mocked(compareTrackViews).mockResolvedValueOnce({ ok: false, kind: 'events', track: 'bass', cycle: 3 });
+    const ctx = makeCtx(tracks);
+    ctx.state.sectionCode = sections;
+    const result = await validate({}, ctx);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/@layer bass.*第 3 个 cycle/);
+  });
+});
+
+describe('validate — 警告与 inspect', () => {
+  const validate = getHandler('validate');
+
+  it('通过校验时附上静态和运行时警告，不让校验失败', async () => {
+    vi.mocked(inspectTracks).mockResolvedValueOnce([
+      { track: 'lead', events: 4, preview: 'c4 e4', pitchless: 0, nanGain: 0 },
+      { track: 'bass', events: 0, preview: '', pitchless: 0, nanGain: 0 },
+    ]);
+    const ctx = makeCtx('stack(\n  /* @layer lead */ note("c4 e4").add(7),\n  /* @layer bass */ note("c2").mask("0")\n)');
+    const result = await validate({}, ctx);
+    expect(result.ok).toBe(true);
+    const warnings = (result.data as { warnings: string[] }).warnings;
+    expect(warnings.some(warning => /lead.*add/.test(warning))).toBe(true);
+    expect(warnings.some(warning => /bass.*一个音都没有/.test(warning))).toBe(true);
+  });
+
+  it('各轨道循环长度对不上时给出警告', async () => {
+    const ctx = makeCtx('stack(\n  /* @layer a */ note("<c d e f>/8"),\n  /* @layer b */ note("<c d e>/8")\n)');
+    const result = await validate({}, ctx);
+    expect((result.data as { warnings: string[] }).warnings.join(' ')).toMatch(/a 32, b 24.*96/);
+  });
+
+  it('inspect 返回每条轨道的预览', async () => {
+    vi.mocked(inspectTracks).mockResolvedValueOnce([{ track: 'lead', events: 4, preview: 'c4 e4', pitchless: 0, nanGain: 0 }]);
+    const ctx = makeCtx('stack(/* @layer lead */ note("c4 e4"))');
+    const result = await validate({ inspect: true }, ctx);
+    expect(result.data).toEqual({ valid: true, inspect: { lead: 'c4 e4' } });
+  });
+});
+
+describe('strudelDocs', () => {
+  const docs = getHandler('strudelDocs');
+
+  it('批量查函数和主题，标出不存在的名字', async () => {
+    const result = await docs({ functions: ['arrange', 'by'], topics: ['pitfalls'] }, makeCtx(''));
+    expect(result.ok).toBe(true);
+    const data = result.data as { functions: { name: string; status: string }[]; topics: { id: string }[]; notice2?: string };
+    expect(data.functions.map(entry => [entry.name, entry.status])).toEqual([['arrange', 'ok'], ['by', 'absent']]);
+    expect(data.topics.map(topic => topic.id)).toEqual(['pitfalls']);
+    expect(data.notice2).toBeTruthy();
+  });
+
+  it('什么都没给时报错', async () => {
+    expect((await docs({}, makeCtx(''))).ok).toBe(false);
   });
 });

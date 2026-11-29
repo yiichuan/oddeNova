@@ -24,6 +24,7 @@ import {
 } from './tools';
 import type { HummingAttachment } from '../types/humming';
 import { parseScore, summariseScore } from './parser';
+import { analyzeScore } from './score-model';
 import {
   getErrorMessage,
   getErrorStatus,
@@ -113,6 +114,8 @@ export type ConversationTurn = { role: 'user' | 'assistant'; content: string; im
 
 export interface RunAgentOptions {
   initialCode: string;
+  /** Section view saved with `initialCode`, if any (plan §4.5). */
+  initialSectionCode?: string | null;
   instruction: string;
   trace?: AgentTraceSink;
   validateScope?: ToolContext['validateScope'];
@@ -278,6 +281,11 @@ export interface RunAgentResult {
   /** Separate from the main context occupancy shown by tokenUsage. */
   retrievalUsage?: LLMUsage & { calls: number };
   code: string;
+  /**
+   * Section view committed with `code`: a string when one was committed, null
+   * when the run dropped it, undefined when nothing was committed.
+   */
+  sectionCode?: string | null;
   explanation: string;
   /** Short per-layer notes from `commit`, printed only on the share card. */
   layerNotes?: Record<string, string>;
@@ -297,6 +305,41 @@ function formatTimeoutMinutes(timeoutMs: number, isZh: boolean): string {
   return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
+const TOOL_NUDGE_ZH = '你的回复把代码或工具调用写进了正文，并没有真正调用工具，代码不会被保存或播放。请直接调用 setCode 写入完整代码，然后 validate、commit；如果任务确实无法完成，只用一两句话说明原因。';
+const TOOL_NUDGE_EN = 'Your reply put the code or the tool call in the text instead of calling the tool, so nothing was saved or played. Call setCode with the complete code, then validate and commit; if the task really cannot be done, say why in one or two sentences.';
+
+// Strudel code or a tool call written out as text: a fenced block of pattern
+// code, a JSON object with a "code" field, or a function-call object naming a tool.
+const UNSENT_TOOL_CALL = [
+  /```[a-z]*\s*\n[\s\S]*?(?:setcp[sm]\s*\(|stack\s*\(|^\s*_?\$\s*:|\b(?:note|n|s|sound)\s*\(\s*["'`])/m,
+  /"code"\s*:\s*"/,
+  /"name"\s*:\s*"(?:setCode|validate|commit|strudelDocs|searchSamples)"/,
+  /\b(?:setCode|commit)\s*\(\s*\{/,
+];
+const PLANNING_DUMP_LENGTH = 600;
+
+/**
+ * Whether a text-only reply is probably a failed tool call rather than a real
+ * answer: code or a tool call written as text, or — in a delegated session run,
+ * where the only legitimate text is a short note — a long plan with nothing written.
+ */
+export function needsToolNudge(text: string, context: { delegated: boolean; wroteCode: boolean }): boolean {
+  if (!text) return false;
+  if (UNSENT_TOOL_CALL.some(pattern => pattern.test(text))) return true;
+  return context.delegated && !context.wroteCode && text.length > PLANNING_DUMP_LENGTH;
+}
+
+/** The saved section view for the first user turn, with its sections and lengths. */
+function describeSectionView(sectionCode: string, isZh: boolean): string {
+  const model = analyzeScore(sectionCode);
+  const sections = model.sections
+    .map(section => `${section.name ?? section.id} ${section.cycles}${isZh ? ' 个 cycle' : ' cycles'}`)
+    .join(' → ');
+  return isZh
+    ? `\n同一首曲子的段落写法（段落：${sections || '未识别'}）。改了轨道写法就要在 setCode 的 sections 里同步更新它，或传空字符串删掉：\n\`\`\`\n${sectionCode}\n\`\`\`\n`
+    : `\nSection view of the same piece (sections: ${sections || 'unrecognised'}). When you change the track view, update it in setCode's sections too, or pass an empty string to drop it:\n\`\`\`\n${sectionCode}\n\`\`\`\n`;
+}
+
 export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResult> {
   const sampleDebugRunId = ++sampleDebugRunSequence;
   let sampleSearchCalls = 0;
@@ -306,6 +349,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   sampleDebug('start', { instruction: opts.instruction });
   const {
     initialCode,
+    initialSectionCode = null,
     instruction,
     trace,
     locale,
@@ -324,6 +368,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   const state: AgentState = {
     code: initialCode || '',
     finalCode: null,
+    sectionCode: initialSectionCode,
   };
   const isZh = locale === 'zh';
   const draftBaseline = initialCode.trim() ? initialCode : undefined;
@@ -354,9 +399,11 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       ? layers.length > 0 ? `音层: ${layers.map(layerLabel).join(' / ')}` : '（无音层）'
       : layers.length > 0 ? `Layers: ${layers.map(layerLabel).join(' / ')}` : '(no layers)';
     const meta = [bpmStr, layersStr].filter(Boolean).join(isZh ? '，' : ', ');
+    // The section view travels with the track view; an edit must keep both in step.
+    const sections = initialSectionCode ? describeSectionView(initialSectionCode, isZh) : '';
     userTurn = isZh
-      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`\n\n用户指令: ${userText}`
-      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`\n\nUser instruction: ${userText}`;
+      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`\n${sections}\n用户指令: ${userText}`
+      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`\n${sections}\nUser instruction: ${userText}`;
   } else {
     userTurn = isZh ? `用户指令: ${userText}` : `User instruction: ${userText}`;
   }
@@ -376,6 +423,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   let committed = false;
   let finalCode = state.code;
   let isChatReply = false;
+  let toolNudged = false;
   let terminationReason: RunAgentResult['terminationReason'] = 'iteration_limit';
   // Only keep usage from the last iteration: each call accumulates the full message history,
   // so the final inputTokens reflects the true size of the current complete context.
@@ -447,6 +495,14 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       // in unified-agent mode; empty responses were rejected by the request
       // retry boundary before reaching this point.
       const text = resp.content?.trim() || '';
+      // Some models write the code or the tool call into the text instead of
+      // calling the tool, which would end the run with nothing committed.
+      // Ask once to use the tools before accepting the text as the answer.
+      if (!toolNudged && needsToolNudge(text, { delegated: Boolean(opts.validateScope), wroteCode: state.code !== initialCode })) {
+        toolNudged = true;
+        messages.push({ role: 'user', content: isZh ? TOOL_NUDGE_ZH : TOOL_NUDGE_EN });
+        continue;
+      }
       if (text) {
         explanation = text;
         if (state.code === initialCode) {
@@ -595,6 +651,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           // assistant's tool_calls are paired before exit.
           finalCode = e.code;
           state.finalCode = e.code;
+          state.sectionCode = e.sectionCode;
           committed = true;
           if (call.name === 'commit') {
             // Try to lift `explanation` from the commit args.
@@ -664,7 +721,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     if (codeChanged) {
       const validationStarted = performance.now();
       trace?.({ from: 'session', to: 'tool', label: '校验隐式提交', data: { code: state.code } });
-      const v = await validateCommittedCode(state.code, isZh);
+      const v = await validateCommittedCode(state.code, isZh, state.sectionCode);
       reportSession?.({ kind: 'tool', facts: { action: 'validate final draft', phase: 'finished', ok: v.ok } });
       trace?.({ from: 'tool', to: 'session', label: '隐式提交校验结果',
         data: v, durationMs: performance.now() - validationStarted, failed: !v.ok });
@@ -727,6 +784,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
   return {
     code: resultCode,
+    ...(committed ? { sectionCode: state.sectionCode ?? null } : {}),
     explanation,
     ...(committed && layerNotes ? { layerNotes } : {}),
     iterations,

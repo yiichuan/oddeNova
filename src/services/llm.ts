@@ -538,6 +538,7 @@ export async function runAgent(
   images?: ImageAttachment[],
   humming?: HummingAttachment,
   trace?: AgentTraceSink,
+  currentSectionCode?: string,
 ): Promise<RunAgentResult> {
   const preparedUserContent = await prepareUserText(instruction, images, signal);
   const preparedHistory: ChatMsg[] = await prepareConversationHistory(conversationHistory, signal);
@@ -558,7 +559,7 @@ export async function runAgent(
   }
 
   return executeMusic({
-    instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
+    instruction, currentCode, currentSectionCode, onProgress, moodContext, signal, conversationHistory, humming,
     preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
   });
 }
@@ -570,6 +571,7 @@ interface MusicRequest {
   trace?: AgentTraceSink;
   instruction: string;
   currentCode: string;
+  currentSectionCode?: string;
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
@@ -581,7 +583,7 @@ interface MusicRequest {
 }
 
 async function executeMusic({
-  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
+  instruction, currentCode, currentSectionCode, preparedUserContent, preparedHistory, enableThinking,
   onProgress, moodContext, signal, conversationHistory, humming, trace, validateScope, editScope, demoInstruction,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
@@ -631,6 +633,7 @@ async function executeMusic({
     preparedHistory,
     instruction,
     initialCode: currentCode,
+    initialSectionCode: currentSectionCode ?? null,
     locale,
     systemPrompt: validateScope ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
     validateScope,
@@ -772,7 +775,9 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       await progress?.finish();
       let reply = decision.text;
       try {
-        reply = await answerUser(preparedHistory, preparedUserContent, { conversationDraft: reply });
+        // No Session ran: state it so the persona pass cannot echo a draft
+        // that claims an edit, playback or save.
+        reply = await answerUser(preparedHistory, preparedUserContent, { conversationDraft: reply, scoreChanged: false });
       } catch {
         signal.throwIfAborted();
         trace?.({ from: 'router', label: '角色回复生成失败，使用对话草稿', failed: true });
@@ -835,6 +840,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const { explanation, ...result } = await executeMusic({
       instruction: brief,
       currentCode: current.code,
+      currentSectionCode: current.sectionCode,
       preparedUserContent: brief,
       preparedHistory: [],
       demoInstruction: text,

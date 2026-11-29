@@ -4,6 +4,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { useStrudel } from './useStrudel';
 import type { useSessions, AgentRevisionCommit, CodeRevisionDraft, PlaybackStatus, Session } from './useSessions';
 import { runAgent, runConversationTurn } from '../services/llm-loader';
+import { resolveSectionCode } from '../lib/section-view';
 import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
@@ -106,6 +107,7 @@ export interface AgentTurnDeps {
     inputMode?: InputMode,
     layerNotes?: Record<string, string>,
     analyticsTurnId?: string,
+    sectionCode?: string,
   ) => void;
   finalizeLastAssistantMessage: (text: string, sessionId: string, turnId?: string, inputMode?: InputMode) => void;
   setCurrentCode: (code: string, sessionId: string) => void;
@@ -138,6 +140,11 @@ export function isUserAbort(error: unknown, signal?: AbortSignal): boolean {
   return isAbortError(error, signal);
 }
 
+/** The committed section view as a trailing argument, or no argument at all. */
+function withSectionCode(result: { sectionCode?: string | null }): [] | [string] {
+  return result.sectionCode ? [result.sectionCode] : [];
+}
+
 function safelyTrackAnalytics(capture: () => void): void {
   try {
     capture();
@@ -158,14 +165,16 @@ function conversationContext(
     ? revisions.findIndex(revision => revision.id === initialRevisionId)
     : revisions.length - 1;
   const latest = revisions[baseIndex];
-  if (!latest) return { current: { code } };
+  const sectionCode = session ? resolveSectionCode(code, session.messages) : undefined;
+  const withSections = sectionCode ? { sectionCode } : {};
+  if (!latest) return { current: { code, ...withSections } };
   if (latest.afterCode !== code) {
-    return { current: { code }, previous: { code: latest.afterCode, revisionId: latest.id } };
+    return { current: { code, ...withSections }, previous: { code: latest.afterCode, revisionId: latest.id } };
   }
   const previous = revisions[baseIndex - 1];
   const capturedSummary = session?.messages.find(message => message.revisionId === latest.id)?.content;
   return {
-    current: { code, revisionId: latest.id },
+    current: { code, revisionId: latest.id, ...withSections },
     previous: { code: latest.beforeCode, revisionId: previous?.afterCode === latest.beforeCode ? previous.id : undefined },
     lastReceipt: capturedSummary && JSON.stringify({
       revisionId: latest.id, summary: capturedSummary, playback: latest.playbackStatus, sessionId: ref.sessionId,
@@ -230,6 +239,7 @@ async function applyRoutedExecution(
     code: result.code,
     summary,
     layerNotes: result.layerNotes,
+    ...(result.sectionCode ? { sectionCode: result.sectionCode } : {}),
     inputMode: 'normal',
     suggestions: [],
   }, canCommit);
@@ -447,7 +457,10 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       history,
       input.images,
     ] as const;
-    const legacyResult = routed ? null : await (trace
+    const legacySectionCode = snapshot ? resolveSectionCode(beforeCode, snapshot.messages) : undefined;
+    const legacyResult = routed ? null : await (legacySectionCode
+      ? deps.runAgent(...legacyArgs, waveformAttachment, trace, legacySectionCode)
+      : trace
       ? deps.runAgent(...legacyArgs, waveformAttachment, trace)
       : waveformAttachment ? deps.runAgent(...legacyArgs, waveformAttachment) : deps.runAgent(...legacyArgs));
     const result = routed?.result ?? legacyResult;
@@ -529,7 +542,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           }
           const inputMode: InputMode = isStepwiseChoice(explanation) ? 'choice' : 'normal';
           if (revision) {
-            deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id);
+            deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id, ...withSectionCode(result));
           } else {
             deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId);
           }
@@ -551,7 +564,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           : undefined;
         if (revision) {
           const inputMode: InputMode = isStepwiseChoice(explanation) ? 'choice' : 'normal';
-          deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id);
+          deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id, ...withSectionCode(result));
         } else {
           deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId);
         }
@@ -669,8 +682,8 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     getCurrentCode: () => currentCode,
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
     addUserMessage: (text, images, selectedChoice, humming) => sessions.addUserMessage(text, undefined, images, selectedChoice, humming),
-    addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId) =>
-      sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId),
+    addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId, ...sectionCode) =>
+      sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId, ...sectionCode),
     finalizeLastAssistantMessage: (text, id, turnId, mode) => mode
       ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
       : sessions.finalizeLastAssistantMessage(text, id, turnId),

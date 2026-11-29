@@ -1,8 +1,12 @@
-// Strudel code structural parser.
+// Strudel code structural parser — the adapter the rest of the app still reads.
+// Track-view code (`/* @layer NAME */ $: pattern`, see score-model.ts) reports
+// each `$:` statement as a layer, so per-layer consumers work on both views.
 // Recognises the tempo call (`setcps(N)`, or `setcpm(N)` read as N/60 cps) and
 // `stack(...)` calls, splitting the stack args into
 // individually addressable layers. Layers may be tagged with an inline
 // `/* @layer NAME */` marker; otherwise they get auto-names like `layer_0`.
+
+import { analyzeScore, dedentSource, type ScoreShape } from './score-model';
 
 export interface ParsedLayer {
   name: string;
@@ -14,6 +18,8 @@ export interface ParsedLayer {
 
 export interface ParsedScore {
   raw: string;
+  /** How the code is written; see score-model.ts. */
+  shape: ScoreShape;
   cps: number | null;
   bpm: number | null;
   /** Span of the tempo call — `setcps(...)` or `setcpm(...)`, whichever the code uses. */
@@ -60,23 +66,10 @@ function extractEnvelope(source: string): string | undefined {
   return seen.size > 0 ? [...seen].join(' ') : undefined;
 }
 
-/** Remove the common leading whitespace from all lines (dedent), then trim. */
-function dedentSource(text: string): string {
-  const lines = text.split('\n');
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length === 0) return text.trim();
-  const minIndent = Math.min(
-    ...nonEmpty.map((l) => (l.match(/^(\s*)/)?.[1].length ?? 0))
-  );
-  return lines
-    .map((l) => l.slice(minIndent))
-    .join('\n')
-    .trim();
-}
-
 export function parseScore(code: string): ParsedScore {
   const result: ParsedScore = {
     raw: code,
+    shape: 'single',
     cps: null,
     bpm: null,
     setcpsMatch: null,
@@ -93,6 +86,22 @@ export function parseScore(code: string): ParsedScore {
     result.cps = setcps.cps;
     result.bpm = Math.round(setcps.cps * 240);
     result.setcpsMatch = { start: setcps.start, end: setcps.end };
+  }
+
+  const model = analyzeScore(code);
+  result.shape = model.shape;
+  if (model.trackForm === 'dollar') {
+    result.layers = model.tracks.map(track => {
+      const source = dedentSource(code.slice(track.expression.start, track.expression.end));
+      return {
+        name: track.name,
+        source,
+        rawStart: track.span.start,
+        rawEnd: track.span.end,
+        envelope: extractEnvelope(source),
+      };
+    });
+    return result;
   }
 
   const stackIdx = findTopLevelKeyword(code, 'stack');
@@ -259,8 +268,34 @@ function splitTopLevelCommas(text: string, includeTrailing = true): { start: num
   return spans;
 }
 
-/** Preview only tempo and stack arguments that have reached a delimiter. */
+/** Start offsets of each track slot: its `@layer` marker line, else its `$:` line. */
+function trackSlotStarts(code: string): number[] {
+  const lines = [...code.matchAll(/^[ \t]*(\/\*\s*@layer\b|_?\$\s*:)/gm)];
+  const starts: number[] = [];
+  let pendingMarker: number | undefined;
+  for (const line of lines) {
+    if (line[1].startsWith('/*')) {
+      pendingMarker ??= line.index;
+    } else {
+      starts.push(pendingMarker ?? line.index);
+      pendingMarker = undefined;
+    }
+  }
+  if (pendingMarker !== undefined) starts.push(pendingMarker);
+  return starts;
+}
+
+/**
+ * Preview only tempo and stack arguments that have reached a delimiter. In the
+ * track view a track is complete once the next one has started.
+ */
 export function completedDraftPrefix(code: string): string {
+  if (/^[ \t]*_?\$\s*:/m.test(code)) {
+    const starts = trackSlotStarts(code);
+    if (starts.length > 1) return code.slice(0, starts.at(-1)).trimEnd();
+    const tempo = findSetcps(code);
+    return tempo && tempo.end <= starts[0] ? code.slice(0, tempo.end) : '';
+  }
   const stack = findTopLevelKeyword(code, 'stack');
   const open = stack < 0 ? -1 : code.indexOf('(', stack + 'stack'.length);
   if (open >= 0) {

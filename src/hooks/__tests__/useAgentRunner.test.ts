@@ -147,6 +147,15 @@ describe('runAgentTurn', () => {
     expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', expect.anything(), 'normal', layerNotes, expect.any(String));
   });
 
+  it('stores the committed section view on the assistant message', async () => {
+    const sectionCode = 'arrange([4, stack(/* @layer a */ s("bd"))])';
+    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ sectionCode })) });
+    await runAgentTurn(makeInput(), deps);
+    expect(deps.addAssistantMessage).toHaveBeenCalledWith(
+      'done', 'note("c3")', 'S1', expect.anything(), 'normal', undefined, expect.any(String), sectionCode,
+    );
+  });
+
   it('on a background (non-current) session, persists without playing', async () => {
     const deps = makeDeps({ isCurrentSession: () => false });
     await runAgentTurn(makeInput(), deps);

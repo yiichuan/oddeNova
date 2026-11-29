@@ -91,4 +91,47 @@ describe('Session edit authorization', () => {
     expect(permits(score.replace('setcps(0.5)', 'setcps(changeTempo())'))).toBe(false);
     expect(permits(score.replace('setcps(0.5)', 'setcpm(30)'))).toBe(false);
   });
+
+  describe('$: track form', () => {
+    const tracks = `setcpm(30)
+let form = "<0 1>"
+
+/* @layer kick */
+$: s("bd*4").mask(form).gain(0.8)
+
+/* @layer hat */
+// offbeat hats
+$: s("~ hh").gain(0.5)
+
+/* @layer pad */
+_$: note("c3").s("sine")`;
+
+    it('names $: tracks by @layer and offers adding and removing', () => {
+      const targets = describeEditTargets(tracks);
+      expect(targets.layers.map(layer => layer.label)).toEqual(['kick', 'hat', 'pad']);
+      expect(targets.canAddLayers).toBe(true);
+      expect(targets.canRemoveLayers).toBe(true);
+    });
+
+    it('edits one track parameter without touching the others', () => {
+      const permits = createScopeValidator({ kind: 'parameter', targets: ['layer-2'], parameter: 'gain' }, tracks);
+      expect(permits(tracks.replace('gain(0.5)', 'gain(0.3)'))).toBe(true);
+      expect(permits(tracks.replace('gain(0.8)', 'gain(0.3)'))).toBe(false);
+    });
+
+    it('appends new tracks after the last one and protects existing ones', () => {
+      const permits = createScopeValidator({ kind: 'add_layers' }, tracks);
+      expect(permits(tracks + '\n\n/* @layer clap */\n$: s("~ cp")')).toBe(true);
+      expect(permits(tracks.replace('gain(0.8)', 'gain(0.3)') + '\n$: s("~ cp")')).toBe(false);
+      expect(permits(tracks)).toBe(false);
+    });
+
+    it('removes a track with its marker and comment, nothing else', () => {
+      const permits = createScopeValidator({ kind: 'remove_layers', targets: ['layer-2'] }, tracks);
+      const removed = tracks.replace('/* @layer hat */\n// offbeat hats\n$: s("~ hh").gain(0.5)\n\n', '');
+      expect(permits(removed)).toBe(true);
+      expect(permits(removed.replace('gain(0.8)', 'gain(0.3)'))).toBe(false);
+      expect(permits(tracks.replace('$: s("~ hh").gain(0.5)', ''))).toBe(false);
+    });
+  });
 });

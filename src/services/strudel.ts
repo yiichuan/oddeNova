@@ -28,6 +28,7 @@ import { installCodeEditorTooltipBounds } from '../lib/code-editor-tooltip-bound
 import type { AudioSpectrum } from '../lib/audio-intensity';
 import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
 import { parseScore } from '../agent/parser';
+import { analyzeScore, trackExpressions } from '../agent/score-model';
 import { TRACK_MARK } from './printing/receipt-tracks';
 import { claimTransport } from './transport';
 
@@ -2328,7 +2329,7 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
       return {
         ok: false,
         kind: 'runtime',
-        error: `Unknown sample name(s): ${quoted}. Only use approved sample names (piano, arpy, bass, bd, sd, hh ...). See the quality gate in your system prompt.`,
+        error: `Unknown sample name(s): ${quoted}. Use names and playback returned by searchSamples, sounds already in the code, or the built-in synths and drum names in the cheat sheet.`,
       };
     }
     // Catch Strudel API misuse that is syntactically valid but crashes during
@@ -2371,6 +2372,11 @@ export interface LayerEvent { begin: number; end: number }
 export async function queryLayerEvents(code: string, cycles: number): Promise<Map<string, LayerEvent[]>> {
   const clean = cleanForQuery(code);
   const score = parseScore(clean);
+  // `$:` tracks register through `.p()`; one evaluation yields them in order.
+  if (score.shape === 'tracks' && !score.hasStack) {
+    const tracks = analyzeScore(clean).tracks.map(({ name, muted }) => ({ name, muted }));
+    return queryEvents([{ name: '', code: clean, tracks }], cycles, noKey);
+  }
   const slots = score.hasStack && score.layers.length > 0
     ? score.layers.map(layer => ({
       name: layer.name,
@@ -2399,6 +2405,134 @@ export async function queryTrackEvents(instrumented: string, cycles: number): Pr
 const cleanForQuery = (code: string) =>
   normalizeCode(stripUIDecorations(code)).replace(/^\s*setcp[sm]\([^)]*\)\s*;?\s*$/gm, '');
 
+export type TrackViewComparison =
+  | { ok: true }
+  | { ok: false; kind: 'names'; missing: string[]; extra: string[] }
+  | { ok: false; kind: 'events'; track: string; cycle: number };
+
+const SIGNATURE_FIELDS = ['s', 'bank', 'n', 'note', 'freq', 'gain', 'velocity'] as const;
+
+/** Wraps each track expression in `__track(name, …)` so its events carry the name. */
+function instrumentTracks(code: string): { code: string; names: string[]; tracks?: { name: string; muted: boolean }[] } | null {
+  const model = analyzeScore(code);
+  if (model.shape !== 'tracks' && model.shape !== 'sections') return null;
+  let instrumented = code;
+  for (const { name, expression } of [...trackExpressions(model)].sort((a, b) => b.expression.start - a.expression.start)) {
+    instrumented = instrumented.slice(0, expression.start)
+      // Single quotes: the transpiler turns double-quoted strings into mini-notation.
+      + `${TRACK_MARK}('${name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', ` + instrumented.slice(expression.start, expression.end) + ')'
+      + instrumented.slice(expression.end);
+  }
+  return {
+    code: cleanForQuery(instrumented),
+    names: model.tracks.filter(track => !track.muted).map(track => track.name),
+    tracks: model.trackForm === 'dollar' ? model.tracks.map(({ name, muted }) => ({ name, muted })) : undefined,
+  };
+}
+
+async function trackSignatures(code: string, cycles: number) {
+  const instrumented = instrumentTracks(code);
+  if (!instrumented) return null;
+  const byTrack = new Map<string, { begin: number; key: string }[]>(instrumented.names.map(name => [name, []]));
+  await forEachOnset([{ name: '', code: instrumented.code, tracks: instrumented.tracks }], cycles, (_part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : {};
+    const track = value[TRACK_MARK];
+    if (typeof track !== 'string') return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const fields = SIGNATURE_FIELDS.map(field => String(value[field] ?? ''));
+    const key = [begin.toFixed(6), Number(span.end.valueOf()).toFixed(6), ...fields].join('|');
+    if (!byTrack.has(track)) byTrack.set(track, []);
+    byTrack.get(track)!.push({ begin, key });
+  });
+  return byTrack;
+}
+
+/**
+ * Checks that the section view plays the same music as the track view: both
+ * are queried over [0, cycles) and each `@layer` track's onsets (time span,
+ * sound, pitch, gain) must match. Reports the first differing track and cycle.
+ * Needs the engine's evalScope to have run.
+ */
+export async function compareTrackViews(trackCode: string, sectionCode: string, cycles: number): Promise<TrackViewComparison> {
+  const [tracks, sections] = await Promise.all([trackSignatures(trackCode, cycles), trackSignatures(sectionCode, cycles)]);
+  if (!tracks || !sections) return { ok: false, kind: 'names', missing: [], extra: [] };
+  const missing = [...tracks.keys()].filter(name => !sections.has(name));
+  const extra = [...sections.keys()].filter(name => !tracks.has(name));
+  if (missing.length || extra.length) return { ok: false, kind: 'names', missing, extra };
+  let first: { track: string; cycle: number } | undefined;
+  for (const [name, events] of tracks) {
+    const other = sections.get(name)!;
+    const left = new Map<string, number>();
+    for (const event of events) left.set(event.key, (left.get(event.key) ?? 0) + 1);
+    const unmatched: number[] = [];
+    for (const event of other) {
+      const count = left.get(event.key) ?? 0;
+      if (count) left.set(event.key, count - 1);
+      else unmatched.push(event.begin);
+    }
+    for (const event of events) if ((left.get(event.key) ?? 0) > 0) { unmatched.push(event.begin); left.set(event.key, left.get(event.key)! - 1); }
+    if (!unmatched.length) continue;
+    const cycle = Math.floor(Math.min(...unmatched));
+    if (!first || cycle < first.cycle) first = { track: name, cycle };
+  }
+  return first ? { ok: false, kind: 'events', ...first } : { ok: true };
+}
+
+export interface TrackInspection {
+  track: string;
+  /** Onsets over the inspected cycles. */
+  events: number;
+  /** The first cycle that sounds, as note / n / sound per onset, e.g. `c4 e4 g4`. */
+  preview: string;
+  /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
+  pitchless: number;
+  /** Onsets whose gain is not a number. */
+  nanGain: number;
+}
+
+const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr', 'triangle', 'tri', 'supersaw', 'pulse']);
+
+/**
+ * Per-track facts the dry run cannot see as errors: tracks that never sound,
+ * synth/GM events with no pitch (superdough then plays a fixed default note),
+ * NaN gain, and a one-line preview of the first sounding cycle. Needs the
+ * engine's evalScope to have run.
+ */
+export async function inspectTracks(code: string, cycles: number): Promise<TrackInspection[]> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const names = instrumented ? instrumented.names : ['main'];
+  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[] }>(
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [] }]),
+  );
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !stats.has(track)) return;
+    const entry = stats.get(track)!;
+    const begin = Number((hap.whole ?? hap.part).begin.valueOf());
+    entry.events++;
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    if (value.note === undefined && value.freq === undefined && value.n !== undefined
+      && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
+    if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;
+    const cycle = Math.floor(begin);
+    entry.firstCycle ??= cycle;
+    if (cycle === entry.firstCycle && entry.tokens.length < 16) {
+      entry.tokens.push({ begin, text: String(value.note ?? value.freq ?? value.n ?? sound ?? value.value ?? '?') });
+    }
+  });
+  return [...stats.values()].map(({ tokens, firstCycle, ...entry }) => ({
+    ...entry,
+    preview: tokens.length
+      ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`
+      : '',
+  }));
+}
+
 /** Marks every event of `pattern` with `name`, unless an inner mark already did. */
 function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => unknown) => unknown }) {
   if (!pattern || typeof pattern.withValue !== 'function') return pattern;
@@ -2407,16 +2541,20 @@ function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => 
     : value));
 }
 
+type QuerySlot = { name: string; code: string; tracks?: { name: string; muted: boolean }[] };
+type QueryablePattern = { queryArc?: (begin: number, end: number) => StrudelHap[] };
+
 /**
- * Evaluates each slot and collects its onsets over [0, cycles). `keyOf` files an
- * event under another name than its slot's (`null` drops it; `undefined` keeps the
- * slot's name).
+ * Evaluates each slot with tempo calls, `samples` and `.p()` made inert, and
+ * hands every audible onset over [0, cycles) to `visit` with its part's name.
+ * A slot with `tracks` is a `$:` script: each `$:` registers one pattern
+ * through `.p()`, in source order, and muted tracks are left out.
  */
-async function queryEvents(
-  slots: { name: string; code: string }[],
+async function forEachOnset(
+  slots: QuerySlot[],
   cycles: number,
-  keyOf: (value: unknown) => string | null | undefined,
-): Promise<Map<string, LayerEvent[]>> {
+  visit: (part: string, hap: StrudelHap) => void,
+): Promise<void> {
   const inert = new Set(['samples', 'setcps', 'setcpm', 'hush']);
   const scope = new Proxy({}, {
     has() { return true; },
@@ -2431,33 +2569,65 @@ async function queryEvents(
   cachedTranspiler = transpiler;
   const { Pattern } = await import('@strudel/core');
   const livePatternMethod = Object.getOwnPropertyDescriptor(Pattern.prototype, 'p');
-  Object.defineProperty(Pattern.prototype, 'p', { configurable: true, writable: true, value(this: unknown) { return this; } });
-  const result = new Map<string, LayerEvent[]>();
+  let registered: unknown[] = [];
+  Object.defineProperty(Pattern.prototype, 'p', {
+    configurable: true,
+    writable: true,
+    value(this: unknown) { registered.push(this); return this; },
+  });
   try {
     for (const slot of slots) {
       const { output } = transpiler(slot.code, { id: undefined, emitMiniLocations: false });
-      const pattern = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
-      if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${slot.name || 'main'} is not a pattern`);
-      for (const hap of pattern.queryArc(0, cycles) as StrudelHap[]) {
-        if (hap.hasOnset && !hap.hasOnset()) continue;
-        const value = hap.value;
-        if (value && typeof value === 'object') {
-          const { gain, velocity, postgain } = value as Record<string, unknown>;
-          if (gain === 0 || velocity === 0 || postgain === 0) continue;
+      registered = [];
+      const returned = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
+      const parts = slot.tracks
+        ? slot.tracks.flatMap((track, index) => {
+          if (index >= registered.length) throw new Error(`Track ${track.name} did not register a pattern`);
+          return track.muted ? [] : [{ name: track.name, pattern: registered[index] as QueryablePattern }];
+        })
+        : [{ name: slot.name, pattern: returned as QueryablePattern }];
+      for (const { name, pattern } of parts) {
+        if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${name || 'main'} is not a pattern`);
+        for (const hap of pattern.queryArc(0, cycles)) {
+          if (hap.hasOnset && !hap.hasOnset()) continue;
+          const value = hap.value;
+          if (value && typeof value === 'object') {
+            const { gain, velocity, postgain } = value as Record<string, unknown>;
+            if (gain === 0 || velocity === 0 || postgain === 0) continue;
+          }
+          visit(name, hap);
         }
-        const key = keyOf(value);
-        if (key === null) continue;
-        const name = key ?? slot.name;
-        const span = hap.whole ?? hap.part;
-        if (!result.has(name)) result.set(name, []);
-        result.get(name)!.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
       }
-      if (!result.has(slot.name) && keyOf === noKey) result.set(slot.name, []);
     }
   } finally {
     if (livePatternMethod) Object.defineProperty(Pattern.prototype, 'p', livePatternMethod);
     else delete Pattern.prototype.p;
   }
+}
+
+/**
+ * Collects each slot's onsets over [0, cycles). `keyOf` files an event under
+ * another name than its part's (`null` drops it; `undefined` keeps the part's name).
+ */
+async function queryEvents(
+  slots: QuerySlot[],
+  cycles: number,
+  keyOf: (value: unknown) => string | null | undefined,
+): Promise<Map<string, LayerEvent[]>> {
+  const result = new Map<string, LayerEvent[]>();
+  if (keyOf === noKey) {
+    for (const slot of slots) {
+      for (const name of slot.tracks ? slot.tracks.map(track => track.name) : [slot.name]) result.set(name, []);
+    }
+  }
+  await forEachOnset(slots, cycles, (part, hap) => {
+    const key = keyOf(hap.value);
+    if (key === null) return;
+    const name = key ?? part;
+    const span = hap.whole ?? hap.part;
+    if (!result.has(name)) result.set(name, []);
+    result.get(name)!.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
+  });
   return result;
 }
 

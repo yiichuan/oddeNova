@@ -446,7 +446,8 @@ function consistentMaskArrangementCycles(segments: string[]): number | null {
  * and taken only at paren depth 0, which is where a statement can start.
  */
 function voiceSegments(code: string, masked: string): string[] | null {
-  const declaration = /^[ \t]*\$(?:[A-Za-z_$][\w$]*)?[ \t]*:/gm;
+  // `_$:` is a muted voice: still its own statement, so still its own segment.
+  const declaration = /^[ \t]*_?\$(?:[A-Za-z_$][\w$]*)?[ \t]*:/gm;
   const depths = parenDepths(masked);
   const starts: number[] = [];
   let match: RegExpExecArray | null;

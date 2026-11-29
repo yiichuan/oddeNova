@@ -162,6 +162,8 @@ function formatToolCall(name: string): string {
       return t('searchingSamples');
     case 'analyzeHummingWaveform':
       return t('hummingReadingWaveform');
+    case 'strudelDocs':
+      return t('readingStrudelDocs');
     case 'setCode':
       return t('arrangeMusic');
     case 'getScore':

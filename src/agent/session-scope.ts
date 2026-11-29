@@ -26,8 +26,19 @@ function namedCall(expression: Expression, name: string): CallExpression | undef
   }
 }
 
+// A `$:` track's slot runs from its `@layer` marker (or its own first comment)
+// to the end of its statement, so adding or removing a track moves the marker too.
+interface DollarTrack { start: number; end: number }
+
+const LAYER_MARKER_G = /\/\*\s*@layer\s+([^*]+?)\s*\*\//g;
+
+function lastMarker(text: string) {
+  return [...text.matchAll(LAYER_MARKER_G)].at(-1);
+}
+
 function describeScore(code: string, tokens?: Token[]) {
   const layers: Target[] = [];
+  const dollars: DollarTrack[] = [];
   const sections: Target[] = [];
   const tempos: Expression[] = [];
   let stack: CallExpression | undefined;
@@ -36,8 +47,9 @@ function describeScore(code: string, tokens?: Token[]) {
   try {
     program = parse(code, { ecmaVersion: 'latest', sourceType: 'module', onToken: tokens });
   } catch {
-    return { valid: false, layers, sections, tempos, stack };
+    return { valid: false, layers, sections, tempos, stack, dollars };
   }
+  let previousEnd = 0;
 
   const scanSections = (node: Expression, label?: string) => {
     const arrangement = namedCall(node, 'arrange');
@@ -56,6 +68,9 @@ function describeScore(code: string, tokens?: Token[]) {
   };
 
   for (const statement of program.body) {
+    const gap = code.slice(previousEnd, statement.start);
+    const gapStart = previousEnd;
+    previousEnd = statement.end;
     if (statement.type === 'VariableDeclaration') {
       for (const declaration of statement.declarations) {
         if (declaration.init && declaration.id.type === 'Identifier') scanSections(declaration.init, declaration.id.name);
@@ -81,9 +96,13 @@ function describeScore(code: string, tokens?: Token[]) {
         scanSections(arg, label);
         cursor = arg.end;
       }
-    } else if (statement.type === 'LabeledStatement' && statement.label.name.startsWith('$')) {
-      layers.push({ id: 'layer-' + (layers.length + 1), label: statement.label.name, node: expression });
-      scanSections(expression, statement.label.name);
+    } else if (statement.type === 'LabeledStatement' && /^_?\$/.test(statement.label.name)) {
+      const marker = lastMarker(gap);
+      const label = marker?.[1] ?? statement.label.name;
+      layers.push({ id: 'layer-' + (layers.length + 1), label, node: expression });
+      const comment = gap.search(/\/[*/]/);
+      dollars.push({ start: marker ? gapStart + marker.index : comment >= 0 ? gapStart + comment : statement.start, end: statement.end });
+      scanSections(expression, label);
     } else {
       scanSections(expression);
     }
@@ -95,7 +114,12 @@ function describeScore(code: string, tokens?: Token[]) {
       layers.push({ id: 'layer-1', node: last.expression });
     }
   }
-  return { valid: true, layers, sections, tempos, stack };
+  return { valid: true, layers, sections, tempos, stack, dollars };
+}
+
+/** True when every layer is a `$:` track and there is no top-level stack. */
+function isDollarForm(score: ReturnType<typeof describeScore>) {
+  return score.valid && !score.stack && score.dollars.length > 0 && score.dollars.length === score.layers.length;
 }
 
 export function describeEditTargets(code: string, previewLength = 260) {
@@ -107,8 +131,10 @@ export function describeEditTargets(code: string, previewLength = 260) {
     layers: score.layers.map(describe),
     sections: score.sections.map(describe),
     tempoEditable: score.tempos.length === 1,
-    canAddLayers: Boolean(score.stack?.arguments.length && score.stack.arguments.length === score.layers.length),
-    canRemoveLayers: Boolean(score.stack && score.stack.arguments.length > 1 && score.stack.arguments.length === score.layers.length),
+    canAddLayers: isDollarForm(score)
+      || Boolean(score.stack?.arguments.length && score.stack.arguments.length === score.layers.length),
+    canRemoveLayers: isDollarForm(score) ? score.dollars.length > 1
+      : Boolean(score.stack && score.stack.arguments.length > 1 && score.stack.arguments.length === score.layers.length),
   };
 }
 
@@ -171,6 +197,38 @@ function removeLayersValidator(original: string, targets: string[]): (candidate:
   };
 }
 
+// Blank lines between `$:` tracks are layout, not music.
+const withoutBlankLines = (text: string) => text.replace(/\n[ \t]*(?=\n)/g, '').trim();
+
+function removeDollarTracksValidator(original: string, targets: string[]): (candidate: string) => boolean {
+  const score = describeScore(original);
+  const ids = new Set(targets);
+  const removed = score.layers.flatMap(({ id }, index) => ids.has(id) ? [score.dollars[index]] : []);
+  if (!ids.size || removed.length !== ids.size || ids.size >= score.dollars.length) return () => false;
+  let expected = '';
+  let cursor = 0;
+  for (const slot of removed) {
+    expected += original.slice(cursor, slot.start);
+    cursor = slot.end;
+  }
+  expected = withoutBlankLines(expected + original.slice(cursor));
+  return candidate => withoutBlankLines(candidate) === expected;
+}
+
+// New `$:` tracks go after the last existing one; everything up to it, and
+// whatever followed it (usually nothing), stays as it was.
+function addDollarTracksValidator(original: string, before: ReturnType<typeof describeScore>): (candidate: string) => boolean {
+  const lastEnd = before.dollars[before.dollars.length - 1].end;
+  const head = original.slice(0, lastEnd);
+  const tail = original.slice(lastEnd).trim();
+  return candidate => {
+    if (!candidate.startsWith(head) || !candidate.trimEnd().endsWith(tail)) return false;
+    const after = describeScore(candidate);
+    return isDollarForm(after) && after.dollars.length > before.dollars.length
+      && after.dollars.slice(0, before.dollars.length).every((slot, index) => slot.end === before.dollars[index].end);
+  };
+}
+
 function outsideParts(code: string, ranges: Node[]): string[] {
   let cursor = 0;
   return [...ranges].sort((a, b) => a.start - b.start).map(node => {
@@ -220,8 +278,11 @@ function withoutParameter(code: string, node: Expression, name: string, candidat
 export function createScopeValidator(scope: EditScope, original: string): (candidate: string) => boolean {
   if (scope.kind === 'create') return () => !original.trim();
   if (scope.kind === 'rewrite') return () => Boolean(original.trim());
-  if (scope.kind === 'remove_layers') return removeLayersValidator(original, scope.targets);
   const before = describeScore(original);
+  if (scope.kind === 'remove_layers') {
+    return isDollarForm(before) ? removeDollarTracksValidator(original, scope.targets) : removeLayersValidator(original, scope.targets);
+  }
+  if (scope.kind === 'add_layers' && isDollarForm(before)) return addDollarTracksValidator(original, before);
   return candidate => {
     const after = describeScore(candidate);
     if (!before.valid || !after.valid) return false;

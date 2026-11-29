@@ -41,7 +41,9 @@
     "previews:animation": "node --import=tsx/esm scripts/build-animation-previews.ts",
     "printer:bridge": "mkdir -p node_modules/.cache && swiftc -O scripts/paperang-bridge/main.swift -o node_modules/.cache/paperang-bridge && node_modules/.cache/paperang-bridge",
     "analyze:bundle": "node scripts/report-bundle-size.mjs",
-    "test:scripts": "vitest run tests/bundle-report.test.mjs"
+    "test:scripts": "vitest run tests/bundle-report.test.mjs",
+    "gen:strudel-knowledge": "node --import=tsx/esm scripts/generate-strudel-knowledge.ts",
+    "eval:real": "vitest run --config vitest.eval.config.ts"
   },
   "dependencies": {
     "@airjelly/sdk": "^0.1.0",

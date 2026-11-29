@@ -24,6 +24,7 @@ const knownToolIcons = new Map<string, ToolIconName>([
   ['inspect score versions', 'score'],
   ['analyzeHummingWaveform', 'humming'],
   ['searchSamples', 'search'],
+  ['strudelDocs', 'search'],
   ['setCode', 'write'],
   ['validate', 'validate'],
   ['validate final draft', 'validate'],

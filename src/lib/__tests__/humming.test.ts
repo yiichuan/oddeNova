@@ -131,6 +131,16 @@ describe('humming melody and transfer', () => {
   expect(projectChatMessageForTransfer(message)).toEqual(message);
 });
 
+it('carries the committed section view with its track view in transfers', () => {
+  const message = {
+    id: 'reply', role: 'assistant' as const, content: 'done', timestamp: 1,
+    code: 'stack(/* @layer a */ s("bd"))', sectionCode: 'arrange([4, stack(/* @layer a */ s("bd"))])',
+  };
+  expect(isSafeChatMessageTransfer(message)).toBe(true);
+  expect(projectChatMessageForTransfer(message)).toEqual(message);
+  expect(isSafeChatMessageTransfer({ ...message, sectionCode: 42 })).toBe(false);
+});
+
 it('retains tool findings and their creative application when transferring a conversation', () => {
   const message = {
     id: 'image-progress', role: 'progress' as const, content: 'Inspect reference image', timestamp: 1,

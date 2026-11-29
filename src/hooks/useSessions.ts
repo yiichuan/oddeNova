@@ -149,6 +149,8 @@ export interface AgentRevisionCommit {
   code: string;
   summary: string;
   layerNotes?: Record<string, string>;
+  /** Section view committed with `code` (see ChatMessage.sectionCode). */
+  sectionCode?: string;
   inputMode: InputMode;
   suggestions: string[];
 }
@@ -487,6 +489,8 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     ...s.messages[index],
     role: 'user' as const,
     content: newContent,
+    // Resent now: the turn's elapsed time starts here, not at the first send.
+    timestamp: Date.now(),
     ...(newContent !== s.messages[index].content ? { selectedChoice: undefined } : {}),
   };
   const messages = [...before, newMsg];
@@ -616,7 +620,7 @@ export function applyFinalizeLastAssistantMessage(
   const last = messages[messages.length - 1];
 
   if (last?.role === 'assistant' && !last.code) {
-    messages[messages.length - 1] = { ...last, content };
+    messages[messages.length - 1] = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
     return { ...s, messages };
   }
 
@@ -1293,6 +1297,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       inputMode?: InputMode,
       layerNotes?: Record<string, string>,
       analyticsTurnId?: string,
+      sectionCode?: string,
     ): void => {
       const apply = getApply(sessionId);
       apply((s) => {
@@ -1316,6 +1321,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
               revisionId: revision?.id,
               inputMode,
               ...(layerNotes ? { layerNotes } : {}),
+              ...(sectionCode ? { sectionCode } : {}),
               timestamp: now,
             },
           ],
@@ -1326,7 +1332,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const commitAgentRevision = useCallback((commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, sectionCode, suggestions } = commit;
     const revisionId = `rev-${ref.turnId}`;
     const messageId = `reply-${ref.turnId}`;
     const now = Date.now();
@@ -1361,7 +1367,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
           messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, timestamp: now,
+            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes,
+            ...(sectionCode ? { sectionCode } : {}), timestamp: now,
           }],
         };
         rememberAnalyticsMessage(session.id, messageId, ref.turnId);
@@ -1386,8 +1393,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
           inputMode: metadata.inputMode,
           suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
         }),
+        // The receipt lands after playback and synthesis; stamp it so the
+        // turn's elapsed time covers the whole reply.
         messages: session.messages.map(message => message.revisionId === revisionId
-          ? { ...message, content, ...(metadata && { inputMode: metadata.inputMode }) } : message),
+          ? { ...message, content, timestamp: Math.max(message.timestamp, Date.now()), ...(metadata && { inputMode: metadata.inputMode }) } : message),
         revisions: session.revisions?.map(revision => revision.id === revisionId ? { ...revision, playbackStatus } : revision),
       };
     });

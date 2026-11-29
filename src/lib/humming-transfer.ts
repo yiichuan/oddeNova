@@ -67,6 +67,7 @@ const MESSAGE_KEYS = new Set([
   'images',
   'selectedChoice',
   'layerNotes',
+  'sectionCode',
 ]);
 const WARNING_VALUES = new Set<HummingWarning>(['ambiguous_melody', 'low_signal']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -245,6 +246,7 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
+  if (value.sectionCode !== undefined && typeof value.sectionCode !== 'string') return false;
   if (value.revisionId !== undefined && typeof value.revisionId !== 'string') return false;
   if (value.inputMode !== undefined && value.inputMode !== 'normal' && value.inputMode !== 'choice') return false;
   if (value.agentAttemptId !== undefined && typeof value.agentAttemptId !== 'string') return false;
@@ -290,6 +292,7 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(humming ? { humming } : {}),
     ...(value.code !== undefined ? { code: value.code } : {}),
+    ...(value.sectionCode !== undefined ? { sectionCode: value.sectionCode } : {}),
     ...(value.revisionId !== undefined ? { revisionId: value.revisionId } : {}),
     ...(value.inputMode !== undefined ? { inputMode: value.inputMode } : {}),
     ...(value.agentAttemptId !== undefined ? { agentAttemptId: value.agentAttemptId } : {}),

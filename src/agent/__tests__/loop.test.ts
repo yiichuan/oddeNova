@@ -1146,3 +1146,40 @@ it('returns model estimates and note times through the humming tool', async () =
     notes: [{ pitch: 'C4', midi: 60, start_seconds: 0.25, end_seconds: 0.75, duration_seconds: 0.5 }],
   });
 });
+
+describe('tool-use nudge for tool calls written as text', () => {
+  const code = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4")\n)';
+
+  it('asks once to use the tools when the code arrives as text, then commits', async () => {
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+      .mockResolvedValueOnce({ content: '```json\n{"code": "setcps(0.5)\\nstack(s(\\"bd\\"))"}\n```', toolCalls: [] })
+      .mockResolvedValueOnce({ content: null, toolCalls: [{ id: 'set', name: 'setCode', arguments: JSON.stringify({ code, explanation: 'x' }) }] })
+      .mockResolvedValueOnce({ content: null, toolCalls: [{ id: 'commit', name: 'commit', arguments: '{"explanation":"done"}' }] });
+    const result = await runAgentLoop({ llm: { chatWithTools }, initialCode: '', instruction: 'make a beat', locale: 'en', systemPrompt: '' });
+    expect(result.committed).toBe(true);
+    // The loop keeps appending to one messages array, so look the nudge up by content.
+    const nudges = chatWithTools.mock.calls[1][0].filter(message => message.role === 'user' && /Call setCode/.test(String(message.content)));
+    expect(nudges).toHaveLength(1);
+  });
+
+  it('nudges only once, and leaves an ordinary chat answer alone', async () => {
+    const asText = { content: '{"name": "setCode", "arguments": {}}', toolCalls: [] };
+    const twice = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce(asText).mockResolvedValueOnce(asText);
+    const stubborn = await runAgentLoop({ llm: { chatWithTools: twice }, initialCode: '', instruction: 'beat', locale: 'en', systemPrompt: '' });
+    expect(twice).toHaveBeenCalledTimes(2);
+    expect(stubborn.committed).toBe(false);
+
+    const chat = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce({ content: 'It is a lo-fi beat at 80 BPM.', toolCalls: [] });
+    const answer = await runAgentLoop({ llm: { chatWithTools: chat }, initialCode: code, instruction: 'what is this?', locale: 'en', systemPrompt: '' });
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(answer.terminationReason).toBe('text_reply');
+  });
+
+  it('treats a long plan with nothing written as a failed turn only in a delegated session run', async () => {
+    const { needsToolNudge } = await import('../loop');
+    const plan = '### Direction\n' + 'House, 124 BPM, bright. '.repeat(40);
+    expect(needsToolNudge(plan, { delegated: true, wroteCode: false })).toBe(true);
+    expect(needsToolNudge(plan, { delegated: false, wroteCode: false })).toBe(false);
+    expect(needsToolNudge('Cannot add a vocal: no vocal samples exist.', { delegated: true, wroteCode: false })).toBe(false);
+  });
+});

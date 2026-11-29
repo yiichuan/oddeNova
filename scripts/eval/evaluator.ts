@@ -19,6 +19,27 @@ const client = new Anthropic({
 
 // ── 规则打分 ──────────────────────────────────────────────
 
+/** Maximum rule score: syntax 20 plus ten rules of 10. */
+export const RULE_SCORE_MAX = 120;
+
+/**
+ * Numbers passed to `.method(...)`: a bare number, or the numbers inside a
+ * quoted value or pattern. With `part`, only that `:`-separated part of each
+ * value is read (`"300:4"` → 300 for part 0). Calls with signals or variables yield none.
+ */
+function methodNumbers(source: string, method: string, part?: number): number[] {
+  const numbers: number[] = [];
+  for (const match of source.matchAll(new RegExp(`\\.${method}\\s*\\(\\s*(-?\\d*\\.?\\d+|["'\`][^"'\`]*["'\`])\\s*\\)`, 'g'))) {
+    const arg = match[1].replace(/^["'`]|["'`]$/g, '');
+    const values = arg.split(/[\s<>[\]{},|~]+/).filter(Boolean)
+      .map(value => (part === undefined ? value : value.split(':')[part] ?? '').replace(/[@!*/?].*$/, ''));
+    for (const value of values) {
+      if (/^-?\d*\.?\d+$/.test(value)) numbers.push(parseFloat(value));
+    }
+  }
+  return numbers;
+}
+
 export function scoreRules(code: string, prompts?: string[]): RuleScore {
   const breakdown: RuleScore['breakdown'] = {};
   let total = 0;
@@ -69,7 +90,9 @@ export function scoreRules(code: string, prompts?: string[]): RuleScore {
     }
     return null;
   })();
-  const setcpsMatch = code.match(/setcps\s*\(\s*([0-9.]+)\s*\)/);
+  // setcps or setcpm, arithmetic included (parseScore reads both).
+  const tempoBpm = parseScore(code).bpm;
+  const setcpsMatch = tempoBpm === null ? null : [String(tempoBpm), String(tempoBpm / 240)];
   let bpmAccuracyPass: boolean;
   let bpmAccuracyDetail: string | undefined;
   if (bpmFromPrompts === null) {
@@ -99,8 +122,9 @@ export function scoreRules(code: string, prompts?: string[]): RuleScore {
   if (!bassLayer) {
     breakdown['bassLpf'] = { pass: false, score: 0, detail: '无 bass 层，跳过' };
   } else {
-    const lpfMatch = bassLayer.source.match(/\.lpf\s*\(\s*(\d+(\.\d+)?)\s*\)/);
-    const bassLpfPass = lpfMatch != null && parseFloat(lpfMatch[1]) <= 500;
+    // `.lpf(300)`, `.lpf("300:4")` and `.lpf("<250 400>")` all count; every cutoff must be ≤ 500.
+    const cutoffs = methodNumbers(bassLayer.source, 'lpf', 0);
+    const bassLpfPass = cutoffs.length > 0 && Math.max(...cutoffs) <= 500;
     breakdown['bassLpf'] = { pass: bassLpfPass, score: bassLpfPass ? 10 : 0 };
   }
   total += breakdown['bassLpf'].score;
@@ -121,8 +145,8 @@ export function scoreRules(code: string, prompts?: string[]): RuleScore {
     // 无 hh 层默认通过
     breakdown['hhGain'] = { pass: true, score: 10, detail: '无 hh 层，默认通过' };
   } else {
-    const gainMatch = hhLayer.source.match(/\.gain\s*\(\s*(\d+(\.\d+)?)\s*\)/);
-    const hhGainPass = gainMatch != null && parseFloat(gainMatch[1]) <= 0.5;
+    const gains = methodNumbers(hhLayer.source, 'gain');
+    const hhGainPass = gains.length > 0 && Math.max(...gains) <= 0.5;
     breakdown['hhGain'] = { pass: hhGainPass, score: hhGainPass ? 10 : 0 };
   }
   total += breakdown['hhGain'].score;
@@ -140,7 +164,8 @@ export function scoreRules(code: string, prompts?: string[]): RuleScore {
   total += breakdown['breathingSpace'].score;
 
   // 8. noTidalOnly (10pt)
-  const tidalOnlyRe = /\.(sometimesBy|someCyclesBy|within|byDefault|whenmod)\s*\(/;
+  // sometimesBy / someCyclesBy / within exist in Strudel 1.2.6; `by` and whenmod do not.
+  const tidalOnlyRe = /(?:^|[^\w$.])by\s*\(|\.(?:byDefault|whenmod)\s*\(/;
   const noTidalOnlyPass = !tidalOnlyRe.test(code);
   breakdown['noTidalOnly'] = { pass: noTidalOnlyPass, score: noTidalOnlyPass ? 10 : 0 };
   total += breakdown['noTidalOnly'].score;

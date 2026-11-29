@@ -156,6 +156,29 @@ describe('CodePanel editor focus reporting', () => {
     expect(errorPopover?.style.maxWidth).toBe('min(420px, calc(100% - 24px))');
   });
 
+  it('switches to a read-only section view only for code committed with one', () => {
+    const code = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4")\n)';
+    const sectionCode = 'let a = stack(/* @layer kick */ s("bd*4"))\narrange([4, a])';
+    const messages = [{ id: 'm1', role: 'assistant' as const, content: 'ok', code, sectionCode, timestamp: 1 }];
+    const { container, root, rerender } = renderCodePanel({ code, messages, error: 'boom' });
+    roots.push(root);
+
+    const toggle = container.querySelector('[data-testid="code-panel-view-toggle"]');
+    expect(toggle).not.toBeNull();
+    // The error banner steps below the toggle that now holds the corner.
+    expect(container.querySelector('[data-testid="code-panel-runtime-error"]')?.classList.contains('top-[40px]')).toBe(true);
+    expect(container.querySelector('[data-testid="code-panel-section-view"]')).toBeNull();
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="sections"]')!.click());
+    const view = container.querySelector('[data-testid="code-panel-section-view"]');
+    expect(view?.textContent).toContain('arrange([4, a])');
+
+    // A hand edit leaves no section view for the new code, so the toggle goes.
+    rerender({ code: code.replace('bd*4', 'bd*2'), messages, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
+    expect(container.querySelector('[data-testid="code-panel-section-view"]')).toBeNull();
+  });
+
   it('enables autocompletion by default on desktop', () => {
     installMatchMedia(false);
 

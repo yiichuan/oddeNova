@@ -23,7 +23,8 @@ export function splitSections(prompt: string): Section[] {
 export interface SkillReferences {
   guide: string;
   api: string;
-  samples: string;
+  /** Absent once the active prompt no longer embeds the sample name list. */
+  samples?: string;
 }
 
 const MARKERS = {
@@ -52,7 +53,7 @@ export const ADAPTER_PREAMBLE_ZH = [
   '',
   '# 作曲指导',
   '',
-  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `setCode`、`validate`、`commit` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序，并通过 helper 脚本发送给 oddeNova。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
+  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `setCode`、`validate`、`commit`、`strudelDocs` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序（轨道写法，不需要段落写法），并通过 helper 脚本发送给 oddeNova；函数索引里的名称都真实存在，具体用法凭已有知识和速查表判断。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
 ].join('\n');
 
 export const ADAPTER_PREAMBLE_EN = [
@@ -60,7 +61,7 @@ export const ADAPTER_PREAMBLE_EN = [
   '',
   '# Composition Guide',
   '',
-  "This guidance is extracted from the oddeNova app. References to `setCode`, `validate`, and `commit` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly and send it to oddeNova through the helper script. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
+  "This guidance is extracted from the oddeNova app. References to `setCode`, `validate`, `commit`, and `strudelDocs` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly (the track view; no section view is needed) and send it to oddeNova through the helper script. Every name in the function index exists; judge exact usage from your own knowledge and the cheat sheet. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
 ].join('\n');
 
 function findBody(sections: Section[], marker: string): string {
@@ -101,6 +102,6 @@ export function extractSkillReferences(prompt: string, lang: 'zh' | 'en'): Skill
   return {
     guide,
     api: findBody(sections, m.cheatsheet),
-    samples: findBody(sections, m.samples),
+    samples: sections.find((s) => s.heading.startsWith(m.samples))?.body,
   };
 }
