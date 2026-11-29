@@ -414,6 +414,14 @@ describe('CodePanel editor focus reporting', () => {
     leave(play);
     expect(tooltip()).toBeNull();
 
+    rerender({ code: '' });
+    expect(play.disabled).toBe(true);
+    enter(play);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(tooltip()?.querySelector('span > span')?.textContent).toBe(t('play'));
+    expect(tooltip()?.querySelector('kbd')?.textContent).toBe(t('spaceKey'));
+    leave(play);
+
     enter(mode);
     expect(tooltip()?.textContent).toBe(t('playbackLoop'));
     expect(tooltip()?.querySelector('kbd')).toBeNull();
