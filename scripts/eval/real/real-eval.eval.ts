@@ -7,7 +7,7 @@
 //   EVAL_API_KEY / OPENROUTER_API_KEY   key for an OpenAI-compatible endpoint
 //   EVAL_BASE_URL   default https://openrouter.ai/api/v1
 //   EVAL_MODEL      default deepseek/deepseek-chat
-//   EVAL_VERSIONS   default v28,v29
+//   EVAL_VERSIONS   default v29,v30
 //   EVAL_CASES      default TC-001,TC-004,TC-006,TC-013,...,TC-018
 //   EVAL_LABEL      report name, default real-<date>
 //
@@ -23,7 +23,9 @@ import { runRealTurn, type RealTurnResult } from './real-agent';
 import { analyzeScore } from '../../../src/agent/score-model';
 import { findCodeWarnings } from '../../../src/agent/code-warnings';
 import { validateCommittedCode } from '../../../src/agent/tools';
-import { queryLayerEvents } from '../../../src/services/strudel';
+import { inspectTracks, queryLayerEvents } from '../../../src/services/strudel';
+import { parseScore } from '../../../src/agent/parser';
+import { STACCATO_RATIO, articulationRatio } from '../../../src/agent/performance-warnings';
 import { getStrudelLoopCycles } from '../../../src/lib/strudel-timing';
 import { instrumentationSections } from '../../../src/lib/arrangement-sections';
 
@@ -41,7 +43,7 @@ readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
 const apiKey = process.env.EVAL_API_KEY || process.env.OPENROUTER_API_KEY || '';
 const baseUrl = process.env.EVAL_BASE_URL || 'https://openrouter.ai/api/v1';
 const model = process.env.EVAL_MODEL || 'deepseek/deepseek-chat';
-const versions = (process.env.EVAL_VERSIONS || 'v28,v29').split(',').map(v => v.trim()).filter(Boolean);
+const versions = (process.env.EVAL_VERSIONS || 'v29,v30').split(',').map(v => v.trim()).filter(Boolean);
 const caseIds = (process.env.EVAL_CASES || 'TC-001,TC-004,TC-006,TC-013,TC-014,TC-015,TC-016,TC-017,TC-018')
   .split(',').map(id => id.trim());
 const label = process.env.EVAL_LABEL || `real-${new Date().toISOString().slice(0, 10)}`;
@@ -60,6 +62,27 @@ interface CaseRun {
   /** Instrumentation sections the piece plays; 3+ offers the arrange view. */
   sections?: number;
   warnings?: number;
+  /** Lowest per-track articulation ratio among pitched tracks (1 = fully connected). */
+  legato?: number;
+  /** Pitched tracks below the staccato threshold. */
+  staccatoTracks?: number;
+}
+
+/** How connected the pitched lines are: the most dotted track, and how many fall below the threshold. */
+async function measureArticulation(code: string): Promise<{ legato?: number; staccatoTracks: number }> {
+  try {
+    const cps = parseScore(code).cps ?? 0.5;
+    const cycles = Math.min(64, Math.max(4, getStrudelLoopCycles(code)));
+    const ratios = (await inspectTracks(code, cycles))
+      .map(track => (track.notes ? articulationRatio(track.notes, cps) : undefined))
+      .filter((ratio): ratio is number => ratio !== undefined);
+    return {
+      legato: ratios.length ? Math.min(...ratios) : undefined,
+      staccatoTracks: ratios.filter(ratio => ratio < STACCATO_RATIO).length,
+    };
+  } catch {
+    return { staccatoTracks: 0 };
+  }
 }
 
 async function countSections(code: string): Promise<number> {
@@ -83,6 +106,7 @@ async function scoreRun(caseId: string, version: string, prompt: string, result:
     trackForm: model.trackForm,
     sections: result.code ? await countSections(result.code) : 0,
     warnings: findCodeWarnings(result.code).length,
+    ...(result.code ? await measureArticulation(result.code) : { staccatoTracks: 0 }),
   };
 }
 
@@ -92,22 +116,22 @@ function report(runs: CaseRun[]): string {
     '',
     `Model: \`${model}\` · versions: ${versions.join(', ')} · cases: ${caseIds.join(', ')}`,
     '',
-    `| case | version | committed | valid | rule (/${RULE_SCORE_MAX}) | form | arrange sections | warnings | strudelDocs | iterations | tokens in/out | seconds |`,
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    `| case | version | committed | valid | rule (/${RULE_SCORE_MAX}) | form | arrange sections | warnings | legato (min) | staccato tracks | strudelDocs | iterations | tokens in/out | seconds |`,
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
   for (const run of runs) {
     if (run.error || !run.result) {
-      lines.push(`| ${run.caseId} | ${run.version} | error: ${run.error?.slice(0, 80)} | | | | | | | | | |`);
+      lines.push(`| ${run.caseId} | ${run.version} | error: ${run.error?.slice(0, 80)} | | | | | | | | | | | |`);
       continue;
     }
     const r = run.result;
-    lines.push(`| ${run.caseId} | ${run.version} | ${r.committed ? 'yes' : 'no'} | ${run.valid ? 'yes' : 'no'} | ${run.ruleScore} | ${run.shape}${run.trackForm ? `/${run.trackForm}` : ''} | ${run.sections ?? '-'} | ${run.warnings} | ${r.toolCalls.strudelDocs ?? 0} | ${r.iterations} | ${r.usage.inputTokens}/${r.usage.outputTokens} | ${(r.durationMs / 1000).toFixed(0)} |`);
+    lines.push(`| ${run.caseId} | ${run.version} | ${r.committed ? 'yes' : 'no'} | ${run.valid ? 'yes' : 'no'} | ${run.ruleScore} | ${run.shape}${run.trackForm ? `/${run.trackForm}` : ''} | ${run.sections ?? '-'} | ${run.warnings} | ${run.legato?.toFixed(2) ?? '-'} | ${run.staccatoTracks ?? 0} | ${r.toolCalls.strudelDocs ?? 0} | ${r.iterations} | ${r.usage.inputTokens}/${r.usage.outputTokens} | ${(r.durationMs / 1000).toFixed(0)} |`);
   }
   lines.push('', '## Per version', '');
   for (const version of versions) {
     const done = runs.filter(run => run.version === version && run.result);
     const avg = (pick: (run: CaseRun) => number) => done.length ? (done.reduce((sum, run) => sum + pick(run), 0) / done.length) : 0;
-    lines.push(`- **${version}**: ${done.length}/${caseIds.length} ran · committed ${done.filter(run => run.result!.committed).length} · valid ${done.filter(run => run.valid).length} · avg rule ${avg(run => run.ruleScore ?? 0).toFixed(1)}/${RULE_SCORE_MAX} · avg input tokens ${avg(run => run.result!.usage.inputTokens).toFixed(0)} · avg strudelDocs calls ${avg(run => run.result!.toolCalls.strudelDocs ?? 0).toFixed(2)} · avg warnings ${avg(run => run.warnings ?? 0).toFixed(2)}`);
+    lines.push(`- **${version}**: ${done.length}/${caseIds.length} ran · committed ${done.filter(run => run.result!.committed).length} · valid ${done.filter(run => run.valid).length} · avg rule ${avg(run => run.ruleScore ?? 0).toFixed(1)}/${RULE_SCORE_MAX} · avg input tokens ${avg(run => run.result!.usage.inputTokens).toFixed(0)} · avg strudelDocs calls ${avg(run => run.result!.toolCalls.strudelDocs ?? 0).toFixed(2)} · avg warnings ${avg(run => run.warnings ?? 0).toFixed(2)} · avg staccato tracks ${avg(run => run.staccatoTracks ?? 0).toFixed(2)}`);
   }
   lines.push('', '## Code', '');
   for (const run of runs) {

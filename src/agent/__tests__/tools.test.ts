@@ -383,6 +383,16 @@ describe('commit', () => {
     const ctx = makeCtx('stack(s("bd"), s("hh"))');
     await expect(commit({ explanation: 'done' }, ctx)).rejects.toThrow(CommitSignal);
   });
+
+  it('提交时把超宽的 mini-notation 排成对齐的多行', async () => {
+    const steps = Array.from({ length: 20 }, (_, i) => `[c3@2 g${i % 3 + 2}@2]`).join(' ');
+    const ctx = makeCtx(`stack(\n  note("<${steps}>")\n)`);
+    const signal = await Promise.resolve(commit({ explanation: 'done' }, ctx)).catch((error: unknown) => error);
+    expect(signal).toBeInstanceOf(CommitSignal);
+    const code = (signal as CommitSignal).code;
+    expect(code).toContain('note(`<[c3@2 g2@2]');
+    expect(code.split('\n').every(line => line.length <= 72)).toBe(true);
+  });
 });
 
 describe('validate — 警告与 inspect', () => {

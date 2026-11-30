@@ -11,6 +11,8 @@ import { describeEditTargets } from './score-layout';
 import { parseScore } from './parser';
 import { trackViewIssues, type TrackViewIssue } from './score-model';
 import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, inspectTracks } from '../services/strudel';
+import { wrapMiniStrings } from '../lib/mini-string-format';
+import { STACCATO_RATIO, articulationRatio, flatSwingWarning, staccatoWarning, swingIsFlat, swingSlices } from './performance-warnings';
 import { describeCodeWarning, findCodeWarnings } from './code-warnings';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { MAX_FUNCTIONS_PER_LOOKUP, MAX_TOPICS_PER_LOOKUP, TOPIC_IDS } from './knowledge/topic-ids';
@@ -225,6 +227,10 @@ async function reviewCode(code: string, zh: boolean, inspect: boolean) {
   try {
     const cycles = Math.min(INSPECT_MAX_CYCLES, Math.max(4, getStrudelLoopCycles(code)));
     const tracks = await inspectTracks(code, cycles);
+    const score = parseScore(code);
+    const cps = score.cps != null && score.cps > 0 ? score.cps : 0.5;
+    // Swing written after the top-level stack applies to every track in it.
+    const outerChain = score.hasStack ? code.slice(score.stackArgsEnd + 1) : '';
     for (const track of tracks) {
       if (track.events === 0) warnings.push(zh
         ? `@layer ${track.track}: 在 ${cycles} 个 cycle 里一个音都没有发出（检查 mask、gain 或结构）。`
@@ -235,6 +241,11 @@ async function reviewCode(code: string, zh: boolean, inspect: boolean) {
       if (track.nanGain) warnings.push(zh
         ? `@layer ${track.track}: ${track.nanGain} 个音的 gain 不是数字。`
         : `@layer ${track.track}: ${track.nanGain} events have a gain that is not a number.`);
+      const ratio = track.notes ? articulationRatio(track.notes, cps) : undefined;
+      if (ratio !== undefined && ratio < STACCATO_RATIO) warnings.push(staccatoWarning(track.track, ratio, zh));
+      const source = score.layers.find(layer => layer.name === track.track)?.source ?? '';
+      const slices = swingSlices(source) ?? swingSlices(outerChain);
+      if (slices && track.onsets && swingIsFlat(track.onsets, slices)) warnings.push(flatSwingWarning(track.track, slices, zh));
     }
     if (inspect) previews = Object.fromEntries(tracks.map(track => [track.track, track.preview || '(silent)']));
   } catch {
@@ -604,8 +615,9 @@ export const TOOLS: ToolDef[] = [
       if (!validation.ok) return validation;
       // Always use the tool-managed state.code — never let the LLM pass its own
       // code blob, which would bypass setcps and other accumulated edits.
-      // Normalize multiline strings so Strudel's evaluator doesn't choke.
-      const normalized = normalizeCode(ctx.state.code);
+      // Lay out long or multi-line mini-notation as aligned backtick strings,
+      // then collapse what remains multi-line so Strudel's evaluator doesn't choke.
+      const normalized = normalizeCode(wrapMiniStrings(ctx.state.code));
       throw new CommitSignal(normalized);
     },
   },

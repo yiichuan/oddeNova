@@ -2548,7 +2548,13 @@ export interface TrackInspection {
   pitchless: number;
   /** Onsets whose gain is not a number. */
   nanGain: number;
+  /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
+  onsets?: number[];
+  /** Pitched events (note or freq): onset, sounding length in cycles after clip/legato, release in seconds. */
+  notes?: { begin: number; length: number; release: number }[];
 }
+
+const INSPECT_EVENT_CAP = 512;
 
 const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr', 'triangle', 'tri', 'supersaw', 'pulse']);
 
@@ -2565,7 +2571,7 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
     : { name: 'main', code: cleanForQuery(code) };
   const names = instrumented ? instrumented.names : ['main'];
   const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[] }>(
-    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [] }]),
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [] }]),
   );
   await forEachOnset([slot], cycles, (part, hap) => {
     const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
@@ -2578,6 +2584,14 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
     if (value.note === undefined && value.freq === undefined && value.n !== undefined
       && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
     if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;
+    if (entry.onsets!.length < INSPECT_EVENT_CAP) entry.onsets!.push(begin);
+    if ((value.note !== undefined || value.freq !== undefined) && hap.whole && entry.notes!.length < INSPECT_EVENT_CAP) {
+      // Strudel's own rule: an explicit duration, else the whole span, times clip (legato is the same control).
+      const span = typeof value.duration === 'number' ? value.duration : Number(hap.whole.end.valueOf()) - begin;
+      const clip = typeof value.clip === 'number' ? value.clip : typeof value.legato === 'number' ? value.legato : 1;
+      const release = typeof value.release === 'number' ? value.release : 0;
+      entry.notes!.push({ begin, length: span * clip, release });
+    }
     const cycle = Math.floor(begin);
     entry.firstCycle ??= cycle;
     if (cycle === entry.firstCycle && entry.tokens.length < 16) {
