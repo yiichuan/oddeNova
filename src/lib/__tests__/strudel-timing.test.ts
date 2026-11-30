@@ -56,6 +56,23 @@ stack(
     expect(getStrudelLoopCycles(code)).toBe(32);
   });
 
+  it('stretches only what sits left of a slow on the chain', () => {
+    // The sample is slowed to 8 cycles; the gain timeline after it still takes 40.
+    expect(getStrudelLoopCycles('s("rain").slow(8).gain("<0.4@8 0.1@24 0.4@8>")')).toBe(40);
+    expect(getStrudelLoopCycles('s("rain").gain("<0.4@8 0.1@24 0.4@8>").slow(8)')).toBe(320);
+    expect(getStrudelLoopCycles('s("rain").slow(8).gain("<0.4 0.1>")')).toBe(8);
+    expect(getStrudelLoopCycles(`setcpm(140/4)
+stack(
+  /* @layer TEXTURE */
+  stack(
+    s("fire:0").slow(4).gain("<0.3@8 0.1@24 0.3@8>"),
+    s("sheffield:0").slow(8).lpf(1500).gain("<0.42@8 0.12@24 0.42@8>")
+  ),
+  /* @layer DRUMS */
+  s("bd*4").mask("<0@8 1@16 0@4 1@8 0@4>")
+)`)).toBe(40);
+  });
+
   it('keeps sub-cycle spans instead of widening them to one cycle', () => {
     expect(getStrudelLoopCycles('n("<0 1>*4")')).toBe(0.5);
     expect(getStrudelLoopCycles('n("<0 1>*4").s("gm_piano")')).toBe(0.5);

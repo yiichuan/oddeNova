@@ -365,9 +365,9 @@ function callArgumentRanges(masked: string, start: number): { start: number; end
  * reports a 33-second tune as an 8-second one. `fastcat`/`seq` squeeze their
  * arguments into a single cycle instead, and change nothing.
  */
-function catCycles(code: string, masked: string): number[] {
+function catCycles(code: string, masked: string): PositionedPeriod[] {
   const call = /\b(?:slow)?cat\s*\(/g;
-  const spans: number[] = [];
+  const spans: PositionedPeriod[] = [];
   let match: RegExpExecArray | null;
 
   while ((match = call.exec(masked)) !== null) {
@@ -376,7 +376,7 @@ function catCycles(code: string, masked: string): number[] {
       const argumentSpan = maxSpan(
         ranges.map((range) => segmentCycles(code.slice(range.start, range.end))),
       );
-      spans.push(ranges.length * argumentSpan);
+      spans.push({ at: match.index, cycles: ranges.length * argumentSpan });
     }
   }
 
@@ -503,21 +503,37 @@ function topLevelBindingSegments(code: string): string[] {
   return segments;
 }
 
+/** A period found at a position in the source, so later scaling can tell what it applies to. */
+interface PositionedPeriod {
+  at: number;
+  cycles: number;
+}
+
 interface SegmentTiming {
-  baseSpan: number;
-  hasBaseSpan: boolean;
+  /** Longest period written in the expression, each scaled by the `slow`/`fast` calls after it. */
+  span: number;
+  /** Product of every `slow`/`fast` on the expression's own chain: what the chain's root is stretched by. */
   scale: number;
 }
 
-/** Timing found inside one expression that does not contain a top-level stack. */
+/**
+ * Timing found inside one expression that does not contain a top-level stack.
+ *
+ * A `slow`/`fast` on the chain stretches what is to its left and nothing after
+ * it: in `s("rain").slow(8).gain("<.4@8 .1@24 .4@8>")` the sample takes 8
+ * cycles but the gain timeline still takes 40. Scaling the whole chain read
+ * that as 320 cycles, a nine-minute claim on a 69-second piece.
+ */
 function flatSegmentTiming(segment: string): SegmentTiming {
-  const { strings, masked } = scanCode(segment);
-  const periods: number[] = [];
-  for (const text of strings) periods.push(...alternationCycles(text));
+  const { literals, masked } = scanCode(segment);
+  const periods: PositionedPeriod[] = [];
+  for (const literal of literals) {
+    for (const cycles of alternationCycles(literal.value)) periods.push({ at: literal.start, cycles });
+  }
   periods.push(...catCycles(segment, masked));
 
   const depths = parenDepths(masked);
-  let scale = 1;
+  const scalers: PositionedPeriod[] = [];
   let match: RegExpExecArray | null;
   CYCLE_CALL_RE.lastIndex = 0;
   while ((match = CYCLE_CALL_RE.exec(masked)) !== null) {
@@ -526,7 +542,7 @@ function flatSegmentTiming(segment: string): SegmentTiming {
     if (!Number.isFinite(amount) || amount <= 0) continue;
 
     if (name !== 'slow' && name !== 'fast') {
-      periods.push(amount);
+      periods.push({ at: match.index, cycles: amount });
       continue;
     }
     // An LFO's period is texture, not form — it never becomes the loop.
@@ -534,16 +550,16 @@ function flatSegmentTiming(segment: string): SegmentTiming {
 
     // Only a call on the layer's own chain rescales it; a nested one (say a
     // `fast` inside `every`) just has to fit the loop.
-    const onLayerChain = depths[match.index] === 0;
-    if (name === 'slow') {
-      if (onLayerChain) scale *= amount;
-      else periods.push(amount);
-    } else if (onLayerChain) {
-      scale /= amount;
+    if (depths[match.index] === 0) {
+      scalers.push({ at: match.index, cycles: name === 'slow' ? amount : 1 / amount });
+    } else if (name === 'slow') {
+      periods.push({ at: match.index, cycles: amount });
     }
   }
 
-  return { baseSpan: maxSpan(periods), hasBaseSpan: periods.length > 0, scale };
+  const scaleAfter = (at: number) => scalers.reduce((scale, scaler) => (scaler.at > at ? scale * scaler.cycles : scale), 1);
+  const span = periods.length > 0 ? maxSpan(periods.map(period => period.cycles * scaleAfter(period.at))) : 0;
+  return { span, scale: scaleAfter(-1) };
 }
 
 /** Cycles one independent expression (a stack layer, voice, or nested argument) displays. */
@@ -560,10 +576,7 @@ function segmentCycles(segment: string): number {
     // scaling once, after the independently parallel children have merged.
     const suffix = segment.slice(parsed.stackArgsEnd + 1);
     const outerTiming = flatSegmentTiming(suffix);
-    const combinedSpan = outerTiming.hasBaseSpan
-      ? Math.max(layerSpan, outerTiming.baseSpan)
-      : layerSpan;
-    const stackSpan = combinedSpan * outerTiming.scale;
+    const stackSpan = Math.max(layerSpan * outerTiming.scale, outerTiming.span);
 
     // Bindings before the stack are independent candidates, not children of
     // the stack's outer chain. Empty prefixes contribute nothing.
@@ -577,8 +590,10 @@ function segmentCycles(segment: string): number {
     return cycles > 0 ? Math.round(cycles * 1000) / 1000 : 1;
   }
 
-  const { baseSpan, scale } = flatSegmentTiming(segment);
-  const cycles = baseSpan * scale;
+  // With no written period the root is one cycle stretched by the chain; with
+  // one, the root still counts once a slow has stretched it past a cycle.
+  const { span, scale } = flatSegmentTiming(segment);
+  const cycles = span > 0 ? Math.max(span, scale > 1 ? scale : 0) : scale;
   return cycles > 0 ? Math.round(cycles * 1000) / 1000 : 1;
 }
 
