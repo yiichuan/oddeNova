@@ -940,6 +940,22 @@ describe('Router and Session integration', () => {
     expect(JSON.stringify(result)).not.toContain('Private working notes');
   });
 
+  it('replies about a new piece even when Router asks for no synthesis', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+      instruction: 'Compose an improvised jazz piece.', needsSynthesis: false,
+    })).mockReturnValue(respond('[]'));
+    runAgentLoopMock.mockResolvedValueOnce({ code: 's("bd")', explanation: '', iterations: 2, committed: true });
+    const created = await runConversationTurn(request('来一段即兴爵士乐', { current: { code: '' } }));
+    expect(created).toMatchObject({ kind: 'execute', created: true, status: 'candidate' });
+    expect(created.kind === 'execute' && created.synthesize).toBeTypeOf('function');
+
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockResolvedValueOnce({ code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true });
+    const edited = await runConversationTurn(request('Lower the kick only.'));
+    expect(edited).toMatchObject({ kind: 'execute', created: false });
+    expect(edited.kind === 'execute' && edited.synthesize).toBeFalsy();
+  });
+
   it('accepts a candidate that deletes the requested bass layer', async () => {
     const baseline = 'setcps(0.55)\nstack(\n  /* @layer DRUMS */ s("bd"),\n  /* @layer BASS */ note("c2"),\n  /* @layer CHORDS */ note("c4")\n)';
     const candidate = baseline.replace('  /* @layer BASS */ note("c2"),\n', '');

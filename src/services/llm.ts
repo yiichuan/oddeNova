@@ -896,7 +896,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       created: !hasCode,
       status,
       result,
-      synthesize: task.needsSynthesis || !isDemoMode() && Boolean(humming)
+      // A new piece always gets a reply about the music; a bare "saved" receipt tells the user nothing.
+      synthesize: task.needsSynthesis || !isDemoMode() && (Boolean(humming) || !hasCode)
         ? receipt => answerUser(preparedHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
