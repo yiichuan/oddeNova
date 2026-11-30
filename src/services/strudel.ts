@@ -6,6 +6,7 @@ import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors'
 import { encodeWav16 } from '../lib/wav';
 import { t } from '../lib/i18n';
 import { findUnknownSamples } from '../lib/sample-allowlist';
+import { findUnknownChords, type VoicingRegistry } from '../lib/chord-symbols';
 import { registerSoundfonts } from '../lib/soundfont-loader';
 import { FEATURED_SAMPLE_INDEX, loadSampleIndex } from '../lib/sample-index-hosts';
 import {
@@ -2343,6 +2344,19 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
         error: `Invalid .arp() argument(s): ${quoted}. Strudel .arp() selects chord tones by numeric indices only, e.g. .arp("0 1 2 3") or .arp("3 2 1 0"); named modes such as "pinkyup" are not supported.`,
       };
     }
+    // A chord name the dictionary lacks only logs `unknown chord` and goes silent.
+    const { voicingRegistry } = await import('@strudel/tonal');
+    const unknownChords = findUnknownChords(code, voicingRegistry as VoicingRegistry);
+    if (unknownChords.length > 0) {
+      const listed = unknownChords
+        .map(({ chord, dictionary, suggestion }) => `"${chord}" (${dictionary}${suggestion ? `, write "${suggestion}"` : ''})`)
+        .join(', ');
+      return {
+        ok: false,
+        kind: 'runtime',
+        error: `Unknown chord name(s) for .voicing(): ${listed}. These events would be silent. Use only chord names Strudel's dictionaries define: roots are uppercase (C, Db, F#); iReal symbols include ^7 or M7 (major 7, not maj7), -7 or m7 (minor 7), 7, h7 or m7b5 (half-diminished), o7 (diminished 7, not dim7), sus and 7sus (not sus4), add9, 69 (strudelDocs: voicing).`,
+      };
+    }
     // note(...).voicing() has no chord field, so Strudel later reports unknown chord "undefined".
     if (hasNoteVoicingChain(code)) {
       return {
@@ -2430,10 +2444,18 @@ function instrumentTracks(code: string): { code: string; names: string[]; tracks
   };
 }
 
-async function trackSignatures(code: string, cycles: number) {
+/** Each track's onsets as comparable keys (time span, sound, pitch, gain), by @layer name. */
+export type TrackSignatures = Map<string, { begin: number; key: string }[]>;
+
+/**
+ * Queries a track or section view's per-track onsets over [0, cycles); null
+ * when it has no tracks. `cuts` are where the views being compared regroup the
+ * music (section starts), and `spans` limits the query (see QueryWindows).
+ */
+export async function queryTrackSignatures(code: string, cycles: number, windows: QueryWindows = {}): Promise<TrackSignatures | null> {
   const instrumented = instrumentTracks(code);
   if (!instrumented) return null;
-  const byTrack = new Map<string, { begin: number; key: string }[]>(instrumented.names.map(name => [name, []]));
+  const byTrack: TrackSignatures = new Map(instrumented.names.map(name => [name, []]));
   await forEachOnset([{ name: '', code: instrumented.code, tracks: instrumented.tracks }], cycles, (_part, hap) => {
     const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : {};
     const track = value[TRACK_MARK];
@@ -2444,39 +2466,76 @@ async function trackSignatures(code: string, cycles: number) {
     const key = [begin.toFixed(6), Number(span.end.valueOf()).toFixed(6), ...fields].join('|');
     if (!byTrack.has(track)) byTrack.set(track, []);
     byTrack.get(track)!.push({ begin, key });
-  });
+  }, windows);
   return byTrack;
 }
 
 /**
- * Checks that the section view plays the same music as the track view: both
- * are queried over [0, cycles) and each `@layer` track's onsets (time span,
- * sound, pitch, gain) must match. Reports the first differing track and cycle.
- * Needs the engine's evalScope to have run.
+ * Regrouping a track on whole cycles (arrange, ribbon) cuts any event that
+ * crosses a cut: one shifted past a cycle line by `.late()`/`.nudge()` keeps
+ * its onset but ends at the cut, and leaves a stub under CUT_STUB cycles at
+ * the start of the next stretch. Neither is a musical change, so the
+ * comparison allows exactly these two differences.
  */
-export async function compareTrackViews(trackCode: string, sectionCode: string, cycles: number): Promise<TrackViewComparison> {
-  const [tracks, sections] = await Promise.all([trackSignatures(trackCode, cycles), trackSignatures(sectionCode, cycles)]);
-  if (!tracks || !sections) return { ok: false, kind: 'names', missing: [], extra: [] };
-  const missing = [...tracks.keys()].filter(name => !sections.has(name));
-  const extra = [...sections.keys()].filter(name => !tracks.has(name));
+const CUT_STUB = 1 / 64;
+const onCycleLine = (time: number) => Math.abs(time - Math.round(time)) < 1e-6;
+
+/**
+ * Compares two views' signatures track by track. A track that is silent may be
+ * left out of one view; any track that sounds must sound the same in both,
+ * apart from the cuts at cycle lines described above.
+ */
+export function compareTrackSignatures(tracks: TrackSignatures, sections: TrackSignatures): TrackViewComparison {
+  const sounding = (map: TrackSignatures) => [...map].filter(([, events]) => events.length).map(([name]) => name);
+  const missing = sounding(tracks).filter(name => !sections.has(name));
+  const extra = sounding(sections).filter(name => !tracks.has(name));
   if (missing.length || extra.length) return { ok: false, kind: 'names', missing, extra };
+  // An onset and its fields, without the end; the end is matched separately.
+  const parse = ({ begin, key }: { begin: number; key: string }) => {
+    const [, endText, ...fields] = key.split('|');
+    return { begin, end: Number(endText), onset: [begin.toFixed(6), ...fields].join('|') };
+  };
+  const stub = (event: { begin: number; end: number }) => onCycleLine(event.begin) && event.end - event.begin < CUT_STUB;
+  const sameEnd = (a: number, b: number) => Math.abs(a - b) < 1e-6
+    || ((onCycleLine(a) || onCycleLine(b)) && Math.abs(a - b) < CUT_STUB);
   let first: { track: string; cycle: number } | undefined;
-  for (const [name, events] of tracks) {
-    const other = sections.get(name)!;
-    const left = new Map<string, number>();
-    for (const event of events) left.set(event.key, (left.get(event.key) ?? 0) + 1);
+  for (const name of new Set([...tracks.keys(), ...sections.keys()])) {
+    const events = (tracks.get(name) ?? []).map(parse);
+    const other = (sections.get(name) ?? []).map(parse).filter(event => !stub(event));
+    const left = new Map<string, number[]>();
+    for (const event of events) left.set(event.onset, [...(left.get(event.onset) ?? []), event.end]);
     const unmatched: number[] = [];
     for (const event of other) {
-      const count = left.get(event.key) ?? 0;
-      if (count) left.set(event.key, count - 1);
+      const ends = left.get(event.onset) ?? [];
+      const index = ends.findIndex(end => sameEnd(end, event.end));
+      if (index >= 0) ends.splice(index, 1);
       else unmatched.push(event.begin);
     }
-    for (const event of events) if ((left.get(event.key) ?? 0) > 0) { unmatched.push(event.begin); left.set(event.key, left.get(event.key)! - 1); }
+    for (const event of events) {
+      const ends = left.get(event.onset);
+      if (!ends?.length) continue;
+      // An original stub at a cycle line may be cut away in the other view.
+      if (!stub(event)) unmatched.push(event.begin);
+      ends.splice(0, 1);
+    }
     if (!unmatched.length) continue;
     const cycle = Math.floor(Math.min(...unmatched));
     if (!first || cycle < first.cycle) first = { track: name, cycle };
   }
   return first ? { ok: false, kind: 'events', ...first } : { ok: true };
+}
+
+/**
+ * Checks that the section view plays the same music as the track view: both
+ * are queried over [0, cycles) and each sounding `@layer` track's onsets (time
+ * span, sound, pitch, gain) must match. Reports the first differing track and
+ * cycle. Needs the engine's evalScope to have run.
+ */
+export async function compareTrackViews(trackCode: string, sectionCode: string, cycles: number, windows: QueryWindows = {}): Promise<TrackViewComparison> {
+  const tracks = await queryTrackSignatures(trackCode, cycles, windows);
+  const sections = await queryTrackSignatures(sectionCode, cycles, windows);
+  if (!tracks || !sections) return { ok: false, kind: 'names', missing: [], extra: [] };
+  return compareTrackSignatures(tracks, sections);
 }
 
 export interface TrackInspection {
@@ -2541,6 +2600,37 @@ function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => 
     : value));
 }
 
+/**
+ * Where to query: `spans` limits the query to those stretches (default
+ * [0, cycles)); `cuts` breaks it at those times (see forEachOnset).
+ */
+export interface QueryWindows {
+  cuts?: number[];
+  spans?: [number, number][];
+  /**
+   * Continuous signals (`sine`, `perlin`, `rand`, …) hold one value. For
+   * comparing two groupings of the same music where a signal may restart with
+   * a section: what must match is the notes, sounds and levels, not where a
+   * slow modulation happens to be.
+   */
+  steady?: boolean;
+}
+
+const STEADY_SIGNALS = ['sine', 'cosine', 'saw', 'isaw', 'tri', 'square', 'perlin', 'rand'];
+const STEADY_BIPOLAR = ['sine2', 'cosine2', 'saw2', 'isaw2', 'tri2', 'square2', 'rand2'];
+
+function queryWindows(cycles: number, { cuts = [], spans = [[0, cycles]] }: Pick<QueryWindows, 'cuts' | 'spans'>): [number, number][] {
+  const windows: [number, number][] = [];
+  for (const [from, to] of spans) {
+    const start = Math.max(0, from);
+    const end = Math.min(cycles, to);
+    if (!(end > start)) continue;
+    const edges = [...new Set([start, ...cuts.filter(cut => cut > start && cut < end), end])].sort((a, b) => a - b);
+    edges.slice(1).forEach((edge, index) => windows.push([edges[index], edge]));
+  }
+  return windows;
+}
+
 type QuerySlot = { name: string; code: string; tracks?: { name: string; muted: boolean }[] };
 type QueryablePattern = { queryArc?: (begin: number, end: number) => StrudelHap[] };
 
@@ -2550,24 +2640,45 @@ type QueryablePattern = { queryArc?: (begin: number, end: number) => StrudelHap[
  * A slot with `tracks` is a `$:` script: each `$:` registers one pattern
  * through `.p()`, in source order, and muted tracks are left out.
  */
-async function forEachOnset(
+// forEachOnset swaps Pattern.prototype.p for the duration of a query; two
+// overlapping queries would restore each other's stand-in as the live method.
+let onsetQueue: Promise<unknown> = Promise.resolve();
+
+function forEachOnset(
   slots: QuerySlot[],
   cycles: number,
   visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows = {},
 ): Promise<void> {
+  const run = onsetQueue.then(() => queryOnsets(slots, cycles, visit, options));
+  onsetQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function queryOnsets(
+  slots: QuerySlot[],
+  cycles: number,
+  visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows,
+): Promise<void> {
+  const windows = queryWindows(cycles, options);
   const inert = new Set(['samples', 'setcps', 'setcpm', 'hush']);
+  const { Pattern, signal } = await import('@strudel/core');
+  const steady = new Map<string, unknown>(options.steady
+    ? [...STEADY_SIGNALS.map(name => [name, signal(() => 0.5)] as const), ...STEADY_BIPOLAR.map(name => [name, signal(() => 0)] as const)]
+    : []);
   const scope = new Proxy({}, {
     has() { return true; },
     get(_t, key) {
       if (typeof key === 'symbol') return (globalThis as Record<symbol, unknown>)[key as unknown as symbol];
       if (inert.has(key)) return async () => {};
       if (key === TRACK_MARK) return markTrack;
+      if (steady.has(key)) return steady.get(key);
       return (globalThis as Record<string, unknown>)[key];
     },
   });
   const transpiler = cachedTranspiler ?? (await import('@strudel/transpiler')).transpiler;
   cachedTranspiler = transpiler;
-  const { Pattern } = await import('@strudel/core');
   const livePatternMethod = Object.getOwnPropertyDescriptor(Pattern.prototype, 'p');
   let registered: unknown[] = [];
   Object.defineProperty(Pattern.prototype, 'p', {
@@ -2588,7 +2699,11 @@ async function forEachOnset(
         : [{ name: slot.name, pattern: returned as QueryablePattern }];
       for (const { name, pattern } of parts) {
         if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${name || 'main'} is not a pattern`);
-        for (const hap of pattern.queryArc(0, cycles)) {
+        // A continuous signal (`sine`, `perlin`) used as a patterned argument is
+        // sampled at the start of each query, so where queries begin changes
+        // the events. Callers comparing two groupings of the same music pass
+        // the cuts between them; both are then queried in the same pieces.
+        for (const [from, to] of windows) for (const hap of pattern.queryArc(from, to)) {
           if (hap.hasOnset && !hap.hasOnset()) continue;
           const value = hap.value;
           if (value && typeof value === 'object') {

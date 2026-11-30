@@ -67,6 +67,8 @@ const MESSAGE_KEYS = new Set([
   'images',
   'selectedChoice',
   'layerNotes',
+  // Briefly stored on committing messages (an agent-written section view);
+  // still accepted from older sessions, but no longer carried along.
   'sectionCode',
 ]);
 const WARNING_VALUES = new Set<HummingWarning>(['ambiguous_melody', 'low_signal']);
@@ -292,7 +294,6 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(humming ? { humming } : {}),
     ...(value.code !== undefined ? { code: value.code } : {}),
-    ...(value.sectionCode !== undefined ? { sectionCode: value.sectionCode } : {}),
     ...(value.revisionId !== undefined ? { revisionId: value.revisionId } : {}),
     ...(value.inputMode !== undefined ? { inputMode: value.inputMode } : {}),
     ...(value.agentAttemptId !== undefined ? { agentAttemptId: value.agentAttemptId } : {}),

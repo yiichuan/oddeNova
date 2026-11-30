@@ -23,6 +23,19 @@ describe('findCodeWarnings', () => {
     expect(kinds('n("0 2").set(chords).voicing()')).toEqual([]);
   });
 
+  it('flags a bracketed group stretched with @N inside <...>, where !N was meant', () => {
+    expect(findCodeWarnings('s("<[hardkick:1 ~ ~ ~]@4 [hardkick:1*4]@36>")'))
+      .toEqual([{ kind: 'stretched-group', track: 'main', step: '[hardkick:1 ~ ~ ~]@4' }]);
+    expect(kinds('n(`<[0 ~ 0 ~]!4 [0 4]@1>`).scale("d2:minor")')).toEqual([]);
+    expect(kinds('s("<[bd*4]!8 sd>").gain("<0.8@4 1@28>")')).toEqual([]);
+    expect(kinds('note("[c3 e3]@3 g3")')).toEqual([]);
+    // A held note or chord is a long note, not a stretched sequence.
+    expect(kinds('note("<[d3,f#3,a3,c#4]@2 [e3, g#3, b3]@2 [d5]@4>")')).toEqual([]);
+    expect(kinds('note("<[d3,f#3]@2 [c3 e3]@2>")')).toEqual(['stretched-group']);
+    expect(kinds('s("<[[bd sd]@2 hh] cp>")')).toEqual([]);
+    expect(describeCodeWarning(findCodeWarnings('s("<[hh*8]@16 [hh*16]@16>")')[0], false)).toMatch(/write \[hh\*8\]!16/);
+  });
+
   it('flags controls superdough ignores', () => {
     expect(findCodeWarnings('note("c3").chorus(.5)')).toEqual([{ kind: 'no-effect', track: 'main', control: 'chorus' }]);
   });

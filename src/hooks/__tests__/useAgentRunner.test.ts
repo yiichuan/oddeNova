@@ -147,15 +147,6 @@ describe('runAgentTurn', () => {
     expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', expect.anything(), 'normal', layerNotes, expect.any(String));
   });
 
-  it('stores the committed section view on the assistant message', async () => {
-    const sectionCode = 'arrange([4, stack(/* @layer a */ s("bd"))])';
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ sectionCode })) });
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith(
-      'done', 'note("c3")', 'S1', expect.anything(), 'normal', undefined, expect.any(String), sectionCode,
-    );
-  });
-
   it('on a background (non-current) session, persists without playing', async () => {
     const deps = makeDeps({ isCurrentSession: () => false });
     await runAgentTurn(makeInput(), deps);
@@ -561,7 +552,7 @@ describe('useAgentRunner production adapter', () => {
 describe('routed turns', () => {
   function makeRouter(over: Partial<NonNullable<AgentTurnDeps['router']>> = {}): NonNullable<AgentTurnDeps['router']> {
     return {
-      run: vi.fn().mockResolvedValue({ kind: 'execute', scope: { kind: 'rewrite' }, status: 'candidate', result: makeResult() }),
+      run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: makeResult() }),
       snapshot: () => ({ id: 'S1', title: 'Song', messages: [], code: 'CURRENT', createdAt: 0, updatedAt: 0 }),
       commit: vi.fn(async (_commit, canCommit) => canCommit() ? 'revision-1' : null),
       updateReceipt: vi.fn(),
@@ -602,7 +593,7 @@ describe('routed turns', () => {
       request.onProgress?.({ kind: 'assistant_reply_delta', delta: 'private reply' });
       request.onProgress?.({ kind: 'warn', message: 'private error' });
       request.onProgress?.({ kind: 'tool_call', name: 'validate', args: { code: 'private code' } });
-      return { kind: 'execute', scope: { kind: 'rewrite' }, status: 'candidate',
+      return { kind: 'execute', created: false, status: 'candidate',
         result: makeResult({ explanation: 'private commit note' }) } as const;
     });
     const router = makeRouter({ run });
@@ -619,21 +610,9 @@ describe('routed turns', () => {
     expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'played', t('agentRevisionSaved'));
   });
 
-  it('never saves or plays an out-of-scope candidate', async () => {
-    const router = makeRouter({ run: vi.fn().mockResolvedValue({
-      kind: 'execute', scope: { kind: 'parameter', targets: ['layer-1'], parameter: 'gain' },
-      status: 'scope_conflict', result: makeResult(),
-    }) });
-    const deps = makeRoutedDeps(router);
-    await runAgentTurn(makeInput(), deps);
-    expect(router.commit).not.toHaveBeenCalled();
-    expect(deps.play).not.toHaveBeenCalled();
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('agentRouterScopeConflict'), 'S1', expect.any(String));
-  });
-
   it('keeps the last revision when the Session candidate fails validation', async () => {
     const router = makeRouter({ run: vi.fn().mockResolvedValue({
-      kind: 'execute', scope: { kind: 'rewrite' }, status: 'failed', result: makeResult({ committed: false, terminationReason: 'validation_failed' }),
+      kind: 'execute', created: false, status: 'failed', result: makeResult({ committed: false, terminationReason: 'validation_failed' }),
     }) });
     const deps = makeRoutedDeps(router);
     await runAgentTurn(makeInput(), deps);
@@ -645,7 +624,7 @@ describe('routed turns', () => {
 
   it('retains the saved revision and reports playback failure when synthesis fails', async () => {
     const synthesize = vi.fn().mockRejectedValue(new Error('network'));
-    const router = makeRouter({ run: vi.fn().mockResolvedValue({ kind: 'execute', scope: { kind: 'rewrite' }, status: 'candidate', result: makeResult(), synthesize }) });
+    const router = makeRouter({ run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: makeResult(), synthesize }) });
     const deps = makeRoutedDeps(router, { play: vi.fn(async () => false) });
     await runAgentTurn(makeInput(), deps);
     expect(router.commit).toHaveBeenCalledOnce();

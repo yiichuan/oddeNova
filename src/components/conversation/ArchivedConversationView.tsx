@@ -226,7 +226,7 @@ export default function ArchivedConversationView({
         if (entry.role !== 'progress') break;
         if (entry.progressKind === 'reasoning' || entry.progressKind === 'commit') break;
         if (entry.progressKind === 'tool_call') {
-          if (entry.toolName === 'setCode') ids.add(message.id);
+          if (entry.toolName === 'setCode' || entry.toolName === 'editCode') ids.add(message.id);
           break;
         }
       }

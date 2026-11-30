@@ -122,7 +122,7 @@ describe('Strudel code validation', () => {
         s() { return this },
       }
       function chord() { return chain }
-      chord("<Cm7 Fm7 Ebmaj7 Dm7b5>")
+      chord("<Cm7 Fm7 Eb^7 Dh7>")
         .dict("ireal")
         .voicing()
         .s("gm_pad_warm")

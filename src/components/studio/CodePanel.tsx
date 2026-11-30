@@ -36,11 +36,23 @@ import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
 import type { LiveCodeDraft } from '../../agent/progress';
 import LiveCodePreview from './LiveCodePreview';
-import { CodeViewToggle, SectionCodeView, type CodeView } from './SectionCodeView';
-import { resolveSectionCode } from '../../lib/section-view';
+import { CodeViewToggle, type CodeView } from './CodeViewToggle';
+
+export interface CodeViewControl {
+  /** The arrangement is complex enough to offer the arrange() version. */
+  available: boolean;
+  view: CodeView;
+  pending: boolean;
+  onSelect: (view: CodeView) => void;
+}
 
 interface CodePanelProps {
   code: string;
+  /**
+   * The track / arrange() switch. While the arrange view is on, `code` is the
+   * arrange version: it is what the editor shows and the transport plays.
+   */
+  codeView?: CodeViewControl;
   codeDraft?: LiveCodeDraft;
   error: string | null;
   isPlaying: boolean;
@@ -424,6 +436,7 @@ function PlaybackProgress({
 
 export default function CodePanel({
   code,
+  codeView,
   codeDraft,
   error,
   isPlaying,
@@ -467,12 +480,9 @@ export default function CodePanel({
     setLastEdit(current => current?.draft === settled ? undefined : current);
   }, []);
   const draft = previewing ? undefined : codeDraft ?? retainedEdit;
-  // The section view exists only for code the agent committed together with
-  // one; the choice of view is kept per session while that stays true.
-  const sectionCode = useMemo(() => resolveSectionCode(code, messages), [code, messages]);
-  const [viewChoice, setViewChoice] = useState<{ sessionId?: string; view: CodeView }>();
-  const showToggle = Boolean(sectionCode) && !draft;
-  const codeView: CodeView = showToggle && viewChoice?.sessionId === sessionId ? viewChoice!.view : 'tracks';
+  // The arrange() version is offered only for a complex enough arrangement,
+  // and never over a live edit or an older take.
+  const showToggle = Boolean(codeView?.available) && !draft && !previewing;
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const volumeButtonRef = useRef<HTMLButtonElement>(null);
@@ -764,8 +774,7 @@ export default function CodePanel({
           />
           {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
             onSettled={retainedEdit ? releaseEdit : undefined} />}
-          {codeView === 'sections' && sectionCode && <SectionCodeView code={sectionCode} />}
-          {showToggle && <CodeViewToggle view={codeView} onChange={view => setViewChoice({ sessionId, view })} />}
+          {showToggle && codeView && <CodeViewToggle view={codeView.view} pending={codeView.pending} onChange={codeView.onSelect} />}
         </div>
 
         {error && (

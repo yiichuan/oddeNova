@@ -24,7 +24,6 @@ export async function systemPromptFor(version: string, locale: 'zh' | 'en'): Pro
 
 export interface RealTurnResult {
   code: string;
-  sectionCode: string | null;
   explanation: string;
   committed: boolean;
   iterations: number;
@@ -40,7 +39,6 @@ export interface RealTurnResult {
 export async function runRealTurn(options: {
   instruction: string;
   currentCode?: string;
-  currentSectionCode?: string | null;
   version: string;
   locale?: 'zh' | 'en';
   llm: LLMCaller;
@@ -69,7 +67,6 @@ export async function runRealTurn(options: {
   const result = await runAgentLoop({
     instruction: options.instruction,
     initialCode: options.currentCode ?? '',
-    initialSectionCode: options.currentSectionCode ?? null,
     locale,
     systemPrompt: await systemPromptFor(options.version, locale),
     llm: counting,
@@ -83,7 +80,6 @@ export async function runRealTurn(options: {
   });
   return {
     code: result.code,
-    sectionCode: result.sectionCode ?? null,
     explanation: result.explanation,
     committed: result.committed,
     iterations: result.iterations,

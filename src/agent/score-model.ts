@@ -55,6 +55,8 @@ export interface ScoreModel {
   trackForm?: TrackForm;
   /** Whole-piece processing chained after the track `stack(...)`, e.g. `.room(.2)`. */
   globalChain?: Span;
+  /** The top-level expression holding the tracks in the stack form, chain included. */
+  trackContainer?: Span;
   /** `$:` tracks and a top-level expression in the same script (always `freeform`). */
   mixedForms?: boolean;
   /** Every track expression, including repeats of one track across sections. */
@@ -271,6 +273,7 @@ export function analyzeScore(code: string): ScoreModel {
     model.shape = 'tracks';
     model.trackForm = 'stack';
     if (root.end > stack.end) model.globalChain = { start: stack.end, end: root.end };
+    model.trackContainer = { start: root.start, end: root.end };
     return model;
   }
   model.shape = 'single';

@@ -265,7 +265,7 @@ arrange([4, intro], [8, drop])
 
 Parser limits: \`|\` cannot sit at the top level of \`<...>\` (write \`"<[c|e] g>"\`); \`_\` cannot open a \`[...]\` or a \`,\` branch; \`;\` is not mini-notation (use \`"<[c3,e3] [g3,b3]>"\`).
 
-Time windows: \`<v1 ... vk>\` lasts k cycles; \`/N\` stretches every step to N cycles; \`<0@4 1@24 0@4>\` lasts 32 cycles (in at 4, out at 28). \`@\` weights and \`/N\` multiply — do not stack them.
+Time windows: \`<v1 ... vk>\` lasts k cycles; \`/N\` stretches every step to N cycles; \`<0@4 1@24 0@4>\` lasts 32 cycles (in at 4, out at 28). \`@\` weights and \`/N\` multiply — do not stack them. Inside \`<>\`, \`[seq]@N\` stretches the whole group across N cycles; to repeat it every bar for N bars write \`[seq]!N\`.
 \`\`\`js
 s("bd(3,8,<0 2>), hh*8?0.2, ~ <sd cp>")
 \`\`\``,
@@ -418,6 +418,7 @@ stack(
 9. \`@\` weights and \`/N\` multiply — \`"<0@4 1@4>/2"\` lasts 16 cycles, not 8.
 10. Repeating one effect in a chain keeps only the last (\`.lpf(100).distort(2).lpf(800)\`).
 11. chorus, accelerate, amp, leslie, squiz, scrub… exist but superdough ignores them.
-12. \`by\`, \`whenmod\`, \`fix\`, \`unless\`, \`lpfq\` do not exist here.`,
+12. \`by\`, \`whenmod\`, \`fix\`, \`unless\`, \`lpfq\` do not exist here.
+13. \`"<[bd*4]@8 …>"\` plays four kicks across eight bars, not a bar of four repeated eight times — repeat with \`[bd*4]!8\`.`,
   },
 };

@@ -1310,7 +1310,7 @@ export default function ConversationView({
       for (let j = i + 1; j < messages.length; j++) {
         const n = messages[j];
         if (n.role === 'progress' && n.progressKind === 'tool_call') {
-          if (n.toolName === 'setCode') ids.add(m.id);
+          if (n.toolName === 'setCode' || n.toolName === 'editCode') ids.add(m.id);
           break;
         }
       }

@@ -11,7 +11,8 @@ export type CodeWarning =
   | { kind: 'n-without-pitch'; track: string }
   | { kind: 'set-without-voicing'; track: string }
   | { kind: 'no-effect'; track: string; control: string }
-  | { kind: 'orbit-conflict'; orbit: string; control: string; tracks: string[] };
+  | { kind: 'orbit-conflict'; orbit: string; control: string; tracks: string[] }
+  | { kind: 'stretched-group'; track: string; step: string };
 
 const NOTE_NAME = /^[a-gA-G][#bs]*-?\d*$/;
 
@@ -41,6 +42,41 @@ function afterRootCall(masked: string, root: RegExp): string | undefined {
     else if (char === ')' && --depth === 0) return masked.slice(index + 1);
   }
   return undefined;
+}
+
+/**
+ * Whether a bracket group's contents are one step: a single note or sample,
+ * or a chord of them (`d3,f#3,a3`). Holding one step for N cycles is just a
+ * long note; stretching a sequence is the mistake.
+ */
+function isSingleStep(contents: string): boolean {
+  return contents.split(',').every(voice => /^[^\s[\]<>{}*!@/,]+$/.test(voice.trim()));
+}
+
+/**
+ * The first `[...]@N` (N > 1) that sits directly inside a `<...>` in the
+ * track's mini-notation strings and holds a sequence. There `@N` stretches the
+ * whole sequence across N cycles instead of repeating it N times, which is
+ * almost always meant as `!N`: `"<[bd*4]@8 ...>"` plays four kicks spread over
+ * eight bars. A held note or chord (`[d3,f#3,a3]@2`) is left alone.
+ */
+function stretchedGroup(text: string): string | undefined {
+  for (const literal of text.matchAll(/"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`/g)) {
+    const mini = literal[1] ?? literal[2];
+    const open: { char: string; index: number }[] = [];
+    for (let index = 0; index < mini.length; index++) {
+      const char = mini[index];
+      if (char === '[' || char === '<' || char === '{') open.push({ char, index });
+      else if (char === ']' || char === '>' || char === '}') {
+        const group = open.pop();
+        if (char !== ']' || group?.char !== '[' || open.at(-1)?.char !== '<') continue;
+        const weight = mini.slice(index + 1).match(/^@(\d+(?:\.\d+)?)/);
+        if (weight && Number(weight[1]) > 1 && !isSingleStep(mini.slice(group.index + 1, index))) {
+          return mini.slice(group.index, index + 1 + weight[0].length);
+        }
+      }
+    }
+  }
 }
 
 function scaleWarnings(track: string, text: string): CodeWarning[] {
@@ -90,6 +126,8 @@ export function findCodeWarnings(code: string): CodeWarning[] {
   for (const { name, text } of parts) {
     const masked = maskStrings(text);
     scaleWarnings(name, text).forEach(push);
+    const stretched = stretchedGroup(text);
+    if (stretched) push({ kind: 'stretched-group', track: name, step: stretched.length > 60 ? stretched.slice(0, 57) + '…' : stretched });
     // A bare number or string added to a note()/n() chain is ignored.
     const chain = afterRootCall(masked, /^\s*(?:note|n)\s*\(/);
     if (chain !== undefined && /\.\s*add\s*\(\s*(?:-?[\d.]|["'`])/.test(chain)) push({ kind: 'add-number', track: name });
@@ -149,6 +187,12 @@ export function describeCodeWarning(warning: CodeWarning, zh: boolean): string {
       return zh
         ? `@layer ${warning.track}: .${warning.control}() 在浏览器引擎 superdough 里没有效果。`
         : `@layer ${warning.track}: .${warning.control}() has no effect in the browser engine (superdough).`;
+    case 'stretched-group': {
+      const repeated = warning.step.replace(/@(?=[\d.]+$)/, '!');
+      return zh
+        ? `@layer ${warning.track}: <...> 里的 ${warning.step} 会把整组拉长到这么多个 cycle 才播完一遍，不是重复这么多小节；要每小节重复这一组，写 ${repeated}（strudelDocs: mini-notation）。`
+        : `@layer ${warning.track}: inside <...>, ${warning.step} stretches the whole group across that many cycles; it does not repeat it. To repeat the group every bar, write ${repeated} (strudelDocs: mini-notation).`;
+    }
     case 'orbit-conflict':
       return zh
         ? `orbit ${warning.orbit} 上的 ${warning.tracks.join(', ')} 给 ${warning.control} 写了不同的值；每个 orbit 只有一台混响和一台延迟，后写的会覆盖前面的。需要不同空间感的轨道放到不同 .orbit(n)（strudelDocs: orbit）。`

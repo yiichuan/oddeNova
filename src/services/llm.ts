@@ -4,7 +4,7 @@ import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
 import { answerWithSessionResult, routeConversation, type RouterDecision, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
-import { createScopeChecker, describeEditTargets, type EditScope } from '../agent/session-scope';
+import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
 import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
@@ -20,7 +20,6 @@ import {
   type ConversationTurn,
   type LLMCaller,
   type ProgressEvent,
-  type RunAgentOptions,
   type RunAgentResult,
   type ThinkingBlock,
   type ThinkingLevel,
@@ -538,7 +537,6 @@ export async function runAgent(
   images?: ImageAttachment[],
   humming?: HummingAttachment,
   trace?: AgentTraceSink,
-  currentSectionCode?: string,
 ): Promise<RunAgentResult> {
   const preparedUserContent = await prepareUserText(instruction, images, signal);
   const preparedHistory: ChatMsg[] = await prepareConversationHistory(conversationHistory, signal);
@@ -559,19 +557,18 @@ export async function runAgent(
   }
 
   return executeMusic({
-    instruction, currentCode, currentSectionCode, onProgress, moodContext, signal, conversationHistory, humming,
+    instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
     preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
   });
 }
 
 interface MusicRequest {
-  validateScope?: RunAgentOptions['validateScope'];
-  editScope?: EditScope;
+  /** Running a Router task: neutral execution prompt and structured progress. */
+  delegated?: boolean;
   demoInstruction?: string;
   trace?: AgentTraceSink;
   instruction: string;
   currentCode: string;
-  currentSectionCode?: string;
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
@@ -583,15 +580,15 @@ interface MusicRequest {
 }
 
 async function executeMusic({
-  instruction, currentCode, currentSectionCode, preparedUserContent, preparedHistory, enableThinking,
-  onProgress, moodContext, signal, conversationHistory, humming, trace, validateScope, editScope, demoInstruction,
+  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
+  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
   const musicPrompt = buildSystemPrompt({
     moodContext,
-    persona: validateScope ? undefined : getActivePersonaSync(),
-    executionOnly: Boolean(validateScope),
+    persona: delegated ? undefined : getActivePersonaSync(),
+    executionOnly: Boolean(delegated),
     locale,
   });
 
@@ -633,11 +630,9 @@ async function executeMusic({
     preparedHistory,
     instruction,
     initialCode: currentCode,
-    initialSectionCode: currentSectionCode ?? null,
     locale,
-    systemPrompt: validateScope ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
-    validateScope,
-    editScope,
+    systemPrompt: delegated ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
+    delegated,
     llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
     trace,
     onProgress,
@@ -666,7 +661,7 @@ export interface ConversationRequest {
   onProgress?: (event: ProgressEvent) => void;
 }
 
-export type ExecutionStatus = 'saved' | 'no_change' | 'failed' | 'scope_conflict';
+export type ExecutionStatus = 'saved' | 'no_change' | 'failed';
 export interface ExecutionReceipt {
   ref: TurnRef;
   status: ExecutionStatus;
@@ -678,7 +673,8 @@ export type ConversationResult =
   | { kind: 'reply'; route: 'reply' | 'inspect'; text: string }
   | {
       kind: 'execute';
-      scope: EditScope;
+      /** The turn wrote the first version of an empty score. */
+      created: boolean;
       status: Exclude<ExecutionStatus, 'saved'> | 'candidate';
       result: Omit<RunAgentResult, 'explanation'>;
       synthesize?: (receipt: ExecutionReceipt) => Promise<string>;
@@ -762,7 +758,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const editTargets = describeEditTargets(current.code);
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision = isDemoMode()
-      ? { kind: 'execute', task: { scope: { kind: hasCode ? 'rewrite' : 'create' }, instruction: text, needsSynthesis: false } }
+      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
       : await routeConversation(router, preparedHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
       }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }) });
@@ -808,24 +804,17 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     let arrangingDetails = false;
     stage(waveform ? 'humming' : 'structure');
 
-    const checkScope = createScopeChecker(task.scope, current.code);
-    let rejectedCandidate = false;
-    const validateScope = (candidate: string) => {
-      const verdict = checkScope(candidate);
-      if (!verdict.ok) {
-        rejectedCandidate = true;
-        trace?.({ from: 'session', to: 'router', label: '候选版本超出授权范围', failed: true,
-          data: { scope: task.scope, reason: verdict.reason, candidate } });
-      }
-      return verdict;
-    };
     const imageReference = images?.length && preparedUserContent.startsWith(instruction)
       ? preparedUserContent.slice(instruction.length).trim() : undefined;
     const brief = JSON.stringify({
       task: task.instruction,
-      scope: task.scope,
-      targets: (task.scope.kind === 'section' ? editTargets.sections : editTargets.layers)
-        .filter(target => 'targets' in task.scope && task.scope.targets.includes(target.id)),
+      // Current IDs for editCode; the score itself comes with the task.
+      ...(hasCode && {
+        layers: editTargets.layers.map(({ id, label }) => ({ id, label })),
+        ...(editTargets.sections.length && {
+          sections: editTargets.sections.map(({ id, label, duration }) => ({ id, label, duration })),
+        }),
+      }),
       imageReference,
       hummingReference: humming && !waveform ? buildHummingTurnReport(humming) : undefined,
       waveformAvailable: Boolean(waveform),
@@ -840,7 +829,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const { explanation, ...result } = await executeMusic({
       instruction: brief,
       currentCode: current.code,
-      currentSectionCode: current.sectionCode,
       preparedUserContent: brief,
       preparedHistory: [],
       demoInstruction: text,
@@ -848,8 +836,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       signal,
       humming: waveform,
       enableThinking: true,
-      validateScope,
-      editScope: task.scope,
+      delegated: true,
       onProgress: event => {
         if (event.kind === 'session_progress') {
           // Keep repair status in the indicator and still retain tool titles
@@ -877,6 +864,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
               break;
             case 'getScore': stage('analysis'); break;
             case 'setCode':
+            case 'editCode':
               arrangingDetails = true;
               stage(repairingCode ? 'repair' : 'composition');
               break;
@@ -897,23 +885,21 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     await progress?.finish();
     const changed = Boolean(result.code && result.code !== current.code);
-    const status = result.committed && changed && validateScope(result.code).ok ? 'candidate'
-      : rejectedCandidate ? 'scope_conflict'
+    const status = result.committed && changed ? 'candidate'
       : changed || ['timeout', 'iteration_limit', 'validation_failed'].includes(result.terminationReason ?? '') ? 'failed'
       : 'no_change';
     if (status !== 'candidate') onProgress?.({ kind: 'code_draft' });
     trace?.({ from: 'session', to: 'router', label: '返回实施结果与证据',
-      data: { status, scope: task.scope, result, implementationNote: explanation } });
+      data: { status, result, implementationNote: explanation } });
     return {
       kind: 'execute',
-      scope: task.scope,
+      created: !hasCode,
       status,
       result,
-      synthesize: task.needsSynthesis || !isDemoMode() && (Boolean(humming) || status === 'scope_conflict')
+      synthesize: task.needsSynthesis || !isDemoMode() && Boolean(humming)
         ? receipt => answerUser(preparedHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
-          scope: task.scope,
           terminationReason: result.terminationReason,
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })

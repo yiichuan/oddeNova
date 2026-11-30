@@ -20,7 +20,6 @@ import {
   type ProgressEvent,
 } from '../loop';
 import { validateCodeRuntime, validateCodeTranspiler } from '../../services/strudel';
-import { createScopeChecker } from '../session-scope';
 
 it('publishes completed tempo and layers while writing, then publishes repairs only after setCode succeeds', async () => {
   const tempo = 'setcps(0.5)';
@@ -78,19 +77,18 @@ it('keeps an existing score in view until a complete candidate can be diffed aga
   ]);
 });
 
-it('reports removal of the authorized layer without reporting its surviving neighbor as changed', async () => {
+it('reports a removed layer by name without reporting its renumbered neighbor as changed', async () => {
   const baseline = 'stack(\n  /* @layer DRUMS */ s("bd"),\n  /* @layer BASS */ note("c2"),\n  /* @layer CHORDS */ note("c4")\n)';
   const candidate = baseline.replace('  /* @layer BASS */ note("c2"),\n', '');
-  const editScope = { kind: 'remove_layers' as const, targets: ['layer-2'] };
   const chatWithTools: LLMCaller['chatWithTools'] = async () => ({ content: null, toolCalls: [
-    { id: 'draft', name: 'setCode', arguments: JSON.stringify({ code: candidate }) },
+    { id: 'draft', name: 'editCode', arguments: JSON.stringify({ removeLayers: ['layer-2'] }) },
     { id: 'check', name: 'validate', arguments: '{}' },
     { id: 'commit', name: 'commit', arguments: '{}' },
   ] });
   const onProgress = vi.fn();
   const result = await runAgentLoop({
     llm: { chatWithTools }, initialCode: baseline, instruction: 'Remove BASS', locale: 'en', systemPrompt: '',
-    editScope, validateScope: createScopeChecker(editScope, baseline), onProgress,
+    delegated: true, onProgress,
   });
   expect(result).toMatchObject({ code: candidate, committed: true });
   expect(onProgress.mock.calls.flat().filter(event => event.kind === 'session_progress' && event.entry.kind === 'operation'))
@@ -1158,7 +1156,7 @@ describe('tool-use nudge for tool calls written as text', () => {
     const result = await runAgentLoop({ llm: { chatWithTools }, initialCode: '', instruction: 'make a beat', locale: 'en', systemPrompt: '' });
     expect(result.committed).toBe(true);
     // The loop keeps appending to one messages array, so look the nudge up by content.
-    const nudges = chatWithTools.mock.calls[1][0].filter(message => message.role === 'user' && /Call setCode/.test(String(message.content)));
+    const nudges = chatWithTools.mock.calls[1][0].filter(message => message.role === 'user' && /Call the code-writing tool/.test(String(message.content)));
     expect(nudges).toHaveLength(1);
   });
 

@@ -9,6 +9,7 @@ import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
 import VizPlaceholder from './components/studio/VizPlaceholder';
 import { useStrudel } from './hooks/useStrudel';
+import { useArrangeView } from './hooks/useArrangeView';
 import {
   makeGreetingMessage,
   useSessions,
@@ -31,7 +32,7 @@ import { conversationHistoryBefore, conversationHistoryFromMessages } from './li
 import { createBatchedAgentProgressHandler } from './lib/agent-progress-handler';
 import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/demo-config';
 import { hasApiKeyConfigured } from './services/llm-config';
-import { resetClient } from './services/llm-loader';
+import { chatOnce, resetClient } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
 import { DownloadIcon, EllipsisIcon, SquareTerminalIcon, XIcon } from './components/icons';
@@ -681,6 +682,42 @@ export default function App() {
   }, [guestImportError, guestImportSessions, importGuestHistory]);
 
   const current = sessions.currentSession;
+  /**
+   * The older take the editor is showing instead of the working draft, named by
+   * the segment in the reading that put it there.
+   *
+   * Deliberately not persisted and not part of the session: it says what is
+   * being *read*, never what is being *changed*. The draft stays where it is —
+   * in `session.code` — for the whole time, which is what lets an edit survive
+   * going back to listen to an earlier version.
+   */
+  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
+
+  /**
+   * The arrange() version of the draft, shown and played in the editor on
+   * request (see useArrangeView). Like `preview`, it is read, never saved:
+   * `draftCode` is what the session, the agent and every save see.
+   */
+  const arrangeView = useArrangeView({
+    sessionId: current?.id,
+    trackCode: strudel.code,
+    editorCode: strudel.code,
+    engineReady: strudel.engineReady,
+    busy: (!!current?.id && loadingSessions.has(current.id)) || isReplaying || isVideoMode || preview !== null,
+    zh,
+    isPlaying: strudel.isPlaying,
+    setEditorCode: strudel.setCode,
+    update: strudel.update,
+    chat: isDemoMode() ? undefined : (system, user) => chatOnce(system, user, { thinking: 'disabled', maxTokens: 400 }),
+  });
+  const draftCode = arrangeView.active ? arrangeView.active.trackCode : strudel.code;
+  const { available: arrangeAvailable, active: arrangeActive, pending: arrangePending, select: selectArrangeView, exit: exitArrangeView } = arrangeView;
+  const codeViewControl = useMemo(() => ({
+    available: arrangeAvailable,
+    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
+    pending: arrangePending,
+    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
+  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView]);
   // The bridge resolver is intentionally stable. It reads these refs so a
   // long-poll/read barrier never closes over the session that happened to be
   // first in an older render.
@@ -691,7 +728,7 @@ export default function App() {
   const bridgeDisplayedCodeReaderRef = useRef<() => string | undefined>(() => undefined);
   bridgeSessionsRef.current = sessions.sessions;
   bridgeCurrentRef.current = current;
-  bridgeEditorCodeRef.current = strudel.code;
+  bridgeEditorCodeRef.current = draftCode;
   bridgeDisplayedCodeReaderRef.current = strudel.getDisplayedCode;
   bridgeDisplayedCodeRef.current = strudel.getDisplayedCode();
   const visibleSyncStatus = !sessions.isPersistent
@@ -701,7 +738,7 @@ export default function App() {
   const messages = isReplaying ? replayMessages : (current?.messages ?? []);
   // Session code = last committed/played code (used as agent context)
   // Fall back to live editor code so manually-pasted code is visible to the agent.
-  const currentCode = strudel.code || (current?.code ?? '');
+  const currentCode = draftCode || (current?.code ?? '');
   const currentBpm = parseScore(currentCode).bpm ?? 120;
   const isLoading = !!current?.id && loadingSessions.has(current.id);
   const historyItems: readonly (Session | SessionSummary)[] = auth.user
@@ -874,16 +911,6 @@ export default function App() {
     </>
   );
 
-  /**
-   * The older take the editor is showing instead of the working draft, named by
-   * the segment in the reading that put it there.
-   *
-   * Deliberately not persisted and not part of the session: it says what is
-   * being *read*, never what is being *changed*. The draft stays where it is —
-   * in `session.code` — for the whole time, which is what lets an edit survive
-   * going back to listen to an earlier version.
-   */
-  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
 
   /**
    * The key that started what is sounding, and the code it put on.
@@ -1002,7 +1029,7 @@ export default function App() {
   }, [sessions.isLoading]);
   const bridgePageStateVersion = useMemo(() => JSON.stringify({
     currentId: current?.id,
-    editorCode: strudel.code,
+    editorCode: draftCode,
     displayedCode: bridgeDisplayedCodeRef.current,
     sessions: sessions.sessions
       .filter((session) => session.externalSource?.type === 'oddenova-strudel-skill')
@@ -1014,7 +1041,7 @@ export default function App() {
         source: session.externalSource,
         messages: session.messages,
       })),
-  }), [current?.id, sessions.sessions, strudel.code]);
+  }), [current?.id, sessions.sessions, draftCode]);
   const bridgeResult = useOddeNovaBridge({
     importer: importBridgeSnapshot,
     isReady: !sessions.isLoading && !auth.loading && !auth.recoveringPassword,
@@ -1047,8 +1074,8 @@ export default function App() {
      as it is showing one. CodeMirror's `readOnly` stops the typist and not the
      program, so `setCode` still puts the next version on screen. */
   useEffect(() => {
-    strudel.setReadOnly(preview !== null);
-  }, [preview, strudel]);
+    strudel.setReadOnly(preview !== null || arrangeView.active !== null);
+  }, [preview, arrangeView.active, strudel]);
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
@@ -1071,7 +1098,7 @@ export default function App() {
     // moves from the editor through this mirror, so while the editor is showing
     // somebody else's version, the mirror is off and the draft is frozen
     // exactly where the typist left it.
-    if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
+    if (!current?.id || isLoading || isReplaying || isVideoMode || preview || arrangeView.active) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
     if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
@@ -1091,6 +1118,7 @@ export default function App() {
     isReplaying,
     isVideoMode,
     preview,
+    arrangeView.active,
     setManualCode,
     strudel.code,
     isMobile,
@@ -1209,8 +1237,9 @@ export default function App() {
       // A turn works on the draft (`getCurrentCode` reads the session), so the
       // editor has to be back on the draft before it starts — otherwise the
       // reader watches an older take sit there while something else is being
-      // rewritten underneath it.
+      // rewritten underneath it. The same holds for the arrange view.
       exitPreview();
+      exitArrangeView();
 
       const scope = imageScopeRef.current;
       const source = sessions.currentSession?.externalSource;
@@ -1270,6 +1299,7 @@ export default function App() {
       demoStep,
       activeSet,
       exitPreview,
+      exitArrangeView,
       sessions,
       requestFirstMessageTitle,
       titleOwnerScope,
@@ -1530,14 +1560,14 @@ export default function App() {
   }, [flushCloudSaves, setManualCode, isMobile]);
 
   const handlePlay = useCallback(async () => {
-    const context = analyticsContext(sessions.currentId, ownerKey, strudel.code);
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
     const ok = await strudel.play(undefined, 'manual', context);
     if (strudel.isDirty) emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
-  }, [flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const handlePlayCodeOnly = useCallback(async (code: string) => {
     const context = analyticsContext(sessions.currentId, ownerKey, code);
@@ -1551,14 +1581,14 @@ export default function App() {
   // Live update: the edit is persisted the same way a play is, then handed to
   // the running transport instead of restarting it.
   const handleUpdate = useCallback(async () => {
-    const context = analyticsContext(sessions.currentId, ownerKey, strudel.code);
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
     const ok = await strudel.update();
     emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
-  }, [flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const importSession = sessions.importSession;
   const playFeatured = featuredPreview.play;
@@ -1598,7 +1628,7 @@ export default function App() {
   const handleNewSession = useCallback(async () => {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId) {
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     if (isMobile && mobileNavigationRef.current !== navigation) return;
@@ -1608,7 +1638,7 @@ export default function App() {
     setCommitSuggestions(null);
     sessions.newSession();
     if (isDemoMode()) setDemoStep(0);
-  }, [strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
+  }, [draftCode, strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
 
   /* The notice delays release/delete writes long enough for Undo to remain a
      real cancellation while the session stays in its current collection. */
@@ -1896,7 +1926,7 @@ export default function App() {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId !== id) {
       if (sessions.currentId) {
-        const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+        const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
         if (!isMobile) await save;
       }
     }
@@ -1973,6 +2003,7 @@ export default function App() {
     persistAndFlushOutgoingSession,
     sessions,
     strudel,
+    draftCode,
   ]);
 
   /* The first-run guide: four preset turns of a first creation, on either
@@ -1981,11 +2012,11 @@ export default function App() {
   const leaveSessionForPractice = useCallback(async () => {
     if (sessions.currentId) {
       // Same as a switch: a phone does not wait on the network to move on.
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     setCommitSuggestions(null);
-  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
   const focusChatInput = useCallback(() => setInputFocusTrigger((n) => n + 1), []);
   const guideEnabled = isTopWindow && !isVideoMode && !isDemoMode();
   const guideCanAutoInvite = !arrivedForTask
@@ -2248,13 +2279,13 @@ export default function App() {
        before the first local read is what put a spinner on a page whose
        contents this device already has. */
     if (sessions.currentId && sessions.currentId !== summary.id) {
-      void persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      void persistAndFlushOutgoingSession(sessions.currentId, draftCode);
     }
     setSelectedFavoriteId(summary.id);
     void openCloudFavorite(summary).catch((error) => {
       if (cloudErrorStatus(error) === 401) setAccountOpen(true);
     });
-  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
 
   const retrySelectedFavorite = useCallback(() => {
     void retryCloudDetail().catch((error) => {
@@ -2824,6 +2855,7 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
                 codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}
@@ -3126,6 +3158,7 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
                 codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}

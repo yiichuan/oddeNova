@@ -156,27 +156,30 @@ describe('CodePanel editor focus reporting', () => {
     expect(errorPopover?.style.maxWidth).toBe('min(420px, calc(100% - 24px))');
   });
 
-  it('switches to a read-only section view only for code committed with one', () => {
-    const code = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4")\n)';
-    const sectionCode = 'let a = stack(/* @layer kick */ s("bd*4"))\narrange([4, a])';
-    const messages = [{ id: 'm1', role: 'assistant' as const, content: 'ok', code, sectionCode, timestamp: 1 }];
-    const { container, root, rerender } = renderCodePanel({ code, messages, error: 'boom' });
+  it('offers the track / arrange switch only when the arrangement qualifies, and reports the choice', () => {
+    const onSelect = vi.fn();
+    const control = { available: true, view: 'tracks' as const, pending: false, onSelect };
+    const { container, root, rerender } = renderCodePanel({ codeView: control, error: 'boom' });
     roots.push(root);
 
-    const toggle = container.querySelector('[data-testid="code-panel-view-toggle"]');
-    expect(toggle).not.toBeNull();
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).not.toBeNull();
     // The error banner steps below the toggle that now holds the corner.
     expect(container.querySelector('[data-testid="code-panel-runtime-error"]')?.classList.contains('top-[40px]')).toBe(true);
-    expect(container.querySelector('[data-testid="code-panel-section-view"]')).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(onSelect).toHaveBeenCalledWith('arrange');
 
-    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="sections"]')!.click());
-    const view = container.querySelector('[data-testid="code-panel-section-view"]');
-    expect(view?.textContent).toContain('arrange([4, a])');
+    // While it is being generated the switch says so and takes no more clicks.
+    rerender({ codeView: { ...control, pending: true }, error: 'boom' });
+    const arrange = container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!;
+    expect(arrange.disabled).toBe(true);
+    expect(arrange.getAttribute('aria-label')).toBe(t('codeViewGenerating'));
+    expect(arrange.querySelector('[data-testid="code-view-loading"]')).not.toBeNull();
 
-    // A hand edit leaves no section view for the new code, so the toggle goes.
-    rerender({ code: code.replace('bd*4', 'bd*2'), messages, error: 'boom' });
+    // Not offered below the threshold, nor over an older take.
+    rerender({ codeView: { ...control, available: false }, error: 'boom' });
     expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
-    expect(container.querySelector('[data-testid="code-panel-section-view"]')).toBeNull();
+    rerender({ codeView: control, previewing: true, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
   });
 
   it('enables autocompletion by default on desktop', () => {

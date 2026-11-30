@@ -26,6 +26,7 @@ const knownToolIcons = new Map<string, ToolIconName>([
   ['searchSamples', 'search'],
   ['strudelDocs', 'search'],
   ['setCode', 'write'],
+  ['editCode', 'write'],
   ['validate', 'validate'],
   ['validate final draft', 'validate'],
   ['commit', 'commit'],

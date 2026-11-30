@@ -5,12 +5,11 @@ vi.mock('../../services/strudel', () => ({
   validateCodeRuntime: vi.fn().mockReturnValue({ ok: true }),
   validateCodeTranspiler: vi.fn().mockReturnValue({ ok: true }),
   normalizeCode: vi.fn((code: string) => code),
-  compareTrackViews: vi.fn().mockResolvedValue({ ok: true }),
   inspectTracks: vi.fn().mockResolvedValue([]),
 }));
 
 import { CommitSignal, TOOLS, getOpenAIToolSchemas, type AgentState, type ToolContext } from '../tools';
-import { validateCodeRuntime, validateCodeTranspiler, compareTrackViews, inspectTracks } from '../../services/strudel';
+import { validateCodeRuntime, validateCodeTranspiler, inspectTracks } from '../../services/strudel';
 
 // Helper: find a tool handler by name
 function getHandler(name: string) {
@@ -256,13 +255,6 @@ describe('reportArrangement', () => {
 });
 
 describe('setCode', () => {
-  it('reports an out-of-scope candidate and keeps the previous tool state', async () => {
-    const ctx = { ...makeCtx('s("bd")'), validateScope: () => ({ ok: false as const, reason: 'Existing layer layer-1 changed.' }) };
-    const result = await getHandler('setCode')({ code: 's("hh")' }, ctx);
-    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/authorized edit scope.*Existing layer layer-1 changed\./) });
-    expect(ctx.state.code).toBe('s("bd")');
-  });
-
   const setCode = getHandler('setCode');
 
   const FULL_CODE = `setcps(0.5)
@@ -337,14 +329,42 @@ stack(
   });
 });
 
-describe('commit', () => {
-  it('does not commit a normalized candidate rejected by the scope validator', async () => {
-    const ctx = { ...makeCtx('s("bd")'), validateScope: () => ({ ok: false as const, reason: 'Restore the tempo.' }) };
-    await expect(getHandler('commit')({}, ctx)).resolves.toMatchObject({
-      ok: false, error: expect.stringMatching(/authorized edit scope.*Restore the tempo\./),
-    });
+describe('editCode', () => {
+  const baseline = 'setcps(0.5)\nstack(\n  /* @layer kick */\n  s("bd").gain(0.8),\n  /* @layer bass */\n  note("c2")\n)';
+  const editCode = getHandler('editCode');
+
+  it('splices a layer into the draft, keeps the rest and returns the current IDs', async () => {
+    const ctx = makeCtx(baseline);
+    const result = await editCode({ layers: [{ id: 'layer-1', code: 's("bd").gain("<0.8 1>")' }] }, ctx);
+    expect(result).toMatchObject({ ok: true, data: {
+      changed: ['kick'], layers: [{ id: 'layer-1', label: 'kick' }, { id: 'layer-2', label: 'bass' }],
+    } });
+    expect(ctx.state.code).toBe(baseline.replace('gain(0.8)', 'gain("<0.8 1>")'));
   });
 
+  it('builds on the current draft, so edits can follow one another', async () => {
+    const ctx = makeCtx(baseline);
+    await editCode({ addLayers: ['/* @layer hat */\ns("hh")'] }, ctx);
+    await editCode({ layers: [{ id: 'layer-3', code: '/* @layer hat */\ns("hh*8")' }], removeLayers: ['layer-2'] }, ctx);
+    expect(ctx.state.code).toBe('setcps(0.5)\nstack(\n  /* @layer kick */\n  s("bd").gain(0.8),\n  /* @layer hat */\n  s("hh*8")\n)');
+  });
+
+  it('reports unknown IDs without changing the draft', async () => {
+    const ctx = makeCtx(baseline);
+    expect(await editCode({ layers: [{ id: 'layer-9', code: 's("sd")' }] }, ctx))
+      .toMatchObject({ ok: false, error: expect.stringMatching(/Unknown layer ID layer-9.*layer-1, layer-2/) });
+    expect(ctx.state.code).toBe(baseline);
+    expect(await editCode({ addLayers: ['s("hh")'] }, makeCtx(''))).toMatchObject({ ok: false, error: expect.stringMatching(/setCode/) });
+  });
+
+  it('is offered only when there is a score to edit', () => {
+    const names = (hasScore: boolean) => getOpenAIToolSchemas(false, false, true, hasScore).map(tool => tool.function.name);
+    expect(names(true)).toEqual(expect.arrayContaining(['setCode', 'editCode']));
+    expect(names(false)).not.toContain('editCode');
+  });
+});
+
+describe('commit', () => {
   const commit = getHandler('commit');
 
   it('当前状态代码语法错误时返回失败，不提交', async () => {
@@ -362,47 +382,6 @@ describe('commit', () => {
   it('当前状态代码合法时仍发出 CommitSignal', async () => {
     const ctx = makeCtx('stack(s("bd"), s("hh"))');
     await expect(commit({ explanation: 'done' }, ctx)).rejects.toThrow(CommitSignal);
-  });
-});
-
-describe('setCode / validate / commit — 段落写法', () => {
-  const tracks = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4"),\n  /* @layer bass */ note("c2")\n)';
-  const sections = 'let a = stack(/* @layer kick */ s("bd*4"), /* @layer bass */ note("c2"))\narrange([4, a])';
-  const setCode = getHandler('setCode');
-  const validate = getHandler('validate');
-  const commit = getHandler('commit');
-
-  it('保存段落写法，commit 时一起交出', async () => {
-    const ctx = makeCtx('');
-    expect((await setCode({ code: tracks, sections, explanation: 'x' }, ctx)).ok).toBe(true);
-    expect(ctx.state.sectionCode).toBe(sections);
-    expect((await validate({}, ctx)).ok).toBe(true);
-    expect(vi.mocked(compareTrackViews)).toHaveBeenCalledWith(tracks, sections, expect.any(Number));
-    await expect(commit({ explanation: 'x' }, ctx)).rejects.toMatchObject({ code: tracks, sectionCode: sections });
-  });
-
-  it('拒绝不是段落写法的 sections，以及不是轨道写法的 code', async () => {
-    const ctx = makeCtx('');
-    expect((await setCode({ code: tracks, sections: tracks, explanation: 'x' }, ctx)).error).toMatch(/段落写法/);
-    expect((await setCode({ code: 's("bd")', sections, explanation: 'x' }, ctx)).error).toMatch(/轨道写法/);
-  });
-
-  it('已有段落写法时改轨道写法必须同步更新或显式删除', async () => {
-    const ctx = makeCtx(tracks);
-    ctx.state.sectionCode = sections;
-    const edited = tracks.replace('note("c2")', 'note("eb2")');
-    expect((await setCode({ code: edited, explanation: 'x' }, ctx)).ok).toBe(false);
-    expect((await setCode({ code: edited, sections: '', explanation: 'x' }, ctx)).ok).toBe(true);
-    expect(ctx.state.sectionCode).toBeNull();
-  });
-
-  it('两种写法不等价时 validate 指出轨道和 cycle', async () => {
-    vi.mocked(compareTrackViews).mockResolvedValueOnce({ ok: false, kind: 'events', track: 'bass', cycle: 3 });
-    const ctx = makeCtx(tracks);
-    ctx.state.sectionCode = sections;
-    const result = await validate({}, ctx);
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/@layer bass.*第 3 个 cycle/);
   });
 });
 

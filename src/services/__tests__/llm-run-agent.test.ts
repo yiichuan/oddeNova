@@ -747,7 +747,7 @@ describe('Router and Session integration', () => {
   };
 
   function editTask(needsSynthesis = false) {
-    return { instruction: 'Lower the kick gain only.', scope: 'parameter', targets: ['layer-1'], parameter: 'gain', needsSynthesis };
+    return { instruction: 'Lower the kick gain only.', needsSynthesis };
   }
 
   function request(text: string, over: Partial<ConversationRequest> = {}): ConversationRequest {
@@ -926,28 +926,27 @@ describe('Router and Session integration', () => {
     expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('analyzeHummingWaveform');
   });
 
-  it('reports a scope conflict for an out-of-scope candidate even when Session claims it committed', async () => {
+  it('hands Session the brief with the current layer IDs and keeps its notes out of the result', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
-    runAgentLoopMock.mockResolvedValueOnce({
-      code: 's("hh").gain(0.4)', explanation: 'Private working notes', iterations: 1, committed: true,
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(options.delegated).toBe(true);
+      expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+        task: 'Lower the kick gain only.', layers: [{ id: 'layer-1' }],
+      });
+      return { code: 's("bd").gain(0.4)', explanation: 'Private working notes', iterations: 1, committed: true };
     });
     const result = await runConversationTurn(request('Lower the kick only.'));
-    expect(result).toMatchObject({ kind: 'execute', status: 'scope_conflict' });
+    expect(result).toMatchObject({ kind: 'execute', status: 'candidate', created: false });
     expect(JSON.stringify(result)).not.toContain('Private working notes');
   });
 
-  it('authorizes and accepts a candidate that deletes the requested bass layer', async () => {
+  it('accepts a candidate that deletes the requested bass layer', async () => {
     const baseline = 'setcps(0.55)\nstack(\n  /* @layer DRUMS */ s("bd"),\n  /* @layer BASS */ note("c2"),\n  /* @layer CHORDS */ note("c4")\n)';
     const candidate = baseline.replace('  /* @layer BASS */ note("c2"),\n', '');
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
-      instruction: 'Remove BASS and leave the rest untouched', scope: 'remove_layers',
-      targets: ['layer-2'], needsSynthesis: false,
+      instruction: 'Remove BASS and leave the rest untouched', needsSynthesis: false,
     }));
-    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
-      expect(options.editScope).toEqual({ kind: 'remove_layers', targets: ['layer-2'] });
-      expect(options.validateScope?.(candidate)).toEqual({ ok: true });
-      return { code: candidate, explanation: '', iterations: 2, committed: true };
-    });
+    runAgentLoopMock.mockResolvedValueOnce({ code: candidate, explanation: '', iterations: 2, committed: true });
     await expect(runConversationTurn(request('去掉 bass 层', { current: { code: baseline } }))).resolves.toMatchObject({
       kind: 'execute', status: 'candidate', result: { code: candidate, committed: true },
     });
@@ -971,7 +970,7 @@ describe('Router and Session integration', () => {
 
   it('uses the Session plan as the only opening arrangement plan', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
-      instruction: 'Compose a piece.', scope: 'create', needsSynthesis: false,
+      instruction: 'Compose a piece.', needsSynthesis: false,
     })).mockReturnValueOnce(respond('[{"index":0,"title":"I’ll shape the arrangement in three sections.","detail":""}]'));
     runAgentLoopMock.mockImplementationOnce(async ({ onProgress }: RunAgentOptions) => {
       onProgress?.({ kind: 'session_progress', entry: { kind: 'plan', facts: { nextStep: 'shape three sections' } } });

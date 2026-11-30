@@ -165,6 +165,7 @@ function formatToolCall(name: string): string {
     case 'strudelDocs':
       return t('readingStrudelDocs');
     case 'setCode':
+    case 'editCode':
       return t('arrangeMusic');
     case 'getScore':
       return t('readScore');

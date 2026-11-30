@@ -6,10 +6,11 @@
 import { FEATURE_OPTIONS } from '../lib/sample-search';
 import { parseSampleSearchInput, DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } from '../lib/sample-search-batch';
 import type { SessionProgress } from './progress';
-import type { ScopeVerdict } from './session-scope';
+import { applyScoreEdits, type ScoreEdits } from './score-edits';
+import { describeEditTargets } from './score-layout';
 import { parseScore } from './parser';
-import { analyzeScore, trackViewIssues, type TrackViewIssue } from './score-model';
-import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, compareTrackViews, inspectTracks } from '../services/strudel';
+import { trackViewIssues, type TrackViewIssue } from './score-model';
+import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, inspectTracks } from '../services/strudel';
 import { describeCodeWarning, findCodeWarnings } from './code-warnings';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { MAX_FUNCTIONS_PER_LOOKUP, MAX_TOPICS_PER_LOOKUP, TOPIC_IDS } from './knowledge/topic-ids';
@@ -18,17 +19,13 @@ import type { HummingAttachment } from '../types/humming';
 import { normalizeGmSampleNames } from '../lib/sample-allowlist';
 
 export interface AgentState {
-  /** Track view: what plays, is edited and is saved. */
   code: string;
   finalCode: string | null;
-  /** Optional read-only section view of the same piece (plan §4.5). */
-  sectionCode?: string | null;
 }
 
 export interface ToolContext {
   state: AgentState;
   reportSession?: (entry: SessionProgress) => void;
-  validateScope?: (candidate: string) => ScopeVerdict;
   isZh?: boolean;
   humming?: HummingAttachment;
   sampleSearch?: (input: SampleBatchQuery) => Promise<SampleSearchResult[]>;
@@ -61,10 +58,7 @@ const LAYER_NOTES_EN =
 
 const LAYER_NOTE_MAX_CHARS = 40;
 
-const SECTIONS_ZH =
-  '可选：同一首曲子的段落写法（只读显示，不播放）。段落写成 `let 名字 = stack(/* @layer NAME */ ...)`，最后 `arrange([cycles, 段落], ...)`；同一件乐器与 code 用同一个 @layer 名，两份必须发出相同的声音。曲子有两个以上配器明显不同的段落时才写；已有段落写法时改 code 要一起更新，传空字符串表示删掉。';
-const SECTIONS_EN =
-  'Optional: the section view of the same piece (shown read-only, never played). Bind sections as `let name = stack(/* @layer NAME */ ...)` and finish with `arrange([cycles, section], ...)`; an instrument keeps its @layer name from code, and both must sound the same. Write it only when two or more sections differ clearly in instrumentation; when one exists, update it whenever code changes, or pass an empty string to drop it.';
+
 
 /**
  * Normalises commit `layerNotes` into { layerName: note }, keeping only layers that
@@ -87,12 +81,10 @@ export function parseLayerNotes(value: unknown, code: string): Record<string, st
 
 export class CommitSignal extends Error {
   code: string;
-  sectionCode: string | null;
-  constructor(code: string, sectionCode: string | null = null) {
+  constructor(code: string) {
     super('commit');
     this.name = 'CommitSignal';
     this.code = code;
-    this.sectionCode = sectionCode;
   }
 }
 
@@ -190,41 +182,6 @@ async function validateCurrentCode(code: string, zh: boolean): Promise<ToolResul
         : `Mini-notation error: ${transpilerCheck.error}` };
 }
 
-const MIN_COMPARE_CYCLES = 16;
-const MAX_COMPARE_CYCLES = 256;
-
-/**
- * Validates the section view on its own, then checks it plays the same music
- * as the track view, track by track (plan §4.5).
- */
-async function validateSectionView(code: string, sectionCode: string, zh: boolean): Promise<ToolResult> {
-  const own = await validateCurrentCode(sectionCode, zh);
-  if (!own.ok) return { ok: false, error: (zh ? '段落写法：' : 'Section view: ') + own.error };
-  const cycles = Math.min(MAX_COMPARE_CYCLES, Math.max(
-    MIN_COMPARE_CYCLES, getStrudelLoopCycles(code), analyzeScore(sectionCode).totalCycles ?? 0,
-  ));
-  let comparison;
-  try {
-    comparison = await compareTrackViews(code, sectionCode, cycles);
-  } catch (error) {
-    return { ok: false, error: (zh ? '段落写法无法与轨道写法对照：' : 'Section view could not be compared with the track view: ')
-      + (error instanceof Error ? error.message : String(error)) };
-  }
-  if (comparison.ok) return { ok: true, data: { valid: true } };
-  if (comparison.kind === 'names') {
-    const parts = [
-      comparison.missing.length ? (zh ? `段落写法缺少 @layer ${comparison.missing.join(', ')}` : `the section view lacks @layer ${comparison.missing.join(', ')}`) : '',
-      comparison.extra.length ? (zh ? `轨道写法没有 @layer ${comparison.extra.join(', ')}` : `the track view has no @layer ${comparison.extra.join(', ')}`) : '',
-    ].filter(Boolean);
-    return { ok: false, error: zh
-      ? `两种写法的轨道对不上：${parts.join('；') || '两份代码都需要用 @layer 标出轨道'}。两种写法里同一件乐器要用同一个 @layer 名。`
-      : `The two views have different tracks: ${parts.join('; ') || 'both need tracks marked with @layer'}. Use the same @layer name for an instrument in both views.` };
-  }
-  return { ok: false, error: zh
-    ? `两种写法不等价：@layer ${comparison.track} 从第 ${comparison.cycle} 个 cycle 起发出的音不同（比较起止时间、音色、音高和 gain）。轨道写法是播放的版本，请让段落写法与它一致。`
-    : `The two views differ: @layer ${comparison.track} sounds different from cycle ${comparison.cycle} (onset times, sound, pitch and gain are compared). The track view is what plays; make the section view match it.` };
-}
-
 const INSPECT_MAX_CYCLES = 64;
 
 /**
@@ -287,13 +244,87 @@ async function reviewCode(code: string, zh: boolean, inspect: boolean) {
 }
 
 async function validateState(state: AgentState, zh: boolean): Promise<ToolResult> {
-  const tracks = await validateCurrentCode(state.code, zh);
-  if (!tracks.ok || !state.sectionCode) return tracks;
-  return validateSectionView(state.code, state.sectionCode, zh);
+  return validateCurrentCode(state.code, zh);
 }
 
-export async function validateCommittedCode(code: string, isZh = true, sectionCode?: string | null): Promise<ToolResult> {
-  return validateState({ code, finalCode: null, sectionCode }, isZh);
+export async function validateCommittedCode(code: string, isZh = true): Promise<ToolResult> {
+  return validateState({ code, finalCode: null }, isZh);
+}
+
+const pieceSchema = (description: string) => ({
+  type: 'array', minItems: 1, description,
+  items: {
+    type: 'object', additionalProperties: false, required: ['id', 'code'],
+    properties: { id: { type: 'string' }, code: { type: 'string' } },
+  },
+});
+
+function editCodeParameters(isZh: boolean) {
+  return {
+    type: 'object', additionalProperties: false, required: ['explanation'],
+    properties: {
+      layers: pieceSchema(isZh
+        ? '要改写的音层：每项给出音层 ID（如 layer-2）和这一层改写后的完整代码，即 /* @layer NAME */ 标记、说明注释，然后是 pattern。只写这一层，不写其他音层、分隔逗号或 stack(...)。'
+        : "Layers to rewrite: each item gives a layer ID (such as layer-2) and that layer's complete new code: its /* @layer NAME */ marker, its comment, then its pattern. Write only that layer: no other layers, separating commas or stack(...)."),
+      sections: pieceSchema(isZh
+        ? '要改写的 arrange 段落：每项给出段落 ID 和该段 [时长, pattern] 中 pattern 的新代码，时长保持不变。'
+        : 'Arrange sections to rewrite: each item gives a section ID and new code for the pattern in its [duration, pattern] slot; the duration stays.'),
+      addLayers: {
+        type: 'array', minItems: 1, items: { type: 'string' },
+        description: isZh
+          ? '按顺序追加到最后一层之后的新音层，每项一层：/* @layer NAME */ 标记、说明注释，然后是 pattern。沿用当前代码的写法：stack(...) 形式只写 pattern 表达式，不写逗号；$: 形式写一条 `$: pattern` 语句。'
+          : "New layers appended after the last one, one per item: a /* @layer NAME */ marker, a comment, then the pattern. Follow the score's form: in stack(...) form write the pattern expression without a comma; in $: form write one `$: pattern` statement.",
+      },
+      removeLayers: {
+        type: 'array', minItems: 1, items: { type: 'string' },
+        description: isZh ? '要删除的音层 ID。' : 'Layer IDs to delete.',
+      },
+      definitions: {
+        type: 'string',
+        description: isZh
+          ? '新的共享 let/const 声明（例如几层共用的和弦进行），放在音层之前。只能新增，名字不能和已有声明重复。'
+          : 'New shared let/const declarations (such as a chord progression several layers use), placed before the layers. New names only.',
+      },
+      tempo: {
+        type: 'string',
+        description: isZh ? '新的速度参数，数字或数字算式，例如 90/240。' : 'New tempo argument: a number or arithmetic on numbers, such as 90/240.',
+      },
+      explanation: {
+        type: 'string',
+        description: isZh ? '一句话说明这一步改了什么。' : 'One sentence on what this step changes.',
+      },
+    },
+  };
+}
+
+const EDIT_CODE_DESCRIPTION_ZH = '定向修改当前代码：只提交要改的部分（改写某几层或段落、追加或删除音层、新增共享声明、改速度，可在一次调用里组合），程序把它拼进当前草稿，没提到的音层逐字保留。音层和段落按当前草稿的 ID 指定；每次调用后会返回最新的 ID。适合只动局部的修改；要重新组织整首时用 setCode。之后用 validate 校验，通过后 commit。';
+const EDIT_CODE_DESCRIPTION_EN = 'Edit the current draft in place: send only the parts you change (rewrite some layers or sections, append or delete layers, add shared definitions, change the tempo; combine them in one call) and the runtime splices them in, keeping every layer you do not name byte-for-byte. Address layers and sections by their IDs in the current draft; each call returns the updated IDs. Use it when most of the score stays; use setCode to reorganize the whole piece. Then validate, and commit once it passes.';
+
+/** Reads editCode arguments, or returns a message saying which field is malformed. */
+function parseScoreEdits(args: ToolArgs): ScoreEdits | string {
+  const edits: ScoreEdits = {};
+  const pieces = (field: 'layers' | 'sections') => {
+    const value = args[field];
+    if (value === undefined) return;
+    if (!Array.isArray(value) || value.some(item => !item || typeof item !== 'object'
+      || typeof item.id !== 'string' || typeof item.code !== 'string')) return `${field} must be a list of { id, code }.`;
+    edits[field] = value.map(item => ({ id: item.id, code: normalizeGmSampleNames(item.code) }));
+  };
+  const error = pieces('layers') ?? pieces('sections');
+  if (error) return error;
+  for (const field of ['addLayers', 'removeLayers'] as const) {
+    const value = args[field];
+    if (value === undefined) continue;
+    if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) return `${field} must be a list of strings.`;
+    edits[field] = field === 'addLayers' ? value.map(normalizeGmSampleNames) : value;
+  }
+  for (const field of ['definitions', 'tempo'] as const) {
+    const value = args[field];
+    if (value === undefined) continue;
+    if (typeof value !== 'string') return `${field} must be a string.`;
+    edits[field] = field === 'definitions' ? normalizeGmSampleNames(value) : value;
+  }
+  return edits;
 }
 
 function sampleSearchParameters(isZh: boolean) {
@@ -460,8 +491,8 @@ export const TOOLS: ToolDef[] = [
         normalizeGmSampleNames(args.code.trim()) !== ctx.state.code
       ) {
         return { ok: false, error: zh
-          ? 'validate 只能校验当前 setCode 写入的代码；请先用 setCode 保存修正后的完整代码，再调用 validate。'
-          : 'validate can only check the current code written by setCode; call setCode with the corrected full code before validate.' };
+          ? 'validate 只能校验当前草稿；请先用 setCode 或 editCode 写入修正后的代码，再调用 validate（不传 code）。'
+          : 'validate can only check the current draft; write the corrected code with setCode or editCode, then call validate without code.' };
       }
       const result = await validateState(ctx.state, zh);
       if (!result.ok) return result;
@@ -472,7 +503,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'setCode',
     description:
-      '设置完整的 Strudel 代码，适用于从头创作或在现有代码基础上编辑（如添加/修改/删除音层、调整 BPM 等任意改动）。若已有现存代码，代码已通过系统消息传入（含 BPM 和音层摘要），直接心算读取即可。设置后请用 validate 校验，通过后再 commit。',
+      '设置完整的 Strudel 代码，适用于从头创作，或需要重新组织整首的修改（如改曲式、改时长、整体换风格）。只改其中几层、加减音层或改速度时，用 editCode 只提交改动的部分。若已有现存代码，代码已通过系统消息传入（含 BPM 和音层摘要），直接心算读取即可。设置后请用 validate 校验，通过后再 commit。',
     parameters: {
       type: 'object',
       properties: {
@@ -480,10 +511,6 @@ export const TOOLS: ToolDef[] = [
           type: 'string',
           description:
             '完整的 Strudel 代码（轨道写法）：第一行写顶部注释 `// STYLE | BPM: N`，接着写速度（setcpm(BPM/4) 或 setcps(N)）和需要共享的 let/const，然后是全部轨道——默认一个 stack(...)、每个参数一条轨道；很简单的曲子也可以每条轨道一句 `$: ...`。每条轨道前写 `/* @layer NAME */`，后另起一行写 `// 简短中文说明`',
-        },
-        sections: {
-          type: 'string',
-          description: SECTIONS_ZH,
         },
         explanation: {
           type: 'string',
@@ -500,31 +527,9 @@ export const TOOLS: ToolDef[] = [
       // Rewrite MIDI-standard GM names (e.g. gm_acoustic_grand_piano) to strudel's
       // canonical names (gm_piano) so the stored/validated/committed code stays
       // portable to vanilla strudel — oddeNova's runtime aliases are only a fallback.
-      const code = normalizeGmSampleNames(ctx.validateScope ? args.code : args.code.trim());
-      const verdict = ctx.validateScope?.(code);
-      if (verdict && !verdict.ok) return {
-        ok: false, error: `Candidate exceeds the authorized edit scope; the draft was not saved. ${verdict.reason}`,
-      };
-      const zh = ctx.isZh ?? true;
-      const sections = args.sections;
-      if (sections !== undefined && typeof sections !== 'string') {
-        return { ok: false, error: zh ? 'sections 必须是字符串' : 'sections must be a string' };
-      }
-      if (typeof sections === 'string' && sections.trim()) {
-        if (analyzeScore(code).shape !== 'tracks') return { ok: false, error: zh
-          ? '写段落写法时，code 必须是轨道写法：一个 stack(...) 里每个参数一条 /* @layer NAME */ 轨道，或者每条轨道一句 /* @layer NAME */ $: ...。'
-          : 'With a section view, code must be a track view: one stack(...) with a /* @layer NAME */ track per argument, or one /* @layer NAME */ $: ... statement per track.' };
-        if (analyzeScore(sections).shape !== 'sections') return { ok: false, error: zh
-          ? 'sections 必须是段落写法：段落写成 let 名字 = stack(/* @layer NAME */ ...)，最后用 arrange([cycles, 段落], ...) 组合；贯穿全曲的轨道可以写成 stack(arrange(...), /* @layer NAME */ ...)。'
-          : 'sections must be a section view: bind each section as let name = stack(/* @layer NAME */ ...), then combine them with arrange([cycles, section], ...); tracks that run throughout can sit beside it: stack(arrange(...), /* @layer NAME */ ...).' };
-      } else if (sections === undefined && ctx.state.sectionCode && code !== ctx.state.code) {
-        return { ok: false, error: zh
-          ? '当前有段落写法：改轨道写法时要在 sections 里一起传更新后的段落写法，或者传空字符串删掉它。'
-          : 'There is a section view: pass the updated section view in sections together with the new code, or an empty string to drop it.' };
-      }
+      const code = normalizeGmSampleNames(args.code.trim());
       const score = parseScore(code);
       ctx.state.code = code;
-      if (typeof sections === 'string') ctx.state.sectionCode = sections.trim() ? normalizeGmSampleNames(sections.trim()) : null;
       return {
         ok: true,
         data: {
@@ -532,6 +537,26 @@ export const TOOLS: ToolDef[] = [
           bpm: score.bpm,
         },
       };
+    },
+  },
+
+  {
+    name: 'editCode',
+    description: 'Apply targeted edits to the current score.',
+    parameters: { type: 'object', properties: {} },
+    handler: (args, ctx) => {
+      if (!ctx.state.code.trim()) return { ok: false, error: 'There is no score to edit yet; write it with setCode.' };
+      const edits = parseScoreEdits(args);
+      if (typeof edits === 'string') return { ok: false, error: edits };
+      const result = applyScoreEdits(ctx.state.code, edits);
+      if (!result.ok) return { ok: false, error: result.error };
+      ctx.state.code = result.code;
+      const targets = describeEditTargets(result.code, 0);
+      return { ok: true, data: {
+        changed: result.changed,
+        layers: targets.layers.map(({ id, label }) => ({ id, label })),
+        ...(targets.sections.length && { sections: targets.sections.map(({ id, label }) => ({ id, label })) }),
+      } };
     },
   },
 
@@ -581,11 +606,7 @@ export const TOOLS: ToolDef[] = [
       // code blob, which would bypass setcps and other accumulated edits.
       // Normalize multiline strings so Strudel's evaluator doesn't choke.
       const normalized = normalizeCode(ctx.state.code);
-      const verdict = ctx.validateScope?.(normalized);
-      if (verdict && !verdict.ok) return {
-        ok: false, error: `Final code exceeds the authorized edit scope. ${verdict.reason}`,
-      };
-      throw new CommitSignal(normalized, ctx.state.sectionCode ? normalizeCode(ctx.state.sectionCode) : null);
+      throw new CommitSignal(normalized);
     },
   },
 ];
@@ -611,10 +632,9 @@ const TOOL_SCHEMAS_ZH = {
   },
   setCode: {
     description:
-      '设置完整的 Strudel 代码，适用于从头创作或在现有代码基础上编辑（如添加/修改/删除音层、调整 BPM 等任意改动）。若已有现存代码，代码已通过系统消息传入（含 BPM 和音层摘要），直接心算读取即可。设置后请用 validate 校验，通过后再 commit。',
+      '设置完整的 Strudel 代码，适用于从头创作，或需要重新组织整首的修改（如改曲式、改时长、整体换风格）。只改其中几层、加减音层或改速度时，用 editCode 只提交改动的部分。若已有现存代码，代码已通过系统消息传入（含 BPM 和音层摘要），直接心算读取即可。设置后请用 validate 校验，通过后再 commit。',
     params: {
       code: '完整的 Strudel 代码（轨道写法）：第一行写顶部注释 `// STYLE | BPM: N`，接着写速度（setcpm(BPM/4) 或 setcps(N)）和需要共享的 let/const，然后是全部轨道——默认一个 stack(...)、每个参数一条轨道；很简单的曲子也可以每条轨道一句 `$: ...`。每条轨道前写 `/* @layer NAME */`，后另起一行写 `// 简短中文说明`',
-      sections: SECTIONS_ZH,
       explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步 setCode 在做什么，会作为进度消息展示给用户。如 "加上完整 mask 编排，intro→drop 结构" / "给 bass 加一层低通滤波"。',
     },
   },
@@ -652,10 +672,9 @@ const TOOL_SCHEMAS_EN = {
   },
   setCode: {
     description:
-      'Write the complete Strudel code, for brand-new compositions or edits to existing code (add/edit/remove layers, change BPM, etc.). If existing code was provided, it was already injected via the system message (with BPM and layer summary) — read it mentally without calling any tool. After setting, call validate, then commit once it passes.',
+      'Write the complete Strudel code, for brand-new compositions or changes that reorganize the whole piece (form, length, overall style). To change a few layers, add or remove layers, or change the tempo, use editCode and send only the changed parts. If existing code was provided, it was already injected via the system message (with BPM and layer summary) — read it mentally without calling any tool. After setting, call validate, then commit once it passes.',
     params: {
       code: 'Full Strudel code (track view): a top comment `// STYLE | BPM: N`, then the tempo (setcpm(BPM/4) or setcps(N)) and any shared let/const, then every track — by default one stack(...) with a track per argument; a very simple piece may instead write each track as `$: ...`. Put `/* @layer NAME */` before each track and a short English comment on the next line',
-      sections: SECTIONS_EN,
       explanation: '[Required] In your persona voice, one present-tense sentence describing what this setCode step is doing; shown to the user as a progress message. E.g. "Adding the full mask arrangement, intro→drop structure" / "Adding a low-pass filter to the bass".',
     },
   },
@@ -675,14 +694,19 @@ const TOOL_SCHEMAS_EN = {
 };
 
 // OpenAI ChatCompletion `tools` array.
-export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false): Array<{
+export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false, hasScore = false): Array<{
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }> {
   const schemas = isZh ? TOOL_SCHEMAS_ZH : TOOL_SCHEMAS_EN;
   return TOOLS.filter(tool => (hasHummingWaveform || tool.name !== 'analyzeHummingWaveform')
-    && (delegatedExecution || tool.name !== 'reportArrangement')).map((t) => {
+    && (delegatedExecution || tool.name !== 'reportArrangement')
+    // editCode needs an existing score to splice into.
+    && (hasScore || tool.name !== 'editCode')).map((t) => {
     if (t.name === 'reportArrangement') return { type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } };
+    if (t.name === 'editCode') return { type: 'function', function: {
+      name: t.name, description: isZh ? EDIT_CODE_DESCRIPTION_ZH : EDIT_CODE_DESCRIPTION_EN, parameters: editCodeParameters(isZh),
+    } };
     const s = schemas[t.name as keyof typeof schemas];
     const baseParameters = t.name === 'searchSamples' ? sampleSearchParameters(isZh) : t.parameters;
     // Merge bilingual param descriptions into a copy of the original parameters schema.

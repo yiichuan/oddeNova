@@ -1,7 +1,7 @@
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
 import type { ChatMsg, LLMCaller } from './loop';
-import { editScopes, scopedParameters, type EditScope, type describeEditTargets } from './session-scope';
+import type { describeEditTargets } from './score-layout';
 
 export interface TurnRef {
   sessionId: string;
@@ -12,8 +12,6 @@ export interface TurnRef {
 export interface SessionVersion {
   code: string;
   revisionId?: string;
-  /** Section view committed with `code`, if any. */
-  sectionCode?: string;
 }
 
 export type RouterDecision =
@@ -23,7 +21,6 @@ export type RouterDecision =
 
 export interface SessionTask {
   instruction: string;
-  scope: EditScope;
   needsSynthesis: boolean;
 }
 
@@ -55,17 +52,14 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'executeSession',
-      description: 'Authorize a concrete music task with the narrowest applicable edit scope.',
+      description: 'Hand a concrete music task to the Session Agent, which decides how to change the code.',
       parameters: {
         type: 'object',
         properties: {
-          instruction: { type: 'string', description: 'Resolved implementation brief with concrete outcome and preservation requirements.' },
-          scope: { type: 'string', enum: [...editScopes] },
-          targets: { type: 'array', items: { type: 'string' }, description: 'Required layer or section IDs for scoped edits.' },
-          parameter: { type: 'string', enum: [...scopedParameters], description: 'Required for parameter scope.' },
+          instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and any stepwise context.' },
           needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
         },
-        required: ['instruction', 'scope', 'needsSynthesis'],
+        required: ['instruction', 'needsSynthesis'],
         additionalProperties: false,
       },
     },
@@ -74,26 +68,7 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
 
 class InvalidRouterResponse extends Error {}
 
-function resolveScope(properties: Record<string, unknown>, context: RouterContext): EditScope | undefined {
-  const { scope, targets, parameter } = properties;
-  if (scope === 'create' && !context.hasCode && targets === undefined && parameter === undefined) return { kind: scope };
-  if (!context.hasCode) return;
-  if (targets === undefined && parameter === undefined) {
-    if (scope === 'rewrite' || (scope === 'tempo' && context.editTargets?.tempoEditable)
-      || (scope === 'add_layers' && context.editTargets?.canAddLayers)) return { kind: scope };
-    return;
-  }
-  if (scope !== 'layers' && scope !== 'remove_layers' && scope !== 'section' && scope !== 'parameter') return;
-  const validTargets = scope === 'section' ? context.editTargets?.sections : context.editTargets?.layers;
-  if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length
-    || !targets.every(target => typeof target === 'string' && validTargets?.some(entry => entry.id === target))) return;
-  if (scope === 'remove_layers' && (!context.editTargets?.canRemoveLayers || targets.length >= context.editTargets.layers.length)) return;
-  if (scope !== 'parameter') return parameter === undefined ? { kind: scope, targets } : undefined;
-  const method = scopedParameters.find(item => item === parameter);
-  if (method) return { kind: scope, targets, parameter: method };
-}
-
-function decisionFrom(response: RouterResponse, context: RouterContext): RouterDecision {
+function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
   if (response.toolCalls.length === 0 && text) return { kind: 'reply', text };
   if (response.toolCalls.length !== 1) throw new InvalidRouterResponse('Expected one answer or delegation');
@@ -114,13 +89,10 @@ function decisionFrom(response: RouterResponse, context: RouterContext): RouterD
     return { kind: 'inspect', question: properties.question.trim() };
   }
   if (name === 'executeSession'
-    && Object.keys(properties).every(key => ['instruction', 'scope', 'targets', 'parameter', 'needsSynthesis'].includes(key))
+    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis'].includes(key))
     && typeof properties.instruction === 'string' && properties.instruction.trim()
     && typeof properties.needsSynthesis === 'boolean') {
-    const scope = resolveScope(properties, context);
-    if (scope) return { kind: 'execute', task: {
-      instruction: properties.instruction.trim(), scope, needsSynthesis: properties.needsSynthesis,
-    } };
+    return { kind: 'execute', task: { instruction: properties.instruction.trim(), needsSynthesis: properties.needsSynthesis } };
   }
   throw new InvalidRouterResponse('Invalid delegation');
 }
@@ -176,7 +148,7 @@ export function routeConversation(
     { role: 'system', content: ROUTER_PROMPT },
     ...history,
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
-  ], ROUTER_TOOLS, response => decisionFrom(response, sessionContext), options.signal, options.onRetry);
+  ], ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
 }
 
 export async function answerWithSessionResult(

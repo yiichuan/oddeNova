@@ -2,7 +2,7 @@ import type { ImageAttachment, UserContent } from '../lib/image-types';
 import { hasHummingWaveformReport } from '../lib/humming-context';
 import type { LiveCodeDraft, RouterProgress, RouterStage, SessionProgress } from './progress';
 import { streamedCodePreview } from './streamed-code';
-import { describeEditTargets, type EditScope } from './session-scope';
+import { describeEditTargets } from './score-layout';
 import type { AgentTraceSink } from '../lib/agent-trace';
 // Agent loop. Repeatedly calls the model with the tool schemas, dispatches
 // each returned tool_call, feeds results back, and terminates when:
@@ -24,7 +24,6 @@ import {
 } from './tools';
 import type { HummingAttachment } from '../types/humming';
 import { parseScore, summariseScore } from './parser';
-import { analyzeScore } from './score-model';
 import {
   getErrorMessage,
   getErrorStatus,
@@ -114,12 +113,10 @@ export type ConversationTurn = { role: 'user' | 'assistant'; content: string; im
 
 export interface RunAgentOptions {
   initialCode: string;
-  /** Section view saved with `initialCode`, if any (plan §4.5). */
-  initialSectionCode?: string | null;
   instruction: string;
   trace?: AgentTraceSink;
-  validateScope?: ToolContext['validateScope'];
-  editScope?: EditScope;
+  /** Running a Router task: report structured progress to Router instead of publishing model text. */
+  delegated?: boolean;
   preparedUserContent?: UserContent;
   preparedHistory?: ChatMsg[];
   locale: 'zh' | 'en';
@@ -281,11 +278,6 @@ export interface RunAgentResult {
   /** Separate from the main context occupancy shown by tokenUsage. */
   retrievalUsage?: LLMUsage & { calls: number };
   code: string;
-  /**
-   * Section view committed with `code`: a string when one was committed, null
-   * when the run dropped it, undefined when nothing was committed.
-   */
-  sectionCode?: string | null;
   explanation: string;
   /** Short per-layer notes from `commit`, printed only on the share card. */
   layerNotes?: Record<string, string>;
@@ -305,16 +297,50 @@ function formatTimeoutMinutes(timeoutMs: number, isZh: boolean): string {
   return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
-const TOOL_NUDGE_ZH = '你的回复把代码或工具调用写进了正文，并没有真正调用工具，代码不会被保存或播放。请直接调用 setCode 写入完整代码，然后 validate、commit；如果任务确实无法完成，只用一两句话说明原因。';
-const TOOL_NUDGE_EN = 'Your reply put the code or the tool call in the text instead of calling the tool, so nothing was saved or played. Call setCode with the complete code, then validate and commit; if the task really cannot be done, say why in one or two sentences.';
+/**
+ * What one accepted write did to each layer (or, for a score without layers,
+ * each section). Layers are matched by their @layer name when names are
+ * unique, so removing a layer does not report its renumbered neighbours.
+ */
+function draftOperations(beforeCode: string, afterCode: string) {
+  const before = describeEditTargets(beforeCode, Infinity);
+  const after = describeEditTargets(afterCode, Infinity);
+  const useLayers = after.layers.length > 0 || before.layers.length > 0;
+  const keyed = (items: typeof after.layers) => {
+    const labels = items.map(item => item.label);
+    const unique = labels.every(label => label && labels.indexOf(label) === labels.lastIndexOf(label));
+    return new Map(items.map(item => [unique ? item.label! : item.id, item]));
+  };
+  const previous = keyed(useLayers ? before.layers : before.sections);
+  const next = keyed(useLayers ? after.layers : after.sections);
+  const operations: Record<string, string | undefined>[] = [];
+  for (const [key, item] of previous) {
+    if (!next.has(key)) operations.push({ layer: item.label ?? item.id, action: 'removed from draft', before: item.preview.slice(0, 800) });
+  }
+  for (const [key, item] of next) {
+    const old = previous.get(key);
+    if (old?.preview === item.preview) continue;
+    operations.push({
+      layer: item.label ?? item.id, action: old ? 'changed in draft' : 'added to draft',
+      before: old?.preview.slice(0, 800), after: item.preview.slice(0, 1800),
+    });
+  }
+  return operations;
+}
+
+/** Tools that write the draft score. */
+const writesCode = (name: string) => name === 'setCode' || name === 'editCode';
+
+const TOOL_NUDGE_ZH = '你的回复把代码或工具调用写进了正文，并没有真正调用工具，代码不会被保存或播放。请直接调用写代码的工具（setCode 写完整代码，定向修改用 editCode），然后 validate、commit；如果任务确实无法完成，只用一两句话说明原因。';
+const TOOL_NUDGE_EN = 'Your reply put the code or the tool call in the text instead of calling the tool, so nothing was saved or played. Call the code-writing tool (setCode for a whole score, editCode for a targeted edit), then validate and commit; if the task really cannot be done, say why in one or two sentences.';
 
 // Strudel code or a tool call written out as text: a fenced block of pattern
 // code, a JSON object with a "code" field, or a function-call object naming a tool.
 const UNSENT_TOOL_CALL = [
   /```[a-z]*\s*\n[\s\S]*?(?:setcp[sm]\s*\(|stack\s*\(|^\s*_?\$\s*:|\b(?:note|n|s|sound)\s*\(\s*["'`])/m,
   /"code"\s*:\s*"/,
-  /"name"\s*:\s*"(?:setCode|validate|commit|strudelDocs|searchSamples)"/,
-  /\b(?:setCode|commit)\s*\(\s*\{/,
+  /"name"\s*:\s*"(?:setCode|editCode|validate|commit|strudelDocs|searchSamples)"/,
+  /\b(?:setCode|editCode|commit)\s*\(\s*\{/,
 ];
 const PLANNING_DUMP_LENGTH = 600;
 
@@ -329,17 +355,6 @@ export function needsToolNudge(text: string, context: { delegated: boolean; wrot
   return context.delegated && !context.wroteCode && text.length > PLANNING_DUMP_LENGTH;
 }
 
-/** The saved section view for the first user turn, with its sections and lengths. */
-function describeSectionView(sectionCode: string, isZh: boolean): string {
-  const model = analyzeScore(sectionCode);
-  const sections = model.sections
-    .map(section => `${section.name ?? section.id} ${section.cycles}${isZh ? ' 个 cycle' : ' cycles'}`)
-    .join(' → ');
-  return isZh
-    ? `\n同一首曲子的段落写法（段落：${sections || '未识别'}）。改了轨道写法就要在 setCode 的 sections 里同步更新它，或传空字符串删掉：\n\`\`\`\n${sectionCode}\n\`\`\`\n`
-    : `\nSection view of the same piece (sections: ${sections || 'unrecognised'}). When you change the track view, update it in setCode's sections too, or pass an empty string to drop it:\n\`\`\`\n${sectionCode}\n\`\`\`\n`;
-}
-
 export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResult> {
   const sampleDebugRunId = ++sampleDebugRunSequence;
   let sampleSearchCalls = 0;
@@ -349,7 +364,6 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   sampleDebug('start', { instruction: opts.instruction });
   const {
     initialCode,
-    initialSectionCode = null,
     instruction,
     trace,
     locale,
@@ -368,7 +382,6 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   const state: AgentState = {
     code: initialCode || '',
     finalCode: null,
-    sectionCode: initialSectionCode,
   };
   const isZh = locale === 'zh';
   const draftBaseline = initialCode.trim() ? initialCode : undefined;
@@ -381,12 +394,14 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     onProgress?.({ kind: 'code_draft', draft });
   };
   let iterationStarted = performance.now();
-  const reportSession = opts.validateScope
+  const reportSession = opts.delegated
     ? (entry: SessionProgress) => onProgress?.({
       kind: 'session_progress',
       entry: entry.kind === 'strategy' ? { ...entry, durationMs: performance.now() - iterationStarted } : entry,
     }) : undefined;
-  const ctx: ToolContext = { state, isZh, humming, sampleSearch: opts.sampleSearch, validateScope: opts.validateScope, reportSession };
+  const ctx: ToolContext = {
+    state, isZh, humming, sampleSearch: opts.sampleSearch, reportSession,
+  };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
   let userTurn: string;
   if (initialCode) {
@@ -399,11 +414,9 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       ? layers.length > 0 ? `音层: ${layers.map(layerLabel).join(' / ')}` : '（无音层）'
       : layers.length > 0 ? `Layers: ${layers.map(layerLabel).join(' / ')}` : '(no layers)';
     const meta = [bpmStr, layersStr].filter(Boolean).join(isZh ? '，' : ', ');
-    // The section view travels with the track view; an edit must keep both in step.
-    const sections = initialSectionCode ? describeSectionView(initialSectionCode, isZh) : '';
     userTurn = isZh
-      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`\n${sections}\n用户指令: ${userText}`
-      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`\n${sections}\nUser instruction: ${userText}`;
+      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`\n\n用户指令: ${userText}`
+      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`\n\nUser instruction: ${userText}`;
   } else {
     userTurn = isZh ? `用户指令: ${userText}` : `User instruction: ${userText}`;
   }
@@ -414,7 +427,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
-  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.validateScope))
+  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated),
+    Boolean(opts.delegated || initialCode.trim()))
     .filter(tool => ctx.sampleSearch || tool.function.name !== 'searchSamples');
   const start = Date.now();
   let iterations = 0;
@@ -454,7 +468,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       signal,
       enableThinking,
       thinkingLevel,
-      publishModelText: !opts.validateScope,
+      publishModelText: !opts.delegated,
       // A partial replacement has no evidence about which existing layers
       // it will keep. For edits, preview the diff once setCode has accepted it.
       onToolArguments: !draftBaseline && !checkingCode && onProgress ? (name, args) => {
@@ -498,7 +512,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       // Some models write the code or the tool call into the text instead of
       // calling the tool, which would end the run with nothing committed.
       // Ask once to use the tools before accepting the text as the answer.
-      if (!toolNudged && needsToolNudge(text, { delegated: Boolean(opts.validateScope), wroteCode: state.code !== initialCode })) {
+      if (!toolNudged && needsToolNudge(text, { delegated: Boolean(opts.delegated), wroteCode: state.code !== initialCode })) {
         toolNudged = true;
         messages.push({ role: 'user', content: isZh ? TOOL_NUDGE_ZH : TOOL_NUDGE_EN });
         continue;
@@ -569,7 +583,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
       try {
         const outcome = await dispatchToolCall(call, ctx, undefined, trace);
-        if (call.name === 'setCode') {
+        if (writesCode(call.name)) {
           if (outcome.result.ok && (acceptedDraft || state.code !== draftBaseline)) {
             acceptedDraft = {
               code: state.code,
@@ -583,30 +597,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           sampleDebug('result', { iteration: i + 1, callId: call.id,
             durationMs: Math.round(performance.now() - toolStarted), result: outcome.result });
         }
-        if (reportSession && call.name === 'setCode' && outcome.result.ok && beforeEdit !== state.code
-          && opts.editScope?.kind === 'remove_layers') {
-          if (beforeEdit === initialCode) {
-            const targets = new Set(opts.editScope.targets);
-            for (const layer of describeEditTargets(beforeEdit, 800).layers) {
-              if (!targets.has(layer.id)) continue;
-              reportSession({ kind: 'operation', facts: {
-                layer: layer.label ?? layer.id, action: 'removed from draft', before: layer.preview,
-              } });
-            }
-          }
-        } else if (reportSession && call.name === 'setCode' && outcome.result.ok && beforeEdit !== state.code) {
-          const oldTargets = describeEditTargets(beforeEdit, Infinity);
-          const newTargets = describeEditTargets(state.code, Infinity);
-          const before = new Map([...oldTargets.layers, ...oldTargets.sections].map(layer => [layer.id, layer.preview]));
-          for (const layer of newTargets.layers.length ? newTargets.layers : newTargets.sections) {
-            const name = layer.label ?? layer.id;
-            const previous = before.get(layer.id);
-            if (previous === layer.preview) continue;
-            reportSession({ kind: 'operation', facts: {
-              layer: name, action: previous === undefined ? 'added to draft' : 'changed in draft',
-              before: previous?.slice(0, 800), after: layer.preview.slice(0, 1800),
-            } });
-          }
+        if (reportSession && writesCode(call.name) && outcome.result.ok && beforeEdit !== state.code) {
+          for (const facts of draftOperations(beforeEdit, state.code)) reportSession({ kind: 'operation', facts });
         }
         if (call.name !== 'reportArrangement') reportSession?.({ kind: 'tool', facts: {
           action: call.name, phase: 'finished', ok: outcome.result.ok,
@@ -618,7 +610,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
             analysisEvidence: JSON.stringify(outcome.result.data ?? {}).slice(0, 1600),
           }),
         } });
-        if (call.name === 'setCode' && sampleSearchCalls > 0 && outcome.result.ok) {
+        if (writesCode(call.name) && sampleSearchCalls > 0 && outcome.result.ok) {
           sampleDebug('setCode after search', { iteration: i + 1, code: state.code });
         }
         outcomes.push(outcome);
@@ -644,14 +636,13 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           error: outcome.result.error,
         });
       } catch (e) {
-        if (call.name === 'setCode') previewDraft(acceptedDraft);
+        if (writesCode(call.name)) previewDraft(acceptedDraft);
         if (e instanceof CommitSignal) {
           reportSession?.({ kind: 'tool', facts: { action: call.name, phase: 'finished', ok: true, candidateOnly: true } });
           // Commit terminates the loop. Record the tool reply so the
           // assistant's tool_calls are paired before exit.
           finalCode = e.code;
           state.finalCode = e.code;
-          state.sectionCode = e.sectionCode;
           committed = true;
           if (call.name === 'commit') {
             // Try to lift `explanation` from the commit args.
@@ -721,7 +712,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     if (codeChanged) {
       const validationStarted = performance.now();
       trace?.({ from: 'session', to: 'tool', label: '校验隐式提交', data: { code: state.code } });
-      const v = await validateCommittedCode(state.code, isZh, state.sectionCode);
+      const v = await validateCommittedCode(state.code, isZh);
       reportSession?.({ kind: 'tool', facts: { action: 'validate final draft', phase: 'finished', ok: v.ok } });
       trace?.({ from: 'tool', to: 'session', label: '隐式提交校验结果',
         data: v, durationMs: performance.now() - validationStarted, failed: !v.ok });
@@ -784,7 +775,6 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
   return {
     code: resultCode,
-    ...(committed ? { sectionCode: state.sectionCode ?? null } : {}),
     explanation,
     ...(committed && layerNotes ? { layerNotes } : {}),
     iterations,

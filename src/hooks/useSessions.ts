@@ -149,8 +149,6 @@ export interface AgentRevisionCommit {
   code: string;
   summary: string;
   layerNotes?: Record<string, string>;
-  /** Section view committed with `code` (see ChatMessage.sectionCode). */
-  sectionCode?: string;
   inputMode: InputMode;
   suggestions: string[];
 }
@@ -1297,7 +1295,6 @@ export function useSessions(options: UseSessionsOptions = {}) {
       inputMode?: InputMode,
       layerNotes?: Record<string, string>,
       analyticsTurnId?: string,
-      sectionCode?: string,
     ): void => {
       const apply = getApply(sessionId);
       apply((s) => {
@@ -1321,7 +1318,6 @@ export function useSessions(options: UseSessionsOptions = {}) {
               revisionId: revision?.id,
               inputMode,
               ...(layerNotes ? { layerNotes } : {}),
-              ...(sectionCode ? { sectionCode } : {}),
               timestamp: now,
             },
           ],
@@ -1332,7 +1328,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const commitAgentRevision = useCallback((commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, sectionCode, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, suggestions } = commit;
     const revisionId = `rev-${ref.turnId}`;
     const messageId = `reply-${ref.turnId}`;
     const now = Date.now();
@@ -1367,8 +1363,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
           messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes,
-            ...(sectionCode ? { sectionCode } : {}), timestamp: now,
+            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, timestamp: now,
           }],
         };
         rememberAnalyticsMessage(session.id, messageId, ref.turnId);

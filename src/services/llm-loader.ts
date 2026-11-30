@@ -70,7 +70,6 @@ export async function runAgent(
   images?: ImageAttachment[],
   humming?: HummingAttachment,
   trace?: AgentTraceSink,
-  currentSectionCode?: string,
 ): Promise<RunAgentResult> {
   const module = await loadRuntime();
   // The import itself cannot be aborted; make sure a request cancelled while
@@ -78,7 +77,6 @@ export async function runAgent(
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
-  if (currentSectionCode) return module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images, humming, trace, currentSectionCode);
   if (trace) return module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images, humming, trace);
   return humming
     ? module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images, humming)

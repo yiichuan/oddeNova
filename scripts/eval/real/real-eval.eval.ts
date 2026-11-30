@@ -23,6 +23,9 @@ import { runRealTurn, type RealTurnResult } from './real-agent';
 import { analyzeScore } from '../../../src/agent/score-model';
 import { findCodeWarnings } from '../../../src/agent/code-warnings';
 import { validateCommittedCode } from '../../../src/agent/tools';
+import { queryLayerEvents } from '../../../src/services/strudel';
+import { getStrudelLoopCycles } from '../../../src/lib/strudel-timing';
+import { instrumentationSections } from '../../../src/lib/arrangement-sections';
 
 function readEnv(file: string, keys?: string[]) {
   if (!fs.existsSync(file)) return;
@@ -54,13 +57,23 @@ interface CaseRun {
   validationError?: string;
   shape?: string;
   trackForm?: string;
-  hasSectionView?: boolean;
+  /** Instrumentation sections the piece plays; 3+ offers the arrange view. */
+  sections?: number;
   warnings?: number;
+}
+
+async function countSections(code: string): Promise<number> {
+  try {
+    const cycles = Math.min(256, getStrudelLoopCycles(code));
+    return instrumentationSections(await queryLayerEvents(code, cycles), cycles).length;
+  } catch {
+    return 0;
+  }
 }
 
 async function scoreRun(caseId: string, version: string, prompt: string, result: RealTurnResult): Promise<CaseRun> {
   const model = analyzeScore(result.code);
-  const validation = result.code ? await validateCommittedCode(result.code, true, result.sectionCode) : { ok: false, error: 'no code' };
+  const validation = result.code ? await validateCommittedCode(result.code, true) : { ok: false, error: 'no code' };
   return {
     caseId, version, result,
     ruleScore: scoreRules(result.code, [prompt]).total,
@@ -68,7 +81,7 @@ async function scoreRun(caseId: string, version: string, prompt: string, result:
     validationError: validation.ok ? undefined : validation.error,
     shape: model.shape,
     trackForm: model.trackForm,
-    hasSectionView: Boolean(result.sectionCode),
+    sections: result.code ? await countSections(result.code) : 0,
     warnings: findCodeWarnings(result.code).length,
   };
 }
@@ -79,7 +92,7 @@ function report(runs: CaseRun[]): string {
     '',
     `Model: \`${model}\` · versions: ${versions.join(', ')} · cases: ${caseIds.join(', ')}`,
     '',
-    `| case | version | committed | valid | rule (/${RULE_SCORE_MAX}) | form | sections | warnings | strudelDocs | iterations | tokens in/out | seconds |`,
+    `| case | version | committed | valid | rule (/${RULE_SCORE_MAX}) | form | arrange sections | warnings | strudelDocs | iterations | tokens in/out | seconds |`,
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
   for (const run of runs) {
@@ -88,7 +101,7 @@ function report(runs: CaseRun[]): string {
       continue;
     }
     const r = run.result;
-    lines.push(`| ${run.caseId} | ${run.version} | ${r.committed ? 'yes' : 'no'} | ${run.valid ? 'yes' : 'no'} | ${run.ruleScore} | ${run.shape}${run.trackForm ? `/${run.trackForm}` : ''} | ${run.hasSectionView ? 'yes' : '-'} | ${run.warnings} | ${r.toolCalls.strudelDocs ?? 0} | ${r.iterations} | ${r.usage.inputTokens}/${r.usage.outputTokens} | ${(r.durationMs / 1000).toFixed(0)} |`);
+    lines.push(`| ${run.caseId} | ${run.version} | ${r.committed ? 'yes' : 'no'} | ${run.valid ? 'yes' : 'no'} | ${run.ruleScore} | ${run.shape}${run.trackForm ? `/${run.trackForm}` : ''} | ${run.sections ?? '-'} | ${run.warnings} | ${r.toolCalls.strudelDocs ?? 0} | ${r.iterations} | ${r.usage.inputTokens}/${r.usage.outputTokens} | ${(r.durationMs / 1000).toFixed(0)} |`);
   }
   lines.push('', '## Per version', '');
   for (const version of versions) {
@@ -100,7 +113,6 @@ function report(runs: CaseRun[]): string {
   for (const run of runs) {
     if (!run.result) continue;
     lines.push(`### ${run.caseId} · ${run.version}`, '', '```js', run.result.code, '```');
-    if (run.result.sectionCode) lines.push('', 'Section view:', '', '```js', run.result.sectionCode, '```');
     if (run.validationError) lines.push('', `Validation: ${run.validationError}`);
     if (run.result.toolErrors.length) lines.push('', 'Tool errors during the run:', ...run.result.toolErrors.map(error => `- ${error}`));
     lines.push('');

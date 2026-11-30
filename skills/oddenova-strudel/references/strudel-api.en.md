@@ -9,7 +9,7 @@ This sheet holds the mental model, the notation and the writings that most often
 
 ### Mini-notation
 - Symbols: space for sequence, `[]` subsequence, `.` grouping without brackets, `<>` one item per cycle, `*N` faster/repeat, `/N` slower, `,` in parallel, `~` or `-` rest, `@N` weight, `!N` repeat without speeding up, `?`/`?0.3` drop by chance, `(k,n,r)` Euclidean rhythm (each argument may be a pattern), `{a b c, d e}` polymeter and `{...}%N` N steps per cycle, `0 .. 7` integer range, `:` attaches arguments (`"bd:3"`, `.lpf("800:8")`), `a | b` random choice per cycle.
-- **Time windows**: `<v1 … vk>` lasts k cycles; `/N` stretches **each step** to N cycles, k×N in total; `<0@4 1@24 0@4>` lasts 32 cycles (in at 4, out at 28). `@` weights and `/N` multiply — do not stack them.
+- **Time windows**: `<v1 … vk>` lasts k cycles; `/N` stretches **each step** to N cycles, k×N in total; `<0@4 1@24 0@4>` lasts 32 cycles (in at 4, out at 28). `@` weights and `/N` multiply — do not stack them. Inside `<>`, `[…]@N` stretches the whole group across N cycles; to repeat it every bar for N bars write `[…]!N` (`<[bd*4]@8>` plays four kicks across eight bars).
 - **Pitfalls**: `_` (hold) at the start of a `,` branch or inside `[]` causes a parse error — use an explicit value or `@N`; no `|` at the top level of `<>` (write `<[c|e] g>`); `;` is not mini-notation (write simultaneous chord groups as `<[c3,e3] [g3,b3]>`) — `validate` reports a Mini-notation error. In value patterns (`.gain("...")`, `.lpf("...")`, etc.) never use `_` or `~`; always write explicit numbers.
 
 ### Sounds & samples
