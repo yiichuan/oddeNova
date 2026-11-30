@@ -56,7 +56,7 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
       parameters: {
         type: 'object',
         properties: {
-          instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and any stepwise context.' },
+          instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and for a stepwise step, the step (sketch, development or finish) and what it develops (a role, or a stretch of form).' },
           needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
         },
         required: ['instruction', 'needsSynthesis'],

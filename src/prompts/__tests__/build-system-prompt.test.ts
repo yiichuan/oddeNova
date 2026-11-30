@@ -98,9 +98,7 @@ describe('active system prompt export contract', () => {
     expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('意图判断、澄清、确认和后续选项都由 Router 负责');
     expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).not.toContain('补充感受');
     const zhPrompt = actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne');
-    expect(zhPrompt).toContain('分步创作');
-    expect(zhPrompt).toContain('由 Router 决定');
-    expect(zhPrompt).toContain('不要自行开启分步');
+    expect(zhPrompt).not.toContain('## 分步创作');
     expect(zhPrompt).not.toContain('检查点格式');
     expect(zhPrompt).toContain('提交文案格式');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('EN_PERSONA_BLOCK');
@@ -108,9 +106,7 @@ describe('active system prompt export contract', () => {
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Router owns the conversation with the user');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).not.toContain('adding feelings');
     const enPrompt = actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne');
-    expect(enPrompt).toContain('Stepwise composition');
-    expect(enPrompt).toContain('Router decides whether to go stepwise');
-    expect(enPrompt).toContain('Do not start stepwise composition on your own');
+    expect(enPrompt).not.toContain('## Stepwise composition');
     expect(enPrompt).not.toContain('Checkpoint format');
     expect(enPrompt).toContain('Commit copy format');
   });

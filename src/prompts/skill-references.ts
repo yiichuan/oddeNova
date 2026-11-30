@@ -29,19 +29,15 @@ export interface SkillReferences {
 
 const MARKERS = {
   zh: {
-    direction: '确立音乐方向',
-    layerGen: '音层代码生成',
-    arrangement: '曲子编排',
-    selfCheck: '提交前自检',
+    composition: '作曲与编曲',
+    selfCheck: '提交前检查',
     cheatsheet: 'Strudel 速查表',
     samples: '全量采样名称参考',
     commitSub: '### Commit 规则',
   },
   en: {
-    direction: 'Set the musical direction',
-    layerGen: 'Layer code generation',
-    arrangement: 'Song arrangement',
-    selfCheck: 'Pre-commit self-check',
+    composition: 'Composition and arrangement',
+    selfCheck: 'Pre-commit check',
     cheatsheet: 'Strudel Cheat Sheet',
     samples: 'Sample Name Reference',
     commitSub: '### Commit rules',
@@ -93,9 +89,7 @@ export function extractSkillReferences(prompt: string, lang: 'zh' | 'en'): Skill
   const selfCheck = stripSubsection(findBody(sections, m.selfCheck), m.commitSub);
   const guide = [
     preamble,
-    findBody(sections, m.direction),
-    findBody(sections, m.layerGen),
-    findBody(sections, m.arrangement),
+    findBody(sections, m.composition),
     selfCheck,
   ].join('\n\n');
 

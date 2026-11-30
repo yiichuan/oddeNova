@@ -201,7 +201,18 @@ export const FUNCTION_NOTES: Record<string, FunctionNote> = {
   lpf: { pitfalls: ['There is no lpfq; resonance is lpq (or `lpf("800:8")`).'] },
   distort: { pitfalls: ['Can get very loud; balance with distortvol / `"amount:volume"` or postgain.'] },
   shape: { pitfalls: ['Deprecated waveshaper that jumps in level; prefer distort.'] },
-  swingBy: { example: 's("hh*8").swingBy(1/3, 4)' },
+  swingBy: {
+    summary: 'Splits each cycle into n slices and delays the events in the second half of each slice by x/2 of a slice: n = 4 swings eighths, n = 8 sixteenths.',
+    example: 's("hh*8").swingBy(1/3, 4)',
+    pitfalls: ['Only events in the second half of a slice move, so a line written only on off-beats just shifts later and does not swing.'],
+    related: ['swing', 'late', 'legato'],
+  },
+  clip: {
+    summary: 'Multiplies each event\'s length (legato is the same control): 1 sounds until the next onset, above 1 overlaps, below 1 leaves a gap (staccato).',
+    example: 'note("c4@3 e4 g4@2 ~ b4").s("triangle").clip(1).release(.3)',
+    pitfalls: ['Below 1 on a line full of rests, every note is cut short and a melody sounds like separate dots.'],
+    related: ['release', 'duration'],
+  },
   echo: { summary: 'n echoes spaced t apart, each multiplied by feedback.', example: 'note("c d e f").echo(3, 1/8, .6)' },
   superimpose: { example: 'note("c d e f").superimpose(x => x.add(note(12)))' },
   off: { example: 'note("c d e f").off(1/8, x => x.add(note(7)))' },
@@ -355,6 +366,27 @@ stack(
   note("c3*8").s("sawtooth").lpf(sine.range(300, 2000).slow(8).segment(16)),
   note("<c2 eb2>").s("sawtooth").lpf(600).lpsync(4).lpdepth(.6),
   s("hh*16").gain(perlin.range(.4, .8)).pan(sine.slow(4))
+)
+\`\`\``,
+  },
+  'phrasing-articulation': {
+    title: 'Phrasing and articulation',
+    text: `A melody is pitch plus duration. Give notes different lengths with \`@N\` (\`"c4@3 d4 e4@2 ~ g4"\`), end phrases on a long note, and put rests between phrases rather than between every two notes. A phrase may start with a pickup in the previous bar and cross the bar line.
+
+Event length is the step's length times \`clip\` (\`legato\` is the same control). \`legato(1)\` sounds each note until the next onset, so the line connects; above 1 notes overlap slightly; below 1 is staccato, with silence before the next note. A note followed by \`~\` stops at the end of its own step however long the rest is. \`release\` (seconds) adds a tail after the event ends, so a sample or synth decays naturally instead of being cut.
+
+Arpeggios with a sustain-pedal feel: \`legato\` above 1 plus a long \`release\`, so earlier notes ring under later ones.
+
+Swing: \`swingBy(x, n)\` splits each cycle into n slices and delays events in the second half of each slice by x/2 of a slice. \`n = 4\` swings eighths, \`n = 8\` sixteenths. It only makes long-short pairs when a line has notes in both halves; a line written only on off-beats just moves later. \`swing(n)\` is \`swingBy(1/3, n)\`.
+
+Dynamics: shape a phrase with a \`velocity\` (or gain) pattern that rises toward its peak and eases off at the end, rather than a constant.
+\`\`\`js
+stack(
+  note("<[~@3 a3 c4 d4@2 f4] [e4@3 d4 c4@2 ~ a3] [c4@2 e4 g4 a4@3 g4] [e4@2 c#4@2 a3@4]>")
+    .s("triangle").legato(1.05).release(.4)
+    .velocity("<[.7 .85] [.9 .7] [.75 1] [.8 .55]>").swingBy(1/3, 4),
+  n("0 2 4 7 9 7 4 2").scale("A3:minor").s("triangle").legato(1.6).release(1.2).gain(.5),
+  note("d2 ~ ~ d2 ~ ~ a1 c2").s("sawtooth").lpf(500).legato(.9)
 )
 \`\`\``,
   },

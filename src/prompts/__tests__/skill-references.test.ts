@@ -27,23 +27,19 @@ describe('splitSections', () => {
 
 const FAKE_ZH = [
   '## 语言', 'lang body',
-  '## 确立音乐方向（xx）', 'direction body',
+  '## 作曲与编曲', 'composition body',
   '## Strudel 速查表（精简版）', 'cheatsheet body',
   '## 全量采样名称参考（单一权威来源）', 'samples body',
-  '## 提交前自检（yy）', 'selfcheck head',
+  '## 提交前检查', 'selfcheck head',
   '### Commit 规则', 'commit rule body that must be removed',
   '### 其他', 'other subsection kept',
-  '## 音层代码生成', 'layergen body',
-  '## 曲子编排（zz）', 'arrangement body',
 ].join('\n');
 
 describe('extractSkillReferences', () => {
-  it('keeps the six sections, drops the tool loop, and prepends the adapter preamble', () => {
+  it('keeps the composition and pre-commit sections, drops the tool loop, and prepends the adapter preamble', () => {
     const refs = extractSkillReferences(FAKE_ZH, 'zh');
     expect(refs.guide.startsWith(ADAPTER_PREAMBLE_ZH)).toBe(true);
-    expect(refs.guide).toContain('direction body');
-    expect(refs.guide).toContain('layergen body');
-    expect(refs.guide).toContain('arrangement body');
+    expect(refs.guide).toContain('composition body');
     expect(refs.guide).toContain('selfcheck head');
     expect(refs.guide).toContain('other subsection kept');
     expect(refs.guide).not.toContain('commit rule body');
