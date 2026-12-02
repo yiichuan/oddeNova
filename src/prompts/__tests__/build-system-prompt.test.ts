@@ -100,7 +100,9 @@ describe('active system prompt export contract', () => {
     const zhPrompt = actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne');
     expect(zhPrompt).not.toContain('## 分步创作');
     expect(zhPrompt).not.toContain('检查点格式');
-    expect(zhPrompt).toContain('提交文案格式');
+    expect(zhPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
+    expect(zhPrompt).toContain('末尾加上“（推荐）”');
+    expect(zhPrompt).not.toContain('接下来可以：');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('EN_PERSONA_BLOCK');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('You are Nocturne, and you create and edit Strudel music with tools');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Router owns the conversation with the user');
@@ -108,6 +110,8 @@ describe('active system prompt export contract', () => {
     const enPrompt = actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne');
     expect(enPrompt).not.toContain('## Stepwise composition');
     expect(enPrompt).not.toContain('Checkpoint format');
-    expect(enPrompt).toContain('Commit copy format');
+    expect(enPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
+    expect(enPrompt).toContain('Append " (recommended)"');
+    expect(enPrompt).not.toContain('Next steps:');
   });
 });

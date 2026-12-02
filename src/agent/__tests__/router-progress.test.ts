@@ -89,3 +89,17 @@ it('publishes complete streamed rows before the narration request ends and space
     vi.useRealTimers();
   }
 });
+
+it('narrates one row per tool call when its start and result arrive in the same batch', async () => {
+  const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: '[]' });
+  const progress = createRouterProgress({ chatWithTools }, 'Check it', { name: 'Test' }, new AbortController().signal, vi.fn());
+  progress.add({ kind: 'tool', facts: { action: 'validate', phase: 'started' } });
+  progress.add({ kind: 'tool', facts: { action: 'validate', phase: 'finished', ok: true } });
+  progress.add({ kind: 'tool', facts: { action: 'commit', phase: 'started' } });
+  await progress.finish();
+  const { events } = JSON.parse(chatWithTools.mock.calls[0][0][1].content);
+  expect(events).toEqual([
+    { kind: 'tool', facts: { action: 'validate', phase: 'finished', ok: true } },
+    { kind: 'tool', facts: { action: 'commit', phase: 'started' } },
+  ]);
+});

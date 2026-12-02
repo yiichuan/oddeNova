@@ -33,6 +33,7 @@ const toolAnimation: Partial<Record<string, StageAnimation>> = {
   analyzeHummingWaveform: 'humming',
   setCode: 'drawing',
   editCode: 'drawing',
+  writeScore: 'drawing',
 };
 
 export default function AgentStageIndicator({ stage, operation, status }: {

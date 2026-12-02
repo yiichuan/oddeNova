@@ -9,20 +9,27 @@ import type { SessionProgress } from './progress';
 import { applyScoreEdits, type ScoreEdits } from './score-edits';
 import { describeEditTargets } from './score-layout';
 import { parseScore } from './parser';
-import { trackViewIssues, type TrackViewIssue } from './score-model';
+import { analyzeScore, trackViewIssues, type TrackViewIssue } from './score-model';
 import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, inspectTracks } from '../services/strudel';
 import { wrapMiniStrings } from '../lib/mini-string-format';
 import { STACCATO_RATIO, articulationRatio, flatSwingWarning, staccatoWarning, swingIsFlat, swingSlices } from './performance-warnings';
 import { describeCodeWarning, findCodeWarnings } from './code-warnings';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { MAX_FUNCTIONS_PER_LOOKUP, MAX_TOPICS_PER_LOOKUP, TOPIC_IDS } from './knowledge/topic-ids';
+import { MAX_STYLES_PER_LOOKUP, STYLE_CATALOG, STYLE_IDS } from './styles/catalog';
 import { buildHummingTurnReport, hasHummingWaveformReport } from '../lib/humming-context';
 import type { HummingAttachment } from '../types/humming';
 import { normalizeGmSampleNames } from '../lib/sample-allowlist';
+import { AbcError, translateAbc } from './abc-score';
+import { DEVELOPMENTS, PlanError, checkPlan, describePlanDecisions, parsePlan, type ScorePlan } from './score-plan';
 
 export interface AgentState {
   code: string;
   finalCode: string | null;
+  /** The last score writeScore accepted with warnings, to catch an unchanged resend. */
+  lastScore?: { abc: string; warnings: string[] };
+  /** A plan sent with a score that could not be translated; reported once a resend without a plan lands. */
+  pendingPlan?: ScorePlan;
 }
 
 export interface ToolContext {
@@ -37,6 +44,8 @@ export interface ToolResult {
   ok: boolean;
   data?: unknown;
   error?: string;
+  /** Shown to the model beside a successful result, e.g. that malformed trailing arguments were ignored. */
+  notice?: string;
 }
 
 export type ToolArgs = Record<string, unknown>;
@@ -59,6 +68,23 @@ const LAYER_NOTES_EN =
   'One short note (about 6 words) for every layer in the final code: which instrument does what, in plain words rather than the raw sound name (gm_piano → piano), e.g. "warm pad spreads sky harmony". Printed only on the share card, never written into code comments.';
 
 const LAYER_NOTE_MAX_CHARS = 40;
+
+const SUGGESTIONS_ZH =
+  '接下来最值得做的 3–5 步，按推荐程度排列：分步创作的检查点上它们会变成可点选的选项，其余时候显示为输入栏里的下一步提示。每条一句话、用户点一下就能直接执行：先写动作，再接上听感会变成什么样，如“鼓的开场再拖长两小节，让独奏先悬着”。不写编号、不写成问题。在你最推荐的那一条末尾加上“（推荐）”，只标一条。';
+const SUGGESTIONS_EN =
+  'The 3–5 most worthwhile next steps, most recommended first: at a stepwise checkpoint they become options the user can click, otherwise they are shown as next-step hints in the input field. Each is one sentence the user can act on with one click: the action, then how it will sound, e.g. "Hold the drum intro two more bars so the solo hangs in the air". No numbers, no questions. Append " (recommended)" to the one you recommend most, and only to that one.';
+const SUGGESTION_MAX = 5;
+const SUGGESTION_MAX_CHARS = 80;
+
+/** Normalises commit `suggestions` into up to five one-line strings; malformed input yields none. */
+export function parseSuggestions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => Array.from(entry.replace(/\s+/g, ' ').trim()).slice(0, SUGGESTION_MAX_CHARS).join(''))
+    .filter(Boolean)
+    .slice(0, SUGGESTION_MAX);
+}
 
 
 
@@ -338,6 +364,66 @@ function parseScoreEdits(args: ToolArgs): ScoreEdits | string {
   return edits;
 }
 
+/**
+ * Translates an ABC score and writes its voices into the draft: an empty draft
+ * becomes the score's piece; otherwise each voice replaces the layer of the same
+ * name or is appended, and the score's tempo becomes the piece's tempo.
+ */
+function writeScore(abc: string, state: AgentState, zh: boolean, plan?: ScorePlan): ToolResult {
+  let translation;
+  try {
+    translation = translateAbc(abc);
+  } catch (error) {
+    const message = error instanceof AbcError ? error.message : String(error);
+    return { ok: false, error: zh ? `谱子无法翻译：${message}` : `The score cannot be translated: ${message}` };
+  }
+  const tracks = translation.tracks.map(track => ({ ...track, code: normalizeGmSampleNames(track.code) }));
+  let code: string;
+  if (!state.code.trim()) {
+    const indent = (text: string) => text.split('\n').map(line => (line ? `  ${line}` : line)).join('\n');
+    code = [
+      `// ${translation.title ? `${translation.title} | ` : ''}BPM: ${translation.bpm}`,
+      `setcpm(${translation.cpm})`,
+      '',
+      'stack(',
+      tracks.map(track => indent(track.code)).join(',\n\n'),
+      ')',
+    ].join('\n');
+  } else {
+    const dollar = analyzeScore(state.code).trackForm === 'dollar';
+    const inForm = (track: string) => {
+      if (!dollar) return track;
+      const lines = track.split('\n');
+      return [...lines.slice(0, 2), `$: ${lines[2]}`, ...lines.slice(3)].join('\n');
+    };
+    const existing = describeEditTargets(state.code, 0).layers;
+    const edits: ScoreEdits = {};
+    for (const track of tracks) {
+      const match = existing.find(layer => layer.label?.toUpperCase() === track.name);
+      if (match) (edits.layers ??= []).push({ id: match.id, code: inForm(track.code) });
+      else (edits.addLayers ??= []).push(inForm(track.code));
+    }
+    const perMinute = /\bsetcpm\s*\(/.test(state.code);
+    edits.tempo = perMinute ? String(translation.cpm) : String(Math.round((translation.cpm / 60) * 100000) / 100000);
+    const result = applyScoreEdits(state.code, edits);
+    if (!result.ok) return { ok: false, error: result.error };
+    code = result.code;
+  }
+  state.code = code;
+  const targets = describeEditTargets(code, 0);
+  const warnings = [...translation.warnings, ...(plan ? checkPlan(plan, translation, zh) : [])];
+  return {
+    ok: true,
+    data: {
+      bars: translation.bars,
+      bpm: translation.bpm,
+      voices: tracks.map(track => track.name),
+      layers: targets.layers.map(({ id, label }) => ({ id, label })),
+      ...(warnings.length && { warnings }),
+    },
+  };
+}
+
 function sampleSearchParameters(isZh: boolean) {
   return {
     type: 'object', additionalProperties: false, required: ['queries'],
@@ -474,6 +560,47 @@ export const TOOLS: ToolDef[] = [
   },
 
   {
+    name: 'styleGuide',
+    description: 'Read style cards: what a practitioner of each style knows (groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices, anti-patterns), with exemplar scores when the style has them.',
+    parameters: {
+      type: 'object',
+      properties: {
+        styles: {
+          type: 'array',
+          items: { type: 'string', enum: STYLE_IDS },
+          description: 'Style ids, one to three',
+        },
+      },
+      required: ['styles'],
+      additionalProperties: false,
+    },
+    handler: async (args, ctx) => {
+      const zh = ctx.isZh ?? true;
+      const ids = Array.isArray(args.styles) ? args.styles.filter((item): item is string => typeof item === 'string') : [];
+      if (!ids.length) {
+        return { ok: false, error: zh ? '请给出至少一个风格 id。' : 'Give at least one style id.' };
+      }
+      const { lookupStyles } = await import('./styles');
+      const result = lookupStyles(ids);
+      if (!result.ok) {
+        const known = STYLE_IDS.join(', ');
+        return { ok: false, error: zh
+          ? `没有这些风格：${result.unknown.join(', ')}。可用的风格 id：${known}。`
+          : `Unknown styles: ${result.unknown.join(', ')}. Available style ids: ${known}.` };
+      }
+      return {
+        ok: true,
+        data: {
+          styles: result.styles,
+          ...(result.truncated ? { notice: zh
+            ? `每次最多读 ${MAX_STYLES_PER_LOOKUP} 个风格，其余请再查一次。`
+            : `At most ${MAX_STYLES_PER_LOOKUP} styles per call; read the rest separately.` } : {}),
+        },
+      };
+    },
+  },
+
+  {
     name: 'validate',
     description:
       '对一段 strudel 代码做校验（不会播放）：先做 JS 语法检查，再在沙箱里 dry-run 一次以捕捉未定义函数（如 by 等幻觉 API）和类型错误。在 commit 前应该至少 validate 一次最终代码；若失败请按错误信息修代码后再 validate 一次。',
@@ -556,7 +683,7 @@ export const TOOLS: ToolDef[] = [
     description: 'Apply targeted edits to the current score.',
     parameters: { type: 'object', properties: {} },
     handler: (args, ctx) => {
-      if (!ctx.state.code.trim()) return { ok: false, error: 'There is no score to edit yet; write it with setCode.' };
+      if (!ctx.state.code.trim()) return { ok: false, error: 'There is no score to edit yet; write it with writeScore or setCode.' };
       const edits = parseScoreEdits(args);
       if (typeof edits === 'string') return { ok: false, error: edits };
       const result = applyScoreEdits(ctx.state.code, edits);
@@ -568,6 +695,85 @@ export const TOOLS: ToolDef[] = [
         layers: targets.layers.map(({ id, label }) => ({ id, label })),
         ...(targets.sections.length && { sections: targets.sections.map(({ id, label }) => ({ id, label })) }),
       } };
+    },
+  },
+
+  {
+    name: 'writeScore',
+    description: 'Write the pitched parts as an ABC score; the runtime translates it note for note into Strudel tracks.',
+    parameters: {
+      type: 'object',
+      properties: {
+        plan: {
+          type: 'object',
+          description: 'The composition plan, written before the notes.',
+          properties: {
+            motif: {
+              type: 'object',
+              properties: {
+                contour: { type: 'string' },
+                rhythm: { type: 'string' },
+                character: { type: 'string' },
+              },
+              required: ['contour', 'rhythm'],
+            },
+            sections: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  bars: { type: 'integer', minimum: 1 },
+                  energy: { type: 'number', minimum: 0, maximum: 10 },
+                  development: { type: 'string', enum: [...DEVELOPMENTS] },
+                  note: { type: 'string' },
+                },
+                required: ['name', 'bars', 'energy', 'development'],
+              },
+            },
+            harmony: { type: 'string' },
+          },
+          required: ['motif', 'sections', 'harmony'],
+        },
+        abc: { type: 'string', description: 'The ABC score.' },
+        explanation: { type: 'string', description: 'One sentence on what this step writes.' },
+      },
+      required: ['abc', 'explanation'],
+    },
+    handler: (args, ctx) => {
+      const zh = ctx.isZh ?? true;
+      if (typeof args.abc !== 'string' || !args.abc.trim()) {
+        return { ok: false, error: zh ? 'abc 不能为空' : 'abc must not be empty' };
+      }
+      let plan: ScorePlan | undefined;
+      if (args.plan !== undefined && args.plan !== null) {
+        try {
+          plan = parsePlan(args.plan);
+        } catch (error) {
+          const message = error instanceof PlanError ? error.message : String(error);
+          return { ok: false, error: zh ? `plan 不完整：${message}` : `The plan is incomplete: ${message}` };
+        }
+      }
+      const normalized = args.abc.replace(/\s+/g, ' ').trim();
+      const last = ctx.state.lastScore;
+      if (last && last.abc === normalized) {
+        return { ok: false, error: zh
+          ? `这份谱子和上一次交的完全相同，上次的警告仍然存在：${last.warnings.join('；')}。请改动警告指出的小节后再交。`
+          : `This score is identical to the one you sent last time, so its warnings still stand: ${last.warnings.join('; ')}. Change the bars they name before sending it again.` };
+      }
+      const result = writeScore(args.abc, ctx.state, zh, plan);
+      const warnings = result.ok ? (result.data as { warnings?: string[] }).warnings : undefined;
+      ctx.state.lastScore = warnings?.length ? { abc: normalized, warnings } : undefined;
+      // The plan is the piece's musical decisions; Router reports them without a reasoning trace.
+      // A rejected score keeps its plan, since the fix is resent without one.
+      if (!result.ok) {
+        if (plan) ctx.state.pendingPlan = plan;
+        return result;
+      }
+      const decided = plan ?? ctx.state.pendingPlan;
+      ctx.state.pendingPlan = undefined;
+      if (decided) ctx.reportSession?.({ kind: 'strategy', facts: { musicalDecisions: describePlanDecisions(decided, args.abc) } });
+      return result;
     },
   },
 
@@ -607,6 +813,11 @@ export const TOOLS: ToolDef[] = [
             required: ['layer', 'note'],
           },
         },
+        suggestions: {
+          type: 'array',
+          description: SUGGESTIONS_ZH,
+          items: { type: 'string' },
+        },
       },
       required: ['explanation'],
     },
@@ -625,7 +836,16 @@ export const TOOLS: ToolDef[] = [
 
 // Bilingual schema descriptions — kept separate from handler logic so the
 // schema sent to the LLM is always in the user's language.
+const STYLE_INDEX = STYLE_CATALOG.map(style => `${style.id}（${style.name}；${style.aliases.join('、')}）`).join('；');
+const STYLE_INDEX_EN = STYLE_CATALOG.map(style => `${style.id} (${style.name}; ${style.aliases.join(', ')})`).join('; ');
+
 const TOOL_SCHEMAS_ZH = {
+  styleGuide: {
+    description: `读取风格卡：这个风格的从业者知道的东西——律动、和声、旋律、低音与伴奏、鼓、配器、曲式、标志手法和反模式；风格有范例谱子时一并返回。卡片是起点，不是模板。可用风格：${STYLE_INDEX}。`,
+    params: {
+      styles: `要读的风格 id，1–${MAX_STYLES_PER_LOOKUP} 个；融合风格一次读齐`,
+    },
+  },
   strudelDocs: {
     description: '查阅 Strudel 参考：按函数名查签名、含义、经过验证的示例和陷阱，或读取主题章节。不确定参数含义、或要用本轮还没用过的函数时先查再写；把要查的一次列全。不存在的名字会标为 absent/unknown 并给出相近的真实函数。',
     params: {
@@ -650,6 +870,15 @@ const TOOL_SCHEMAS_ZH = {
       explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步 setCode 在做什么，会作为进度消息展示给用户。如 "加上完整 mask 编排，intro→drop 结构" / "给 bass 加一层低通滤波"。',
     },
   },
+  writeScore: {
+    description:
+      '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，程序把它逐音翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子的速度成为整首的速度。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度就是播放出来的声音。从零创作或整首重写时同时交 plan（动机、段落表、逐小节和声），程序会核对谱子与它是否一致。返回各声部的音层、小节数，以及小节长度对不上、谱子与 plan 不一致之类的 warnings。之后 validate，通过后 commit。',
+    params: {
+      plan: '动笔前的构思，自上而下写：motif（contour 音程轮廓、rhythm 节奏型、character 性格）；sections 段落表（每段 name、bars 小节数、energy 能量 0–10、development 这段拿动机做什么：repeat 原样重复、sequence 模进、extend 扩充、contract 减缩、fragment 裁截、vary 变奏、augment 宽放或紧收、counterpoint 对位模仿、new 新材料、recap 再现；可加 note）；harmony 逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对段落总小节数、和声格数、每小节强拍最低音是否属于计划和弦',
+      abc: '完整的 ABC 谱子：头部 T/M/L/Q/K，然后每个声部一行 `V:音层名 sound=音色 gain=0到1 name="中文说明"`（可加 room=0.3 这类数值效果），接着写这个声部从头到尾的音符。写法见《作曲与编曲》中的记谱格式',
+      explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步在写什么，会作为进度消息展示给用户。如 "写下钢琴的主题和左手伴奏"。',
+    },
+  },
   analyzeHummingWaveform: {
     description: '按录制顺序读取当前消息每段哼唱的时间轴、音高、时长、休止、音量、音高轮廓与可用的风格参考。速度与拍号仅在线索充足时提供估计。',
     params: {},
@@ -661,11 +890,18 @@ const TOOL_SCHEMAS_ZH = {
       explanation:
         '【必填】一句话中文向用户解释这次改动，会作为聊天回复展示。如 "加了一层 lo-fi 鼓点" / "把 pad 调小声" / "切到 house 风格 128 BPM"。',
       layerNotes: LAYER_NOTES_ZH,
+      suggestions: SUGGESTIONS_ZH,
     },
   },
 };
 
 const TOOL_SCHEMAS_EN = {
+  styleGuide: {
+    description: `Read style cards: what a practitioner of each style knows — groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices and anti-patterns — with exemplar scores when the style has them. A card is a starting point, not a template; cards are written in Chinese. Available styles: ${STYLE_INDEX_EN}.`,
+    params: {
+      styles: `Style ids to read, 1–${MAX_STYLES_PER_LOOKUP}; read a fusion's styles together`,
+    },
+  },
   strudelDocs: {
     description: 'Look up the Strudel reference: functions by name (signature, meaning, verified examples, pitfalls) or topic chapters. Look things up before writing when unsure about a parameter or using a function not yet used this turn; batch everything into one call. Names that do not exist come back as absent/unknown with the nearest real functions.',
     params: {
@@ -690,6 +926,15 @@ const TOOL_SCHEMAS_EN = {
       explanation: '[Required] In your persona voice, one present-tense sentence describing what this setCode step is doing; shown to the user as a progress message. E.g. "Adding the full mask arrangement, intro→drop structure" / "Adding a low-pass filter to the bass".',
     },
   },
+  writeScore: {
+    description:
+      'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score; the runtime translates it note for note into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and the score\'s tempo becomes the piece\'s tempo. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score are what plays. When composing from scratch or rewriting the whole piece, hand in the plan too (motif, section table, harmony bar by bar); the runtime checks the score against it. Returns each voice\'s layer, the bar count, and warnings such as bars whose length does not match the meter or a score that disagrees with its plan. Then validate, and commit once it passes.',
+    params: {
+      plan: 'The composition plan, written top down before the notes: motif (contour, rhythm, character); sections (each with name, bars, energy 0–10 and development — what the section does with the motif: repeat, sequence, extend, contract, fragment, vary, augment (augmentation or diminution), counterpoint (imitation), new, recap — plus an optional note); harmony, the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |". Required when composing from scratch or rewriting the whole piece; may be left out when changing a single voice. After translation the runtime checks the section total, the harmony cell count and whether each downbeat\'s lowest note belongs to the planned chord',
+      abc: 'The complete ABC score: headers T/M/L/Q/K, then for each voice a line `V:ID sound=SOUND gain=0-1 name="short description"` (numeric effects such as room=0.3 may follow), then that voice\'s notes from start to end. See the notation section in Composition and arrangement',
+      explanation: '[Required] In your persona voice, one present-tense sentence on what this step writes; shown to the user as a progress message. E.g. "Writing the piano theme and the left-hand accompaniment".',
+    },
+  },
   analyzeHummingWaveform: {
     description: 'Read estimated pitches, recording-relative timing, rests, dynamics, pitch contours, and available style references for the attached takes in recording order. Tempo and meter estimates are supplied when supported.',
     params: {},
@@ -701,20 +946,21 @@ const TOOL_SCHEMAS_EN = {
       explanation:
         '[Required] One short sentence in English explaining this change, shown as a chat reply. E.g. "Added a lo-fi drum layer" / "Turned the pad down" / "Switched to house style at 128 BPM".',
       layerNotes: LAYER_NOTES_EN,
+      suggestions: SUGGESTIONS_EN,
     },
   },
 };
 
 // OpenAI ChatCompletion `tools` array.
-export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false, hasScore = false): Array<{
+export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false): Array<{
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }> {
   const schemas = isZh ? TOOL_SCHEMAS_ZH : TOOL_SCHEMAS_EN;
   return TOOLS.filter(tool => (hasHummingWaveform || tool.name !== 'analyzeHummingWaveform')
-    && (delegatedExecution || tool.name !== 'reportArrangement')
-    // editCode needs an existing score to splice into.
-    && (hasScore || tool.name !== 'editCode')).map((t) => {
+    // editCode is offered even on an empty draft: writeScore can create the
+    // draft mid-turn, and drums are then appended with editCode.
+    && (delegatedExecution || tool.name !== 'reportArrangement')).map((t) => {
     if (t.name === 'reportArrangement') return { type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } };
     if (t.name === 'editCode') return { type: 'function', function: {
       name: t.name, description: isZh ? EDIT_CODE_DESCRIPTION_ZH : EDIT_CODE_DESCRIPTION_EN, parameters: editCodeParameters(isZh),
@@ -726,7 +972,7 @@ export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, de
     const parameters = {
       ...baseParameters,
       properties: Object.fromEntries(Object.entries(properties).map(([key, val]) => {
-        const internal = delegatedExecution && key === 'explanation' && (t.name === 'setCode' || t.name === 'commit');
+        const internal = delegatedExecution && key === 'explanation' && (t.name === 'setCode' || t.name === 'writeScore' || t.name === 'commit');
         const description = internal
           ? isZh ? '简要记录实际实施细节，供 Router 核对。' : 'Brief factual implementation notes for Router.'
           : s.params[key as keyof typeof s.params] ?? val.description;

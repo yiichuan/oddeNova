@@ -254,6 +254,60 @@ describe('reportArrangement', () => {
   });
 });
 
+describe('writeScore unchanged resend', () => {
+  const writeScore = getHandler('writeScore');
+  const short = { abc: 'M:4/4\nL:1/8\nK:C\nV:a\nC8 | D6 | E8 |]', explanation: 'x' };
+
+  it('refuses a score identical to the last one that warned, naming the warnings', async () => {
+    const ctx = makeCtx('');
+    expect(await writeScore(short, ctx)).toMatchObject({ ok: true, data: { warnings: [expect.stringContaining('bar 2')] } });
+    expect(await writeScore({ ...short, abc: short.abc.replace('C8 |', 'C8  |') }, ctx))
+      .toMatchObject({ ok: false, error: expect.stringMatching(/完全相同.*bar 2/) });
+    expect(await writeScore({ ...short, abc: short.abc.replace('D6', 'D8') }, ctx)).toMatchObject({ ok: true });
+    expect(await writeScore({ ...short, abc: short.abc.replace('D6', 'D8') }, ctx)).toMatchObject({ ok: true });
+  });
+});
+
+describe('writeScore plan reporting', () => {
+  const plan = {
+    motif: { contour: '1-1-5-5-6-6-5', rhythm: 'quarters, long end', character: 'innocent' },
+    sections: [{ name: 'Theme', bars: 2, energy: 3, development: 'new' }],
+    harmony: '| C | C |',
+  };
+  const abc = 'M:4/4\nL:1/8\nQ:1/4=104\nK:C\nV:RH sound=piano:0 name="主旋律"\nC2 C2 G2 G2 | A2 A2 G4 |]';
+
+  it('reports the plan as the musical decisions once the score is written', async () => {
+    const reportSession = vi.fn();
+    expect(await getHandler('writeScore')({ plan, abc, explanation: 'x' }, { ...makeCtx(''), reportSession }))
+      .toMatchObject({ ok: true });
+    expect(reportSession.mock.calls).toEqual([[{ kind: 'strategy', facts: { musicalDecisions: [
+      'Score: key C, meter 4/4, tempo 1/4=104, 2 bars.',
+      'Motif: 1-1-5-5-6-6-5; quarters, long end; innocent.',
+      'Sections: Theme (2 bars, energy 3, new).',
+      'Voices: RH on piano:0 (主旋律).',
+      'Harmony: | C | C |',
+    ].join('\n') } }]]);
+  });
+
+  it('reports the plan of a rejected score once its resend without a plan lands', async () => {
+    const reportSession = vi.fn();
+    const ctx = { ...makeCtx(''), reportSession };
+    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A_2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
+    expect(reportSession).not.toHaveBeenCalled();
+    expect(await getHandler('writeScore')({ abc, explanation: 'x' }, ctx)).toMatchObject({ ok: true });
+    expect(reportSession).toHaveBeenCalledWith({ kind: 'strategy', facts: { musicalDecisions: expect.stringContaining('Motif: 1-1-5-5-6-6-5') } });
+    await getHandler('writeScore')({ abc, explanation: 'x' }, ctx);
+    expect(reportSession).toHaveBeenCalledOnce();
+  });
+
+  it('reports nothing without a plan or when the score is rejected', async () => {
+    const reportSession = vi.fn();
+    await getHandler('writeScore')({ abc, explanation: 'x' }, { ...makeCtx(''), reportSession });
+    await getHandler('writeScore')({ plan, abc: 'K:C\nV:a\nC2 & D2 |]', explanation: 'x' }, { ...makeCtx(''), reportSession });
+    expect(reportSession).not.toHaveBeenCalled();
+  });
+});
+
 describe('setCode', () => {
   const setCode = getHandler('setCode');
 
@@ -329,6 +383,59 @@ stack(
   });
 });
 
+describe('writeScore', () => {
+  const writeScore = getHandler('writeScore');
+
+  it('核对谱子与 plan：一致时没有 warnings，不一致时说明哪里', async () => {
+    const abc = 'M:4/4\nL:1/8\nK:C\nV:rh\nE8 | A8 |]\nV:lh\nC,8 | F,8 |]';
+    const motif = { contour: '级进', rhythm: '长' };
+    const sections = [{ name: 'A', bars: 2, energy: 3, development: 'new' }];
+    const ok = await writeScore({ plan: { motif, sections, harmony: '| C | F |' }, abc, explanation: 'x' }, makeCtx(''));
+    expect(ok.ok).toBe(true);
+    expect((ok.data as { warnings?: string[] }).warnings).toBeUndefined();
+    const off = await writeScore({ plan: { motif, sections, harmony: '| C | G |' }, abc, explanation: 'x' }, makeCtx(''));
+    expect((off.data as { warnings: string[] }).warnings[0]).toMatch(/2: G \/ F3/);
+  });
+
+  it('plan 不完整时报错，不写入草稿', async () => {
+    const ctx = makeCtx('');
+    const result = await writeScore({ plan: { sections: [] }, abc: 'K:C\nV:a\nC8 |]', explanation: 'x' }, ctx);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/plan 不完整/);
+    expect(ctx.state.code).toBe('');
+  });
+  const SCORE = 'T:Dusk\nM:4/4\nL:1/8\nQ:1/4=80\nK:C\nV:rh sound=gm_piano name="主旋律"\nc4 e4 | g8 |]\nV:bass sound=gm_acoustic_bass\nC,8 | G,,8 |]';
+
+  it('writes a whole piece from the score on an empty draft', async () => {
+    const ctx = makeCtx('');
+    const result = await writeScore({ abc: SCORE, explanation: 'x' }, ctx);
+    expect(result).toMatchObject({ ok: true, data: { bars: 2, bpm: 80, voices: ['RH', 'BASS'] } });
+    expect(ctx.state.code).toMatch(/^\/\/ Dusk \| BPM: 80\nsetcpm\(20\)\n\nstack\(\n {2}\/\* @layer RH \*\/\n {2}\/\/ 主旋律\n {2}note\(`/);
+    expect(ctx.state.code).toContain('/* @layer BASS */');
+  });
+
+  it('replaces the layer with the same name, appends new voices and sets the tempo', async () => {
+    const ctx = makeCtx(TWO_LAYER_CODE);
+    const result = await writeScore({ abc: SCORE, explanation: 'x' }, ctx);
+    expect(result).toMatchObject({ ok: true, data: { layers: [
+      { id: 'layer-1', label: 'drums' }, { id: 'layer-2', label: 'BASS' }, { id: 'layer-3', label: 'RH' },
+    ] } });
+    expect(ctx.state.code).toMatch(/^setcps\(0\.33333\)\nstack\(\n {2}\/\* @layer drums \*\/\n {2}s\("bd ~ sd ~"\),/);
+    expect(ctx.state.code).not.toContain('note("c2 e2")');
+    expect(ctx.state.code).toContain('.s("gm_acoustic_bass")');
+  });
+
+  it('returns translation errors and bar-length warnings without guessing', async () => {
+    const ctx = makeCtx(TWO_LAYER_CODE);
+    expect(await writeScore({ abc: 'K:C\nV:a\nC2 & D2 |]', explanation: 'x' }, ctx))
+      .toMatchObject({ ok: false, error: expect.stringMatching(/谱子无法翻译：Line 3: unsupported ABC/) });
+    expect(ctx.state.code).toBe(TWO_LAYER_CODE);
+    expect(await writeScore({ abc: 'M:4/4\nL:1/8\nK:C\nV:a\nC8 | D6 | E8 |]', explanation: 'x' }, makeCtx('')))
+      .toMatchObject({ ok: true, data: { warnings: ['Voice a, bar 2: 0.75 of a bar long (6 of 8 L: units: D4 6)'] } });
+  });
+
+});
+
 describe('editCode', () => {
   const baseline = 'setcps(0.5)\nstack(\n  /* @layer kick */\n  s("bd").gain(0.8),\n  /* @layer bass */\n  note("c2")\n)';
   const editCode = getHandler('editCode');
@@ -357,10 +464,11 @@ describe('editCode', () => {
     expect(await editCode({ addLayers: ['s("hh")'] }, makeCtx(''))).toMatchObject({ ok: false, error: expect.stringMatching(/setCode/) });
   });
 
-  it('is offered only when there is a score to edit', () => {
-    const names = (hasScore: boolean) => getOpenAIToolSchemas(false, false, true, hasScore).map(tool => tool.function.name);
-    expect(names(true)).toEqual(expect.arrayContaining(['setCode', 'editCode']));
-    expect(names(false)).not.toContain('editCode');
+  it('is offered on every turn, since writeScore can create the draft mid-turn', () => {
+    for (const delegated of [false, true]) {
+      expect(getOpenAIToolSchemas(false, false, delegated).map(tool => tool.function.name))
+        .toEqual(expect.arrayContaining(['writeScore', 'setCode', 'editCode']));
+    }
   });
 });
 
@@ -422,6 +530,31 @@ describe('validate — 警告与 inspect', () => {
     const ctx = makeCtx('stack(/* @layer lead */ note("c4 e4"))');
     const result = await validate({ inspect: true }, ctx);
     expect(result.data).toEqual({ valid: true, inspect: { lead: 'c4 e4' } });
+  });
+});
+
+describe('styleGuide', () => {
+  const guide = getHandler('styleGuide');
+
+  it('读出风格卡，融合风格一次读齐', async () => {
+    const result = await guide({ styles: ['lofi', 'chinese-style'] }, makeCtx(''));
+    expect(result.ok).toBe(true);
+    const data = result.data as { styles: { id: string; card: string; exemplars?: unknown[] }[] };
+    expect(data.styles.map(style => style.id)).toEqual(['lofi', 'chinese-style']);
+    expect(data.styles[0].card).toContain('### 和声');
+  });
+
+  it('不认识的风格报错并列出可用的 id', async () => {
+    const result = await guide({ styles: ['polka'] }, makeCtx(''));
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/polka/);
+    expect(result.error).toMatch(/lofi/);
+    expect((await guide({ styles: [] }, makeCtx(''))).ok).toBe(false);
+  });
+
+  it('在工具列表里给出风格目录', () => {
+    const schema = getOpenAIToolSchemas(true).find(tool => tool.function.name === 'styleGuide')!;
+    expect(schema.function.description).toContain('city-pop');
   });
 });
 

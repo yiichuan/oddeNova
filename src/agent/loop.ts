@@ -14,10 +14,12 @@ import type { AgentTraceSink } from '../lib/agent-trace';
 // so this module stays free of the openai SDK.
 
 import { dispatchToolCall, type ToolCallRequest, type ToolCallOutcome } from './executor';
+import { parseToolArguments } from './tool-arguments';
 import {
   CommitSignal,
   getOpenAIToolSchemas,
   parseLayerNotes,
+  parseSuggestions,
   validateCommittedCode,
   type AgentState,
   type ToolContext,
@@ -133,6 +135,12 @@ export interface RunAgentOptions {
   enableThinking?: boolean;
   /** How deep to think when enabled; ignored when enableThinking is false (default 'medium'). */
   thinkingLevel?: ThinkingLevel;
+  /**
+   * Which rounds think when thinking is enabled: every round (default), or only
+   * 'writing' rounds: each round after the first until a write lands cleanly,
+   * and each round after a write or validate that failed or warned.
+   */
+  thinkingRounds?: 'all' | 'writing';
 }
 
 export interface TokenUsage {
@@ -281,6 +289,8 @@ export interface RunAgentResult {
   explanation: string;
   /** Short per-layer notes from `commit`, printed only on the share card. */
   layerNotes?: Record<string, string>;
+  /** Next steps from `commit`, most recommended first; one may end with （推荐）/(recommended). */
+  suggestions?: string[];
   iterations: number;
   committed: boolean;
   tokenUsage?: TokenUsage;
@@ -329,18 +339,20 @@ function draftOperations(beforeCode: string, afterCode: string) {
 }
 
 /** Tools that write the draft score. */
-const writesCode = (name: string) => name === 'setCode' || name === 'editCode';
+const writesCode = (name: string) => name === 'setCode' || name === 'editCode' || name === 'writeScore';
 
-const TOOL_NUDGE_ZH = '你的回复把代码或工具调用写进了正文，并没有真正调用工具，代码不会被保存或播放。请直接调用写代码的工具（setCode 写完整代码，定向修改用 editCode），然后 validate、commit；如果任务确实无法完成，只用一两句话说明原因。';
-const TOOL_NUDGE_EN = 'Your reply put the code or the tool call in the text instead of calling the tool, so nothing was saved or played. Call the code-writing tool (setCode for a whole score, editCode for a targeted edit), then validate and commit; if the task really cannot be done, say why in one or two sentences.';
+const TOOL_NUDGE_ZH = '你的回复把代码或工具调用写进了正文，并没有真正调用工具，代码不会被保存或播放。请直接调用写代码的工具（有音高的声部用 writeScore 交出 ABC 谱子，setCode 写完整代码，定向修改用 editCode），然后 validate、commit；如果任务确实无法完成，只用一两句话说明原因。';
+const TOOL_NUDGE_EN = 'Your reply put the code or the tool call in the text instead of calling the tool, so nothing was saved or played. Call the code-writing tool (writeScore for pitched parts written as an ABC score, setCode for a whole script, editCode for a targeted edit), then validate and commit; if the task really cannot be done, say why in one or two sentences.';
 
-// Strudel code or a tool call written out as text: a fenced block of pattern
-// code, a JSON object with a "code" field, or a function-call object naming a tool.
+// Strudel code, an ABC score or a tool call written out as text: a fenced block
+// of pattern code or score, a JSON object with a "code" or "abc" field, or a
+// function-call object naming a tool.
 const UNSENT_TOOL_CALL = [
   /```[a-z]*\s*\n[\s\S]*?(?:setcp[sm]\s*\(|stack\s*\(|^\s*_?\$\s*:|\b(?:note|n|s|sound)\s*\(\s*["'`])/m,
-  /"code"\s*:\s*"/,
-  /"name"\s*:\s*"(?:setCode|editCode|validate|commit|strudelDocs|searchSamples)"/,
-  /\b(?:setCode|editCode|commit)\s*\(\s*\{/,
+  /```[a-z]*\s*\n(?:[A-Z]:.*\n)*K:.*\n[\s\S]*?\|/,
+  /"(?:code|abc)"\s*:\s*"/,
+  /"name"\s*:\s*"(?:setCode|editCode|writeScore|validate|commit|strudelDocs|searchSamples|styleGuide)"/,
+  /\b(?:setCode|editCode|writeScore|commit)\s*\(\s*\{/,
 ];
 const PLANNING_DUMP_LENGTH = 600;
 
@@ -377,7 +389,12 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     humming,
     enableThinking = true,
     thinkingLevel = 'medium',
+    thinkingRounds = 'all',
   } = opts;
+  // For thinkingRounds 'writing': whether a write has landed without problems,
+  // and whether the last round left a write or validate problem to repair.
+  let wroteCleanly = false;
+  let needsRepair = false;
 
   const state: AgentState = {
     code: initialCode || '',
@@ -427,13 +444,13 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
-  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated),
-    Boolean(opts.delegated || initialCode.trim()))
+  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated))
     .filter(tool => ctx.sampleSearch || tool.function.name !== 'searchSamples');
   const start = Date.now();
   let iterations = 0;
   let explanation = '';
   let layerNotes: Record<string, string> | undefined;
+  let suggestions: string[] | undefined;
   let committed = false;
   let finalCode = state.code;
   let isChatReply = false;
@@ -459,6 +476,9 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     iterationStarted = performance.now();
     onProgress?.({ kind: 'iteration', index: iterations });
 
+    const thinkThisRound = enableThinking
+      && (thinkingRounds === 'all' || needsRepair || (i > 0 && !wroteCleanly));
+    needsRepair = false;
     const resp = await chatWithToolsWithRetry({
       llm,
       messages,
@@ -466,7 +486,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       iteration: iterations,
       onProgress,
       signal,
-      enableThinking,
+      enableThinking: thinkThisRound,
       thinkingLevel,
       publishModelText: !opts.delegated,
       // A partial replacement has no evidence about which existing layers
@@ -535,17 +555,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
     const outcomes: ToolCallOutcome[] = [];
     for (const call of resp.toolCalls) {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        if (call.arguments) {
-          const p = JSON.parse(call.arguments);
-          if (p && typeof p === 'object' && !Array.isArray(p)) {
-            parsedArgs = p as Record<string, unknown>;
-          }
-        }
-      } catch {
-        parsedArgs = { _raw: call.arguments };
-      }
+      const parsedCall = parseToolArguments(call.arguments);
+      const parsedArgs: Record<string, unknown> = parsedCall.ok ? parsedCall.args : { _raw: call.arguments };
       const dedupKey = `${call.name}\0${call.arguments}`;
       const cachedResult = iterResultCache.get(dedupKey);
       if (cachedResult !== undefined) {
@@ -614,6 +625,11 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           sampleDebug('setCode after search', { iteration: i + 1, code: state.code });
         }
         outcomes.push(outcome);
+        if (writesCode(call.name) || call.name === 'validate') {
+          const warned = Boolean((outcome.result.data as { warnings?: unknown[] } | undefined)?.warnings?.length);
+          if (!outcome.result.ok || warned) needsRepair = true;
+          else if (writesCode(call.name)) wroteCleanly = true;
+        }
         if (!outcome.result.ok) {
           console.error(`[loop] iter ${i + 1} tool "${outcome.name}" returned failure:`, outcome.result.error);
           if (outcome.name === 'validate') {
@@ -653,6 +669,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
               }
               const notes = parseLayerNotes(commitArgs.layerNotes, e.code);
               if (Object.keys(notes).length > 0) layerNotes = notes;
+              const nextSteps = parseSuggestions(commitArgs.suggestions);
+              if (nextSteps.length > 0) suggestions = nextSteps;
             } catch {
               /* ignore */
             }
@@ -660,7 +678,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           const commitResultJson = JSON.stringify({ ok: true, committed: true });
           iterResultCache.set(dedupKey, commitResultJson);
           trace?.({ from: 'tool', to: 'session', label: '提交候选版本 · ' + call.name,
-            data: { callId: call.id, code: e.code, explanation, layerNotes }, durationMs: performance.now() - toolStarted });
+            data: { callId: call.id, code: e.code, explanation, layerNotes, suggestions }, durationMs: performance.now() - toolStarted });
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
@@ -672,6 +690,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           break outer;
         }
         const msg = getErrorMessage(e);
+        if (writesCode(call.name) || call.name === 'validate') needsRepair = true;
         trace?.({ from: 'tool', to: 'session', label: '执行失败 · ' + call.name,
           data: { callId: call.id, error: msg }, durationMs: performance.now() - toolStarted, failed: true });
         if (call.name === 'searchSamples') sampleDebug('error', { callId: call.id, error: msg });
@@ -693,7 +712,9 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
         tool_call_id: o.id,
         name: o.name,
         content: JSON.stringify(
-          o.result.ok ? { ok: true, ...(o.result.data as object || {}) } : { ok: false, error: o.result.error }
+          o.result.ok
+            ? { ok: true, ...(o.result.data as object || {}), ...(o.result.notice && { notice: o.result.notice }) }
+            : { ok: false, error: o.result.error }
         ),
       });
     }
@@ -777,6 +798,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     code: resultCode,
     explanation,
     ...(committed && layerNotes ? { layerNotes } : {}),
+    ...(committed && suggestions ? { suggestions } : {}),
     iterations,
     committed,
     tokenUsage,

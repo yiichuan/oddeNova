@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../../lib/i18n';
-import { stepwiseOptionText } from '../../services/suggestions';
+import { stepwiseOptionMessage, stepwiseOptionText } from '../../services/suggestions';
 
 export default function StepwiseChoices({ options, isMobile, onSelect }: {
   options: string[];
@@ -20,7 +20,7 @@ export default function StepwiseChoices({ options, isMobile, onSelect }: {
     setError('');
     const send = async () => {
       try {
-        if (await onSelect(stepwiseOptionText(options[index])) !== false) return;
+        if (await onSelect(stepwiseOptionMessage(options[index])) !== false) return;
         setError(t('requestFailed'));
       } catch (error) {
         setError(error instanceof Error ? error.message : t('requestFailed'));

@@ -12,6 +12,12 @@ export interface OpenAICallerOptions {
   maxTokens?: number;
   /** Called with each response's token usage. */
   onUsage?: (usage: LLMUsage) => void;
+  /**
+   * DeepSeek's thinking switch. When set, each request follows the loop's
+   * enableThinking argument: `{ thinking: { type: 'enabled' }, reasoning_effort }`
+   * or `{ thinking: { type: 'disabled' } }`. Unset leaves the provider default.
+   */
+  deepseekThinking?: { effort: 'low' | 'high' | 'max' };
 }
 
 function toWire(message: ChatMsg): Record<string, unknown> {
@@ -19,23 +25,34 @@ function toWire(message: ChatMsg): Record<string, unknown> {
   if (message.tool_calls?.length) wire.tool_calls = message.tool_calls;
   if (message.tool_call_id) wire.tool_call_id = message.tool_call_id;
   if (message.name && message.role === 'tool') wire.name = message.name;
+  // DeepSeek thinking mode: reasoning from earlier tool rounds goes back verbatim.
+  if (message.reasoning_content) wire.reasoning_content = message.reasoning_content;
   return wire;
 }
 
 export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
   const url = `${options.baseUrl.replace(/\/$/, '')}/chat/completions`;
   return {
-    async chatWithTools(messages, tools, _onText, _onReasoning, signal) {
+    async chatWithTools(messages, tools, _onText, _onReasoning, signal, enableThinking = true) {
+      const thinking = options.deepseekThinking
+        ? enableThinking
+          ? { thinking: { type: 'enabled' }, reasoning_effort: options.deepseekThinking.effort }
+          : { thinking: { type: 'disabled' } }
+        : {};
       const response = await fetch(url, {
         method: 'POST',
         signal,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${options.apiKey}` },
         body: JSON.stringify({
           model: options.model,
-          messages: messages.map(toWire),
+          // DeepSeek's thinking mode wants reasoning_content on every assistant
+          // message of the turn, including rounds that ran without thinking.
+          messages: messages.map(toWire).map(wire => options.deepseekThinking && enableThinking && wire.role === 'assistant'
+            && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire),
           tools: tools.length ? tools : undefined,
           temperature: options.temperature ?? 0.7,
           max_tokens: options.maxTokens ?? 8192,
+          ...thinking,
         }),
       });
       if (!response.ok) {
@@ -44,7 +61,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
         throw error;
       }
       const json = await response.json() as {
-        choices?: { message?: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[];
+        choices?: { message?: { content?: string | null; reasoning_content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
       };
       const message = json.choices?.[0]?.message ?? {};
@@ -56,6 +73,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
       if (usage) options.onUsage?.(usage);
       return {
         content: message.content ?? null,
+        reasoning_content: message.reasoning_content ?? null,
         toolCalls: (message.tool_calls ?? []).map(call => ({
           id: call.id,
           name: call.function.name,

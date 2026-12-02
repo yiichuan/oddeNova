@@ -40,6 +40,44 @@ export function stepwiseOptionText(option: string): string {
   return option.replace(/\*\*([^*]+)\*\*/g, '$1');
 }
 
+/** Marks the option the agent recommends most; shown on its card, left out of the message it sends. */
+const RECOMMENDED_MARK = /\s*(?:（推荐）|\(推荐\)|\(recommended\))\s*$/i;
+
+/** The text a clicked option sends as the user's message. */
+export function stepwiseOptionMessage(option: string): string {
+  return stepwiseOptionText(option).replace(RECOMMENDED_MARK, '').trim();
+}
+
+/**
+ * Router ends a reply that offers choices with this line and one `- ` line
+ * per option. The block is the contract between Router and the option cards:
+ * it is never shown as text.
+ */
+const OPTIONS_MARKER = '[[options]]';
+const optionsMarkerLine = /^[ \t]*\[\[options\]\][ \t]*$/m;
+
+/** Reads an options block, if the reply has one. */
+function parseOptionsBlock(text: string): StepwiseChoice | null {
+  const marker = optionsMarkerLine.exec(text);
+  if (!marker) return null;
+  const options = text.slice(marker.index + marker[0].length).split('\n')
+    .map(line => /^\s*(?:[-*•]|\d+[.)、])\s+(.*\S)\s*$/.exec(line)?.[1])
+    .filter((option): option is string => Boolean(option));
+  if (options.length === 0) return null;
+  return { content: text.slice(0, marker.index).trim(), options };
+}
+
+/**
+ * The part of a streaming reply to show while it arrives: everything before
+ * the options block, and not a half-written marker line at the end.
+ */
+export function visibleReplyText(text: string): string {
+  const marker = optionsMarkerLine.exec(text);
+  if (marker) return text.slice(0, marker.index).trimEnd();
+  const lastLine = text.slice(text.lastIndexOf('\n') + 1).trim();
+  return lastLine && OPTIONS_MARKER.startsWith(lastLine) ? text.slice(0, text.lastIndexOf('\n') + 1).trimEnd() : text;
+}
+
 const numberedOption = /^[ \t]{0,3}(\d+)(?:[.)][ \t]+|[、．][ \t]*)(\S.*?)\s*$/;
 const chooseInChinese = /^(?:(?:请(?:你)?|你(?:先|来|可以|可)?|先|可以)\s*)?(?:(?:从中)?选(?:择)?\s*(?:一个|一项|一种|一条|一版|其一|其中|你(?:想|喜欢|偏好))|(?:回复|回|输入|发)\s*(?:一个|对应的|选项的)?\s*(?:序号|编号|数字|选项)|告诉我\s*(?:你的选择|你选|你想选))/;
 const chooseInEnglish = /^(?:(?:please|you can|go ahead and)\s+)?(?:(?:pick|choose|select)\s+(?:one|an option|a direction|your (?:favorite|preferred))\b|(?:reply|respond) with\s+(?:a|the|your)\s+(?:number|choice|option)\b)/i;
@@ -56,10 +94,14 @@ function asksToChoose(text: string) {
 }
 
 /**
- * Parse a numbered block only when the surrounding reply asks the reader to
- * choose. Instructions and numbered summaries stay ordinary Markdown.
+ * Options come from the reply's options block. Older replies carry them as a
+ * numbered list instead, parsed only when the surrounding text asks the reader
+ * to choose; instructions and numbered summaries stay ordinary Markdown.
  */
 export function parseStepwiseChoice(explanation: string): StepwiseChoice | null {
+  const block = parseOptionsBlock(explanation);
+  if (block) return block;
+  // Replies written before the options block existed: recognise a numbered checkpoint.
   if (parseNextSteps(explanation).length > 0) return null;
 
   const lines = explanation.split('\n');
@@ -128,6 +170,13 @@ export function parseNextSteps(explanation: string): string[] {
     .filter((l) => /^\s*-\s/.test(l))
     .map((l) => l.replace(/^\s*-\s*/, '').trim())
     .filter(Boolean);
+}
+
+/** Writes commit suggestions as a "next steps" section, the form parseNextSteps reads back as chips. */
+export function appendNextSteps(explanation: string, suggestions: string[]): string {
+  const items = suggestions.map(stepwiseOptionMessage).filter(Boolean);
+  if (items.length === 0) return explanation;
+  return `${explanation.trim()}\n\n${zh ? '接下来可以：' : 'Next steps:'}\n${items.map(item => `- ${item}`).join('\n')}`;
 }
 
 /**

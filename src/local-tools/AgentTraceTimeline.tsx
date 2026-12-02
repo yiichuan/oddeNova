@@ -1,22 +1,15 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { AgentTraceSink, TraceActor } from '../lib/agent-trace';
+import { ACTOR_NAMES, downloadTextFile, formatTraceTurnMarkdown, serializeTracePayload, traceTurnFileName } from './agent-trace-export';
 
 export type TimedTraceEvent = Parameters<AgentTraceSink>[0] & { elapsedMs: number };
 export type TracedTurn = { id: number; title: string; events: TimedTraceEvent[]; ended?: boolean };
 
-const actorNames: Record<TraceActor, string> = {
-  client: '会话运行器',
-  router: 'Router',
-  session: 'Session',
-  model: '模型',
-  tool: '工具',
-};
-
 function Actor({ name }: { name: TraceActor }) {
-  return <span className="agent-trace__actor" data-actor={name}>{actorNames[name]}</span>;
+  return <span className="agent-trace__actor" data-actor={name}>{ACTOR_NAMES[name]}</span>;
 }
 
-export default function AgentTraceTimeline({ turns }: { turns: TracedTurn[] }) {
+export default function AgentTraceTimeline({ turns, model }: { turns: TracedTurn[]; model?: string }) {
   const [selected, setSelected] = useState<number | null>(null);
   const turn = (selected !== null ? turns.find(item => item.id === selected) : undefined) ?? turns.at(-1);
   const scroller = useRef<HTMLDivElement>(null);
@@ -40,6 +33,13 @@ export default function AgentTraceTimeline({ turns }: { turns: TracedTurn[] }) {
             {[...turns].reverse().map(item => <option key={item.id} value={item.id}>{item.id} · {item.title}</option>)}
           </select>
         </label>
+        <button type="button" className="agent-trace__export" disabled={!turn?.events.length}
+          title="把当前回合的完整执行记录导出为 Markdown 文件"
+          onClick={() => {
+            if (!turn) return;
+            const exportedAt = new Date();
+            downloadTextFile(traceTurnFileName(turn, exportedAt), formatTraceTurnMarkdown(turn, { model, exportedAt }));
+          }}>导出回合</button>
       </header>
       <div className="agent-trace__scroll" ref={scroller} onScroll={event => {
         const node = event.currentTarget;
@@ -85,10 +85,7 @@ function EventDetails({ event }: { event: TimedTraceEvent }) {
 
 function TracePayload({ data }: { data: unknown }) {
   const [expanded, setExpanded] = useState(false);
-  const serialized = JSON.stringify(data, (_key, value: unknown) => {
-    if (typeof value === 'string' && value.startsWith('data:')) return '[内嵌附件]';
-    return value;
-  }, 2);
+  const serialized = serializeTracePayload(data);
   const canExpand = (serialized?.length ?? 0) > 18000;
   return (
     <>

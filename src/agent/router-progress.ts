@@ -66,6 +66,24 @@ function readProgressEntries(onEntry: (value: unknown) => void) {
   };
 }
 
+/**
+ * Drops a tool's "started" event when its result is in the same batch, so the
+ * narration gets one event per call with its outcome rather than a bare start
+ * it would describe as a separate row.
+ */
+export function withoutSettledStarts(batch: SessionProgress[]): SessionProgress[] {
+  const phase = (event: SessionProgress) => event.kind === 'tool' && event.facts && typeof event.facts === 'object'
+    ? event.facts as { action?: unknown; phase?: unknown } : undefined;
+  return batch.filter((event, index) => {
+    const facts = phase(event);
+    if (facts?.phase !== 'started') return true;
+    return !batch.slice(index + 1).some(later => {
+      const other = phase(later);
+      return other?.action === facts.action && other?.phase === 'finished';
+    });
+  });
+}
+
 export function createRouterProgress(
   llm: LLMCaller,
   message: string,
@@ -148,7 +166,7 @@ export function createRouterProgress(
     scheduled = undefined;
     if (active) return active;
     if (signal.aborted || closed || !pending.length) return Promise.resolve();
-    active = render(pending.splice(0, MAX_BATCH)).finally(() => {
+    active = render(withoutSettledStarts(pending.splice(0, MAX_BATCH))).finally(() => {
       active = undefined;
       if (!closed && !signal.aborted && pending.length) void flush();
     });

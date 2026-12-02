@@ -47,6 +47,7 @@ import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
 import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
+import { appendNextSteps, parseNextSteps } from './suggestions';
 
 // ===========================================================================
 // Dual-provider client management.
@@ -378,7 +379,8 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
       // temperature server-side; sending one gets the request rejected.
       const fixedTemperature = cfg.provider === 'openai' || cfg.provider === 'kimi';
       // DeepSeek defaults to thinking when the request omits this field.
-      const thinkingParams = disableDeepSeekThinking && (cfg.provider === 'deepseek' || cfg.provider === 'official')
+      // DeepSeek thinks unless told otherwise, so a call without thinking says so explicitly.
+      const thinkingParams = (disableDeepSeekThinking || !enableThinking) && (cfg.provider === 'deepseek' || cfg.provider === 'official')
         ? { thinking: { type: 'disabled' } }
         : enableThinking
           ? resolveOpenAIThinkingParams(cfg.provider, cfg.model, thinkingLevel)
@@ -387,7 +389,13 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
       const stream = await oai.chat.completions.create({
         model: getModel(),
         // ChatMsg is already in OpenAI format, can be passed directly
-        messages: withoutCacheHints(messages) as OpenAI.ChatCompletionMessageParam[],
+        messages: (thinkingParams as { thinking?: { type?: string } }).thinking?.type === 'enabled'
+          && (cfg.provider === 'deepseek' || cfg.provider === 'official')
+          // DeepSeek's thinking mode wants reasoning_content on every assistant
+          // message of the turn, including rounds that ran without thinking.
+          ? withoutCacheHints(messages).map(message => message.role === 'assistant' && message.reasoning_content == null
+            ? { ...message, reasoning_content: '' } : message) as OpenAI.ChatCompletionMessageParam[]
+          : withoutCacheHints(messages) as OpenAI.ChatCompletionMessageParam[],
         ...(tools.length > 0
           ? {
               tools: tools as OpenAI.ChatCompletionTool[],
@@ -556,10 +564,14 @@ export async function runAgent(
     );
   }
 
-  return executeMusic({
+  const result = await executeMusic({
     instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
     preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
   });
+  // Without Router the commit explanation is the reply, and its next-steps lines become suggestion chips.
+  return result.suggestions?.length && parseNextSteps(result.explanation).length === 0
+    ? { ...result, explanation: appendNextSteps(result.explanation, result.suggestions) }
+    : result;
 }
 
 interface MusicRequest {
@@ -640,6 +652,9 @@ async function executeMusic({
     conversationHistory,
     humming,
     enableThinking,
+    // A Router task's reasoning is never shown or passed to Router, so Session
+    // thinks only in the rounds that write or repair the score.
+    ...(delegated && { thinkingRounds: 'writing' as const }),
     thinkingLevel: getSelectedThinkingLevel(),
   });
   return { ...result, retrievalUsage };
@@ -865,6 +880,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
             case 'getScore': stage('analysis'); break;
             case 'setCode':
             case 'editCode':
+            case 'writeScore':
               arrangingDetails = true;
               stage(repairingCode ? 'repair' : 'composition');
               break;
@@ -902,6 +918,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           ...receipt,
           task: task.instruction,
           terminationReason: result.terminationReason,
+          // Session's next steps, most recommended first; Router turns them into the reply's options.
+          ...(receipt.status === 'saved' && result.suggestions?.length && { suggestions: result.suggestions }),
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })
         : undefined,

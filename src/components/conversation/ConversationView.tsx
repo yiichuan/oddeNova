@@ -14,7 +14,7 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, 
 import { t, zh } from '../../lib/i18n';
 import { DRAFT_SEGMENT_ID, draftBaseCode } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
-import { parseStepwiseChoice } from '../../services/suggestions';
+import { parseStepwiseChoice, visibleReplyText } from '../../services/suggestions';
 import { SampleSearchSummary } from './SampleSearchSummary';
 import { useStreamBatch } from './useStreamBatch';
 import { revealStreamBatch } from './reveal-stream-batch';
@@ -1310,7 +1310,7 @@ export default function ConversationView({
       for (let j = i + 1; j < messages.length; j++) {
         const n = messages[j];
         if (n.role === 'progress' && n.progressKind === 'tool_call') {
-          if (n.toolName === 'setCode' || n.toolName === 'editCode') ids.add(m.id);
+          if (n.toolName === 'setCode' || n.toolName === 'editCode' || n.toolName === 'writeScore') ids.add(m.id);
           break;
         }
       }
@@ -1828,7 +1828,7 @@ export default function ConversationView({
               {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} />}
               <MarkdownText liveBatch={isLiveAssistant}
                 completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
-                content={msg.id === liveReplyMessageId ? liveReply ?? '' : stepwiseChoice?.content ?? msg.content} />
+                content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
               {stepwiseChoice && choiceHandler && (
                 <StepwiseChoices options={stepwiseChoice.options} isMobile={isMobile} onSelect={choiceHandler} />
               )}
@@ -2000,7 +2000,7 @@ export default function ConversationView({
         >
           {liveReply && !liveReplyMessageId && (
             <div className={`shrink-0 px-2 ${bodyText} text-text-primary`} data-live-router-reply data-live-batch-text>
-              <MarkdownText content={liveReply} completeBlocksOnly={onlyCompleteLiveBlocks} />
+              <MarkdownText content={visibleReplyText(liveReply)} completeBlocksOnly={onlyCompleteLiveBlocks} />
             </div>
           )}
           {reasoningWindowExpanded && streamingReasoningMsg && (

@@ -164,8 +164,11 @@ function formatToolCall(name: string): string {
       return t('hummingReadingWaveform');
     case 'strudelDocs':
       return t('readingStrudelDocs');
+    case 'styleGuide':
+      return t('readingStyleGuide');
     case 'setCode':
     case 'editCode':
+    case 'writeScore':
       return t('arrangeMusic');
     case 'getScore':
       return t('readScore');

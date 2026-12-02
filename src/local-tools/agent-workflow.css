@@ -28,6 +28,7 @@ html[data-theme="light"] .agent-workflow { color-scheme: light; }
 .agent-workflow__model { color: var(--workflow-muted); font-size: 12px; overflow-wrap: anywhere; }
 .agent-workflow__actions button,
 .agent-trace__event button,
+.agent-trace__export,
 .agent-workflow__trace select {
   padding: 6px 10px;
   border: 1px solid var(--workflow-line);
@@ -36,10 +37,14 @@ html[data-theme="light"] .agent-workflow { color-scheme: light; }
   border-radius: 7px;
   font-size: 12px;
 }
-.agent-workflow__actions button:disabled { opacity: .5; }
+.agent-workflow__actions button:disabled,
+.agent-trace__export:disabled { opacity: .5; }
 .agent-workflow__actions button:not(:disabled),
+.agent-trace__export:not(:disabled),
 .agent-trace__event button,
 .agent-workflow__trace select { cursor: pointer; }
+.agent-workflow__trace .agent-workflow__panel-header > div { flex: 1; min-width: 0; }
+.agent-trace__export { flex: none; white-space: nowrap; }
 .agent-workflow__layout {
   display: grid;
   grid-template-columns: minmax(340px, 5fr) minmax(0, 7fr);

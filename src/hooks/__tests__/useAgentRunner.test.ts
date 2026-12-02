@@ -635,6 +635,26 @@ describe('routed turns', () => {
     expect(deps.finalizeLastAssistantMessage).not.toHaveBeenCalled();
   });
 
+  it('shows the Session suggestions as input hints, not as options on the receipt', async () => {
+    const router = makeRouter({ run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate',
+      result: makeResult({ suggestions: ['补一条低音线（推荐）', '让中段突然安静'] }) }) });
+    const deps = makeRoutedDeps(router);
+    await runAgentTurn(makeInput(), deps);
+    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ suggestions: ['补一条低音线', '让中段突然安静'] }), expect.any(Function));
+    expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'played', t('agentRevisionSaved'));
+    expect(deps.setCommitSuggestions).toHaveBeenCalledWith(['补一条低音线', '让中段突然安静']);
+  });
+
+  it('keeps the Session suggestions as input hints after a synthesized reply', async () => {
+    const synthesize = vi.fn().mockResolvedValue('贝斯更稳了。');
+    const router = makeRouter({ run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate',
+      result: makeResult({ suggestions: ['补一条低音线（推荐）'] }), synthesize }) });
+    const deps = makeRoutedDeps(router);
+    await runAgentTurn(makeInput(), deps);
+    expect(router.updateReceipt).toHaveBeenLastCalledWith('S1', 'revision-1', 'played', '贝斯更稳了。',
+      { inputMode: 'normal', suggestions: ['补一条低音线'] });
+  });
+
   it('saves background revisions without touching the active editor or playing', async () => {
     const router = makeRouter();
     const deps = makeRoutedDeps(router, { isCurrentSession: () => false });

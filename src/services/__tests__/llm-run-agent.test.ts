@@ -49,6 +49,7 @@ vi.mock('../../persona/oddenova', () => ({
 
 vi.mock('../../lib/i18n', () => ({
   isZh: vi.fn(() => false),
+  zh: false,
 }));
 
 vi.mock('../../agent/tools', () => ({
@@ -91,7 +92,7 @@ vi.mock('../../demo/demo-llm', () => ({
 }));
 
 import { runAgent, classifyIntent, getActiveLLMCaller, runConversationTurn, type ConversationRequest } from '../llm';
-import type { LLMCaller } from '../../agent/loop';
+import type { ChatMsg, LLMCaller } from '../../agent/loop';
 import { isZh } from '../../lib/i18n';
 import { buildPersonaBlock } from '../../persona/oddenova';
 
@@ -401,13 +402,14 @@ describe('createOpenAILLMCaller thinking params', () => {
     );
   });
 
-  it('omits thinking params for the main agent when the intent is chat', async () => {
+  it('turns DeepSeek thinking off explicitly for the main agent when the intent is chat', async () => {
     const llm = await captureLLM();
     await llm.chatWithTools([{ role: 'user', content: 'go' }], [], undefined, undefined, undefined, false);
 
+    // DeepSeek thinks when the field is omitted, so "no thinking" has to be said.
     const body = openAIChatCreateMock.mock.lastCall?.[0];
     expect(body).not.toHaveProperty('reasoning_effort');
-    expect(body).not.toHaveProperty('thinking');
+    expect(body.thinking).toEqual({ type: 'disabled' });
   });
 
   it('defaults thinkingLevel to medium when the caller omits it', async () => {
@@ -874,6 +876,48 @@ describe('Router and Session integration', () => {
     }));
   });
 
+  it.each(['deepseek', 'official'] as const)('runs a %s Session that thinks only in writing rounds, at the selected level', async provider => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    getSelectedThinkingLevelMock.mockReturnValue('high');
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm, enableThinking, thinkingRounds, thinkingLevel } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    expect({ enableThinking, thinkingRounds, thinkingLevel }).toEqual({ enableThinking: true, thinkingRounds: 'writing', thinkingLevel: 'high' });
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' })).mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools([], [], undefined, undefined, undefined, false);
+    await llm.chatWithTools([], [], undefined, undefined, undefined, true, 'high');
+    const [lookup, writing] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body);
+    expect(lookup.thinking).toEqual({ type: 'disabled' });
+    expect(lookup).not.toHaveProperty('reasoning_effort');
+    expect(writing).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: 'max' });
+  });
+
+  it.each(['deepseek', 'official'] as const)('gives %s an empty reasoning_content for a round that ran without thinking', async provider => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    const history: ChatMsg[] = [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'styleGuide', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'a', name: 'styleGuide', content: '{}' },
+      { role: 'assistant', content: null, reasoning_content: 'kept', tool_calls: [{ id: 'b', type: 'function', function: { name: 'validate', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'b', name: 'validate', content: '{}' },
+    ];
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' })).mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools(history, [], undefined, undefined, undefined, true);
+    await llm.chatWithTools(history, [], undefined, undefined, undefined, false);
+    const [thinking, plain] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body.messages);
+    expect(thinking.filter((m: ChatMsg) => m.role === 'assistant').map((m: ChatMsg) => m.reasoning_content)).toEqual(['', 'kept']);
+    expect(plain[1]).not.toHaveProperty('reasoning_content');
+  });
+
   it('emits the actual Router to Session handoff and evidence before returning the answer', async () => {
     anthropicStreamMock
       .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What gain changed?' }))
@@ -901,6 +945,23 @@ describe('Router and Session integration', () => {
     expect(answerRequest.tools).toBeUndefined();
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-previous');
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-current');
+  });
+
+  it('hands the Session suggestions to Router for the reply options', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+      .mockReturnValue(respond('The kick sits farther back now.'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+      suggestions: ['Add a bass line (recommended)', 'Drop the middle to near silence'],
+    });
+    const input = request('Lower the kick and explain the effect.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+    const answerMessages = JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages);
+    expect(answerMessages).toContain('Add a bass line (recommended)');
+    expect(answerMessages).toContain('Drop the middle to near silence');
   });
 
   it('waits for an execution receipt before synthesizing and gives that call no tools', async () => {

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { isStepwiseChoice, parseNextSteps, parseStepwiseChoice, stripNextSteps } from '../suggestions';
+import {
+  appendNextSteps, isStepwiseChoice, parseNextSteps, parseStepwiseChoice, stepwiseOptionMessage, stripNextSteps,
+  visibleReplyText,
+} from '../suggestions';
 
 describe('next-step helpers', () => {
   it('recognizes Chinese stepwise choice mode from consecutive numbered options', () => {
@@ -140,5 +143,38 @@ describe('next-step helpers', () => {
 
   it('returns an empty array when there is no next-steps section', () => {
     expect(parseNextSteps('我铺了一层鼓。')).toEqual([]);
+  });
+});
+
+describe('options block', () => {
+  const reply = '现在你可以听它了。这个方向对吗？\n\n[[options]]\n- 萨克斯再野一点，多些半音和蓝调推挤（推荐）\n- 鼓的开场再拖长两小节，让独奏先悬着';
+
+  it('turns the block into options whatever the question says, and keeps it out of the text', () => {
+    expect(parseStepwiseChoice(reply)).toEqual({
+      content: '现在你可以听它了。这个方向对吗？',
+      options: ['萨克斯再野一点，多些半音和蓝调推挤（推荐）', '鼓的开场再拖长两小节，让独奏先悬着'],
+    });
+    expect(isStepwiseChoice(reply)).toBe(true);
+  });
+
+  it('sends a clicked option without the recommended mark', () => {
+    expect(stepwiseOptionMessage('萨克斯再野一点（推荐）')).toBe('萨克斯再野一点');
+    expect(stepwiseOptionMessage('Add a bass line (recommended)')).toBe('Add a bass line');
+    expect(stepwiseOptionMessage('**Add** a bass line')).toBe('Add a bass line');
+  });
+
+  it('hides the block, and a half-written marker, while a reply streams', () => {
+    expect(visibleReplyText(reply)).toBe('现在你可以听它了。这个方向对吗？');
+    expect(visibleReplyText('这个方向对吗？\n\n[[opt')).toBe('这个方向对吗？');
+    expect(visibleReplyText('这个方向对吗？')).toBe('这个方向对吗？');
+  });
+
+  it('ignores a marker with no options under it', () => {
+    expect(parseStepwiseChoice('已保存音乐修改\n\n[[options]]')).toBeNull();
+  });
+
+  it('writes commit suggestions as next steps for the direct path', () => {
+    const text = appendNextSteps('给鼓组换成了刷子音色。', ['补一条低音线（推荐）', '让中段突然安静']);
+    expect(parseNextSteps(text)).toEqual(['补一条低音线', '让中段突然安静']);
   });
 });

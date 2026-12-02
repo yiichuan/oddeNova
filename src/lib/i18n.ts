@@ -530,6 +530,7 @@ const S: Record<string, readonly [string, string]> = {
   backToMyEdits: ['返回我的修改', 'Back to my edits'],
   codeViewToggle: ['代码写法', 'Code view'],
   readingStrudelDocs: ['查阅 Strudel 语法', 'Checking the Strudel reference'],
+  readingStyleGuide: ['查阅风格知识', 'Reading the style guide'],
   codeViewTracks: ['按乐器分层：每个声部一条循环，同时叠加播放', 'By instrument: one looping layer per part, all playing together'],
   codeViewSections: ['按段落编排：把前奏、主歌、副歌等依次排开', 'By section: intro, verse, chorus and more laid out in order'],
   codeViewGenerating: ['正在生成段落编排写法…', 'Generating the section layout…'],

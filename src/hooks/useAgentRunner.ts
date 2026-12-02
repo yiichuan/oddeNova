@@ -12,7 +12,7 @@ import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
 import type { InputMode } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
 import { commitPlayback } from '../lib/playback-commit';
-import { isStepwiseChoice, parseNextSteps, stripNextSteps } from '../services/suggestions';
+import { isStepwiseChoice, parseNextSteps, stepwiseOptionMessage, stripNextSteps } from '../services/suggestions';
 import { getActiveModelConfig } from '../services/llm-config';
 import {
   trackAgentTurnFinished,
@@ -217,6 +217,8 @@ async function applyRoutedExecution(
   }
 
   const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
+  // Session's next steps become the input field's suggestions for this version, without the recommended mark.
+  const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
     && (!deps.isCurrentSession(ref.sessionId) || router.getLiveEditorCode() === baseline.editorCode);
   trace?.({ from: 'client', label: '检查回合归属与版本基线', data: {
@@ -231,7 +233,7 @@ async function applyRoutedExecution(
     summary,
     layerNotes: result.layerNotes,
     inputMode: 'normal',
-    suggestions: [],
+    suggestions: nextSteps,
   }, canCommit);
   if (!revisionId) {
     trace?.({ from: 'client', label: '未接受候选版本', failed: !signal.aborted,
@@ -276,6 +278,7 @@ async function applyRoutedExecution(
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
   trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
   router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(summary));
+  if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps);
 
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
@@ -283,7 +286,8 @@ async function applyRoutedExecution(
       const answer = await synthesize(receipt);
       if (ownsTurn() && !signal.aborted) {
         trace?.({ from: 'router', to: 'client', label: '返回综合回复', data: { answer, revisionId } });
-        const suggestions = parseNextSteps(answer);
+        const answerSteps = parseNextSteps(answer);
+        const suggestions = answerSteps.length ? answerSteps : nextSteps;
         const inputMode = isStepwiseChoice(answer) ? 'choice' : 'normal';
         router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(stripNextSteps(answer)), {
           inputMode, suggestions,

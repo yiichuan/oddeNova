@@ -3,11 +3,11 @@ import type { LLMCaller } from '../../agent/loop';
 import { traceModel, type AgentTraceSink } from '../agent-trace';
 
 describe('agent workflow model trace', () => {
-  it('records ordered request and response data while keeping credentials and continuation blocks out of the trace', async () => {
+  it('records ordered request and response data and the reply reasoning, keeping credentials and echoed reasoning out', async () => {
     const response = {
       content: 'Lowered the kick.',
       toolCalls: [{ id: 'commit-1', name: 'commit', arguments: '{}' }],
-      reasoning_content: 'opaque continuation',
+      reasoning_content: 'Drafted the whole piece first.',
       usage: { inputTokens: 42, outputTokens: 3 },
     };
     const caller: LLMCaller = { chatWithTools: vi.fn(async () => response) };
@@ -16,14 +16,34 @@ describe('agent workflow model trace', () => {
     const traced = traceModel(caller, event => events.push(event), 'session', '测试请求', config);
     await expect(traced.chatWithTools([
       { role: 'assistant', content: 'Earlier reply', reasoning_content: 'earlier continuation' },
+      { role: 'assistant', content: null, thinking_blocks: [{ type: 'thinking', thinking: 'older thought', signature: 'sig-secret' }] },
       { role: 'tool', name: 'validate', tool_call_id: 'validate-1', content: '{"ok":true}' },
     ], [])).resolves.toEqual(response);
     expect(events).toMatchObject([
       { from: 'session', to: 'model', data: { provider: 'test', model: 'test-model' } },
-      { from: 'model', to: 'session', data: { content: response.content, usage: response.usage } },
+      { from: 'model', to: 'session', data: { content: response.content, usage: response.usage, reasoning: 'Drafted the whole piece first.' } },
+    ]);
+    expect((events[0].data as { messages: unknown[] }).messages).toMatchObject([
+      { role: 'assistant', echoedReasoningChars: 'earlier continuation'.length },
+      { role: 'assistant', echoedReasoningChars: 'older thought'.length },
+      { role: 'tool' },
     ]);
     expect(JSON.stringify(events)).toContain('validate-1');
-    expect(JSON.stringify(events)).not.toMatch(/private-key|continuation/);
+    expect(JSON.stringify(events)).not.toMatch(/private-key|earlier continuation|older thought|sig-secret/);
+  });
+
+  it('records Anthropic thinking text without its signature', async () => {
+    const caller: LLMCaller = { chatWithTools: vi.fn(async () => ({
+      content: null, toolCalls: [],
+      thinking_blocks: [
+        { type: 'thinking' as const, thinking: 'First idea.', signature: 'sig-a' },
+        { type: 'thinking' as const, thinking: 'Second idea.', signature: 'sig-b' },
+      ],
+    })) };
+    const events: Parameters<AgentTraceSink>[0][] = [];
+    await traceModel(caller, event => events.push(event), 'session', '测试', { provider: 'anthropic', model: 'm' }).chatWithTools([], []);
+    expect(events[1].data).toMatchObject({ reasoning: 'First idea.\n\nSecond idea.' });
+    expect(JSON.stringify(events)).not.toMatch(/sig-/);
   });
 
   it('records failures and rethrows the original error', async () => {

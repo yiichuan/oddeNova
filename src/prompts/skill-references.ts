@@ -49,7 +49,7 @@ export const ADAPTER_PREAMBLE_ZH = [
   '',
   '# 作曲指导',
   '',
-  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `setCode`、`validate`、`commit`、`strudelDocs` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序（轨道写法，不需要段落写法），并通过 helper 脚本发送给 oddeNova；函数索引里的名称都真实存在，具体用法凭已有知识和速查表判断。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
+  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `writeScore`、`setCode`、`validate`、`commit`、`strudelDocs` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序（轨道写法，不需要段落写法），并通过 helper 脚本发送给 oddeNova。指导里要求写成 ABC 谱子的声部，先按谱子构思，再逐音翻译成 `note()` 序列（一个声部一条轨道，`@N` 表示时值，整首用 `.slow(小节数)` 铺开）；函数索引里的名称都真实存在，具体用法凭已有知识和速查表判断。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
 ].join('\n');
 
 export const ADAPTER_PREAMBLE_EN = [
@@ -57,7 +57,7 @@ export const ADAPTER_PREAMBLE_EN = [
   '',
   '# Composition Guide',
   '',
-  "This guidance is extracted from the oddeNova app. References to `setCode`, `validate`, `commit`, and `strudelDocs` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly (the track view; no section view is needed) and send it to oddeNova through the helper script. Every name in the function index exists; judge exact usage from your own knowledge and the cheat sheet. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
+  "This guidance is extracted from the oddeNova app. References to `writeScore`, `setCode`, `validate`, `commit`, and `strudelDocs` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly (the track view; no section view is needed) and send it to oddeNova through the helper script. Where the guide asks for parts written as an ABC score, plan them as a score and translate them note for note into `note()` sequences yourself (one track per voice, `@N` for lengths, spread over the piece with `.slow(bars)`). Every name in the function index exists; judge exact usage from your own knowledge and the cheat sheet. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
 ].join('\n');
 
 function findBody(sections: Section[], marker: string): string {

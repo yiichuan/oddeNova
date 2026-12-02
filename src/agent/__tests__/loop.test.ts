@@ -299,6 +299,46 @@ describe('runAgentLoop — enableThinking forwarding', () => {
   });
 });
 
+describe('runAgentLoop — thinking only in writing rounds', () => {
+  it('thinks after the lookups until a write lands cleanly, again to repair it, and not to validate or commit', async () => {
+    const call = (name: string, args: object) => ({ id: name, name, arguments: JSON.stringify(args) });
+    const score = (bars: string) => ({ abc: `M:4/4\nL:1/8\nK:C\nV:RH sound=gm_piano\n${bars} |]`, explanation: 'x' });
+    const rounds = [
+      [call('styleGuide', { styles: ['classical-piano'] })],
+      [call('writeScore', score('C8 | D6 | E8'))],
+      [call('writeScore', score('C8 | D8 | E8'))],
+      [call('validate', {})],
+      [call('commit', { explanation: 'done' })],
+    ];
+    const seen: Array<boolean | undefined> = [];
+    const llm: LLMCaller = {
+      async chatWithTools(_messages, _tools, _text, _reasoning, _signal, enableThinking) {
+        seen.push(enableThinking);
+        return { content: null, toolCalls: rounds[seen.length - 1] };
+      },
+    };
+    const result = await runAgentLoop({
+      initialCode: '', instruction: 'write', locale: 'en', systemPrompt: 'x', llm, thinkingRounds: 'writing',
+    });
+    expect(result.committed).toBe(true);
+    expect(seen).toEqual([false, true, true, false, false]);
+  });
+
+  it('never thinks in writing rounds when thinking is off', async () => {
+    const seen: Array<boolean | undefined> = [];
+    const llm: LLMCaller = {
+      async chatWithTools(_messages, _tools, _text, _reasoning, _signal, enableThinking) {
+        seen.push(enableThinking);
+        return seen.length === 1
+          ? { content: null, toolCalls: [{ id: 'g', name: 'styleGuide', arguments: '{"styles":["classical-piano"]}' }] }
+          : { content: 'hi', toolCalls: [] };
+      },
+    };
+    await runAgentLoop({ initialCode: '', instruction: 'x', locale: 'en', systemPrompt: 'x', llm, enableThinking: false, thinkingRounds: 'writing' });
+    expect(seen.every(value => value === false)).toBe(true);
+  });
+});
+
 describe('runAgentLoop — thinkingLevel forwarding', () => {
   it('passes thinkingLevel through to chatWithTools (defaults to medium)', async () => {
     const seen: Array<string | undefined> = [];
@@ -1039,6 +1079,19 @@ describe('runAgentLoop — share-card layer notes', () => {
     };
     const result = await runAgentLoop({ initialCode: code, instruction: '写一首', locale: 'zh', systemPrompt: 'p', llm });
     expect(result.layerNotes).toEqual({ horizon: '温暖pad铺出 天空和声', keys: '钢'.repeat(40) });
+  });
+
+  it('returns the commit suggestions in order, trimmed and capped at five', async () => {
+    const llm: LLMCaller = {
+      async chatWithTools() {
+        return { content: null, toolCalls: [{ id: 'c', name: 'commit', arguments: JSON.stringify({
+          explanation: 'ok',
+          suggestions: ['  补一条低音线（推荐） ', '', 7, '让中段突然安静', 'c', 'd', 'e', 'f'],
+        }) }] };
+      },
+    };
+    const result = await runAgentLoop({ initialCode: code, instruction: 'x', locale: 'zh', systemPrompt: 'p', llm });
+    expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c', 'd', 'e']);
   });
 
   it('commits normally without notes', async () => {

@@ -83,7 +83,7 @@ export function isCodeMaintenanceText(text: string): boolean {
 
 export function isCompletionTool(entry: RouterProgress): boolean {
   if (entry.kind !== 'tool') return false;
-  if (entry.toolAction !== undefined) return ['setCode', 'editCode', 'validate', 'commit', 'validate final draft'].includes(entry.toolAction);
+  if (entry.toolAction !== undefined) return ['setCode', 'editCode', 'writeScore', 'validate', 'commit', 'validate final draft'].includes(entry.toolAction);
   // Saved before tool identifiers were carried through Router.
   return isCodeMaintenanceText(entry.title) || /(?:校验|验证|提交|(?:检查|写入|生成|编写).{0,12}(?:代码|草稿)|代码检查|(?:check|validat\w*|writ\w*)\s+(?:the\s+)?(?:strudel|code|draft)|\b(?:validat\w*|commit\w*)\b)/i.test(entry.title);
 }

@@ -284,7 +284,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
               prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} />
           </div>
         </section>
-        <AgentTraceTimeline turns={turns} />
+        <AgentTraceTimeline turns={turns} model={modelName} />
       </div>
       {modelSettings && <ApiKeyModal onClose={() => setModelSettings(false)}
         onSaved={() => { resetClient(); setModelName(getActiveModelConfig().model); }} />}
