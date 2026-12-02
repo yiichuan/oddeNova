@@ -3,8 +3,14 @@
 // strings alike as mini-notation, and only backticks may span lines, so a
 // string that needs several lines becomes a backtick string.
 
-/** Columns a code line may use before its mini-notation is wrapped. */
-export const MINI_LINE_WIDTH = 72;
+/**
+ * Columns a code line may use before its mini-notation is wrapped. The code
+ * panel's width follows the window (the conversation column takes a quarter of
+ * it by default); in its 13px ABeeZee a score averages about 8.5px a column, so
+ * 90 columns fill the default panel from a 1280px window up. A panel dragged
+ * narrower scrolls sideways.
+ */
+export const MINI_LINE_WIDTH = 90;
 
 const OPEN = '[<{(';
 const CLOSE = ']>})';
@@ -58,7 +64,7 @@ function fill(tokens: string[], limit: number): string[] {
  * Packs tokens into as few lines as fit in `width`, with the lines as even in
  * length as possible, so a wrapped group does not end on a short stub.
  */
-function pack(tokens: string[], width: number): string[] {
+export function pack(tokens: string[], width: number): string[] {
   const fewest = fill(tokens, width);
   const total = tokens.join(' ').length;
   for (let limit = Math.ceil(total / fewest.length); limit < width; limit++) {
@@ -90,13 +96,18 @@ function splittable(content: string): boolean {
  * Line groups the author wrote stay together; a group too wide is packed again.
  * Continuation lines align with the first element inside the enclosing bracket.
  */
-function layout(content: string, column: number, width: number): string {
+function layout(content: string, column: number, width: number, after = 0): string {
   const trimmed = content.trim();
   const { prefix, inner, suffix } = unwrap(trimmed);
   const align = column + 1 + prefix.length;
   const room = Math.max(16, width - align - 1);
   const groups = inner.split('\n').map(group => topLevelTokens(group)).filter(tokens => tokens.length > 0);
-  const lines = groups.flatMap(tokens => pack(tokens, room));
+  let lines = groups.flatMap(tokens => pack(tokens, room));
+  // The last line also carries the closing bracket and the code after the string.
+  if (lines.length && lines.at(-1)!.length + suffix.length + after > room) {
+    const last = topLevelTokens(lines.at(-1)!);
+    lines = [...lines.slice(0, -1), ...pack(last, Math.max(16, room - suffix.length - after))];
+  }
   if (lines.length === 0) return `\`${trimmed}\``;
   const indent = ' '.repeat(align);
   return '`' + prefix + lines.map((line, i) => (i === 0 ? line : indent + line)).join('\n') + suffix + '`';
@@ -135,7 +146,7 @@ export function wrapMiniStrings(code: string, width = MINI_LINE_WIDTH): string {
       const eligible = ch !== "'" && j < code.length && !/[\\`]|\$\{/.test(content)
         && (ch === '"' ? multiline || tooWide : tooWide);
       if (eligible && splittable(content)) {
-        out += layout(content, column, width);
+        out += layout(content, column, width, rest.trimEnd().length);
       } else {
         out += literal;
       }

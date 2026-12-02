@@ -8,6 +8,7 @@ vi.mock('../../services/strudel', () => ({
   inspectTracks: vi.fn().mockResolvedValue([]),
 }));
 
+import { MINI_LINE_WIDTH } from '../../lib/mini-string-format';
 import { CommitSignal, TOOLS, getOpenAIToolSchemas, type AgentState, type ToolContext } from '../tools';
 import { validateCodeRuntime, validateCodeTranspiler, inspectTracks } from '../../services/strudel';
 
@@ -499,7 +500,7 @@ describe('commit', () => {
     expect(signal).toBeInstanceOf(CommitSignal);
     const code = (signal as CommitSignal).code;
     expect(code).toContain('note(`<[c3@2 g2@2]');
-    expect(code.split('\n').every(line => line.length <= 72)).toBe(true);
+    expect(code.split('\n').every(line => line.length <= MINI_LINE_WIDTH)).toBe(true);
   });
 });
 
