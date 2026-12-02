@@ -73,9 +73,14 @@ export function categoryFor(library: string, key: string, file: string) {
     const parts = decoded.split('/');
     const family = ({ Aerophones: '管乐 winds', Membranophones: '鼓 drum percussion', Chordophones: '弦乐 strings', Idiophones: '打击乐 percussion' } as Record<string, string>)[parts[0]];
     const instrument = parts.length > 3 ? parts[2] : null;
+    // VCSL files instruments by Hornbostel–Sachs, where a piano is a zither
+    // (chordophone) and a pipe organ an aerophone. Musicians look for them as
+    // keyboards, so they join the catalog's piano and organ groups.
+    const keyboard = instrument && /\bpiano\b/i.test(instrument) ? '钢琴 piano'
+      : instrument && /\borgan\b/i.test(instrument) ? '风琴 Organ' : null;
     const techniques = ['Staccato', 'Sustain', 'Vibrato', 'Pizzicato', 'Tremolo', 'Bowed', 'Plucked'];
     const articulation = techniques.find(value => parts.some(part => part.toLowerCase() === value.toLowerCase())) ?? null;
-    return { category: family && instrument ? family + ' · ' + instrument : null,
+    return { category: keyboard ?? (family && instrument ? family + ' · ' + instrument : null),
       categoryEvidence: family && instrument ? 'VCSL directory: ' + parts.slice(0, 3).join('/') : null, articulation };
   }
   return { category: null, categoryEvidence: null, articulation: null };
