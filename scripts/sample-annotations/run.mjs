@@ -77,10 +77,16 @@ async function download(file) {
   }
 }
 if (stage === 'download') {
-  for (let i = 0; i < files.length; i++) {
-    await download(files[i]);
-    if (i % 50 === 0) console.log('Downloaded', i+1, '/', files.length);
-  }
+  // Downloads run in parallel (ANNOTATION_CONCURRENCY, default 8); each file is fetched once.
+  const workers = Number(process.env.ANNOTATION_CONCURRENCY ?? 8);
+  if (!Number.isInteger(workers) || workers < 1 || workers > 32) throw Error('Concurrency must be between 1 and 32');
+  let nextDownload = 0, done = 0;
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (nextDownload < files.length) {
+      await download(files[nextDownload++]);
+      if (++done % 250 === 0) console.log('Downloaded', done, '/', files.length);
+    }
+  }));
   console.log('Download pass complete'); process.exit(0);
 }
 if (stage !== 'annotate') throw Error('Expected inventory, download, or annotate');
@@ -122,7 +128,7 @@ async function annotate(file, audio) {
   const resultFile = path.join(run,audio.sha256+'.json');
   const prior=await optional(resultFile);
   if (prior && (prior.status === 'valid' || !process.env.ANNOTATION_RETRY_INVALID)) return prior;
-  const request = annotationRequest(schema,prompt,{catalogCategory:file.category});
+  const request = annotationRequest(schema,prompt,{catalogCategory:file.category,gmAudition:Boolean(file.render?.font)});
   const validate = ajv.compile(request.schema);
   const text = request.prompt+'\nJSON Schema\n'+JSON.stringify(request.schema);
   let bytes = await readFile(audioFor(file));

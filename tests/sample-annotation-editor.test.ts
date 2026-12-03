@@ -157,3 +157,33 @@ it('updates categories by sample key and preserves the source across edits and r
   await createAnnotationEditor(root).updateCategory({ key, expectedCategory: null, category: 'percussion' });
   expect(await readCatalog()).toEqual(catalog);
 });
+
+it('applies a batch of style picks in one write, replacing the model guess, and clears them again', async () => {
+  const { edit } = await fixture();
+  const genresPath = join(root, 'public/sample-annotations/genres.json');
+  const other = { sha256: 'c'.repeat(64), styles: [{ id: 'jazz', role: 'ride', reason: 'model' }] };
+  await writeFile(genresPath, JSON.stringify({
+    0: { sha256: sha, styles: [{ id: 'city-pop', role: 'model role', reason: 'model' }, { id: 'house', role: 'perc', reason: 'model' }] },
+    9: other,
+  }));
+  const readGenres = async () => JSON.parse(await readFile(genresPath, 'utf8'));
+  const pick = { style: 'city-pop', role: '底鼓', reason: '人工试听', key: '808', index: 0, selected: true };
+  const second = { ...pick, role: '牛铃', key: 'RolandTR808_cb', index: 1 };
+
+  expect(await edit.pickStyles({ picks: [pick, second] })).toEqual({
+    0: { sha256: sha, styles: [
+      { id: 'house', role: 'perc', reason: 'model' },
+      { id: 'city-pop', role: '底鼓', reason: '人工试听', source: 'expert' },
+    ] },
+    1: { sha256: sha, styles: [{ id: 'city-pop', role: '牛铃', reason: '人工试听', source: 'expert' }] },
+  });
+  expect((await readGenres())[9]).toEqual(other);
+
+  expect(await edit.pickStyles({ picks: [{ ...second, selected: false }] })).toEqual({ 1: null });
+  expect((await readGenres())[1]).toBeUndefined();
+
+  const before = await readFile(genresPath, 'utf8');
+  await expect(edit.pickStyles({ picks: [{ ...pick, selected: false }, { ...pick, style: 'polka' }] })).rejects.toMatchObject({ status: 400 });
+  await expect(edit.pickStyles({ picks: [{ ...pick, selected: false }, { ...pick, index: 5 }] })).rejects.toMatchObject({ status: 404 });
+  expect(await readFile(genresPath, 'utf8')).toBe(before);
+});

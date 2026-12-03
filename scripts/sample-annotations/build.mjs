@@ -3,10 +3,14 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { applyExpertRelease, extractSoundDescription, summarizeSample, validRelease } from './listening-features.ts';
 import { buildInventory, categoryFromBrowseDirectory } from './catalog.ts';
+import { SYNTH_ANNOTATIONS } from './synth-annotations.ts';
+import { applyMeasuredEnvelope, withoutEnvelopeClaims } from './envelope.ts';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const dir=path.join(root,'.local/sample-annotations');
 const json=async file=>JSON.parse(await readFile(file,'utf8'));
+// A GM description leaves sustain and decay to the measured envelope.
+const gmDescription=(file,description)=>file.render?.font ? {...description,text:withoutEnvelopeClaims(description.text)} : description;
 async function optional(file) {
   try {return await json(file);} catch(error) {if(error.code!=='ENOENT') throw error;return null;}
 }
@@ -38,7 +42,9 @@ for(const file of inventory) {
       reason:download?.error ?? annotation?.errors ?? failure?.error ?? 'pending'});
   }
   if(!file.active && !file.catalogKey) continue;
-  if(!good && (file.library === 'featured' || file.render)) continue;
+  // Built-in synths are annotated by hand from their definitions, not by the listening model.
+  const synth=file.library==='synths' ? SYNTH_ANNOTATIONS[file.key+':'+file.index] : undefined;
+  if(!good && !synth && (file.library === 'featured' || file.render)) continue;
   const key=file.catalogKey ?? file.key;
   const sound=file.render && file.render.variant===undefined ? key : key+':'+file.index;
   const a=good ? annotation.annotation : null;
@@ -50,7 +56,7 @@ for(const file of inventory) {
     id:file.id,sha256:download?.sha256 ?? null,index:file.index,rootNote:file.rootNote,
     articulation:file.articulation,
     features,
-    ...(a && extractSoundDescription(a) && { soundDescription: extractSoundDescription(a), descriptionStatus: 'model_initial' }),
+    ...(a && extractSoundDescription(a) && { soundDescription: gmDescription(file, extractSoundDescription(a)), descriptionStatus: 'model_initial' }),
     annotationStatus:good ? 'model_initial' : 'unavailable',
     ...(file.render && { rendered: true }),
     playback:file.rootNote ? 'note('+JSON.stringify(file.rootNote)+').s('+JSON.stringify(sound)+')' :
@@ -58,6 +64,11 @@ for(const file of inventory) {
   };
   if(!groups.has(key)) groups.set(key,{key,aliases:file.aliases,category:file.category,
     categoryEvidence:file.categoryEvidence,summary:'',variants:[]});
+  if(synth) Object.assign(variant,{features:synth.features,soundDescription:synth.soundDescription,
+    descriptionStatus:'expert_confirmed',annotationStatus:'expert_confirmed'});
+  // The envelope measured from the audio (measure-envelopes.mjs) replaces the model's judgement.
+  const measured=download?.sha256 && (await optional(path.join(dir,'envelopes',download.sha256+'.json')))?.envelope;
+  if(measured && !synth) applyMeasuredEnvelope(variant,measured);
   groups.get(key).variants.push(validRelease(expert) ? applyExpertRelease(variant, expert) : variant);
 }
 for(const group of groups.values()) {

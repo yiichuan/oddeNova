@@ -27,6 +27,26 @@ await build({configFile:false,root,logLevel:'error',base:'/bundle/',define:{'pro
   rollupOptions:{output:{inlineDynamicImports:true}},
 }});
 const permitted=new Set();
+// A GM preset's audition clip: one cycle of 8 s in sixteen half-second steps. A 3 s held note lets
+// the sustain and natural release be heard, then after a rest the root, third, fifth and octave
+// as short notes, and a held triad to end. Two short repeated notes, the old clip, made every
+// preset sound like a blip, whatever the instrument. Notes are MIDI numbers around the preview note.
+const GM_AUDITION_SECONDS=8;
+function midi(name) {
+  const match=/^([a-g])([#sb]?)(-?\d+)$/i.exec(name);
+  if(!match) throw Error('Unknown preview note '+name);
+  const step={c:0,d:2,e:4,f:5,g:7,a:9,b:11}[match[1].toLowerCase()];
+  return 12*(Number(match[3])+1)+step+(match[2]==='b'?-1:match[2]?1:0);
+}
+function gmAudition(rootNote,sound,singlePitch=false) {
+  // Presets previewed at the very top (c7 and up) have no samples an octave higher, so the
+  // phrase there goes down from the preview note instead of up.
+  const top=midi(rootNote ?? 'c4');
+  const r=top>=96 ? top-12 : top;
+  // A few presets only have samples around their preview note: the same clip, on that one pitch.
+  const n=offset=>singlePitch ? top : r+offset;
+  return 'setcps(0.125); note("'+top+'@6 ~@2 '+n(0)+' '+n(4)+' '+n(7)+' '+n(12)+' ['+n(0)+','+n(4)+','+n(7)+']@3 ~").'+sound;
+}
 const runs=['scene-eval','deepseek-eval','full-catalog-eval','model-search-eval'];
 const cachedFonts=await Promise.all(runs.map(
   name=>readdir(path.join(root,'.local/sample-annotations',name,'blind/fonts')).catch(()=>[])));
@@ -151,7 +171,9 @@ try {
   }
   if(timbres) {
     const pending=[];
-    for(const item of inventory.filter(item=>item.render && (!renderLibrary || item.library===renderLibrary))) {
+    const renderKeys=new Set((process.env.RENDER_KEYS ?? '').split(',').filter(Boolean));
+    for(const item of inventory.filter(item=>item.render && (!renderLibrary || item.library===renderLibrary)
+      && (!renderKeys.size || renderKeys.has(item.key)))) {
       try {await access(path.join(raw,item.id+'.wav'));} catch {pending.push(item);}
     }
     let next=0;
@@ -171,8 +193,14 @@ try {
         permitted.add(item.id);
         const key=item.render.variant===undefined?item.key:item.key+':'+item.index;
         const sound='s('+JSON.stringify(key)+')';
-        const code='setcps(1); '+(item.rootNote?'note('+JSON.stringify(item.rootNote)+').'+sound:sound)+'.struct("x ~")';
-        const rendered=await evaluate('window.renderClip('+JSON.stringify(item.id)+','+JSON.stringify(code)+',2,2)');
+        const code=item.render.font ? gmAudition(item.rootNote,sound)
+          : 'setcps(1); '+(item.rootNote?'note('+JSON.stringify(item.rootNote)+').'+sound:sound)+'.struct("x ~")';
+        const seconds=item.render.font ? GM_AUDITION_SECONDS : 2;
+        const render=code=>evaluate('window.renderClip('+JSON.stringify(item.id)+','+JSON.stringify(code)+',1,'+seconds+')');
+        const rendered=await render(code).catch(error=>{
+          if(!item.render.font || !/No soundfont zone/.test(error.message)) throw error;
+          return render(gmAudition(item.rootNote,sound,true));
+        });
         results.push({id:item.id,key:item.key,index:item.index,...rendered});
         console.log('Rendered',item.key,item.index);
       } catch(error) {

@@ -87,7 +87,7 @@ it('links tool results and lists previously expanded names without repeating fil
  const messages = chat.mock.calls[2][0];
  expect(messages[5].tool_calls?.[0].id).toBe('details-again');
  expect(messages[6]).toMatchObject({role:'tool',tool_call_id:'details-again'});
- expect(messages[6].content).toContain('全部已读音色：["piano"]');
+ expect(messages[6].content).toContain('All opened sounds: ["piano"]');
  expect(messages[6].content).toContain('unknown');
  expect(messages[6].content).not.toContain('soft original recording');
 });
@@ -164,7 +164,7 @@ it('times out even when a model request never settles', async () => {
   }
 });
 
-it('returns candidates to the same main agent, which resumes without receiving the catalog',async()=>{
+it('returns candidates to the same main agent, which resumes without receiving the catalog or guide',async()=>{
  mockCatalog();
  const {createSampleRetriever}=await import('../sample-retriever');const {runAgentLoop}=await import('../loop');
  const mains:ChatMsg[][]=[];let count=0;let retrievals=0;
@@ -180,8 +180,32 @@ it('returns candidates to the same main agent, which resumes without receiving t
  }};
  const result=await runAgentLoop({initialCode:'s("bd")',instruction:'scene',locale:'zh',systemPrompt:'main system',llm,sampleSearch:createSampleRetriever(llm)});
  expect(result.committed).toBe(true);expect(mains).toHaveLength(2);expect(retrievals).toBe(2);
- expect(JSON.stringify(mains)).not.toContain('rounded attack');expect(JSON.stringify(mains)).not.toContain('soft original recording');expect(JSON.stringify(mains[1])).toContain('piano:2');
+ // The main agent sees only its candidates, each with its own overview and description.
+ expect(JSON.stringify(mains[0])).not.toContain('rounded attack');expect(JSON.stringify(mains)).not.toContain('Columns:');
+ expect(JSON.stringify(mains[1])).toContain('piano:2');
+ expect(JSON.parse(String(mains[1].find(m=>m.role==='tool')!.content)).results[0].candidates[0])
+  .toMatchObject({overview:'rounded attack',description:'soft original recording',associations:['felt']});
  expect(mains[1].filter(m=>m.role==='tool')).toHaveLength(1);
  const toolReply=mains[1].find(m=>m.role==='tool')!;
  expect(JSON.parse(String(toolReply.content))).toMatchObject({ok:true,results:[{id:'keys',ok:true},{id:'drums',ok:false}]});
+});
+
+it('gives both models English categories, descriptions and associations',async()=>{
+ const chinese={...catalog,samples:[{...catalog.samples[0],variants:[{...catalog.samples[0].variants[0],
+  soundDescription:{text:'柔和的钢琴',associations:['毛毡']}}]}]};
+ const {textKey}=await import('../../lib/sample-guide');
+ const english=Object.fromEntries([['钢琴 piano','Piano'],['柔和的钢琴','Soft piano'],['毛毡','felt']].map(([zh,en])=>[textKey(zh),en]));
+ vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+  ok:true,json:async()=>url.endsWith('/guide.json') ? {piano:'Soft keys'} : url.endsWith('/catalog-english.json') ? english : chinese,
+ })));
+ const {createSampleRetriever}=await import('../sample-retriever');
+ const messages:ChatMsg[][]=[];
+ const chat=vi.fn<LLMCaller['chatWithTools']>(async m=>{messages.push(m);return m.length===3 ? expand() : reply();});
+ const [result]=await createSampleRetriever({chatWithTools:chat})({queries:[{id:'keys',query:'soft piano'}]});
+ expect(messages[0][1].content).toContain('@ Piano (1 sounds)');
+ expect(messages[1][4].content).toContain('@ piano | Piano');
+ expect(messages[1][4].content).toContain('|Soft piano|felt|');
+ // Only the retriever's own instructions stay in Chinese.
+ expect(JSON.stringify(messages.map(m=>m.slice(1)))).not.toMatch(/[㐀-鿿]/);
+ expect(result.ok && result.candidates[0]).toMatchObject({category:'Piano',overview:'Soft keys',description:'Soft piano',associations:['felt']});
 });

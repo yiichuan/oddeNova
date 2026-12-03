@@ -17,7 +17,9 @@ node --import=tsx/esm scripts/sample-annotations/build.mjs FINGERPRINT
 
 清单包含六份采样索引、示例曲目《360》的两个外部采样、GM SoundFont 和内置合成器及噪声源。索引路径沿用播放端的修复逻辑。Dirt Samples 被同名音色覆盖的文件可通过 `dirt_` 名称检索和播放。示例音频以 `cover360_` 名称注册，曲目代码中的原有名称照常可用。
 
-渲染命令使用本机 Chrome 和播放引擎，为每个 GM 预设、内置音色的默认设置和 Bytebeat 内置预设生成独立的干声试听片段。GM 的试听音高沿用浏览目录；这份标注描述所听音区，检索返回相同预设索引和示例音高。波形的短名称作为别名记录。自定义合成参数和用户曲目动态加载的任意外部音频需提供具体的试听素材后再标注。
+渲染命令使用本机 Chrome 和播放引擎，为每个 GM 预设生成 8 秒的干声试听片段：先按住根音约 3 秒，停顿后依次弹根音、三度、五度、八度，最后按住三和弦，让持续段、短音起音和和弦厚度都能被听到。标注请求会附上这段结构的说明，要求模型描述音色而不是音符，并且不在描述里评价能否保持、怎样衰减：模型对此常听错，包络以实测为准。即使这样提示，模型仍会写出这类判断，构建和 `patch-rendered.mjs` 写入 GM 描述时会删掉谈起音、保持、衰减、余音的分句（`withoutEnvelopeClaims`），只剩这类分句的描述保持原样。GM 的试听音高沿用浏览目录；这份标注描述所听音区，检索返回相同预设索引和示例音高。波形的短名称作为别名记录。
+
+内置合成器、噪声源和 Bytebeat 预设由播放引擎按少数参数生成，听感可以从定义直接写出，不交给模型标注：手写条目在 `scripts/sample-annotations/synth-annotations.ts`，构建时作为人工确认值写入目录。只重标 GM 而本机没有其他采样库的标注数据时，可用 `node --import=tsx/esm scripts/sample-annotations/patch-rendered.mjs FINGERPRINT` 只改写目录中的渲染音色；它同时把 `genres.json` 中旧试听音频的曲风条目移到新的音频哈希。自定义合成参数和用户曲目动态加载的任意外部音频需提供具体的试听素材后再标注。
 
 音频渲染和模型标注都可续跑。用 `RENDER_LIBRARY=synths` 或 `RENDER_LIBRARY=gm` 单独渲染，用 `ANNOTATION_LIBRARIES=gm,synths,featured` 处理新增音色。缺少渲染文件的项目留在待处理清单。若两步并行，可加 `ANNOTATION_WATCH_RENDERS=1` 持续处理新生成的音频。用 `ANNOTATION_RETRY_INVALID=1` 重试已有的不合格标注。超过 30 秒的源文件提交前 30 秒供模型分析，完整原音仍可试听。
 
@@ -26,6 +28,14 @@ node --import=tsx/esm scripts/sample-annotations/build.mjs FINGERPRINT
 已知类别由目录依据确定。模型使用不含 source 的 v2.1 结构，仅补听感。未知类别使用 v2.0 结构，来源候选留给复核。内容相同的文件复用初标，类别和播放映射仍以各自目录为准。构建选样目录时，来源类别为空的采样可用明确的浏览分组补齐，例如将 `909` 归为底鼓。人工修订优先，更多采样和鼓机杂项等兜底分组不参与补齐。
 
 构建后，`summary.json` 报告覆盖率，`review-queue.json` 列出失败和待处理引用，`names.json` 保存名称级汇总。结构不合格的输出不会进入听感排序。原始音频和响应保存在 Git 忽略目录，公共目录发布结构化观察、播放映射及供人工复核的声音描述，供检索按需展开。
+
+## 实测包络
+
+起音、衰减和尾音直接从音频测得，不交给听感模型判断。`scripts/sample-annotations/envelope.ts` 以 20 毫秒窗口、5 毫秒步长计算响度，测出起音时长（到峰值 6 dB 以内）、起音后的回落、能否保持、自然衰减到听不见（低于峰值 40 dB 或落进录音底噪）的时长、全长、是否在仍然响亮时被文件截断，以及文件里有几次发声。GM 预设在试听片段的第一个音上测量，这个音按住 3 秒，看的是按住时声音能否持续；其他采样测整个文件，因为播放时整段文件都会放完。
+
+运行 `node --import=tsx/esm scripts/sample-annotations/measure-envelopes.mjs` 需要先下载采样音频（`run.mjs download`）并渲染 GM 试听（`render-blind.mjs --timbres`）。结果按音频哈希缓存在 `.local/sample-annotations/envelopes/`，完整构建也会读取。目录中每个变体带 `measuredEnvelope`，模型给出的 attack、shape、tail 被实测值替换；人工确认过的听感特征保持不变，只附上实测。检索模型展开音色详情时可以看到「实测包络」一列，返回给主 Agent 的候选带一句实测包络描述，音色库详情在「包络」下显示实测。内置合成器保留手写的包络。
+
+GM 播放按 WebAudioFont 的规则使用音色包自带的音量包络：标记 `ahdsr` 的区域（钢琴、拨奏、敲击等会自然衰减的乐器）按住时先保持 0.5 秒，2 秒时降到一半，5 秒时消失；未标记的区域（风琴、铺底等）按住多久响多久。869 个 GM 预设中有 511 个使用这种包络。只重渲染了播放有变化的预设时，可用 `patch-rendered.mjs FINGERPRINT --keep-annotations` 更新音频哈希而保留原有标注。
 
 ## 专家更新
 
@@ -65,4 +75,6 @@ v26 中英文提示词指导创作模型在需要比较音色时查询候选，�
 
 每批检索最多等待180秒，包含目录加载和所有展开轮次，用户取消会传到模型请求。主 Agent 可保留有效组，仅调整失败需求或使用现有合法音源继续创作。`retrievalUsage` 累计每一轮实际模型请求的用量。首轮导览在 DeepSeek Flash 实验中约 4.3 万输入 token，后续轮次还携带检索历史。
 
-`public/sample-annotations/guide.json` 保存离线生成的名称级听感概览。检索按当前目录组织类别并读取当前文件详情，新增音色在没有离线概览时使用其目录摘要。修改文件标注后应在下一次发布导览时更新受影响的概览。重新生成时可运行 `node --import=tsx/esm --env-file=.env.local scripts/sample-annotations/hierarchical-eval.ts`，核对实验目录生成的 `guide.json` 后替换公共导览。评测脚本仍保留全库结构化对照。
+`public/sample-annotations/guide.json` 保存离线生成的名称级听感概览。检索按当前目录组织类别并读取当前文件详情，新增音色在没有离线概览时使用其目录摘要。检索模型和主 Agent 读到的目录文字都是英文：导览、展开后的文件详情（类别、声音描述、听感联想、实测包络、曲风推荐的声部与理由）以及返回给主 Agent 的候选。采样库页面仍显示中文。中文到英文的对照由 `scripts/sample-annotations/translate-english.ts` 生成，写入 `public/sample-annotations/catalog-english.json`（类别、描述、联想）和 `genres-english.json`（曲风推荐），键是中文原文的短哈希（`textKey`），文件里只有英文；按原文缓存在 `.local/sample-annotations/english-cache.json`，重跑只翻译新增或改动的文字；缺少译文的文字按中文原样发送。返回给主 Agent 的每个候选带该音色的导览概览（overview）、该文件的英文描述与联想、英文实测包络、结构化特征和播放代码。
+
+修改文件标注后，先运行 `DEEPSEEK_API_KEY=... node --import=tsx/esm scripts/sample-annotations/translate-english.ts`，再运行 `DEEPSEEK_API_KEY=... node --import=tsx/esm scripts/sample-annotations/build-guide.ts` 更新导览：它从当前目录为每个音色名称写英文概览，输入包括听感特征、英文描述、联想和实测包络，包络说法以实测为准；结果按输入内容缓存在 `.local/sample-annotations/guide-overviews/`，只重写输入有变化的音色，最后改写公共 `guide.json`。加 `--dry-run` 可查看需要重写的数量。`hierarchical-eval.ts` 保留全库结构化对照实验。

@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import Ajv from 'ajv';
-import { annotationRequest, selectionRecord } from '../scripts/sample-annotation-policy.mjs';
+import { annotationRequest, GM_AUDITION_NOTE, selectionRecord } from '../scripts/sample-annotation-policy.mjs';
+import { SYNTH_ANNOTATIONS } from '../scripts/sample-annotations/synth-annotations';
+import { validFeatures, validSoundDescription } from '../scripts/sample-annotations/listening-features';
 import { buildInventory } from '../scripts/sample-annotations/catalog';
 const schema=JSON.parse(readFileSync('docs/sample-annotation-schema-v2.json','utf8'));
 describe('sample inventory and category policy',()=>{
@@ -33,6 +35,17 @@ describe('sample inventory and category policy',()=>{
   expect(unknown.category).toBeNull();
   expect(unknown.categoryCandidatesForReview).toEqual({family:'synth'});
   expect(new Ajv().compile(req.schema)).toBeTypeOf('function');
+  expect(req.prompt).not.toContain(GM_AUDITION_NOTE);
+  expect(annotationRequest(schema,'test',{catalogCategory:'萨克斯',gmAudition:true}).prompt.endsWith(GM_AUDITION_NOTE)).toBe(true);
+ });
+ it('has a valid hand-written annotation for every built-in synth sound, and none for others',()=>{
+  const synths=buildInventory(process.cwd()).filter(f=>f.library==='synths');
+  const keys=synths.map(f=>f.render.variant===undefined?f.key+':0':f.key+':'+f.index);
+  expect(Object.keys(SYNTH_ANNOTATIONS).sort()).toEqual([...keys].sort());
+  for(const [key,entry] of Object.entries(SYNTH_ANNOTATIONS)) {
+   expect(validFeatures(entry.features),key).toBe(true);
+   expect(validSoundDescription(entry.soundDescription),key).toBe(true);
+  }
  });
 });
 

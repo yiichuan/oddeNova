@@ -1,7 +1,10 @@
 /**
- * A style card: what a practitioner of the style knows, written as knowledge
- * for the composer to choose from — a starting point, not a template. Markdown
- * under fixed `###` headings (see STYLE_CARD_SECTIONS).
+ * A style card: an industry practitioner's reading of the style, written as
+ * composition knowledge the composer studies before writing the score — a
+ * starting point, not a template. It speaks only in musical terms (rhythm,
+ * harmony, voicing, instrumentation and the character of each sound), never in
+ * code, playback parameters or this app's sample names. Markdown under fixed
+ * `###` headings (see STYLE_CARD_SECTIONS).
  */
 export type StyleCardContent = string;
 

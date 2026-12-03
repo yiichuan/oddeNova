@@ -18,6 +18,13 @@ describe('style library', () => {
     }
   });
 
+  // A card is a practitioner's reading of the style, not instructions for this app's code or sample library.
+  it('keeps cards free of code and sample names', () => {
+    for (const id of STYLE_IDS) {
+      expect(STYLE_CARDS[id], id).not.toMatch(/`|Strudel|检索|orbit|\bgm_|\.\w+\(/);
+    }
+  });
+
   // Exemplars arrive later; whatever is filled in must be a score writeScore can play.
   it('keeps every exemplar complete and translatable', () => {
     for (const [id, exemplars] of Object.entries(STYLE_EXEMPLARS)) {

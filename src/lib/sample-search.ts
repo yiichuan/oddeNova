@@ -1,3 +1,5 @@
+import type { MeasuredEnvelope } from './measured-envelope';
+
 export interface ListeningFeatures {
   structure: { event_form: string; pitchedness: string };
   timbre: { brightness: string; body: string; texture_tags: string[]; distortion: string };
@@ -22,6 +24,8 @@ export interface SampleVariant {
   annotationStatus: 'model_initial' | 'expert_confirmed' | 'unavailable';
   playback: string;
   rendered?: true;
+  /** The sound's loudness contour, measured from its audio. */
+  measuredEnvelope?: MeasuredEnvelope;
 }
 export interface SearchSample {
   key: string;

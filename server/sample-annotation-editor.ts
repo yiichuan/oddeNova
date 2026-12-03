@@ -5,7 +5,9 @@ import { dirname, join } from 'node:path';
 import type { Plugin } from 'vite';
 import { applyExpertRelease, extractSoundDescription, validSoundDescription, summarizeSample, validFeatures, validRelease, type ExpertRelease } from '../scripts/sample-annotations/listening-features';
 import type { SearchCatalog } from '../src/lib/sample-search';
-import type { GenreAnnotation } from '../src/sample-library/genre-annotation';
+import type { GenreAnnotation, StylePick } from '../src/sample-library/genre-annotation';
+import type { SampleGenres } from '../src/lib/sample-guide';
+import { STYLE_IDS } from '../src/agent/styles/catalog';
 import type { AnnotationCommand, AnnotationDraft, AnnotationReview, SampleCategory, SampleCategoryUpdate } from '../src/sample-library/annotation-editor-types';
 
 class EditorError extends Error {
@@ -47,6 +49,7 @@ export function createAnnotationEditor(root: string) {
   const data = join(root, '.local/sample-annotations');
   const catalogFile = join(root, 'public/sample-annotations/catalog.json');
   const releaseFile = join(data, 'expert-releases.json');
+  const genresFile = join(root, 'public/sample-annotations/genres.json');
   let queue: Promise<unknown> = Promise.resolve();
 
   async function run(hash: string, command?: AnnotationCommand): Promise<AnnotationReview> {
@@ -172,9 +175,52 @@ export function createAnnotationEditor(root: string) {
     return { category: sample.category, originalCategory: sample.originalCategory };
   }
 
+  // Applies a batch of picks in order and writes genres.json once. A pick marks one sound (every
+  // file of `name:index`) as the style's sound for an instrument, or clears the style from it; a
+  // mark replaces the style's model guess on those files, clearing removes both. Nothing is written
+  // unless every pick is valid.
+  async function pickStyles(command: { picks?: unknown }): Promise<Record<string, SampleGenres[string] | null>> {
+    const picks = command?.picks;
+    const text = (value: unknown) => typeof value === 'string' && value.trim().length > 0 && value.length <= 200 && !/[\r\n]/.test(value);
+    if (!Array.isArray(picks) || !picks.length || picks.length > 200 || picks.some((pick: StylePick) => !pick
+      || !STYLE_IDS.includes(pick.style) || !text(pick.role) || !text(pick.reason)
+      || typeof pick.key !== 'string' || !Number.isInteger(pick.index) || typeof pick.selected !== 'boolean')) {
+      throw new EditorError(400, '曲风标注格式无效。');
+    }
+    const catalog = await readJson<SearchCatalog>(catalogFile);
+    const genres = await optionalJson<SampleGenres>(genresFile) ?? {};
+    const touched = new Set<string>();
+    for (const pick of picks as StylePick[]) {
+      const variants = catalog.samples.find(sample => sample.key === pick.key)?.variants
+        .filter(variant => variant.index === pick.index && shaPattern.test(variant.sha256 ?? '')) ?? [];
+      if (!variants.length) throw new EditorError(404, `${pick.key}:${pick.index} 已不在目录中，请刷新页面。`);
+      for (const variant of variants) {
+        const entry = genres[variant.id]?.sha256 === variant.sha256 ? genres[variant.id] : undefined;
+        const styles = (entry?.styles ?? []).filter(style => style.id !== pick.style);
+        if (pick.selected) styles.push({ id: pick.style, role: pick.role.trim(), reason: pick.reason.trim(), source: 'expert' });
+        if (styles.length) genres[variant.id] = { sha256: variant.sha256!, styles };
+        else delete genres[variant.id];
+        touched.add(variant.id);
+      }
+    }
+    await mkdir(dirname(genresFile), { recursive: true });
+    const temp = genresFile + '.' + randomUUID() + '.tmp';
+    try {
+      // One variant per line, as the annotation script writes it, so diffs stay readable.
+      await writeFile(temp, '{\n' + Object.entries(genres).map(([id, value]) => JSON.stringify(id) + ':' + JSON.stringify(value)).join(',\n') + '\n}\n', { flag: 'wx' });
+      await rename(temp, genresFile);
+    } finally {
+      await rm(temp, { force: true });
+    }
+    return Object.fromEntries([...touched.keys()].map(id => [id, genres[id] ?? null]));
+  }
+
   return Object.assign(
     (hash: string, command?: AnnotationCommand) => enqueue(() => run(hash, command)),
-    { updateCategory: (command: SampleCategoryUpdate) => enqueue(() => updateCategory(command)) },
+    {
+      updateCategory: (command: SampleCategoryUpdate) => enqueue(() => updateCategory(command)),
+      pickStyles: (command: { picks?: unknown }) => enqueue(() => pickStyles(command)),
+    },
   );
 }
 
@@ -189,7 +235,7 @@ function isLocal(req: IncomingMessage) {
     : origin === 'http://' + req.headers.host;
 }
 
-async function readBody(req: IncomingMessage) {
+async function readBody(req: IncomingMessage, limit = 8192) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
     throw new EditorError(415, '请求必须使用 JSON。');
   }
@@ -198,7 +244,7 @@ async function readBody(req: IncomingMessage) {
   for await (const part of req.iterator({ destroyOnReturn: false })) {
     const chunk = Buffer.from(part);
     size += chunk.length;
-    if (size > 8192) {
+    if (size > limit) {
       req.resume();
       throw new EditorError(413, '请求过大。');
     }
@@ -248,6 +294,10 @@ export function sampleAnnotationEditor(): Plugin {
             const id = hash.slice('genre/'.length);
             if (!shaPattern.test(id)) throw new EditorError(400, '变体 ID 无效。');
             respond(res, 200, await lookupGenre(id));
+            return;
+          }
+          if (hash === 'style-pick' && req.method === 'POST') {
+            respond(res, 200, await edit.pickStyles(await readBody(req, 65536)));
             return;
           }
           if (hash === 'category' && req.method === 'POST') {

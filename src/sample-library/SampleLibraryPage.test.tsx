@@ -5,7 +5,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { SearchCatalog } from '../lib/sample-search';
 import SampleLibraryPage from './SampleLibraryPage';
+import { stylePage } from './style-passages';
 import { serializeFullCatalog } from '../lib/sample-catalog-context';
+import { detailHeading, detailLegend, variantDetailText } from '../lib/sample-guide';
+
+// The style view plays its passage through the Strudel engine; here it only records what would play.
+const strudel = vi.hoisted(() => ({ play: vi.fn(async () => true), stop: vi.fn() }));
+vi.mock('../hooks/useStrudel', () => ({
+  useStrudel: () => ({ ...strudel, setRoot: () => {}, isPlaying: true, engineReady: true, error: null }),
+}));
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let root: Root | null;
@@ -21,6 +29,12 @@ afterEach(() => {
 const catalogPath = '/sample-annotations/catalog.json';
 const readPublicJson = (path: string) => JSON.parse(readFileSync('public' + path, 'utf8'));
 const catalog = readPublicJson(catalogPath) as SearchCatalog;
+const genres = readPublicJson('/sample-annotations/genres.json') as Record<string, { sha256: string; styles: { id: string; source?: string }[] }>;
+/** Codes (`name:index`) of the variants genres.json files under a style, as the page lists them. */
+const styleCodes = (sample: SearchCatalog['samples'][number], style: string) => [...new Set(sample.variants
+  .filter(variant => genres[variant.id]?.sha256 === variant.sha256 && genres[variant.id].styles.some(item => item.id === style))
+  .map(variant => `${sample.key}:${variant.index}`))].sort();
+const rowCodes = (host: HTMLElement) => [...new Set(rows(host).map(row => row.querySelector('code')?.textContent))].sort();
 const fixture = {
   ...catalog,
   samples: catalog.samples.filter(sample => ['808cy', '808sd', 'piano'].includes(sample.key)),
@@ -80,25 +94,29 @@ function directoryHeading(host: HTMLElement, title: string) {
     .find(button => button.children[1]?.textContent === title)!;
 }
 
-it('shows the selected variant exactly as serialized in the full catalog after filtering', async () => {
+it('shows the selected variant exactly as the retriever gets it after filtering', async () => {
   mockFetch();
   const host = await render();
   await search(host, 'piano');
   const sample = fixture.samples.find(item => item.key === 'piano')!;
   const serialized = serializeFullCatalog(fixture);
-  const snippet = serialized.variantTexts.get(sample.variants[0])!;
+  const variantText = serialized.variantTexts.get(sample.variants[0])!;
+  const english = new Map(Object.entries(readPublicJson('/sample-annotations/catalog-english.json') as Record<string, string>));
+  const snippet = detailHeading(sample, english) + '\n' + variantDetailText(variantText, sample.variants[0], english);
+  expect(snippet).not.toMatch(/[㐀-鿿]/);
   const preview = host.querySelector('[aria-label="当前变体的模型输入"]')!;
   const text = preview.textContent;
   expect(text).toBe(snippet);
   expect(text).not.toContain('annotationStatus');
   expect(text).not.toContain('model_initial');
-  expect(serialized.text).toContain(snippet);
+  expect(serialized.text).toContain(variantText);
   expect(snippet).not.toContain('\nv1|');
-  const columns = serialized.legend.split('\n')[1].slice('列顺序：'.length).split('|')
-    .map(column => column.replace('(逗号分隔)', ''));
+  const columns = detailLegend(false).split('\n')[1].slice('Columns: '.length).split('|')
+    .map(column => column.replace('(comma-separated)', ''));
   const values = snippet.split('\n')[1].split('|');
   const fields = [...preview.querySelectorAll<HTMLElement>('[title]')];
-  expect(fields.slice(2).map(field => field.title.match(/\((\w+)\)/)?.[1])).toEqual(columns);
+  expect(fields.slice(2).map(field => field.title.match(/\((\w+)\)/)?.[1]))
+    .toEqual(columns);
   expect(fields.slice(2).map(field => field.textContent)).toEqual(values);
 
   const fieldsButton = host.querySelector<HTMLButtonElement>('.sl-model-fields button')!;
@@ -106,7 +124,7 @@ it('shows the selected variant exactly as serialized in the full catalog after f
   expect(fieldsPanel.hidden).toBe(true);
   await click(fieldsButton);
   expect(fieldsPanel.hidden).toBe(false);
-  expect(fieldsPanel.querySelector('.sl-model-field-legend')?.textContent).toBe(serialized.legend);
+  expect(fieldsPanel.querySelector('.sl-model-field-legend')?.textContent).toBe(detailLegend(false));
 });
 
 it('labels an empty model input cell on its closing separator', async () => {
@@ -327,9 +345,14 @@ it('offers a working retry after a failed catalog request', async () => {
 
 it('keeps annotations visible and can retry when loading the audio indexes fails', async () => {
   const fetchMock = mockFetch();
-  fetchMock.mockImplementationOnce(async () => ({ ok: true, json: async () => fixture }));
-  fetchMock.mockRejectedValueOnce(new Error('offline'));
+  const loaded = fetchMock.getMockImplementation()!;
+  let offline = true;
+  fetchMock.mockImplementation(async (path: string) => {
+    if (offline && path.startsWith('/sample-index/')) throw new Error('offline');
+    return loaded(path);
+  });
   const host = await render();
+  offline = false;
   expect(host.querySelector('.sl-code')).not.toBeNull();
   expect(host.querySelector('.sl-preview-button')).toBeNull();
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('试听索引加载失败');
@@ -375,14 +398,18 @@ it('replaces an excluded variant and clears the search and filters', async () =>
 });
 
 it('finds matching variants by genre in the search box and genre filter', async () => {
-  const bass = catalog.samples.find(sample => sample.key === 'gm_electric_bass_finger')!;
+  // A sound with some, not all, of its variants filed under city pop, so the genre narrows the list.
+  const bass = catalog.samples.find(sample => {
+    const codes = styleCodes(sample, 'city-pop').length;
+    return codes > 0 && codes < new Set(sample.variants.map(variant => variant.index)).size;
+  })!;
   mockFetch({ ...catalog, samples: [bass] });
   const host = await render();
-  await search(host, 'gm_electric_bass_finger City Pop');
-  expect(rows(host)).toHaveLength(1);
-  expect(rows(host)[0].querySelector('code')?.textContent).toBe('gm_electric_bass_finger:2');
+  const cityPop = styleCodes(bass, 'city-pop');
+  await search(host, `${bass.key} City Pop`);
+  expect(rowCodes(host)).toEqual(cityPop);
 
-  await search(host, 'gm_electric_bass_finger');
+  await search(host, bass.key);
   expect(rows(host)).toHaveLength(bass.variants.length);
   const select = host.querySelector('option[value="city-pop"]')!.closest('select')!;
   expect(select.disabled).toBe(false);
@@ -390,8 +417,7 @@ it('finds matching variants by genre in the search box and genre filter', async 
     select.value = 'city-pop';
     select.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  expect(rows(host)).toHaveLength(1);
-  expect(rows(host)[0].querySelector('code')?.textContent).toBe('gm_electric_bass_finger:2');
+  expect(rowCodes(host)).toEqual(cityPop);
   await click(host.querySelector<HTMLButtonElement>('button[aria-label="移除 城市流行 / City pop"]')!);
   expect(rows(host)).toHaveLength(bass.variants.length);
 });
@@ -576,7 +602,7 @@ it('keeps published AI values visible without offering editing in production', a
   expect(fetchMock.mock.calls.every(([path]) => !path.startsWith('/api/local/'))).toBe(true);
 });
 
-it('displays and edits descriptions without including them in model input', async () => {
+it('displays and edits descriptions, which the model input includes', async () => {
   const { AnnotationEditor } = await import('./AnnotationEditor');
   const sample = structuredClone(fixture.samples[0]);
   const variant = sample.variants[0];
@@ -598,7 +624,7 @@ it('displays and edits descriptions without including them in model input', asyn
   const host = await render();
   expect(host.querySelector('[aria-label="声音描述"]')?.textContent).toContain(description.text);
   expect(host.querySelector('[aria-label="声音描述"]')?.textContent).toContain('机械引擎');
-  expect(host.querySelector('[aria-label="当前变体的模型输入"]')?.textContent).not.toContain('机械引擎');
+  expect(host.querySelector('[aria-label="当前变体的模型输入"]')?.textContent).toContain('机械引擎');
   const guard = vi.fn();
   await act(async () => root?.render(<AnnotationEditor hash={variant.sha256!} annotationStatus="model_initial"
     references={[]} onGuardChange={guard} onPublished={() => {}} />));
@@ -613,4 +639,64 @@ it('displays and edits descriptions without including them in model input', asyn
   await click(save);
   expect(commands[0].soundDescription).toEqual({ text: '修订后的轰鸣声', associations: ['机械引擎'] });
   expect(guard).toHaveBeenLastCalledWith(null);
+});
+
+it('re-plays the style passage with a swapped sound and saves picks only when 保存 is clicked', async () => {
+  window.history.replaceState(null, '', '/sample-library?view=styles');
+  const reload = vi.spyOn(stylePage, 'reload').mockImplementation(() => {});
+  const fetchMock = mockFetch(catalog);
+  const posts: unknown[] = [];
+  fetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/api/local/sample-annotations/style-pick') {
+      const body = JSON.parse(String(init?.body)) as { picks: { style: string; role: string; reason: string; key: string; index: number }[] };
+      posts.push(body);
+      return { ok: true, json: async () => Object.fromEntries(body.picks.flatMap(pick => catalog.samples
+        .find(sample => sample.key === pick.key)!.variants.filter(variant => variant.index === pick.index)
+        .map(variant => [variant.id, {
+          sha256: variant.sha256, styles: [{ id: pick.style, role: pick.role, reason: pick.reason, source: 'expert' }],
+        }]))) };
+    }
+    return { ok: true, json: async () => path === catalogPath ? catalog : readPublicJson(path) };
+  });
+  // A gm_epiano1 sound not yet filed under city pop, so ticking it marks it.
+  const epiano = catalog.samples.find(sample => sample.key === 'gm_epiano1')!;
+  const marked = styleCodes(epiano, 'city-pop');
+  const index = epiano.variants.find(variant => !marked.includes(`gm_epiano1:${variant.index}`))!.index;
+  const sound = `gm_epiano1:${index}`;
+  const host = await render();
+  window.history.replaceState(null, '', '/');
+  expect(strudel.play).toHaveBeenLastCalledWith(expect.stringContaining('.s("gm_epiano2:0")'), 'manual');
+
+  const role = [...host.querySelectorAll<HTMLElement>('.sl-role')].find(item => item.querySelector('h3')?.textContent === '电钢')!;
+  const option = [...role.querySelectorAll('li')].find(item => item.querySelector('code')?.textContent === sound)!;
+  await act(async () => option.querySelector<HTMLInputElement>('input[type=radio]')!.click());
+  expect(strudel.play).toHaveBeenLastCalledWith(expect.stringContaining(`.s("${sound}")`), 'manual');
+
+  const checkbox = () => option.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  const saveButton = () => [...host.querySelectorAll<HTMLButtonElement>('.sl-save-bar button')].find(button => button.textContent?.startsWith('保存'));
+  await act(async () => checkbox().click());
+  expect(posts).toEqual([]);
+  expect(checkbox().checked).toBe(true);
+  expect(option.textContent).toContain('待保存');
+  expect(saveButton()?.textContent).toBe('保存（1 项）');
+
+  await act(async () => checkbox().click());
+  expect(saveButton()).toBeUndefined();
+  await act(async () => checkbox().click());
+
+  await click(saveButton()!);
+  expect(posts).toEqual([{ picks: [expect.objectContaining({ style: 'city-pop', role: '电钢', key: 'gm_epiano1', index, selected: true })] }]);
+  expect(reload).toHaveBeenCalledOnce();
+  expect(checkbox().checked).toBe(true);
+  expect(option.textContent).toContain('人工选定');
+  reload.mockRestore();
+
+  vi.stubEnv('DEV', true);
+  await click([...host.querySelectorAll<HTMLButtonElement>('.sl-views button')].find(button => button.textContent === '音色目录')!);
+  await search(host, 'gm_epiano1');
+  await click(rows(host).find(row => row.querySelector('code')?.textContent === sound)!
+    .querySelector<HTMLButtonElement>('.sl-variant-select')!);
+  const panel = host.querySelector('[aria-label="推荐曲风"]')!;
+  expect(panel.textContent).toContain('人工选定');
+  expect(panel.textContent).toContain('电钢 · 人工试听：在「霓虹丸サ · 8 小节」中作为电钢');
 });

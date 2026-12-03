@@ -1,8 +1,9 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { measuredEnvelopeText, type MeasuredEnvelope } from '../lib/measured-envelope';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Volume2, VolumeX } from 'lucide-react';
-import type { ListeningFeatures, SearchCatalog, SampleVariant, SoundDescription } from '../lib/sample-search';
+import type { ListeningFeatures, SearchCatalog, SearchSample, SampleVariant, SoundDescription } from '../lib/sample-search';
 import { serializeFullCatalog } from '../lib/sample-catalog-context';
-import { loadSampleGenres, type SampleGenres } from '../lib/sample-guide';
+import { detailHeading, detailLegend, guideLine, loadSampleEnglish, loadSampleGenres, loadSampleOverviews, variantDetailText, type SampleEnglish, type SampleGenres } from '../lib/sample-guide';
 import { emptyFilters, filterCatalog, genreLabels, indexCatalog, labels, loadCatalog, statusLabels } from './catalog';
 import { CatalogFilters } from './CatalogFilters';
 import { SampleDirectory } from './SampleDirectory';
@@ -11,6 +12,7 @@ import { useSamplePreview } from './useSamplePreview';
 import { playRenderedPreview } from './play-rendered-preview';
 import { AnnotationEditor } from './AnnotationEditor';
 import { CategoryEditor } from './CategoryEditor';
+import { StyleAudition } from './StyleAudition';
 import { ModelInputFields, ModelInputPreview } from './ModelInputFields';
 import type { SampleCategory } from './annotation-editor-types';
 import type { GenreAnnotation } from './genre-annotation';
@@ -18,14 +20,18 @@ import './sample-library.css';
 
 type SourcesState = { status: 'loading' | 'failed' } | { status: 'ready'; sources: PreviewSources };
 
-function FeatureDetails({ features }: { features: ListeningFeatures }) {
+function FeatureDetails({ features, measured }: { features: ListeningFeatures; measured?: MeasuredEnvelope }) {
   return <div className="sl-features">
     {Object.entries(features).map(([section, fields]) => <section key={section}>
       <h3>{labels[section] ?? section}</h3>
       <dl>{Object.entries(fields).map(([field, value]) => <div key={field}>
         <dt>{labels[field] ?? field}</dt>
         <dd>{(Array.isArray(value) ? value : [value]).map(item => labels[item] ?? item).join(' · ') || '-'}</dd>
-      </div>)}</dl>
+      </div>)}
+      {section === 'envelope' && measured && <div>
+        <dt>实测</dt>
+        <dd>{measuredEnvelopeText(measured)}</dd>
+      </div>}</dl>
     </section>)}
   </div>;
 }
@@ -37,7 +43,15 @@ function DescriptionDetails({ description }: { description?: SoundDescription })
   </div>;
 }
 
-function GenreDetails({ id, sha256 }: Pick<SampleVariant, 'id' | 'sha256'>) {
+type ExpertGenres = GenreAnnotation['styles'];
+
+/** The style picks made by ear on the style page for this variant, from the published genres.json. */
+function expertGenres(variant: SampleVariant, genres: SampleGenres | null | undefined): ExpertGenres {
+  const annotation = genres?.[variant.id];
+  return annotation && annotation.sha256 === variant.sha256 ? annotation.styles.filter(style => style.source === 'expert') : [];
+}
+
+function GenreDetails({ id, sha256, expert }: Pick<SampleVariant, 'id' | 'sha256'> & { expert: ExpertGenres }) {
   const [annotation, setAnnotation] = useState<GenreAnnotation | null>();
   const [error, setError] = useState(false);
   useEffect(() => {
@@ -58,9 +72,18 @@ function GenreDetails({ id, sha256 }: Pick<SampleVariant, 'id' | 'sha256'>) {
 
   return <section aria-label="推荐曲风" className="sl-description">
     <h3>推荐曲风</h3>
+    {expert.length > 0 && <>
+      <p className="sl-note">人工标注 · 在曲风配器的代表段落中试听选定</p>
+      <ul className="sl-genre-list">
+        {expert.map(style => <li key={style.id}>
+          <strong>{genreLabels.get(style.id) ?? style.id}</strong> <span className="sl-status sl-expert_confirmed">人工选定</span>
+          <p>{style.role} · {style.reason}</p>
+        </li>)}
+      </ul>
+    </>}
     {error ? <p className="sl-note" role="status">曲风标注加载失败，请刷新页面重试。</p>
       : annotation === undefined ? <p className="sl-note" role="status">正在加载曲风标注…</p>
-        : annotation === null ? <p className="sl-note">此变体暂无曲风标注。</p>
+        : annotation === null ? <p className="sl-note">{expert.length ? '此变体暂无模型曲风初标。' : '此变体暂无曲风标注。'}</p>
           : <>
             <p className="sl-note">千问初标 · 基于单音色参考音频</p>
             {annotation.styles.length ? <ul className="sl-genre-list">
@@ -77,29 +100,37 @@ function GenreDetails({ id, sha256 }: Pick<SampleVariant, 'id' | 'sha256'>) {
   </section>;
 }
 
-function VariantDetails({ variant, modelLegend, modelSnippet }: {
+/** The sound heading and this file's detail row, as the retriever gets them when it opens the sound. */
+function modelSnippet(variantText: string | undefined, sample: SearchSample, variant: SampleVariant, english: SampleEnglish): string {
+  if (!variantText) return '';
+  return detailHeading(sample, english) + '\n' + variantDetailText(variantText, variant, english);
+}
+
+function VariantDetails({ variant, expert, modelLegend, modelGuide, modelSnippet }: {
   variant: SampleVariant;
+  expert: ExpertGenres;
   modelLegend: string;
+  modelGuide?: string;
   modelSnippet: string;
 }) {
   return <>
     <section aria-label="声音描述" className="sl-description">
       <h3>声音描述</h3>
       <DescriptionDetails description={variant.soundDescription} />
-      <p className="sl-note">{variant.descriptionStatus === 'expert_confirmed' ? '描述已人工确认' : '描述为模型初标，待人工复核'} · 暂不用于 AI 检索</p>
+      <p className="sl-note">{variant.descriptionStatus === 'expert_confirmed' ? '描述已人工确认' : '描述为模型初标，待人工复核'} · 检索时作为音色质感参考，包络以实测为准</p>
       {variant.descriptionStatus === 'expert_confirmed' && variant.modelSoundDescription && <details>
         <summary>查看 AI 原始描述</summary>
         <DescriptionDetails description={variant.modelSoundDescription} />
       </details>}
     </section>
-    {import.meta.env.DEV && <GenreDetails key={variant.id + variant.sha256} id={variant.id} sha256={variant.sha256} />}
-    {variant.features ? <FeatureDetails features={variant.features} /> : <p className="sl-note">这个变体还没有可用的听感标注。</p>}
+    {import.meta.env.DEV && <GenreDetails key={variant.id + variant.sha256} id={variant.id} sha256={variant.sha256} expert={expert} />}
+    {variant.features ? <FeatureDetails features={variant.features} measured={variant.measuredEnvelope} /> : <p className="sl-note">这个变体还没有可用的听感标注。</p>}
     <details className="sl-raw">
       <summary>发给选择模型的内容</summary>
-      <p>以下是当前变体在全库目录中的原文，按当前已发布标注生成，与检索请求使用相同格式。未发布草稿不包含在内。</p>
-      <ModelInputPreview snippet={modelSnippet} />
+      <p>以下按当前已发布标注生成，与检索时发给选择模型的格式相同。未发布草稿不包含在内。</p>
+      <ModelInputPreview guide={modelGuide} snippet={modelSnippet} />
       <ModelInputFields legend={modelLegend} />
-      <p>实际检索还会包含全库其他变体、选择规则和本次检索需求。这里展示目录片段，不是历史请求记录。</p>
+      <p>实际检索还会包含全库导览、选择规则和本次检索需求；需求带曲风时，详情行末尾追加曲风推荐。这里展示目录片段，不是历史请求记录。</p>
     </details>
     {variant.annotationStatus === 'expert_confirmed' && <details className="sl-raw">
       <summary>查看 AI 原始标注</summary>
@@ -135,9 +166,15 @@ function variantCount(matched: number, total: number, filtered: boolean) {
   return filtered ? `匹配 ${matched} / 共 ${total}` : `共 ${total} 个变体`;
 }
 
+type View = 'catalog' | 'styles';
+const initialView = (): View => new URLSearchParams(window.location.search).get('view') === 'styles' ? 'styles' : 'catalog';
+
 export default function SampleLibraryPage() {
+  const [view, setView] = useState<View>(initialView);
   const [catalog, setCatalog] = useState<SearchCatalog | null>(null);
   const [genres, setGenres] = useState<SampleGenres | null>();
+  const [overviews, setOverviews] = useState<ReadonlyMap<string, string> | null>(null);
+  const [english, setEnglish] = useState<SampleEnglish>(new Map());
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState('');
@@ -164,6 +201,14 @@ export default function SampleLibraryPage() {
     let active = true;
     void loadSampleGenres().then(data => {
       if (active) setGenres(data);
+    });
+    void loadSampleEnglish().then(data => {
+      if (active) setEnglish(data);
+    });
+    void loadSampleOverviews().then(data => {
+      if (active) setOverviews(data);
+    }, () => {
+      if (active) setOverviews(null);
     });
     return () => { active = false; };
   }, [attempt]);
@@ -249,6 +294,33 @@ export default function SampleLibraryPage() {
     setNotice(`${sampleKey} 的目录类别已保存。刷新工作室后，AI 检索将使用新类别。`);
   }
 
+  // Unsaved style picks: the styles view reports them so switching away can confirm first.
+  const stylesDirty = useRef(false);
+  const stylesDirtyChange = useCallback((dirty: boolean) => { stylesDirty.current = dirty; }, []);
+
+  function showView(next: View) {
+    if (next === view || !closeEditor()) return;
+    if (stylesDirty.current && !window.confirm('曲风配器里有未保存的标注修改，离开会丢弃这些修改。继续？')) return;
+    stylesDirty.current = false;
+    stop();
+    const url = new URL(window.location.href);
+    if (next === 'styles') url.searchParams.set('view', 'styles');
+    else url.searchParams.delete('view');
+    window.history.replaceState(null, '', url);
+    setView(next);
+  }
+
+  function genresSaved(update: Record<string, SampleGenres[string] | null>) {
+    setGenres(previous => {
+      const next = { ...previous };
+      for (const [id, annotation] of Object.entries(update)) {
+        if (annotation) next[id] = annotation;
+        else delete next[id];
+      }
+      return next;
+    });
+  }
+
   function selectVariant(id: string) {
     if (variant?.id === id || !closeEditor()) return;
     stop();
@@ -283,6 +355,10 @@ export default function SampleLibraryPage() {
         <a href="/" className="sl-brand">oddeNova</a>
         <h1>音色档案</h1>
         <p>听感，有据可查。</p>
+        <nav className="sl-views" aria-label="视图">
+          <button type="button" aria-pressed={view === 'catalog'} onClick={() => showView('catalog')}>音色目录</button>
+          <button type="button" aria-pressed={view === 'styles'} onClick={() => showView('styles')}>曲风配器</button>
+        </nav>
       </div>
       <div className="sl-header-group">
         {catalog && <p>{catalog.samples.length.toLocaleString()} 个音色 · {totalVariants.toLocaleString()} 个变体</p>}
@@ -290,6 +366,10 @@ export default function SampleLibraryPage() {
       </div>
     </header>
     {notice && <p className="sl-publication-notice" role="status">{notice}</p>}
+    {view === 'styles' ? error ? <div className="sl-empty" role="alert">
+      {error}<button type="button" onClick={() => { setError(''); setAttempt(value => value + 1); }}>重新加载</button>
+    </div> : !catalog || genres === undefined ? <div className="sl-empty" role="status">正在加载音色目录…</div>
+      : <StyleAudition catalog={catalog} genres={genres} onGenres={genresSaved} onDirty={stylesDirtyChange} /> : <>
     <CatalogFilters query={query} categories={categories} filters={filters}
       genreStatus={genres === undefined ? 'loading' : genres === null ? 'failed' : 'ready'}
       onQuery={value => { if (closeEditor()) setQuery(value); }}
@@ -370,11 +450,14 @@ export default function SampleLibraryPage() {
               <CategoryEditor sample={current.sample} disabled={annotationGuard === 'busy'} onGuardChange={setCategoryGuard}
                 onSaved={value => categorySaved(current.sample.key, value)} />
             </AnnotationEditor>
-              : <VariantDetails variant={variant} modelLegend={modelCatalog?.legend ?? ''}
-                modelSnippet={modelCatalog?.variantTexts.get(variant) ?? ''} />}
+              : <VariantDetails variant={variant} expert={expertGenres(variant, genres)}
+                modelLegend={detailLegend(false)}
+                modelGuide={overviews ? guideLine(current.sample, overviews) : undefined}
+                modelSnippet={modelSnippet(modelCatalog?.variantTexts.get(variant), current.sample, variant, english)} />}
           </div>
         </> : <p className="sl-empty">选中一个音色后，在这里查看标注详情。</p>}
       </article>
     </div>}
+    </>}
   </main>;
 }
