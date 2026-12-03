@@ -99,6 +99,7 @@ describe('searchSamples', () => {
       const properties = schema.properties as { queries: { items: { required: string[]; properties: { id: { description: string }; limit: Record<string, unknown> } } } };
       expect(properties.queries).not.toHaveProperty('maxItems');
       expect(properties.queries.items.properties).toHaveProperty('limit');
+      expect(properties.queries.items.properties).toHaveProperty('styles.items.enum', expect.arrayContaining(['city-pop']));
       expect(properties.queries.items.properties.limit).not.toHaveProperty('maximum');
       expect(properties.queries.items.required).toEqual(['id', 'query']);
       expect(properties.queries.items.properties.id.description).toContain(isZh ? '唯一' : 'Unique');

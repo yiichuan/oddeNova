@@ -1,4 +1,6 @@
 import type { SearchCatalog, SearchSample, SampleVariant } from '../lib/sample-search';
+import type { SampleGenres } from '../lib/sample-guide';
+import { STYLE_CATALOG } from '../agent/styles/catalog';
 import { directoryPath } from './directory';
 
 export const statusLabels = { model_initial: '模型初标', expert_confirmed: '人工确认', unavailable: '暂无标注' };
@@ -16,15 +18,17 @@ export const labels: Record<string, string> = {
   short: '短', medium: '中等', long: '长', dry: '干声', slight: '少量混响', pronounced: '明显混响',
 };
 export type StatusFilter = 'all' | SampleVariant['annotationStatus'];
+export const genreLabels = new Map(STYLE_CATALOG.map(({ id, name }) => [id, name]));
 export interface CatalogFilters {
   status: StatusFilter;
   category: string | null | undefined;
   brightness: string;
   textures: readonly string[];
+  genre: string;
 }
 
 export const emptyFilters: CatalogFilters = {
-  status: 'all', category: undefined, brightness: '', textures: [],
+  status: 'all', category: undefined, brightness: '', textures: [], genre: '',
 };
 
 function featureValues(variant: SampleVariant): string[] {
@@ -36,13 +40,16 @@ function searchableLabel(value: string) {
   return `${value} ${labels[value] ?? ''}`.toLowerCase();
 }
 
-export function indexCatalog(samples: SearchSample[]) {
+export function indexCatalog(samples: SearchSample[], genres?: SampleGenres | null) {
   return samples.map(sample => ({
     sample,
     key: sample.key.toLowerCase(),
     aliases: sample.aliases.map(alias => alias.toLowerCase()),
     category: [sample.category?.toLowerCase(), directoryPath(sample.key).searchText].filter(Boolean).join(' '),
     variants: sample.variants.map(variant => {
+      const annotation = genres?.[variant.id];
+      const genreIds = annotation && variant.sha256 && annotation.sha256 === variant.sha256
+        ? annotation.styles.map(style => style.id) : [];
       const features = featureValues(variant).map(value => ({
         value,
         text: searchableLabel(value),
@@ -51,7 +58,11 @@ export function indexCatalog(samples: SearchSample[]) {
       return {
         variant,
         features,
-        text: [variant.articulation, variant.rootNote, ...features.map(feature => feature.text)].join(' ').toLowerCase(),
+        genreIds,
+        text: [
+          variant.articulation, variant.rootNote, ...features.map(feature => feature.text),
+          ...genreIds.map(id => `${id} ${genreLabels.get(id) ?? ''}`),
+        ].join(' ').toLowerCase(),
       };
     }),
   }));
@@ -74,8 +85,9 @@ export function filterCatalog(index: ReturnType<typeof indexCatalog>, query: str
     const matches: SampleVariant[] = [];
     const matchedLabels = new Set<string>();
     const rank = identityRanks.reduce<number>((sum, value) => sum + (value < 0 ? 4 : value), 0);
-    for (const { variant, text, features } of variants) {
+    for (const { variant, text, features, genreIds } of variants) {
       if (filters.status !== 'all' && variant.annotationStatus !== filters.status) continue;
+      if (filters.genre && !genreIds.includes(filters.genre)) continue;
       const timbre = variant.features?.timbre;
       if (filters.brightness && timbre?.brightness !== filters.brightness) continue;
       if (!filters.textures.every(texture => timbre?.texture_tags.includes(texture))) continue;

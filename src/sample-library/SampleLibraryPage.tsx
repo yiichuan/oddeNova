@@ -2,7 +2,8 @@ import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { LoaderCircle, Volume2, VolumeX } from 'lucide-react';
 import type { ListeningFeatures, SearchCatalog, SampleVariant, SoundDescription } from '../lib/sample-search';
 import { serializeFullCatalog } from '../lib/sample-catalog-context';
-import { emptyFilters, filterCatalog, indexCatalog, labels, loadCatalog, statusLabels } from './catalog';
+import { loadSampleGenres, type SampleGenres } from '../lib/sample-guide';
+import { emptyFilters, filterCatalog, genreLabels, indexCatalog, labels, loadCatalog, statusLabels } from './catalog';
 import { CatalogFilters } from './CatalogFilters';
 import { SampleDirectory } from './SampleDirectory';
 import { loadPreviewSources, resolvePreviewUrl, type PreviewSources } from './preview-sources';
@@ -12,6 +13,7 @@ import { AnnotationEditor } from './AnnotationEditor';
 import { CategoryEditor } from './CategoryEditor';
 import { ModelInputFields, ModelInputPreview } from './ModelInputFields';
 import type { SampleCategory } from './annotation-editor-types';
+import type { GenreAnnotation } from './genre-annotation';
 import './sample-library.css';
 
 type SourcesState = { status: 'loading' | 'failed' } | { status: 'ready'; sources: PreviewSources };
@@ -35,6 +37,46 @@ function DescriptionDetails({ description }: { description?: SoundDescription })
   </div>;
 }
 
+function GenreDetails({ id, sha256 }: Pick<SampleVariant, 'id' | 'sha256'>) {
+  const [annotation, setAnnotation] = useState<GenreAnnotation | null>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch('/api/local/sample-annotations/genre/' + encodeURIComponent(id), { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error('曲风标注加载失败');
+        return await response.json() as GenreAnnotation | null;
+      })
+      .then(data => {
+        if (!controller.signal.aborted) setAnnotation(data?.sha256 === sha256 ? data : null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError(true);
+      });
+    return () => controller.abort();
+  }, [id, sha256]);
+
+  return <section aria-label="推荐曲风" className="sl-description">
+    <h3>推荐曲风</h3>
+    {error ? <p className="sl-note" role="status">曲风标注加载失败，请刷新页面重试。</p>
+      : annotation === undefined ? <p className="sl-note" role="status">正在加载曲风标注…</p>
+        : annotation === null ? <p className="sl-note">此变体暂无曲风标注。</p>
+          : <>
+            <p className="sl-note">千问初标 · 基于单音色参考音频</p>
+            {annotation.styles.length ? <ul className="sl-genre-list">
+              {annotation.styles.map(style => <li key={style.id}>
+                <strong>{genreLabels.get(style.id) ?? style.id}</strong>
+                <p>{style.role} · {style.reason}</p>
+              </li>)}
+            </ul> : <p>本轮没有词表内的曲风推荐。</p>}
+            <details className="sl-raw">
+              <summary>查看千问听感</summary>
+              <p>{annotation.heard}</p>
+            </details>
+          </>}
+  </section>;
+}
+
 function VariantDetails({ variant, modelLegend, modelSnippet }: {
   variant: SampleVariant;
   modelLegend: string;
@@ -50,6 +92,7 @@ function VariantDetails({ variant, modelLegend, modelSnippet }: {
         <DescriptionDetails description={variant.modelSoundDescription} />
       </details>}
     </section>
+    {import.meta.env.DEV && <GenreDetails key={variant.id + variant.sha256} id={variant.id} sha256={variant.sha256} />}
     {variant.features ? <FeatureDetails features={variant.features} /> : <p className="sl-note">这个变体还没有可用的听感标注。</p>}
     <details className="sl-raw">
       <summary>发给选择模型的内容</summary>
@@ -94,6 +137,7 @@ function variantCount(matched: number, total: number, filtered: boolean) {
 
 export default function SampleLibraryPage() {
   const [catalog, setCatalog] = useState<SearchCatalog | null>(null);
+  const [genres, setGenres] = useState<SampleGenres | null>();
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState('');
@@ -117,6 +161,13 @@ export default function SampleLibraryPage() {
     return () => controller.abort();
   }, [attempt]);
   useEffect(() => {
+    let active = true;
+    void loadSampleGenres().then(data => {
+      if (active) setGenres(data);
+    });
+    return () => { active = false; };
+  }, [attempt]);
+  useEffect(() => {
     const controller = new AbortController();
     void loadPreviewSources(controller.signal).then(data => {
       if (!controller.signal.aborted) setSources({ status: 'ready', sources: data });
@@ -137,7 +188,7 @@ export default function SampleLibraryPage() {
     window.addEventListener('beforeunload', preventLeave);
     return () => window.removeEventListener('beforeunload', preventLeave);
   }, [guard]);
-  const index = useMemo(() => indexCatalog(catalog?.samples ?? []), [catalog]);
+  const index = useMemo(() => indexCatalog(catalog?.samples ?? [], genres), [catalog, genres]);
   const modelCatalog = useMemo(() => catalog ? serializeFullCatalog(catalog) : null, [catalog]);
   const categories = useMemo(() => {
     const values = new Set(index.map(({ sample }) => sample.category ?? null));
@@ -159,7 +210,7 @@ export default function SampleLibraryPage() {
 
   const { preview, play, stop } = useSamplePreview(variant?.id);
   const filtered = Boolean(deferredQuery.trim()) || filters.status !== 'all' || filters.category !== undefined
-    || Boolean(filters.brightness) || filters.textures.length > 0;
+    || Boolean(filters.brightness || filters.genre) || filters.textures.length > 0;
   const totalVariants = useMemo(() => catalog?.samples.reduce((sum, sample) => sum + sample.variants.length, 0) ?? 0, [catalog]);
   const sharedStatus = variant && current?.variants.every(item => item.annotationStatus === variant.annotationStatus)
     ? variant.annotationStatus : undefined;
@@ -240,6 +291,7 @@ export default function SampleLibraryPage() {
     </header>
     {notice && <p className="sl-publication-notice" role="status">{notice}</p>}
     <CatalogFilters query={query} categories={categories} filters={filters}
+      genreStatus={genres === undefined ? 'loading' : genres === null ? 'failed' : 'ready'}
       onQuery={value => { if (closeEditor()) setQuery(value); }}
       onChange={value => { if (closeEditor()) setFilters(value); }}
       onClear={() => { if (closeEditor()) { setQuery(''); setFilters(emptyFilters); } }} />

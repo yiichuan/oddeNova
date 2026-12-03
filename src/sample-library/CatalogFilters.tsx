@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { FEATURE_OPTIONS } from '../lib/sample-search';
-import { emptyFilters, labels, statusLabels, type CatalogFilters as Filters } from './catalog';
+import { emptyFilters, genreLabels, labels, statusLabels, type CatalogFilters as Filters } from './catalog';
 
 function CategoryPicker({ categories, value, onChange }: {
   categories: readonly (string | null)[];
@@ -37,15 +37,16 @@ function CategoryPicker({ categories, value, onChange }: {
   </details>;
 }
 
-export function CatalogFilters({ query, categories, filters, onQuery, onChange, onClear }: {
+export function CatalogFilters({ query, categories, filters, genreStatus, onQuery, onChange, onClear }: {
   query: string;
   categories: readonly (string | null)[];
   filters: Filters;
+  genreStatus: 'loading' | 'ready' | 'failed';
   onQuery: (query: string) => void;
   onChange: (filters: Filters) => void;
   onClear: () => void;
 }) {
-  const { category, brightness, status, textures } = filters;
+  const { category, brightness, status, textures, genre } = filters;
   const chips = [
     ...(query.trim() ? [{ key: 'query', label: query.trim(), remove: () => onQuery('') }] : []),
     ...(category !== undefined ? [{
@@ -53,6 +54,9 @@ export function CatalogFilters({ query, categories, filters, onQuery, onChange, 
     }] : []),
     ...(brightness ? [{
       key: 'brightness', label: labels[brightness] ?? brightness, remove: () => onChange({ ...filters, brightness: '' }),
+    }] : []),
+    ...(genre ? [{
+      key: 'genre', label: genreLabels.get(genre) ?? genre, remove: () => onChange({ ...filters, genre: '' }),
     }] : []),
     ...textures.map(texture => ({
       key: texture, label: labels[texture] ?? texture,
@@ -67,7 +71,7 @@ export function CatalogFilters({ query, categories, filters, onQuery, onChange, 
     <div className="sl-filter-row">
       <label className="sl-search">
         <span>搜索音色</span>
-        <input type="search" value={query} placeholder="名称、别名或听感，如 piano、军鼓 明亮"
+        <input type="search" value={query} placeholder="名称、别名、曲风或听感，如 City Pop"
           onChange={event => onQuery(event.target.value)} />
       </label>
       <CategoryPicker categories={categories} value={category} onChange={value => onChange({ ...filters, category: value })} />
@@ -76,6 +80,14 @@ export function CatalogFilters({ query, categories, filters, onQuery, onChange, 
         <select value={brightness} onChange={event => onChange({ ...filters, brightness: event.target.value })}>
           <option value="">不限亮度</option>
           {FEATURE_OPTIONS.brightness.map(value => <option key={value} value={value}>{labels[value]}</option>)}
+        </select>
+      </label>
+      <label className="sl-filter">
+        <span>曲风</span>
+        <select value={genre} disabled={genreStatus !== 'ready'}
+          onChange={event => onChange({ ...filters, genre: event.target.value })}>
+          <option value="">{genreStatus === 'loading' ? '加载曲风…' : genreStatus === 'failed' ? '曲风加载失败' : '全部曲风'}</option>
+          {[...genreLabels].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select>
       </label>
       <details className="sl-picker" name="sample-filters">

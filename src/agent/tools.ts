@@ -439,6 +439,12 @@ function sampleSearchParameters(isZh: boolean) {
             id: { type: 'string', minLength: 1, maxLength: 100, description: isZh ? '本批唯一的需求标识，结果按此 id 分组。' : 'Unique query id within this batch; results use this id.' },
             query: { type: 'string', minLength: 1, maxLength: 500, description: isZh ? '该声部的听感需求，例如短尾干声军鼓。' : 'Audible needs for this role, e.g. a dry snare with a short tail.' },
             category: { type: 'string', maxLength: 100, description: isZh ? '可选乐器类别，例如军鼓 snare、钢琴 piano。' : 'Optional instrument category, e.g. snare or piano.' },
+            styles: {
+              type: 'array', items: { type: 'string', enum: STYLE_IDS },
+              description: isZh
+                ? '填写适用于这个声部的曲风 ID，例如指弹低音的 city-pop。未收录的曲风写进 query。曲风推荐辅助选择。'
+                : 'Include the known style IDs relevant to this voice, such as city-pop for a bass line. Describe unlisted styles in query. Style recommendations inform selection.',
+            },
             features: {
               type: 'object', additionalProperties: false,
               description: isZh ? '该需求的可选结构化听感条件。' : 'Optional structured listening preferences for this query.',
@@ -488,8 +494,8 @@ export const TOOLS: ToolDef[] = [
         input = parseSampleSearchInput(args);
       } catch {
         return { ok: false, error: zh
-          ? '无效的采样查询：queries 需为非空数组且 id 唯一，limit 需为正整数；请检查听感条件。'
-          : 'Invalid sample queries: provide a nonempty queries array with unique ids, positive integer target limits, and valid listening features.' };
+          ? '无效的采样查询：queries 需为非空数组且 id 唯一，limit 需为正整数。请检查听感条件与曲风 ID。'
+          : 'Invalid sample queries: provide a nonempty queries array with unique ids, positive integer target limits, and valid listening features and style IDs.' };
       }
       if (!ctx.sampleSearch) {
         return { ok: false, error: zh ? '当前会话未启用音色检索。' : 'Sample search is unavailable in this session.' };

@@ -378,6 +378,9 @@
 
 .sl-description { margin-bottom: 1.5rem; }
 .sl-description h3 { margin: 0 0 .5rem; }
+.sl-genre-list { list-style: none; margin: .65rem 0; padding: 0; }
+.sl-genre-list li { padding: .5rem 0; }
+.sl-genre-list p { margin: .25rem 0 0; }
 .sl-sound-description p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .sl-description-editor { margin-bottom: 1.25rem; min-width: 0; }
 .sl-editor-field textarea {

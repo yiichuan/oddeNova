@@ -1,6 +1,6 @@
 import type { ChatMsg, LLMCaller, LLMUsage } from './loop';
 import { loadSampleCatalog } from '../lib/sample-search';
-import { createSampleGuide, loadSampleOverviews } from '../lib/sample-guide';
+import { createSampleGuide, loadSampleGenres, loadSampleOverviews } from '../lib/sample-guide';
 import { SAMPLE_GUIDE_RESULT_TOOL, READ_SAMPLE_DETAILS_TOOL, SAMPLE_GUIDE_SEARCH_PROMPT, resolveModelSearchResults } from '../lib/sample-model-candidates';
 import { parseSampleSearchInput, type SampleBatchQuery } from '../lib/sample-search-batch';
 
@@ -13,18 +13,24 @@ export function createSampleRetriever(llm: LLMCaller, options: {
   let context: ReturnType<typeof createSampleGuide> | undefined;
   return async (input: SampleBatchQuery) => {
     const { queries } = parseSampleSearchInput(input);
+    const styles = new Set(queries.flatMap(query => query.styles ?? []));
     const signal = AbortSignal.any([options.signal ?? new AbortController().signal,
       AbortSignal.timeout(options.timeoutMs ?? 180_000)]);
     signal.throwIfAborted();
     // These loads are shared; an aborted lookup must not cancel another caller's load.
-    const [catalog, overviews] = await abortable(Promise.all([loadSampleCatalog(), loadSampleOverviews()]), signal);
+    const [catalog, overviews, genres] = await abortable(Promise.all([
+      loadSampleCatalog(), loadSampleOverviews(), styles.size ? loadSampleGenres() : null,
+    ]), signal);
     signal.throwIfAborted();
     context ??= createSampleGuide(catalog, overviews);
-    const lookup = context.startLookup();
+    const lookup = context.startLookup(styles, genres);
     const messages: ChatMsg[] = [
       {role:'system',content:SAMPLE_GUIDE_SEARCH_PROMPT},
       {role:'user',content:context.guide,cachePrefix:true},
-      {role:'user',content:JSON.stringify({ queries })},
+      {role:'user',content:JSON.stringify({
+        queries,
+        ...(Object.keys(lookup.genreMatches).length ? { genreMatches: lookup.genreMatches } : {}),
+      })},
     ];
     const tools = [READ_SAMPLE_DETAILS_TOOL, SAMPLE_GUIDE_RESULT_TOOL];
     while (true) {

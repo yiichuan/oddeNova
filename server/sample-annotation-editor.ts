@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
 import type { Plugin } from 'vite';
 import { applyExpertRelease, extractSoundDescription, validSoundDescription, summarizeSample, validFeatures, validRelease, type ExpertRelease } from '../scripts/sample-annotations/listening-features';
 import type { SearchCatalog } from '../src/lib/sample-search';
+import type { GenreAnnotation } from '../src/sample-library/genre-annotation';
 import type { AnnotationCommand, AnnotationDraft, AnnotationReview, SampleCategory, SampleCategoryUpdate } from '../src/sample-library/annotation-editor-types';
 
 class EditorError extends Error {
@@ -221,11 +222,34 @@ export function sampleAnnotationEditor(): Plugin {
     apply: 'serve',
     configureServer(server) {
       const edit = createAnnotationEditor(server.config.root);
+      const genreFile = join(server.config.root, '.local/sample-annotations/genre-qwen-v1/genre-annotations.json');
+      let genreCache: { revision: string; index: Promise<Map<string, GenreAnnotation>> } | undefined;
+      async function lookupGenre(id: string) {
+        const info = await stat(genreFile).catch(error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw error;
+        });
+        if (!info) return null;
+        const revision = `${info.ino}:${info.mtimeMs}:${info.size}`;
+        if (genreCache?.revision !== revision) {
+          const index = readJson<{ variants: ({ id: string } & GenreAnnotation)[] }>(genreFile)
+            .then(({ variants }) => new Map(variants.map(({ id, sha256, heard, styles }) =>
+              [id, { sha256, heard, styles }])));
+          genreCache = { revision, index };
+        }
+        return (await genreCache.index).get(id) ?? null;
+      }
       server.middlewares.use('/api/local/sample-annotations', async (req, res) => {
         try {
           if (!isLocal(req)) throw new EditorError(403, '仅本机开发页面可编辑标注。');
           if (req.method !== 'GET' && req.method !== 'POST') throw new EditorError(405, '不支持的请求方式。');
           const hash = (req.url ?? '').slice(1);
+          if (hash.startsWith('genre/') && req.method === 'GET') {
+            const id = hash.slice('genre/'.length);
+            if (!shaPattern.test(id)) throw new EditorError(400, '变体 ID 无效。');
+            respond(res, 200, await lookupGenre(id));
+            return;
+          }
           if (hash === 'category' && req.method === 'POST') {
             respond(res, 200, await edit.updateCategory(await readBody(req)));
             return;

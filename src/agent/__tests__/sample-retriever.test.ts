@@ -41,6 +41,41 @@ it('rejects real files that were not read in this lookup',async()=>{
  const results=await createSampleRetriever({chatWithTools:async()=>reply('v1')})({queries:[{id:'keys',query:'piano'}]});
  expect(results).toEqual([{id:'keys',ok:false,error:'Unknown variantId: v1'}]);
 });
+it('sends genre matches before expansion and matching recommendations with variant details', async () => {
+ const valid = catalog.samples[0].variants[0];
+ const stale = { ...valid, id: 'stale-id', index: 3 };
+ const samples = [{ ...catalog.samples[0], variants: [valid, stale] }];
+ vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+  ok: true,
+  json: async () => {
+   if (url.endsWith('/guide.json')) return { piano: 'rounded attack' };
+   if (url.endsWith('/genres.json')) return {
+    [valid.id]: { sha256: valid.sha256, styles: [
+     { id: 'city-pop', role: '电钢伴奏', reason: '短音适合切分' },
+     { id: 'jazz', role: '独奏', reason: '无关推荐' },
+    ] },
+    [stale.id]: { sha256: 'old-hash', styles: [
+     { id: 'city-pop', role: '电钢伴奏', reason: '过期推荐' },
+    ] },
+   };
+   return { ...catalog, samples };
+  },
+ })));
+ const { createSampleRetriever } = await import('../sample-retriever');
+ const chat = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce(expand()).mockResolvedValueOnce(reply('v2'));
+ const results = await createSampleRetriever({ chatWithTools: chat })({
+  queries: [{ id: 'keys', query: 'soft piano', styles: ['city-pop'] }],
+ });
+ const [first, expanded] = chat.mock.calls.map(([messages]) => messages);
+ expect(JSON.parse(String(first[2].content))).toMatchObject({
+  queries: [{ id: 'keys', styles: ['city-pop'] }],
+  genreMatches: { 'city-pop': { piano: [2] } },
+ });
+ expect(first[2].content).not.toContain('短音适合切分');
+ expect(expanded[4].content).toContain('"role":"电钢伴奏","reason":"短音适合切分"');
+ expect(expanded[4].content).not.toMatch(/无关推荐|过期推荐/);
+ expect(results).toMatchObject([{ id: 'keys', ok: true, candidates: [{ name: 'piano', index: 3 }] }]);
+});
 it('links tool results and lists previously expanded names without repeating file details', async () => {
  mockCatalog();
  const {createSampleRetriever}=await import('../sample-retriever');
