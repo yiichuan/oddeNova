@@ -26,7 +26,6 @@ import { resetClient } from '../services/llm-loader';
 import { parseStepwiseChoice } from '../services/suggestions';
 import type { HummingAttachment } from '../types/humming';
 import AgentTraceTimeline, { type TracedTurn } from './AgentTraceTimeline';
-import './agent-workflow.css';
 
 export default function AgentWorkflowPage() {
   const auth = useAuth();

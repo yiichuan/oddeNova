@@ -1,57 +1,93 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import type { AgentTraceSink, TraceActor } from '../lib/agent-trace';
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { TimedTraceEvent, TraceActor } from '../lib/agent-trace';
+import { t, zh } from '../lib/i18n';
 import { ACTOR_NAMES, downloadTextFile, formatTraceTurnMarkdown, serializeTracePayload, traceTurnFileName } from './agent-trace-export';
+import './agent-workflow.css';
 
-export type TimedTraceEvent = Parameters<AgentTraceSink>[0] & { elapsedMs: number };
-export type TracedTurn = { id: number; title: string; events: TimedTraceEvent[]; ended?: boolean };
+export type TracedTurn = {
+  id: number | string;
+  title: string;
+  events: TimedTraceEvent[];
+  ended?: boolean;
+  omittedEvents?: number;
+};
+
+const englishActors: Record<TraceActor, string> = {
+  client: 'Client', router: 'Router', session: 'Session', model: 'Model', tool: 'Tool',
+};
 
 function Actor({ name }: { name: TraceActor }) {
-  return <span className="agent-trace__actor" data-actor={name}>{ACTOR_NAMES[name]}</span>;
+  return <span className="agent-trace__actor" data-actor={name}>{(zh ? ACTOR_NAMES : englishActors)[name]}</span>;
 }
 
-export default function AgentTraceTimeline({ turns, model }: { turns: TracedTurn[]; model?: string }) {
-  const [selected, setSelected] = useState<number | null>(null);
-  const turn = (selected !== null ? turns.find(item => item.id === selected) : undefined) ?? turns.at(-1);
+export default function AgentTraceTimeline({ turns, model, snapshot, actions }: {
+  turns: TracedTurn[];
+  model?: string;
+  snapshot?: { loading: boolean; failed: boolean; removed: boolean };
+  actions?: ReactNode;
+}) {
+  const heading = useId();
+  const [selected, setSelected] = useState('');
+  const turn = turns.find(item => String(item.id) === selected) ?? turns.at(-1);
   const scroller = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(!snapshot);
+  const snapshotTurnId = snapshot ? turn?.id : undefined;
   useLayoutEffect(() => {
     if (follow.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [turn]);
+  useLayoutEffect(() => {
+    if (snapshotTurnId !== undefined && scroller.current) scroller.current.scrollTop = 0;
+  }, [snapshotTurnId]);
 
   return (
-    <section className="agent-workflow__trace" aria-labelledby="agent-trace-heading">
+    <section className="agent-workflow__trace" aria-labelledby={heading}>
       <header className="agent-workflow__panel-header">
         <div>
-          <h2 id="agent-trace-heading">Agent 工作流</h2>
-          <p>按实际发生顺序排列。展开查看请求、代码和返回值。</p>
+          <h2 id={heading}>{snapshot ? t('agentTraceView') : 'Agent 工作流'}</h2>
+          {!snapshot && <p>按实际发生顺序排列。展开查看请求、代码和返回值。</p>}
         </div>
-        <label>
-          <span className="sr-only">选择回合</span>
-          <select value={selected !== null && turns.some(item => item.id === selected) ? selected : ''}
-            onChange={event => { follow.current = !event.target.value; setSelected(event.target.value ? Number(event.target.value) : null); }}>
-            <option value="">最新回合</option>
-            {[...turns].reverse().map(item => <option key={item.id} value={item.id}>{item.id} · {item.title}</option>)}
-          </select>
-        </label>
-        <button type="button" className="agent-trace__export" disabled={!turn?.events.length}
-          title="把当前回合的完整执行记录导出为 Markdown 文件"
-          onClick={() => {
-            if (!turn) return;
-            const exportedAt = new Date();
-            downloadTextFile(traceTurnFileName(turn, exportedAt), formatTraceTurnMarkdown(turn, { model, exportedAt }));
-          }}>导出回合</button>
+        <div className="agent-trace__controls">
+          {(!snapshot || turns.length > 0) && <label>
+            <span className="sr-only">{t('agentTraceSelectTurn')}</span>
+            <select value={turns.some(item => String(item.id) === selected) ? selected : ''}
+              onChange={event => { follow.current = !snapshot && !event.target.value; setSelected(event.target.value); }}>
+              <option value="">{t('agentTraceLatestTurn')}</option>
+              {[...turns].reverse().map(item => <option key={item.id} value={item.id}>
+                {snapshot ? item.title : item.id + ' · ' + item.title}
+              </option>)}
+            </select>
+          </label>}
+          {!snapshot && <button type="button" className="agent-trace__export" disabled={!turn?.events.length}
+            title="把当前回合的完整执行记录导出为 Markdown 文件"
+            onClick={() => {
+              if (!turn) return;
+              const exportedAt = new Date();
+              downloadTextFile(traceTurnFileName(turn, exportedAt), formatTraceTurnMarkdown(turn, { model, exportedAt }));
+            }}>导出回合</button>}
+          {actions}
+        </div>
       </header>
       <div className="agent-trace__scroll" ref={scroller} onScroll={event => {
         const node = event.currentTarget;
-        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 72;
+        if (!snapshot) follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 72;
       }}>
-        {!turn ? <p className="agent-trace__empty">发送一条消息后，这里会出现完整的执行记录。</p> : (
+        {snapshot?.failed && <p className="agent-trace__empty" role="alert">{t('agentTraceReadFailed')}</p>}
+        {snapshot?.loading && !turn && <p className="agent-trace__empty" role="status">{t('loading')}</p>}
+        {snapshot?.removed && <p className="agent-trace__notice">{t('agentTraceRecordsRemoved')}</p>}
+        {!turn && !snapshot?.failed && !snapshot?.loading && (
+          <p className="agent-trace__empty">{snapshot ? t('agentTraceEmpty') : '发送一条消息后，这里会出现完整的执行记录。'}</p>
+        )}
+        {turn && (
           <>
             <div className="agent-trace__turn">
               <span>{turn.title}</span>
-              <span role="status">{turn.ended ? '已结束' : '进行中'} · {turn.events.length} 条</span>
+              <span role="status">
+                {turn.ended ? t('agentTraceEnded') : snapshot ? t('agentTraceNoEnd') : (zh ? '进行中' : 'In progress')}
+                {' · '}{turn.events.length} {t('agentTraceEvents')}
+              </span>
             </div>
-            <ol className="agent-trace__timeline">
+            {Boolean(turn.omittedEvents) && <p className="agent-trace__notice">{t('agentTraceEventsOmitted')} {turn.omittedEvents}</p>}
+            <ol className="agent-trace__timeline" key={turn.id}>
               {turn.events.map((event, index) => (
                 <li className="agent-trace__event" key={turn.id + ':' + index} data-actor={event.from} data-failed={event.failed || undefined}>
                   <div className="agent-trace__meta">
@@ -91,7 +127,7 @@ function TracePayload({ data }: { data: unknown }) {
     <>
       <pre>{canExpand && !expanded ? serialized?.slice(0, 18000) : serialized}</pre>
       {canExpand && <button type="button" onClick={() => setExpanded(value => !value)}>
-        {expanded ? '收起长内容' : '显示完整内容'}
+        {t(expanded ? 'agentTraceCollapseData' : 'agentTraceExpandData')}
       </button>}
     </>
   );

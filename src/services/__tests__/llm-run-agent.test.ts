@@ -989,6 +989,8 @@ describe('Router and Session integration', () => {
 
   it('hands Session the brief with the current layer IDs and keeps its notes out of the result', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    const trace = vi.fn();
+    const input = request('Lower the kick only.', { trace });
     runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
       expect(options.delegated).toBe(true);
       expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
@@ -996,9 +998,13 @@ describe('Router and Session integration', () => {
       });
       return { code: 's("bd").gain(0.4)', explanation: 'Private working notes', iterations: 1, committed: true };
     });
-    const result = await runConversationTurn(request('Lower the kick only.'));
+    const result = await runConversationTurn(input);
     expect(result).toMatchObject({ kind: 'execute', status: 'candidate', created: false });
     expect(JSON.stringify(result)).not.toContain('Private working notes');
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({
+      label: '传入实施任务与作品基线',
+      data: expect.objectContaining({ current: input.current }),
+    }));
   });
 
   it('replies about a new piece even when Router asks for no synthesis', async () => {

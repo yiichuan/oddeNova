@@ -797,6 +797,31 @@ describe('App session sync boundaries', () => {
   }
 
   it.each([
+    ['development', false, true],
+    ['development', true, true],
+    ['preview', false, false],
+    ['production', true, false],
+  ])('only enables session tracing and the local tool bubble during local development (%s, mobile=%s)', async (environment, mobile, enabled) => {
+    mocks.isMobile = mobile;
+    vi.stubEnv('VITE_APP_ENVIRONMENT', environment);
+    try {
+      await renderApp();
+      expect(Boolean(mocks.agentRunnerConfig?.beginLocalTrace)).toBe(enabled);
+      if (enabled) {
+        await vi.waitFor(async () => {
+          await act(async () => {});
+          expect(container.querySelector(`button[aria-label="${t('localTools')}"]`)).not.toBeNull();
+        });
+      } else {
+        expect(container.querySelector(`button[aria-label="${t('localTools')}"]`)).toBeNull();
+      }
+      expect(mocks.sidebarProps?.traceActions).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
     ['你选一个，我再往下走。', 'choice'],
     ['你觉得这版怎么样？', 'normal'],
   ])('detects actionable choices in a saved reply with normal input mode (%s)', async (ending, expected) => {

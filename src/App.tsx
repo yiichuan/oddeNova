@@ -31,7 +31,9 @@ import type { ConversationTurn } from './services/llm-loader';
 import { conversationHistoryBefore, conversationHistoryFromMessages } from './lib/conversation-history';
 import { createBatchedAgentProgressHandler } from './lib/agent-progress-handler';
 import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/demo-config';
-import { hasApiKeyConfigured } from './services/llm-config';
+import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
+import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
+import { isLoopbackHost } from './lib/routes';
 import { chatOnce, resetClient } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
@@ -125,6 +127,10 @@ import { type Session } from './hooks/useSessions';
  * session column or the divider beside it.
  */
 const FULL_WIDTH_PAGES = new Set<PrimaryNavItem>(['featured', 'favorites', 'audition']);
+
+const LazyLocalToolsBubble = import.meta.env.DEV
+  ? retryableLazy(() => import('./local-tools/LocalToolsBubble'))
+  : null;
 
 // Stable shells keep chunks lazy and renew failed loads on a boundary retry.
 const LazyFeaturedPage = retryableLazy(() => import('./components/featured/FeaturedPage'), 'FeaturedPage');
@@ -1149,8 +1155,18 @@ export default function App() {
 
   // One Agent turn (instruction → generation → playback + persistence), shared by
   // the text and mood entry points below. See src/hooks/useAgentRunner.ts.
+  const [localToolsHidden, setLocalToolsHidden] = useState(false);
+  const localTraceEnabled = import.meta.env.DEV
+    && import.meta.env.VITE_APP_ENVIRONMENT === 'development'
+    && isLoopbackHost(window.location.hostname);
+  useEffect(() => {
+    if (localTraceEnabled) return maintainLocalAgentTraces();
+  }, [localTraceEnabled]);
   const runTurn = useAgentRunner({
     analyticsOwnerKey: ownerKey,
+    beginLocalTrace: localTraceEnabled
+      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, getActiveModelConfig().apiKey)
+      : undefined,
     strudel,
     sessions,
     currentCode,
@@ -1165,7 +1181,18 @@ export default function App() {
   });
 
   const imageScopeRef = useRef('');
-  imageScopeRef.current = `${auth.user?.id ?? 'guest'}:${sessions.currentId ?? ''}`;
+  const agentTraceSessionId = sessions.currentId;
+  const imageScope = `${auth.user?.id ?? 'guest'}:${agentTraceSessionId ?? ''}`;
+  imageScopeRef.current = imageScope;
+  const readCurrentAgentTrace = useCallback(async () => {
+    if (!localTraceEnabled || !agentTraceSessionId) return null;
+    return readLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope);
+  }, [agentTraceSessionId, imageScope, localTraceEnabled, ownerKey]);
+  const currentAgentTraceActions = localTraceEnabled && agentTraceSessionId ? {
+    key: imageScope,
+    read: readCurrentAgentTrace,
+    download: () => exportLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope),
+  } : undefined;
 
   const requestFirstMessageTitle = useCallback(async (
     sessionId: string,
@@ -2535,6 +2562,19 @@ export default function App() {
    */
   const hasPlayableCode = strudel.code.trim().length > 0;
 
+  const localTools = primaryNavItem === 'home' && currentAgentTraceActions && LazyLocalToolsBubble ? (
+    <FeatureLoadBoundary fallback={null}>
+      <LazyLocalToolsBubble
+        key={currentAgentTraceActions.key}
+        mobile={isMobile}
+        hidden={localToolsHidden}
+        onHiddenChange={setLocalToolsHidden}
+        read={currentAgentTraceActions.read}
+        download={currentAgentTraceActions.download}
+      />
+    </FeatureLoadBoundary>
+  ) : null;
+
   const responsiveLayout = isMobile ? (
       /* The page stands on the conversation surface rather than on the page
          ground the desktop shell uses. On desktop that ground is what the
@@ -3003,6 +3043,7 @@ export default function App() {
           </div>
         )}
         {accountOverlays}
+        {localTools}
       </div>
     ) : (
     <div
@@ -3021,6 +3062,7 @@ export default function App() {
         </FeatureLoadBoundary>
       )}
       {accountOverlays}
+      {localTools}
       <PrimaryNav
         selectedItem={primaryNavItem}
         onSelect={handlePrimaryNavSelect}

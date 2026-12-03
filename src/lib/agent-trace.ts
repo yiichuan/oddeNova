@@ -10,6 +10,7 @@ export type AgentTraceSink = (event: {
   durationMs?: number;
   failed?: boolean;
 }) => void;
+export type TimedTraceEvent = Parameters<AgentTraceSink>[0] & { elapsedMs: number };
 
 export function traceError(error: unknown) {
   const message = getErrorMessage(error)

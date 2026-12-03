@@ -6,6 +6,7 @@ import type { useSessions, AgentRevisionCommit, CodeRevisionDraft, PlaybackStatu
 import { runAgent, runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
+import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
 import type { ConversationRequest, ConversationResult } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
@@ -69,6 +70,7 @@ export interface AgentTurnInput {
  * are imported directly rather than injected.
  */
 export interface AgentTurnDeps {
+  beginLocalTrace?: (sessionId: string) => LocalAgentTrace;
   runAgent: typeof runAgent;
   router?: {
     run: typeof runConversationTurn;
@@ -302,7 +304,6 @@ async function applyRoutedExecution(
 }
 
 export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): Promise<void> {
-  const trace = import.meta.env.DEV ? input.trace : undefined;
   deps.resetSuggestions();
   deps.clearRollbackPrefill();
 
@@ -345,6 +346,13 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     ? { sessionId, messageId, turnId: context.turn_id ?? messageId }
     : undefined;
   if (ref) router?.markPending?.(ref);
+  let localTrace: LocalAgentTrace | undefined;
+  if (import.meta.env.DEV && !input.trace) {
+    try {
+      localTrace = deps.beginLocalTrace?.(sessionId);
+    } catch { /* Local diagnostics must not affect the turn. */ }
+  }
+  const trace = import.meta.env.DEV ? input.trace ?? localTrace?.trace : undefined;
   trace?.({ from: 'client', label: '开始回合', data: {
     sessionId, messageId, turnId: ref?.turnId ?? context.turn_id, entryPoint: input.entryPoint,
     text: input.text, imageCount: input.images?.length ?? 0, humming: input.humming, provider, model,
@@ -592,6 +600,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     trace?.({ from: 'client', label: '回合结束', durationMs: Date.now() - startedAt,
       failed: outcome === 'agent_failed' || outcome === 'playback_failed',
       data: { outcome, terminationReason, iterations, requestRetryCount, toolFailureCount, failure } });
+    localTrace?.finish();
     const finishedProperties: AgentTurnFinishedProperties = {
       ...analyticsBase,
       outcome,
@@ -623,6 +632,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
 
 export interface UseAgentRunnerConfig {
   localDiagnostics?: boolean;
+  beginLocalTrace?: AgentTurnDeps['beginLocalTrace'];
   analyticsOwnerKey?: string;
   strudel: ReturnType<typeof useStrudel>;
   sessions: ReturnType<typeof useSessions>;
@@ -651,6 +661,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
   } = cfg;
 
   return {
+    beginLocalTrace: cfg.beginLocalTrace,
     analyticsOwnerKey: cfg.analyticsOwnerKey,
     runAgent,
     router: {

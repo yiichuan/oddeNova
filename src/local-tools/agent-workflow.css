@@ -1,4 +1,4 @@
-.agent-workflow {
+.agent-workflow, .agent-trace-dialog {
   --workflow-line: var(--color-border, #323a34);
   --workflow-muted: var(--color-text-secondary, #a6afa8);
   --workflow-panel: var(--color-conversation-surface, #18221e);
@@ -10,10 +10,10 @@
   background: var(--workflow-ground);
   color: var(--color-text-primary, #e7eee4);
   font-family: "DM Sans", "PingFang SC", system-ui, sans-serif;
-  min-height: 100dvh;
   color-scheme: dark;
 }
-html[data-theme="light"] .agent-workflow { color-scheme: light; }
+.agent-workflow { min-height: 100dvh; }
+html[data-theme="light"] :is(.agent-workflow, .agent-trace-dialog) { color-scheme: light; }
 .agent-workflow__masthead {
   display: flex;
   justify-content: space-between;
@@ -130,6 +130,31 @@ html[data-theme="light"] .agent-workflow { color-scheme: light; }
   font: 11px/1.65 "IBM Plex Mono", ui-monospace, monospace;
 }
 .agent-trace__event button { margin-top: 7px; }
+.agent-trace__controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.agent-trace__notice { margin: 0 0 12px; color: var(--workflow-muted); font-size: 12px; }
+.agent-trace-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(900px, calc(100vw - 24px));
+  height: min(800px, calc(100dvh - 24px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--workflow-line);
+  border-radius: var(--radius-dialog, 16px);
+  box-shadow: var(--shadow-dialog-overlay);
+}
+.agent-trace-dialog::backdrop { background: var(--color-overlay-backdrop); }
+.agent-trace-dialog .agent-workflow__trace { height: 100%; min-height: 0; }
+.agent-trace-dialog .agent-workflow__panel-header { background: var(--workflow-panel); min-height: 58px; padding-block: 10px; }
+.agent-trace-dialog .agent-workflow__panel-header h2 { margin: 0; white-space: nowrap; }
+.agent-trace-dialog select { max-width: clamp(86px, 38vw, 310px); }
+@media (max-width: 420px) {
+  .agent-trace-dialog .agent-workflow__panel-header { flex-wrap: wrap; gap: 8px; }
+  .agent-trace-dialog .agent-trace__controls { margin-left: auto; }
+}
 @media (max-width: 760px) {
   .agent-workflow__layout { display: flex; flex-direction: column; height: auto; }
   .agent-workflow__conversation { height: 66dvh; min-height: 350px; border-right: none; border-bottom: 1px solid var(--workflow-line); }
