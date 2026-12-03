@@ -15,6 +15,7 @@ import type { AgentTraceSink } from '../lib/agent-trace';
 
 import { dispatchToolCall, type ToolCallRequest, type ToolCallOutcome } from './executor';
 import { parseToolArguments } from './tool-arguments';
+import { toolProgressFacts } from './router-progress';
 import {
   CommitSignal,
   getOpenAIToolSchemas,
@@ -581,10 +582,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       if (call.name === 'validate' || call.name === 'commit') checkingCode = true;
       const toolStarted = performance.now();
       const beforeEdit = state.code;
-      if (call.name !== 'reportArrangement') reportSession?.({ kind: 'tool', facts: {
-        action: call.name, phase: 'started',
-        ...(call.name === 'searchSamples' && { queries: parsedArgs.queries }),
-      } });
+      const startFacts = reportSession && toolProgressFacts(call.name, parsedArgs);
+      if (startFacts) reportSession!({ kind: 'tool', facts: startFacts });
       trace?.({ from: 'session', to: 'tool', label: '调用 · ' + call.name,
         data: { callId: call.id, iteration: i + 1, arguments: parsedArgs } });
       if (call.name === 'searchSamples') {
@@ -611,16 +610,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
         if (reportSession && writesCode(call.name) && outcome.result.ok && beforeEdit !== state.code) {
           for (const facts of draftOperations(beforeEdit, state.code)) reportSession({ kind: 'operation', facts });
         }
-        if (call.name !== 'reportArrangement') reportSession?.({ kind: 'tool', facts: {
-          action: call.name, phase: 'finished', ok: outcome.result.ok,
-          ...(call.name === 'searchSamples' && outcome.result.ok && {
-            queries: parsedArgs.queries,
-            searchEvidence: JSON.stringify(outcome.result.data ?? {}).slice(0, 1800),
-          }),
-          ...(call.name === 'analyzeHummingWaveform' && outcome.result.ok && {
-            analysisEvidence: JSON.stringify(outcome.result.data ?? {}).slice(0, 1600),
-          }),
-        } });
+        const finishFacts = reportSession && toolProgressFacts(call.name, parsedArgs, outcome.result);
+        if (finishFacts) reportSession!({ kind: 'tool', facts: finishFacts });
         if (writesCode(call.name) && sampleSearchCalls > 0 && outcome.result.ok) {
           sampleDebug('setCode after search', { iteration: i + 1, code: state.code });
         }
@@ -654,7 +645,6 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       } catch (e) {
         if (writesCode(call.name)) previewDraft(acceptedDraft);
         if (e instanceof CommitSignal) {
-          reportSession?.({ kind: 'tool', facts: { action: call.name, phase: 'finished', ok: true, candidateOnly: true } });
           // Commit terminates the loop. Record the tool reply so the
           // assistant's tool_calls are paired before exit.
           finalCode = e.code;
@@ -734,7 +724,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       const validationStarted = performance.now();
       trace?.({ from: 'session', to: 'tool', label: '校验隐式提交', data: { code: state.code } });
       const v = await validateCommittedCode(state.code, isZh);
-      reportSession?.({ kind: 'tool', facts: { action: 'validate final draft', phase: 'finished', ok: v.ok } });
+      const finalFacts = reportSession && toolProgressFacts('validate final draft', {}, v);
+      if (finalFacts) reportSession!({ kind: 'tool', facts: finalFacts });
       trace?.({ from: 'tool', to: 'session', label: '隐式提交校验结果',
         data: v, durationMs: performance.now() - validationStarted, failed: !v.ok });
       if (v.ok) {

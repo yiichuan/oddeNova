@@ -1,5 +1,5 @@
-import { expect, it, vi } from 'vitest';
-import { createRouterProgress } from '../router-progress';
+import { describe, expect, it, vi } from 'vitest';
+import { createRouterProgress, toolProgressFacts } from '../router-progress';
 import type { LLMCaller } from '../loop';
 
 it('presents all four kinds in source order and rejects ungrounded indexes', async () => {
@@ -102,4 +102,26 @@ it('narrates one row per tool call when its start and result arrive in the same 
     { kind: 'tool', facts: { action: 'validate', phase: 'finished', ok: true } },
     { kind: 'tool', facts: { action: 'commit', phase: 'started' } },
   ]);
+});
+
+describe('toolProgressFacts', () => {
+  it('sends no facts-free rows for commits, clean edits or bare starts', () => {
+    expect(toolProgressFacts('commit', {})).toBeNull();
+    expect(toolProgressFacts('commit', {}, { ok: true })).toBeNull();
+    expect(toolProgressFacts('validate', {})).toBeNull();
+    expect(toolProgressFacts('setCode', {}, { ok: true })).toBeNull();
+    expect(toolProgressFacts('editCode', {}, { ok: true })).toBeNull();
+  });
+
+  it('states what a check found, and failures with their error', () => {
+    expect(toolProgressFacts('validate', {}, { ok: true })).toEqual({ action: 'validate', phase: 'finished', ok: true,
+      result: 'the draft code passed the syntax check and a silent dry run' });
+    expect(toolProgressFacts('setCode', {}, { ok: false, error: 'Unexpected token' })).toEqual({
+      action: 'setCode', phase: 'finished', ok: false, error: 'Unexpected token' });
+  });
+
+  it('marks search evidence as annotations, not listening', () => {
+    const facts = toolProgressFacts('searchSamples', { queries: ['soft kick'] }, { ok: true, data: { candidates: [] } });
+    expect(facts).toMatchObject({ queries: ['soft kick'], evidenceSource: expect.stringContaining('not played') });
+  });
 });

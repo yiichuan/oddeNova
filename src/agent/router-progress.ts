@@ -210,3 +210,36 @@ export function createRouterProgress(
     work.abort();
   }
 }
+
+type ToolResult = { ok: boolean; data?: unknown; error?: unknown };
+const evidence = (value: unknown, max: number) => JSON.stringify(value ?? {}).slice(0, max);
+
+/** What the narrator may say about one tool call, or null when the call revealed nothing a listener
+ *  could follow. Every row must rest on facts the call produced: edits are narrated from their
+ *  operation events, and commit from the final reply, so neither sends a bare "done" here, and a
+ *  check says only that it passed or what failed. */
+export function toolProgressFacts(name: string, args: Record<string, unknown>,
+  result?: ToolResult): Record<string, unknown> | null {
+  if (name === 'reportArrangement' || name === 'commit') return null;
+  if (!result) return name === 'searchSamples' ? { action: name, phase: 'started', queries: args.queries } : null;
+  const base = { action: name, phase: 'finished', ok: result.ok };
+  if (!result.ok) return { ...base, error: String(result.error ?? 'failed').slice(0, 400) };
+  const warnings = (result.data as { warnings?: unknown[] } | undefined)?.warnings;
+  switch (name) {
+    case 'searchSamples':
+      return { ...base, queries: args.queries, searchEvidence: evidence(result.data, 1800),
+        evidenceSource: 'text annotations of the sample library; the sounds were not played or listened to' };
+    case 'analyzeHummingWaveform':
+      return { ...base, analysisEvidence: evidence(result.data, 1600) };
+    case 'validate':
+    case 'validate final draft':
+      return { ...base, result: 'the draft code passed the syntax check and a silent dry run',
+        ...(warnings?.length && { warnings: evidence(warnings, 600) }) };
+    case 'strudelDocs':
+      return { ...base, result: 'read the Strudel reference', functions: args.functions, topics: args.topics };
+    case 'styleGuide':
+      return { ...base, result: 'read the style notes', styles: args.styles };
+    default:
+      return null;
+  }
+}
