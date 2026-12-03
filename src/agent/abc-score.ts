@@ -16,6 +16,8 @@
 // get the attack and release their instrument family needs. The notes and their
 // timing stay exactly as written.
 
+import { MINI_LINE_WIDTH, pack } from '../lib/mini-string-format';
+
 const TICKS_PER_UNIT = 12; // one L unit; divisible by 2, 3 and 4
 
 const DYNAMICS: Record<string, number> = { ppp: 0.28, pp: 0.36, p: 0.48, mp: 0.6, mf: 0.72, f: 0.84, ff: 0.94, fff: 1 };
@@ -741,20 +743,30 @@ function barWarnings(voice: Voice, barTicks: number): string[] {
 
 function sequences(voice: Voice, barTicks: number, total: number) {
   const segments: { dur: number; event?: NoteEvent }[] = [];
+  // A rest is split at bar lines (it sounds the same), so a rest never joins two bars into one row.
+  const rest = (from: number, to: number) => {
+    for (let at = from; at < to;) {
+      const next = Math.min(to, (Math.floor(at / barTicks) + 1) * barTicks);
+      segments.push({ dur: next - at });
+      at = next;
+    }
+  };
   let time = 0;
   for (const event of [...voice.events].sort((a, b) => a.start - b.start)) {
     if (event.start < time) continue;
-    if (event.start > time) segments.push({ dur: event.start - time });
+    if (event.start > time) rest(time, event.start);
     const dur = Math.min(event.dur, total - event.start);
     segments.push({ dur, event });
     time = event.start + dur;
   }
-  if (time < total) segments.push({ dur: total - time });
+  if (time < total) rest(time, total);
   const step = segments.reduce((acc, segment) => gcd(acc, segment.dur), 0) || 1;
   const rows = {
     note: [[]] as string[][], velocity: [[]] as string[][], clip: [[]] as string[][],
     attack: [[]] as string[][], release: [[]] as string[][],
   };
+  // The bar each row starts in; a note held across a bar line keeps its bars in one row.
+  const rowBars = [0];
   const has = (key: 'attack' | 'release') => voice.events.some(event => event[key] !== undefined);
   const attacks = has('attack');
   const releases = has('release');
@@ -772,10 +784,15 @@ function sequences(voice: Voice, barTicks: number, total: number) {
     if (attacks) rows.attack.at(-1)!.push(round(event?.attack ?? restAttack) + suffix);
     if (releases) rows.release.at(-1)!.push(round(event?.release ?? restRelease) + suffix);
     at += segment.dur;
-    if (at % barTicks === 0 && at < total) Object.values(rows).forEach(list => list.push([]));
+    if (at % barTicks === 0 && at < total) {
+      Object.values(rows).forEach(list => list.push([]));
+      rowBars.push(at / barTicks);
+    }
   }
-  const join = (list: string[][]) => list.filter(row => row.length).map(row => row.join(' ')).join('\n  ');
   const legato = rows.clip.flat().every(token => token.split('@')[0] === '1');
+  const shown = [rows.note, rows.velocity, ...(legato ? [] : [rows.clip]),
+    ...(attacks ? [rows.attack] : []), ...(releases ? [rows.release] : [])];
+  const join = barLines(shown, rowBars, total / barTicks);
   return {
     note: join(rows.note),
     velocity: join(rows.velocity),
@@ -783,6 +800,41 @@ function sequences(voice: Voice, barTicks: number, total: number) {
     attack: attacks ? join(rows.attack) : undefined,
     release: releases ? join(rows.release) : undefined,
   };
+}
+
+/** Columns a track row may use; its strings start 4 columns in, inside `stack(`. */
+const ROW_WIDTH = MINI_LINE_WIDTH - 4;
+/** Separates bars that share a line, so bar lines stay visible. */
+const BAR_GAP = '  ';
+
+/**
+ * Lays rows out so each line holds the same span of bars in every sequence of
+ * a track (notes, velocity, envelopes), letting a reader match them line for
+ * line. It puts as many bars on a line as fit the code panel: the whole piece,
+ * or else the widest power-of-two span, which follows phrase lengths. A single
+ * bar too wide for a line is packed over several lines.
+ */
+function barLines(sequences: string[][][], rowBars: number[], bars: number) {
+  const linesFor = (span: number) => {
+    const groups: number[][] = [];
+    rowBars.forEach((bar, row) => {
+      const group = Math.floor(bar / span);
+      (groups[group] ??= []).push(row);
+    });
+    return groups.filter(Boolean);
+  };
+  const text = (list: string[][], rows: number[]) => rows.map(row => list[row].join(' ')).filter(Boolean).join(BAR_GAP);
+  const fits = (span: number) => linesFor(span).every(rows => sequences.every(list => text(list, rows).length <= ROW_WIDTH));
+  const spans = [bars, ...[16, 8, 4, 2].filter(span => span < bars)];
+  const span = spans.find(fits) ?? 1;
+  const lines = linesFor(span);
+  return (list: string[][]) => lines
+    .flatMap(rows => {
+      const line = text(list, rows);
+      return line.length <= ROW_WIDTH ? [line] : pack(line.split(' ').filter(Boolean), ROW_WIDTH);
+    })
+    .filter(Boolean)
+    .join('\n  ');
 }
 
 /** Translates an ABC score into one Strudel track per voice, note for note. */

@@ -1,3 +1,4 @@
+import { MINI_LINE_WIDTH } from '../../lib/mini-string-format';
 import { describe, expect, it } from 'vitest';
 import { AbcError, abcToStrudel, soundFamily, translateAbc } from '../abc-score';
 
@@ -26,7 +27,7 @@ describe('translateAbc', () => {
 
   it('writes chords, triplets, broken rhythm and whole-bar rests', () => {
     const { tracks } = translateAbc('M:2/4\nL:1/8\nK:C\nV:a\n[CEG]2 (3cde | c>d z2 | Z |]');
-    expect(notes(tracks[0].code)).toEqual(['[C4,E4,G4]@12', 'C5@4', 'D5@4', 'E5@4', 'C5@9', 'D5@3', '~@36']);
+    expect(notes(tracks[0].code)).toEqual(['[C4,E4,G4]@12', 'C5@4', 'D5@4', 'E5@4', 'C5@9', 'D5@3', '~@12', '~@24']);
   });
 
   it('turns dynamics, hairpins, accents and staccato into velocity and clip', () => {
@@ -58,6 +59,37 @@ describe('translateAbc', () => {
     expect(() => translateAbc('K:C\nV:a\nC#8 |]')).toThrow(/unsupported ABC at "#8.*sharp before the note/);
     expect(() => translateAbc('K:C\nV:a\nA_2 G6 |]')).toThrow(/at "_2 G6 \|\]"; ABC writes a flat before the note \(_A, _E\)/);
     expect(() => translateAbc('K:C\nV:a\nF^2 G6 |]')).toThrow(/sharp before the note \(\^F\), not after it/);
+  });
+
+  it('puts as many bars on a line as fit, the same bars on every sequence line, with bar lines as wider gaps', () => {
+    const bars = (pitch: string, n: number) => Array.from({ length: n }, () => pitch + '8').join(' | ');
+    const { tracks } = translateAbc(`M:4/4\nL:1/8\nK:C\nV:a\n${bars('F,', 4)} | ${bars('G,', 4)} |]`);
+    const note = /note\(`\n([\s\S]*?)\n`\)/.exec(tracks[0].code)![1];
+    expect(note).toBe('  F3  F3  F3  F3  G3  G3  G3  G3');
+    const velocity = /velocity\(`\n([\s\S]*?)\n`/.exec(tracks[0].code)![1];
+    expect(velocity.split('\n')).toHaveLength(1);
+    expect(velocity.trim().split('  ')).toHaveLength(8);
+  });
+
+  it('falls back to a power-of-two span of bars when the whole piece does not fit on a line', () => {
+    const chord = '[F,A,CEG]8';
+    const { tracks } = translateAbc(`M:4/4\nL:1/8\nK:C\nV:a\n${Array(8).fill(chord).join(' | ')} |]`);
+    const lines = /note\(`\n([\s\S]*?)\n`\)/.exec(tracks[0].code)![1].split('\n');
+    expect(lines).toEqual(Array(2).fill('  ' + Array(4).fill('[F3,A3,C4,E4,G4]').join('  ')));
+    expect(lines.every(line => line.length + 2 <= MINI_LINE_WIDTH)).toBe(true);
+  });
+
+  it('splits a rest at the bar line so each bar starts its own group', () => {
+    const { tracks } = translateAbc('M:4/4\nL:1/8\nK:C\nV:a\nC6 z2 | z2 D6 |]');
+    expect(tracks[0].code).toContain('note(`\n  C4@3 ~  ~ D4@3\n`)');
+  });
+
+  it('packs a single bar too wide for a line over several lines', () => {
+    const run = 'C/D/E/F/G/A/B/c/ '.repeat(4).trim();
+    const { tracks } = translateAbc(`M:4/4\nL:1/8\nK:C\nV:a\n${run} |]`);
+    const lines = /note\(`\n([\s\S]*?)\n`\)/.exec(tracks[0].code)![1].split('\n');
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.every(line => line.length + 2 <= MINI_LINE_WIDTH)).toBe(true);
   });
 
   it('counts a multi-bar rest as that many full bars', () => {
