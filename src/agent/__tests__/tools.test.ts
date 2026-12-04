@@ -385,6 +385,49 @@ stack(
   });
 });
 
+describe('writeScore drums and score integrity', () => {
+  const writeScore = getHandler('writeScore');
+  const validate = getHandler('validate');
+  const ABC = 'M:4/4\nL:1/8\nQ:1/4=96\nK:C\nV:mel sound=gm_piano\nc4 e4 | g8 |]';
+  const DRUMS = 'M:4/4\nV:kick sound=bd\nX... .... x... .... | % |\nV:snare sound=sd\n.... X... .... X..g | % |';
+  const scoreCtx = (code = ''): ToolContext => ({ state: { code, finalCode: null, scoreTracks: {}, baselineLayers: {} } });
+
+  it('writes the pitched parts and the drum grid in one call', async () => {
+    const ctx = scoreCtx();
+    const result = await writeScore({ abc: ABC, drums: DRUMS, explanation: 'x' }, ctx);
+    expect(result).toMatchObject({ ok: true, data: { bars: 2, bpm: 96, voices: ['MEL', 'KICK', 'SNARE'] } });
+    expect((result.data as { warnings?: string[] }).warnings).toBeUndefined();
+    expect(ctx.state.code).toContain('/* @layer KICK */\n  // drum voice kick\n  s(`<');
+    expect(await validate({}, ctx)).toMatchObject({ ok: true });
+  });
+
+  it('adds a drum grid on its own to an existing score, in the score\'s meter, and warns when bars differ', async () => {
+    const ctx = scoreCtx();
+    await writeScore({ abc: ABC, explanation: 'x' }, ctx);
+    const short = await writeScore({ drums: 'V:hat sound=hh\nx.x. x.x. x.x. x.x. |', explanation: 'x' }, ctx);
+    expect((short.data as { warnings: string[] }).warnings).toEqual([expect.stringContaining('鼓谱有 1 小节，谱子有 2 小节')]);
+    expect(ctx.state.code).toContain('setcpm(24)');
+    expect(await writeScore({ drums: 'M:3/4\nV:hat sound=hh\nx x x |', explanation: 'x' }, ctx))
+      .toMatchObject({ ok: false, error: expect.stringMatching(/鼓谱无法翻译.*score is in 4\/4/) });
+    expect(await writeScore({ drums: 'M:4/4\nV:k sound=bd\nx... x... x... x... |', explanation: 'x' }, scoreCtx()))
+      .toMatchObject({ ok: false, error: expect.stringContaining('Q:') });
+    expect(await writeScore({ explanation: 'x' }, scoreCtx())).toMatchObject({ ok: false });
+  });
+
+  it('refuses edits to score tracks, randomness and hand-written drums at validate and commit', async () => {
+    const ctx = scoreCtx();
+    await writeScore({ abc: ABC, drums: DRUMS, explanation: 'x' }, ctx);
+    const scored = ctx.state.code;
+    ctx.state.code = scored.replace('.s("gm_piano")', '.s("gm_piano")\n    .jux(rev)');
+    expect(await validate({}, ctx)).toMatchObject({ ok: false, error: expect.stringContaining('@layer MEL 是由谱子翻译出的轨道') });
+    expect(await getHandler('commit')({ explanation: 'x' }, ctx)).toMatchObject({ ok: false });
+    ctx.state.code = scored.replace(/\n\)$/, ',\n  /* @layer HAT */\n  s("hh*8").sometimes(x => x.speed(2))\n)');
+    const refused = await validate({}, ctx);
+    expect(refused.error).toMatch(/@layer HAT 用了随机手段（sometimes）/);
+    expect(refused.error).toMatch(/@layer HAT 直接用 Strudel 写了鼓/);
+  });
+});
+
 describe('writeScore', () => {
   const writeScore = getHandler('writeScore');
 

@@ -1,4 +1,5 @@
 import type { ImageAttachment, UserContent } from '../lib/image-types';
+import { layersByName, scoreTracksIn, sharedCode } from './score-integrity';
 import { hasHummingWaveformReport } from '../lib/humming-context';
 import type { LiveCodeDraft, RouterProgress, RouterStage, SessionProgress } from './progress';
 import { streamedCodePreview } from './streamed-code';
@@ -400,6 +401,11 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   const state: AgentState = {
     code: initialCode || '',
     finalCode: null,
+    // Score tracks and layers the run starts with: validate keeps score tracks
+    // as written and leaves untouched layers of older pieces alone.
+    scoreTracks: scoreTracksIn(initialCode || ''),
+    baselineLayers: layersByName(initialCode || ''),
+    baselineShared: sharedCode(initialCode || ''),
   };
   const isZh = locale === 'zh';
   const draftBaseline = initialCode.trim() ? initialCode : undefined;
@@ -723,7 +729,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     if (codeChanged) {
       const validationStarted = performance.now();
       trace?.({ from: 'session', to: 'tool', label: '校验隐式提交', data: { code: state.code } });
-      const v = await validateCommittedCode(state.code, isZh);
+      const v = await validateCommittedCode(state.code, isZh, state);
       const finalFacts = reportSession && toolProgressFacts('validate final draft', {}, v);
       if (finalFacts) reportSession!({ kind: 'tool', facts: finalFacts });
       trace?.({ from: 'tool', to: 'session', label: '隐式提交校验结果',

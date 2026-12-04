@@ -7,7 +7,7 @@
 //
 // Supported ABC: headers T/M/L/Q/K; voices `V:id sound=… gain=… name="…"` plus
 // numeric Strudel controls such as `room=0.3`; notes with accidentals, octave
-// marks and lengths; rests z/x/Z; ties; chords; tuplets `(3`; broken rhythm
+// marks and lengths; rests z/x/Z; ties; chords; tuplets `(p` and `(p:q:r`; broken rhythm
 // `>`/`<`; dynamics `!pp!`…`!fff!`, hairpins, accents `!>!` and staccato `.`.
 // Chord symbols, slurs and grace notes are ignored. Repeat signs and volta
 // endings are not expanded: the bars play once as written, with a warning.
@@ -19,7 +19,9 @@
 
 import { MINI_LINE_WIDTH, pack } from '../lib/mini-string-format';
 
-const TICKS_PER_UNIT = 12; // one L unit; divisible by 2, 3 and 4
+// One L unit. Divisible by every tuplet size up to 9 and by the halves and
+// quarters of a unit inside them, so `(5`, `(7` and `(9` groups add up exactly.
+const TICKS_PER_UNIT = 10080;
 
 const DYNAMICS: Record<string, number> = { ppp: 0.28, pp: 0.36, p: 0.48, mp: 0.6, mf: 0.72, f: 0.84, ff: 0.94, fff: 1 };
 const ACCENT = 0.12;
@@ -46,6 +48,8 @@ interface NoteEvent {
   clip: number;
   tieOut: boolean;
   accent?: boolean;
+  /** Pitch classes of the key in force when the note was written. */
+  scale: number[];
   /** Per-note attack and release in seconds, set by the performance for GM voices. */
   attack?: number;
   release?: number;
@@ -88,11 +92,39 @@ export interface ScoreTranslation {
   /** The lowest note sounding at the start of each bar across all voices, or null under rests. */
   bassAtDownbeats: (string | null)[];
   tracks: ScoreTrack[];
+  /** The meter as written, e.g. 6/8 is { beats: 6, unit: 8 }. */
+  meter: { beats: number; unit: number };
+  /** Every sounding note, timed in bars from the start of bar 1 (a pickup bar counts as bar 1). */
+  notes: ScoreNote[];
   /** Bars whose length does not match the meter, and similar slips worth checking. */
   warnings: string[];
 }
 
+export interface ScoreNote {
+  voice: string;
+  /** Onset, in bars from the start of bar 1. */
+  at: number;
+  /** Length, in bars. */
+  length: number;
+  pitches: string[];
+  /** Pitch classes of the key in force: the key signature's scale, plus the raised 6th and 7th in minor. */
+  scale: number[];
+}
+
 export class AbcError extends Error {}
+
+/** The pitch classes a key's notes belong to; minor keys also allow the raised 6th and 7th. */
+function keyScale(key: string): number[] {
+  const accidentals = keyAccidentals(key);
+  const pcs = Object.keys(SEMITONE).map(letter => (SEMITONE[letter] + (accidentals[letter] ?? 0) + 12) % 12);
+  const match = key.trim().match(/^([A-G][#b]?)\s*([A-Za-z]*)/);
+  const mode = match?.[2].toLowerCase() ?? '';
+  if (match && (mode === 'm' || mode.startsWith('min') || mode.startsWith('aeo'))) {
+    const tonic = (SEMITONE[match[1][0]] + (match[1][1] === '#' ? 1 : match[1][1] === 'b' ? -1 : 0) + 12) % 12;
+    pcs.push((tonic + 9) % 12, (tonic + 11) % 12);
+  }
+  return [...new Set(pcs)].sort((a, b) => a - b);
+}
 
 function keyAccidentals(key: string): Record<string, number> {
   const text = key.trim();
@@ -132,7 +164,7 @@ function parseAttributes(text: string): Record<string, string> {
   return attributes;
 }
 
-function layerName(id: string): string {
+export function layerName(id: string): string {
   const name = id.replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '');
   return (name || 'VOICE').toUpperCase();
 }
@@ -144,6 +176,7 @@ interface VoiceState {
   accent: boolean;
   staccato: boolean;
   key: Record<string, number>;
+  scale: number[];
 }
 
 interface ParsedScore {
@@ -164,6 +197,7 @@ function parseScore(abc: string): ParsedScore {
   let unitSet = false;
   let tempo = { beat: 1 / 4, bpm: 100 };
   let key: Record<string, number> = {};
+  let scale = keyScale('C');
   const voices = new Map<string, Voice>();
   const states = new Map<Voice, VoiceState>();
   let current: Voice | undefined;
@@ -195,7 +229,7 @@ function parseScore(abc: string): ParsedScore {
   const stateFor = (voice: Voice): VoiceState => {
     let state = states.get(voice);
     if (!state) {
-      state = { barAccidentals: {}, tuplet: { left: 0, ratio: 1 }, accent: false, staccato: false, key };
+      state = { barAccidentals: {}, tuplet: { left: 0, ratio: 1 }, accent: false, staccato: false, key, scale };
       states.set(voice, state);
     }
     return state;
@@ -216,8 +250,10 @@ function parseScore(abc: string): ParsedScore {
       if (match) tempo = { beat: match[1] ? fraction(match[1]) : 1 / 4, bpm: Number(match[2]) };
     }
     if (field === 'K') {
-      key = keyAccidentals(value.replace(/\b(clef|middle|transpose)=\S+/g, ''));
-      for (const state of states.values()) state.key = key;
+      const text = value.replace(/\b(clef|middle|transpose)=\S+/g, '');
+      key = keyAccidentals(text);
+      scale = /^\s*none\b/i.test(text) || !text.trim() ? [] : keyScale(text);
+      for (const state of states.values()) { state.key = key; state.scale = scale; }
     }
     if (field === 'V') {
       const [id, ...rest] = value.trim().split(/\s+/);
@@ -289,7 +325,7 @@ function parseScore(abc: string): ParsedScore {
         st.broken = undefined;
       }
       ticks = Math.round(ticks);
-      if (ticks <= 0) fail('a note is too short to place (shortest is a 1/4 of the L: unit)');
+      if (ticks <= 0) fail('a note is too short to place');
       const previous = voice.events[voice.events.length - 1];
       if (pitches.length && previous?.tieOut && previous.start + previous.dur === voice.time
         && previous.pitches.join() === pitches.join()) {
@@ -297,7 +333,7 @@ function parseScore(abc: string): ParsedScore {
         previous.tieOut = tie;
       } else if (pitches.length) {
         const velocity = Math.min(1, voice.level + (st.accent ? ACCENT : 0));
-        voice.events.push({ start: voice.time, dur: ticks, pitches, velocity, clip: st.staccato ? STACCATO_CLIP : 1, tieOut: tie, accent: st.accent });
+        voice.events.push({ start: voice.time, dur: ticks, pitches, velocity, clip: st.staccato ? STACCATO_CLIP : 1, tieOut: tie, accent: st.accent, scale: st.scale });
       }
       st.accent = false;
       st.staccato = false;
@@ -317,6 +353,7 @@ function parseScore(abc: string): ParsedScore {
           st = stateFor(voice);
         } else if (inlineField[1] === 'K') {
           st.key = keyAccidentals(inlineField[2]);
+          st.scale = /^\s*none\b/i.test(inlineField[2]) || !inlineField[2].trim() ? [] : keyScale(inlineField[2]);
         }
         continue;
       }
@@ -363,10 +400,18 @@ function parseScore(abc: string): ParsedScore {
         continue;
       }
       if (ch === '.') { st.staccato = true; i++; continue; }
-      if (ch === '(' && /^\(\d/.test(rest)) {
-        const n = Number(rest[1]);
-        st.tuplet = { left: n, ratio: n === 3 ? 2 / 3 : n === 2 ? 3 / 2 : n === 4 ? 3 / 4 : n === 6 ? 2 / 3 : 2 / n };
-        i += 2;
+      const tuplet = rest.match(/^\((\d+)(?::(\d*)(?::(\d*))?)?/);
+      if (tuplet) {
+        // ABC: p notes in the time of q, over the next r notes. Unwritten q is
+        // 3 for 2, 4 and 8, 2 for 3 and 6, and for other sizes 3 in compound
+        // meter (6/8, 9/8, 12/8) and 2 otherwise.
+        const p = Number(tuplet[1]);
+        if (p < 2 || p > 9) fail(`(${p} is not a tuplet; write (2 to (9, or (p:q:r`);
+        const compound = signature.unit === 8 && signature.beats % 3 === 0 && signature.beats > 3;
+        const q = tuplet[2] ? Number(tuplet[2]) : [2, 4, 8].includes(p) ? 3 : [3, 6].includes(p) ? 2 : compound ? 3 : 2;
+        const r = tuplet[3] ? Number(tuplet[3]) : p;
+        st.tuplet = { left: r, ratio: q / p };
+        i += tuplet[0].length;
         continue;
       }
       if (ch === '(' || ch === ')' || ch === '-') { i++; continue; }
@@ -914,6 +959,14 @@ export function translateAbc(abc: string): ScoreTranslation {
     pickup: pickup > 0,
     bassAtDownbeats,
     tracks,
+    meter: score.signature,
+    notes: score.voices.flatMap(voice => voice.events.map(event => ({
+      voice: voice.id,
+      at: event.start / score.barTicks,
+      length: event.dur / score.barTicks,
+      pitches: event.pitches,
+      scale: event.scale,
+    }))),
     warnings,
   };
 }

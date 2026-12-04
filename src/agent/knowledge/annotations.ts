@@ -72,7 +72,7 @@ export const REPL_NAMES = new Set(['setcps', 'setcpm', 'all', 'each', 'samples',
 
 /** Names models reach for that do not exist in the installed runtime, with what to use instead. */
 export const ABSENT: Record<string, string> = {
-  by: 'TidalCycles only. Use sometimesBy(p, fn) or every(n, fn).',
+  by: 'TidalCycles only. Use every(n, fn) or lastOf(n, fn).',
   whenmod: 'Not in 1.2.6. Use when("<0 0 1 1>", fn) or lastOf(n, fn).',
   fix: 'Not in 1.2.6. Use when or filterWhen.',
   unless: 'Not in 1.2.6. Use when with an inverted boolean pattern.',
@@ -404,16 +404,14 @@ stack(
   },
   variation: {
     title: 'Variation: conditions, layering and randomness',
-    text: `Conditions: firstOf/every(n, fn), lastOf(n, fn) (fills at phrase ends), when(boolPattern, fn), within(b, e, fn), chunk/chunkBack/fastChunk(n, fn), struct("x ~ x x"), mask, invert, set/keep, filterWhen, into. Callbacks are real functions: curried (\`fast(2)\`, \`rev\`, \`ply(2)\`, \`sometimesBy(.5, fast(2))\`) or arrows (\`x => x.speed(2)\`).
+    text: `Conditions: firstOf/every(n, fn), lastOf(n, fn) (fills at phrase ends), when(boolPattern, fn), within(b, e, fn), chunk/chunkBack/fastChunk(n, fn), struct("x ~ x x"), mask, invert, set/keep, filterWhen, into. Callbacks are real functions: curried (\`fast(2)\`, \`rev\`, \`ply(2)\`) or arrows (\`x => x.speed(2)\`).
 
 Layering: superimpose(fn) (original plus copy), layer(fn, ...) (only the copies), off(t, fn), echo(n, t, feedback), echoWith(n, t, fn), plyWith(n, fn), jux(fn).
 
-Randomness (deterministic per cycle, so reproducible): sometimesBy(p, fn) and sometimes/often/rarely/almostNever/almostAlways, someCyclesBy(p, fn) (whole cycles), degradeBy(p) / \`?\`, undegradeBy, choose/wchoose (need structure: add segment), chooseCycles/wchooseCycles, shuffle(n), scramble(n), seed(n).
+Randomness — refused by validate in this app, because the code must play exactly what the score says; write variation out bar by bar instead. For reading existing code: sometimesBy(p, fn) and sometimes/often/rarely/almostNever/almostAlways, someCyclesBy(p, fn) (whole cycles), degradeBy(p) / \`?\`, undegradeBy, choose/wchoose (need structure: add segment), chooseCycles/wchooseCycles, shuffle(n), scramble(n), seed(n).
 \`\`\`js
 stack(
-  s("hh*8").sometimesBy(.3, x => x.speed(2)).degradeBy(.1),
-  note("c3 d3 e3 g3").lastOf(4, x => x.rev()).off(1/8, x => x.add(note(12)).gain(.5)),
-  note(choose("c4", "e4", "g4")).segment(4).ribbon(0, 2)
+  note("c3 d3 e3 g3").lastOf(4, x => x.rev()).off(1/8, x => x.add(note(12)).gain(.5))
 )
 \`\`\``,
   },

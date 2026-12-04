@@ -3,12 +3,12 @@ This sheet holds the mental model, the notation and the writings that most often
 ### Mental model
 - **The cycle** is the unit of time: a mini-notation string spreads all its steps over one cycle by default, so adding steps makes it denser, not longer. Set the tempo first: `setcpm(BPM/4)` or `setcps(BPM/240)` (4/4 with one bar per cycle, e.g. 120 BPM → `setcpm(120/4)`).
 - **Structure comes from the left**: `a.method(b)` keeps the rhythm of a; b only supplies values at each event onset — `note("c e g").gain("0.5 1")` is still 3 notes.
-- **Signals are sampled once per event onset**: `sine`, `perlin`, `rand` and friends have no rhythm of their own; on sparse notes, `.lpf(sine.range(...).slow(8))` moves in steps. For continuous change, add events with `.segment(n)` or use modulation that runs inside the voice, such as `lpsync`/`lprate`/`lfo`.
+- **Signals are sampled once per event onset**: `sine`, `saw`, `tri` and friends have no rhythm of their own; on sparse notes, `.lpf(sine.range(...).slow(8))` moves in steps. For continuous change, add events with `.segment(n)` or use modulation that runs inside the voice, such as `lpsync`/`lprate`/`lfo`.
 - **The orbit decides whether reverb and delay are shared**: each orbit has one reverb and one delay, and every layer defaults to orbit 1. `room`/`delay` are per-event send levels, but `roomsize`, `roomfade`, `delaytime`, `delayfeedback` and similar configure the whole unit, so different values on one orbit override each other; put layers that need different spaces on different `.orbit(n)`. For real sidechain use `.duckorbit(n)`: the kick gets `.duckorbit(2)`, the ducked layer `.orbit(2)`.
 - **"At the same time" and "one after another" are independent**: `stack` and `$:` make things sound together; `arrange`, `<>`, `cat`, `pick` and `mask` order them in time.
 
 ### Mini-notation
-- Symbols: space for sequence, `[]` subsequence, `.` grouping without brackets, `<>` one item per cycle, `*N` faster/repeat, `/N` slower, `,` in parallel, `~` or `-` rest, `@N` weight, `!N` repeat without speeding up, `?`/`?0.3` drop by chance, `(k,n,r)` Euclidean rhythm (each argument may be a pattern), `{a b c, d e}` polymeter and `{...}%N` N steps per cycle, `0 .. 7` integer range, `:` attaches arguments (`"bd:3"`, `.lpf("800:8")`), `a | b` random choice per cycle.
+- Symbols: space for sequence, `[]` subsequence, `.` grouping without brackets, `<>` one item per cycle, `*N` faster/repeat, `/N` slower, `,` in parallel, `~` or `-` rest, `@N` weight, `!N` repeat without speeding up, `(k,n,r)` Euclidean rhythm (each argument may be a pattern), `{a b c, d e}` polymeter and `{...}%N` N steps per cycle, `0 .. 7` integer range, `:` attaches arguments (`"bd:3"`, `.lpf("800:8")`). The random `?` and `a | b` are not used (see "The code is deterministic" below).
 - **Time windows**: `<v1 … vk>` lasts k cycles; `/N` stretches **each step** to N cycles, k×N in total; `<0@4 1@24 0@4>` lasts 32 cycles (in at 4, out at 28). `@` weights and `/N` multiply — do not stack them. Inside `<>`, `[…]@N` stretches the whole group across N cycles; to repeat it every bar for N bars write `[…]!N` (`<[bd*4]@8>` plays four kicks across eight bars).
 - **Pitfalls**: `_` (hold) at the start of a `,` branch or inside `[]` causes a parse error — use an explicit value or `@N`; no `|` at the top level of `<>` (write `<[c|e] g>`); `;` is not mini-notation (write simultaneous chord groups as `<[c3,e3] [g3,b3]>`) — `validate` reports a Mini-notation error. In value patterns (`.gain("...")`, `.lpf("...")`, etc.) never use `_` or `~`; always write explicit numbers.
 
@@ -27,14 +27,15 @@ This sheet holds the mental model, the notation and the writings that most often
 8. `cat([3, pat], ...)` is not weighted; use `stepcat` for weights or `arrange` for sections in cycles.
 9. Only the last instance of an effect in a chain survives: `.lpf(100).distort(2).lpf(800)` keeps only `lpf(800)`.
 10. `chorus`, `accelerate`, `amp`, `leslie`, `squiz`, `scrub` and similar exist but the browser engine ignores them.
-11. TidalCycles `by`, and `whenmod`, `fix`, `unless`, `lpfq`, do not exist here (`sometimesBy`, `someCyclesBy`, `within`, `lastOf`, `lpq` all do).
+11. TidalCycles `by`, and `whenmod`, `fix`, `unless`, `lpfq`, do not exist here (`within`, `lastOf`, `lpq` all do).
 
 ### Harmony (a toolbox, use as needed)
 - `chord("<...>/N")` gives a progression, `.dict("ireal")` picks a voicing dictionary, `.voicing()` produces concrete notes, `.anchor("c5")`, `.mode("root:g2")` and `.offset(n)` shape register and inversion; store `chord(...).dict("ireal")` in `let chords` for layers to derive from. Chord content, count and harmonic rhythm all follow the musical goal.
 - When writing a score, harmony and accompaniment are written note by note in the score; these functions serve generative parts written directly in Strudel (see part 3 of "Composition and arrangement").
 
-### Evolving the tracks written directly (drums, percussion, texture)
-- Pitched parts carry their variation note by note in the score. Tracks written directly in Strudel bake their variation into the mini-notation: `<a b c>` advances one step per cycle; **nesting** `<a <b c>>` makes the inner step advance only when its turn comes, so the true period is the LCM of the layers. E.g. `s("bd [~ bd] <sd [sd sd]> ~")`, `hh*<8!3 16>`, Euclidean `(<3 5>,8)`. For occasional embellishment add `.chunk(4, fast(2))` or `.sometimes(ply("2"))`; place fills at phrase ends with `lastOf`.
+### Tracks written directly (noise, effects, texture)
+- Pitched parts go in the score and drums and percussion in the drum grid, with their variation written out bar by bar. What is left to write directly in Strudel is sound that is neither pitched nor drummed (ambient noise, effects, risers), and its variation goes into the mini-notation: `<a b c>` advances one step per cycle; **nesting** `<a <b c>>` makes the inner step advance only when its turn comes, so the true period is the LCM of the layers.
+- **The code is deterministic**: no randomness of any kind — the `sometimes` family (`sometimesBy`, `often`, `rarely`, `someCycles`…), `degradeBy`, `choose`, `shuffle`, `scramble`, `rand`, `irand`, `perlin`, and the mini-notation `?` and `|`. They let playback decide at random which notes or hits sound, so the code no longer matches the score, and `validate` refuses them. Write variation out instead: the bar that gets a fill is the bar where you write it.
 - Variation rides on the articulation grid and evolves through "what this beat plays", not by slowing the whole line with `/N` to fabricate a long period; `/N` belongs to arrangement entrance and exit windows (`<0@a 1@b>`).
 
 ### Function index
@@ -45,8 +46,7 @@ Available function names by category, without descriptions. When unsure about a 
 - Rhythm & groove: swingBy, swing, press, pressBy, brak, euclid, euclidRot, euclidLegato, euclidish, beat, pace
 - Conditional & variation: firstOf, every, lastOf, when, within, chunk, chunkBack, fastChunk, filterWhen, into
 - Layering & echoes: superimpose, layer, off, echo, echoWith, plyWith, jux, juxBy, apply
-- Randomness: sometimesBy, sometimes, often, rarely, almostNever, almostAlways, someCyclesBy, someCycles, degradeBy, degrade, undegradeBy, choose, wchoose, chooseCycles, wchooseCycles, shuffle, scramble, seed
-- Continuous signals: sine, cosine, saw, isaw, tri, square, sine2, saw2, rand, rand2, perlin, berlin, irand, brand, brandBy, time, signal, range, rangex, range2
+- Continuous signals: sine, cosine, saw, isaw, tri, square, sine2, saw2, time, signal, range, rangex, range2
 - Pitch & harmony: note, n, freq, scale, transpose, scaleTranspose, rootNotes, chord, dict, voicing, anchor, mode, offset, octaves, arp, arpWith, octave
 - Arithmetic: add, sub, mul, div, mod, round, floor, ceil
 - Sound sources & samples: s, sound, bank, samples, begin, end, speed, loop, cut, loopAt, fit, chop, striate, slice, splice, stretch

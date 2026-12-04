@@ -30,6 +30,27 @@ describe('translateAbc', () => {
     expect(notes(tracks[0].code)).toEqual(['[C4,E4,G4]@12', 'C5@4', 'D5@4', 'E5@4', 'C5@9', 'D5@3', '~@12', '~@24']);
   });
 
+  it('fits any tuplet exactly into its span, (p:q:r included', () => {
+    const quintuplet = translateAbc('M:4/4\nL:1/8\nK:C\nV:a\n(5cdefg c2 c2 c2 |]');
+    expect(quintuplet.warnings).toEqual([]);
+    expect(notes(quintuplet.tracks[0].code)).toEqual(['C5', 'D5', 'E5', 'F5', 'G5', 'C5@5', 'C5@5', 'C5@5']);
+    const septuplet = translateAbc('M:4/4\nL:1/8\nK:C\nV:a\n(7cdefgab c2 c2 c2 |]');
+    expect(septuplet.warnings).toEqual([]);
+    expect(notes(septuplet.tracks[0].code)[0]).toBe('C5');
+    // Six sixteenths in the time of four, then five in the time of three in 6/8.
+    expect(translateAbc('M:4/4\nL:1/16\nK:C\nV:a\n(6:4cdefga c4 c4 c4 |]').warnings).toEqual([]);
+    expect(translateAbc('M:6/8\nL:1/8\nK:C\nV:a\n(5cdefg c3 |]').warnings).toEqual([]);
+    expect(() => translateAbc('K:C\nV:a\n(12cdefgabcdefg |]')).toThrow(/\(12 is not a tuplet/);
+  });
+
+  it('reports every note with its time in bars and the key it was written in', () => {
+    const { notes: written, meter } = translateAbc('M:3/4\nL:1/8\nK:Am\nV:a\nA2 c4 | [K:G] B6 |]');
+    expect(meter).toEqual({ beats: 3, unit: 4 });
+    expect(written.map(note => [note.at, note.pitches[0]])).toEqual([[0, 'A4'], [1 / 3, 'C5'], [1, 'B4']]);
+    expect(written[0].scale).toEqual([0, 2, 4, 5, 6, 7, 8, 9, 11]);
+    expect(written[2].scale).toEqual([0, 2, 4, 6, 7, 9, 11]);
+  });
+
   it('turns dynamics, hairpins, accents and staccato into velocity and clip', () => {
     // expression=0 plays the written dynamics with no performance shaping.
     const { tracks } = translateAbc('M:4/4\nL:1/8\nK:C\nV:a expression=0\n!p! !>!C2 .D2 !<(! E2 F2 !<)! | !f! G8 |]');

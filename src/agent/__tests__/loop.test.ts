@@ -23,7 +23,7 @@ import { validateCodeRuntime, validateCodeTranspiler } from '../../services/stru
 
 it('publishes completed tempo and layers while writing, then publishes repairs only after setCode succeeds', async () => {
   const tempo = 'setcps(0.5)';
-  const first = `${tempo}\nstack(\n  s("bd, ~"),`;
+  const first = `${tempo}\nstack(\n  s("arpy, ~"),`;
   const draft = `${first}\n  note("c4")\n)`;
   const repaired = draft.replace('note("c4")', 'note("d4")');
   const updates: ProgressEvent[] = [];
@@ -57,8 +57,8 @@ it('publishes completed tempo and layers while writing, then publishes repairs o
 });
 
 it('keeps an existing score in view until a complete candidate can be diffed against it', async () => {
-  const baseline = 'setcps(0.5)\nstack(\n  s("bd")\n)';
-  const code = baseline.replace('s("bd")', 's("bd"),\n  s("hh")');
+  const baseline = 'setcps(0.5)\nstack(\n  s("arpy")\n)';
+  const code = baseline.replace('s("arpy")', 's("arpy"),\n  s("pad")');
   const chatWithTools = vi.fn<LLMCaller['chatWithTools']>(async (
     _messages, _tools, _text, _reasoning, _signal, _thinking, _level, stream,
   ) => {
@@ -709,8 +709,8 @@ describe('runAgentLoop — pending composition confirmation', () => {
 
 describe('runAgentLoop — validates the committed state code', () => {
   it('does not commit stale state when validate checked a different temporary code', async () => {
-    const badCode = 'stack(s("bd") s("hh"))';
-    const fixedCode = 'stack(s("bd"), s("hh"))';
+    const badCode = 'stack(s("arpy") s("pad"))';
+    const fixedCode = 'stack(s("arpy"), s("pad"))';
     vi.mocked(validateCodeRuntime).mockImplementation(async (code: string) => (
       code === badCode
         ? { ok: false, error: 'missing ) after argument list', kind: 'syntax' }
@@ -852,6 +852,37 @@ describe('runAgentLoop — validates the committed state code', () => {
     expect(result.explanation).toContain(explanationLabel);
     expect(result.explanation).not.toContain(oldExplanationLabel);
     vi.mocked(validateCodeRuntime).mockResolvedValue({ ok: true });
+  });
+});
+
+describe('runAgentLoop — older code with randomness', () => {
+  it('finalizes without a commit call when the randomness was there before the run and was left alone', async () => {
+    const initialCode = [
+      'setcpm(20)',
+      'let riff = choose("c", "e")',
+      'stack(',
+      '  /* @layer HAT */',
+      '  s("hh*8").sometimes(x => x.speed(2)),',
+      '  /* @layer LEAD */',
+      '  note("c e").s("sine")',
+      ')',
+    ].join('\n');
+    const edited = initialCode.replace('note("c e")', 'note("c g")');
+    const step = (code: string) => ({ content: null, toolCalls: [{ id: 'set', name: 'setCode', arguments: JSON.stringify({ code, explanation: 'x' }) }] });
+
+    const kept = await runAgentLoop({
+      llm: { chatWithTools: vi.fn<LLMCaller['chatWithTools']>().mockResolvedValue(step(edited)) },
+      initialCode, instruction: 'change the lead', locale: 'en', systemPrompt: '', maxIter: 1,
+    });
+    expect(kept).toMatchObject({ committed: true, code: edited });
+
+    const added = edited.replace('note("c g")', 'note("c g").degradeBy(0.2)');
+    const refused = await runAgentLoop({
+      llm: { chatWithTools: vi.fn<LLMCaller['chatWithTools']>().mockResolvedValue(step(added)) },
+      initialCode, instruction: 'change the lead', locale: 'en', systemPrompt: '', maxIter: 1,
+    });
+    expect(refused.committed).toBe(false);
+    expect(refused.explanation).toMatch(/validation failed/);
   });
 });
 
@@ -1199,7 +1230,7 @@ it('returns model estimates and note times through the humming tool', async () =
 });
 
 describe('tool-use nudge for tool calls written as text', () => {
-  const code = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("bd*4")\n)';
+  const code = 'setcps(0.5)\nstack(\n  /* @layer kick */ s("arpy*4")\n)';
 
   it('asks once to use the tools when the code arrives as text, then commits', async () => {
     const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()

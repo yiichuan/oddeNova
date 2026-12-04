@@ -67,7 +67,7 @@ export function harmonyCells(harmony: string): string[] {
 
 const LETTER: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 
-function pitchClass(name: string): number | undefined {
+export function pitchClass(name: string): number | undefined {
   const match = name.match(/^([A-G])(#|b)?/);
   if (!match) return undefined;
   return (LETTER[match[1]] + (match[2] === '#' ? 1 : match[2] === 'b' ? -1 : 0) + 12) % 12;
@@ -99,6 +99,30 @@ export function bassTones(symbol: string): Set<number> | undefined {
   else if (/dim7|°7|o7/.test(stacked)) intervals.push(9);
   else if (/7|9|11|13|ø/.test(stacked)) intervals.push(10);
   return new Set(intervals.map(interval => (root + interval) % 12));
+}
+
+/**
+ * Every pitch class a chord symbol spells: its triad, sixth or seventh,
+ * written extensions and alterations (9, 11, 13, b9, #11…) and its slash
+ * bass. Undefined when the symbol cannot be read.
+ */
+export function chordTones(symbol: string): Set<number> | undefined {
+  const match = symbol.match(/^([A-G](?:#|b)?)([^/]*)(?:\/([A-G](?:#|b)?))?$/);
+  if (!match) return undefined;
+  const tones = bassTones(`${match[1]}${match[2]}`);
+  if (!tones) return undefined;
+  const root = pitchClass(match[1])!;
+  const quality = match[2];
+  const extensions: [RegExp, number][] = [
+    [/(?<![#b])9/, 2], [/b9/, 1], [/#9/, 3], [/(?<![#b])11/, 5], [/#11/, 6], [/(?<![#b])13/, 9], [/b13/, 8],
+  ];
+  for (const [pattern, interval] of extensions) if (pattern.test(quality)) tones.add((root + interval) % 12);
+  // An eleventh or thirteenth chord holds its ninth; a ninth chord its seventh, unless it says add9.
+  if (/(?<![#b])(11|13)/.test(quality) && !/[#b]9/.test(quality)) tones.add((root + 2) % 12);
+  // A ninth chord also holds its seventh unless the symbol says add9.
+  if (/(?<!add)(?<![#b])(9|11|13)/.test(quality) && !/maj|M7|Δ|6/.test(quality)) tones.add((root + 10) % 12);
+  if (match[3]) tones.add(pitchClass(match[3])!);
+  return tones;
 }
 
 export interface PlanCheckInput {
