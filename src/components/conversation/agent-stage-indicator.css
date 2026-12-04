@@ -7,6 +7,48 @@
   transform-origin: center;
 }
 
+.agent-stage-indicator > .agent-stage-overlay {
+  position: absolute;
+  inset: 0;
+}
+
+/* Overlay transforms run in the icon's 24-unit space: 1.5 units is 1px. */
+
+/* Thinking: the wand holds still while its three sparks catch the light one
+   after another. */
+.agent-stage-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: agent-stage-twinkle 1.8s ease-in-out infinite;
+}
+
+.agent-stage-spark:nth-child(2) { animation-delay: .6s; }
+.agent-stage-spark:nth-child(3) { animation-delay: 1.2s; }
+
+/* Understanding: eyes lowered, the ghost reads the request left and right. */
+.agent-stage-ghost-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: agent-stage-ghost-look 2.8s ease-in-out infinite;
+}
+
+/* Planning: eyes raised, the ghost glances left and right, weighing options. */
+[data-agent-stage-animation="planning"] .agent-stage-ghost-eyes {
+  animation: agent-stage-ghost-scan 2.8s ease-in-out infinite;
+}
+
+/* Analysis: the scope holds still; the slide under it is pulled out leftwards
+   (right to left) and a fresh one is pushed in from the left (left to right). */
+.agent-stage-microscope-slide {
+  animation: agent-stage-swap-slide 2.4s ease-in-out infinite;
+}
+
+/* Checking: the tick is drawn beside the bot, held, then cleared. */
+.agent-stage-tick {
+  stroke-dasharray: 1;
+  animation: agent-stage-tick 1.8s ease-out infinite;
+}
+
 .agent-stage-indicator[data-agent-stage-animation="search"] > svg {
   width: 13px;
   height: 13px;
@@ -142,6 +184,47 @@
   98% { opacity: 0; transform: scaleX(1); }
 }
 
+@keyframes agent-stage-twinkle {
+  0%, 10% { opacity: 0; transform: scale(.3) rotate(-45deg); }
+  30% { opacity: 1; transform: scale(1.1) rotate(0deg); }
+  55%, 100% { opacity: 0; transform: scale(.6) rotate(20deg); }
+}
+
+@keyframes agent-stage-ghost-look {
+  0%, 6% { transform: translate(0, 0); }
+  16% { transform: translate(0, 1.5px); }
+  28%, 42% { transform: translate(-2.25px, 1.5px); }
+  56%, 70% { transform: translate(2.25px, 1.5px); }
+  74% { transform: translate(2.25px, 1.5px) scaleY(.15); }
+  78% { transform: translate(2.25px, 1.5px) scaleY(1); }
+  88% { transform: translate(0, 1.5px); }
+  100% { transform: translate(0, 0); }
+}
+
+@keyframes agent-stage-ghost-scan {
+  0%, 6% { transform: translate(0, 0); }
+  16% { transform: translate(0, -2.25px); }
+  28%, 42% { transform: translate(-2.25px, -2.25px); }
+  56%, 70% { transform: translate(2.25px, -2.25px); }
+  74% { transform: translate(2.25px, -2.25px) scaleY(.15); }
+  78% { transform: translate(2.25px, -2.25px) scaleY(1); }
+  88% { transform: translate(0, -2.25px); }
+  100% { transform: translate(0, 0); }
+}
+
+/* Out to the left, then (invisible) over to the far right and in again. */
+@keyframes agent-stage-swap-slide {
+  0%, 30% { opacity: 1; transform: translateX(0); }
+  48%, 52% { opacity: 0; transform: translateX(-6px); }
+  68%, 100% { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes agent-stage-tick {
+  0%, 10% { stroke-dashoffset: 1; opacity: 1; }
+  40%, 75% { stroke-dashoffset: 0; opacity: 1; }
+  92%, 100% { stroke-dashoffset: 0; opacity: 0; }
+}
+
 @keyframes agent-stage-spin {
   to { transform: rotate(360deg); }
 }
@@ -149,6 +232,7 @@
 @media (prefers-reduced-motion: reduce) {
   .agent-stage-indicator[data-agent-stage-animation] > svg,
   .agent-stage-ink path,
+  .agent-stage-overlay *,
   .agent-stage-indicator[data-agent-stage-animation="writing"]::before,
   .agent-stage-indicator[data-agent-stage-animation]::after {
     animation: none;

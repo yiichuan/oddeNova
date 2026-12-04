@@ -17,7 +17,7 @@ components/
 │   ├── Sidebar             左栏外壳（标题行 + 对话流 + 输入区）
 │   ├── EditableSessionTitle / HistoryPanel
 │   ├── ConversationView    对话流
-│   │   └── CodeDiffView / ThinkingLottie
+│   │   └── CodeDiffView / AgentStageIndicator
 │   └── ChatInput           输入区
 │       └── ThinkingLevelControl / ContextWindowIndicator* / RecordingDots
 ├── studio/         右栏：工作室（代码 + 动画）
@@ -93,7 +93,7 @@ components/
 - 实时滚动 reasoning 窗口（progress `reasoning` · 其它环节）：思考指示器下方，仅思考进行时显示，结束即消失
 - 实时状态标签（progress `tool_call` / `commit`，如"编排段落…""准备播放…"）：思考指示器内，随工具执行短暂显示，不留存
 - 警告提示（progress `warn`）：信息流中
-- 思考动画（`ThinkingLottie`，flash01 Lottie）+ 状态文字：AI 回复上方的思考指示器，思考进行时显示
+- 思考动画（`AgentStageIndicator`，lucide 图标 + CSS 动画：思考中 wand-sparkles、理解/构思 ghost（低眼左右看 / 抬眼左右看）、分析 microscope、检查 bot-check）+ 状态文字：AI 回复上方的思考指示器，思考进行时显示
 
 ### 右栏 · main
 

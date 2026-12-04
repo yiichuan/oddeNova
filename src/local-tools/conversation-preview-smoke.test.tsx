@@ -6,10 +6,6 @@ import ConversationPreviewPage from './ConversationPreviewPage';
 import { conversationPreviewScenes } from './conversation-preview-fixtures';
 import { t } from '../lib/i18n';
 
-vi.mock('../components/conversation/ThinkingLottie', () => ({
-  ThinkingLottie: () => null,
-}));
-
 it('cycles the morph preview on a single mounted icon', () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
@@ -38,7 +34,8 @@ it('cycles the morph preview on a single mounted icon', () => {
   }
 });
 
-it('renders the mock scenes through the preview page', async () => {
+// Renders every mock scene in turn, so it needs more than the default 5s when the full suite loads the machine.
+it('renders the mock scenes through the preview page', { timeout: 20_000 }, async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
   const scrollIntoView = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
@@ -125,7 +122,7 @@ it('renders the mock scenes through the preview page', async () => {
           const heading = container.querySelector('[data-live-reply-heading]');
           const planning = variant.name === '正在构思';
           expect(heading?.textContent).toContain(planning ? 'Planning the structure…' : 'Arranging…');
-          const animation = planning ? 'thinking' : 'drawing';
+          const animation = planning ? 'planning' : 'drawing';
           expect(heading?.querySelector(`[data-agent-stage-animation="${animation}"]`)).not.toBeNull();
         }
         if (variant.name === '查找采样' || variant.name === '实时查找音色') {

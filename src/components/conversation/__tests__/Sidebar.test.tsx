@@ -26,8 +26,6 @@ if (!globalThis.localStorage) {
   });
 }
 
-// lottie-web crashes at import time in happy-dom (no canvas 2D context)
-vi.mock('lottie-react', () => ({ default: () => null }));
 
 vi.mock('../../../demo/demo-config', () => ({
   isDemoMode: vi.fn(() => false),

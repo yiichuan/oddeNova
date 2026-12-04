@@ -12,8 +12,6 @@ import { hummingAttachment } from '../../../lib/__tests__/fixtures/humming';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-// lottie-web crashes at import time in happy-dom (no canvas 2D context)
-vi.mock('lottie-react', () => ({ default: () => null }));
 const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
 vi.mock('../../../lib/humming-storage', () => hummingMocks);
 

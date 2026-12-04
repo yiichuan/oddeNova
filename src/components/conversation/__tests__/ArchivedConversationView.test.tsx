@@ -2,15 +2,13 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { ChatMessage } from '../../../hooks/useChat';
 import ArchivedConversationView from '../ArchivedConversationView';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // The archive shares the studio's message primitives; the live-only thinking
 // animation is deliberately not part of an archive.
-vi.mock('../ThinkingLottie', () => ({ ThinkingLottie: () => null }));
-vi.mock('lottie-react', () => ({ default: () => null }));
 
 const roots: Root[] = [];
 

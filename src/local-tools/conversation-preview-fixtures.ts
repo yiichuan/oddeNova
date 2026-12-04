@@ -330,7 +330,10 @@ export const conversationPreviewScenes: PreviewScene[] = [
   {
     id: 'live', title: '生成中的状态',
     modules: [
-      ['思考 / 构思 · Lottie', 'AgentStageIndicator', 'data-agent-stage-animation="thinking"', ['[data-agent-stage-animation="thinking"]', '判断任务']],
+      ['理解 · 幽灵低眼左右看', 'AgentStageIndicator', 'data-agent-stage-animation="understanding"', ['[data-agent-stage-animation="understanding"]', '判断任务']],
+      ['构思 · 幽灵抬眼左右看', 'AgentStageIndicator', 'data-agent-stage-animation="planning"', ['[data-agent-stage-animation="planning"]', '正在构思']],
+      ['分析 · 显微镜换样品片', 'AgentStageIndicator', 'data-agent-stage-animation="analysis"', ['[data-agent-stage-animation="analysis"]', '分析音乐']],
+      ['检查编曲 · 机器人打勾', 'AgentStageIndicator', 'data-agent-stage-animation="checking"', ['[data-agent-stage-animation="checking"]', '校验']],
       ['搜索音色 · 放大镜', 'AgentStageIndicator', 'data-agent-stage-animation="search"', ['[data-agent-stage-animation="search"]', '搜索音色']],
       ['识别哼唱 · 耳机', 'AgentStageIndicator', 'data-agent-stage-animation="humming"', ['[data-agent-stage-animation="humming"]', '分析哼唱']],
       ['识别图片 · 眼镜', 'AgentStageIndicator', 'data-agent-stage-animation="image"', ['[data-agent-stage-animation="image"]', '读取图片']],

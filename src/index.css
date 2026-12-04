@@ -3635,18 +3635,6 @@ html[data-theme='light'] .primary-nav-edge {
   background: var(--primary-nav-edge-fill);
 }
 
-/* The thinking flash was drawn to be a light source in a dark room: near-white
-   shapes that, on paper, all but vanish into the conversation surface they sit
-   on. Nothing about the drawing needs to change — only which end of the scale
-   it is read from — so every fill takes the same ink as the status label it
-   sits beside, and the flash reads as a mark on the page instead of a glow.
-   lottie-web writes fills as presentation attributes, which any rule here
-   outranks; the three layers feeding the track mattes are alpha mattes, so
-   recolouring them costs nothing. */
-html[data-theme='light'] .thinking-lottie svg path {
-  fill: var(--color-text-primary);
-}
-
 /* Nothing to densify when the fill is already opaque: expanding the column
    changes its silhouette, not its colour. The blur is turned off here as well
    because the Featured-detail rule above sets its own, and that selector
