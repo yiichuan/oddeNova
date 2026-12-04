@@ -4,7 +4,7 @@
 // Strudel runtime needs the @kabelsalat/web alias.
 
 import { runAgentLoop, type LLMCaller, type LLMUsage, type ProgressEvent } from '../../../src/agent/loop';
-import { buildPersonaBlock } from '../../../src/persona/oddenova';
+import { buildPersonaBlock } from '../../../src/prompts/persona/oddenova';
 
 type PromptModule = {
   AGENT_SYSTEM_PROMPT_OPENAI: (persona: string, name: string) => string;

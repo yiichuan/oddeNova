@@ -1,7 +1,8 @@
 import type { ChatMsg, LLMCaller, LLMUsage } from './loop';
 import { loadSampleCatalog } from '../lib/sample-search';
 import { createSampleGuide, loadGenreEnglish, loadSampleEnglish, loadSampleGenres, loadSampleOverviews } from '../lib/sample-guide';
-import { SAMPLE_GUIDE_RESULT_TOOL, READ_SAMPLE_DETAILS_TOOL, SAMPLE_GUIDE_SEARCH_PROMPT, resolveModelSearchResults } from '../lib/sample-model-candidates';
+import { SAMPLE_GUIDE_RESULT_TOOL, READ_SAMPLE_DETAILS_TOOL, resolveModelSearchResults } from '../lib/sample-model-candidates';
+import { SAMPLE_GUIDE_SEARCH_PROMPT } from '../prompts/sample-search';
 import { parseSampleSearchInput, type SampleBatchQuery } from '../lib/sample-search-batch';
 
 /** A fresh, tool-scoped conversation per lookup; never shares the composition history. */

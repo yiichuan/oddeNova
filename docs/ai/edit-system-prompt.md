@@ -6,25 +6,34 @@ description: 修改 oddeNova 系统提示词的完整操作规程
 
 ## 背景
 
-提示词通过版本文件管理，三个核心文件各司其职：
+Session 系统提示词由**基础版本**和**模块**组装而成（目录说明见 `src/prompts/README.md`）：
 
 | 文件 | 职责 |
 |---|---|
-| `src/prompts/versions/v{N}.ts` | 存放实际提示词内容；已完成版本只读，当前需求的工作版本可继续迭代 |
+| `src/prompts/versions/v{N}.ts` | 基础版本：通用部分（身份与 Router 契约、语言、工作流程、迭代预算、Commit 规则）和各模块的组装顺序。v31 及以前是完整提示词，只读 |
+| `src/prompts/modules/*.ts` | 模块：选样、作曲与编曲、Strudel 速查表、代码约定，每个模块中英文并排 |
 | `src/prompts/active.ts` | 版本指针，修改此文件切换版本 |
 | `src/prompts/system-prompt.ts` | 转发 shim，消费方 import 路径，**禁止直接编辑** |
 
-## 版本原则
+## 先判断改哪里
+
+- **只改某一块知识**（选样原则、作曲与编曲、速查表、代码约定）：直接修改 `modules/` 中对应模块，不建新版本，跳到 Step 4。
+- **改通用部分，或增删、调换模块**：按下面的版本流程处理基础版本。
+- 新知识放进已有模块不合适时，新建一个模块文件，再在新的基础版本里把它组装进去。
+
+## 版本原则（基础版本）
 
 - **一个需求只对应一个新版本。** 开始一个新的 prompt 需求时创建 `v{N+1}`；同一个需求内的多次试验、评测和微调都继续修改这个工作版本，不再继续创建 `v{N+2}`、`v{N+3}`。
 - **完成后冻结。** 当该需求通过验证并提交/合并后，这个版本成为历史版本，后续新需求必须从当前 active 版本再创建新的 `v{N+1}`。
 - **历史可回滚。** 回滚仍然通过修改 `active.ts` 指向旧版本完成，不直接改旧版本文件。
+- **模块不带版本号。** 模块修改对引用它的所有基础版本同时生效，历史通过 Git 追溯；要让新旧两种写法并存做 A/B，新建一个模块文件，由新的基础版本引用。
 
 ## 禁止事项
 
 - **不得**修改 `src/prompts/system-prompt.ts`
 - **不得**修改已完成/已发布的 `versions/v*.ts`（历史版本只读）
 - **不得**为同一个需求的每次微调连续创建多个 prompt 版本
+- **不得**只改模块的一种语言：中英文同步修改
 
 ## 操作步骤
 
@@ -34,27 +43,20 @@ description: 修改 oddeNova 系统提示词的完整操作规程
 cat src/prompts/active.ts
 ```
 
-输出示例（`v1` 即当前版本号）：
-
-```ts
-export { AGENT_SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT_OPENAI, IMPROVISE_SYSTEM_PROMPT } from './versions/v1';
-```
-
 如果当前 active 版本已经是本需求创建的工作版本，继续编辑该版本文件，跳到 Step 3。
 
 ### 2. 为新需求创建版本文件
 
-如果这是一个新需求，将 Step 1 读取到的当前版本号 +1（例如当前为 v1 则新建 v2）：
+如果这是一个新需求，将 Step 1 读取到的当前版本号 +1（例如当前为 v32 则新建 v33）：
 
 ```bash
 # 将 v{N} 替换为 Step 1 读取到的实际版本号，v{N+1} 替换为新版本号
 cp src/prompts/versions/v{N}.ts src/prompts/versions/v{N+1}.ts
-# 示例（当前为 v1）：cp src/prompts/versions/v1.ts src/prompts/versions/v2.ts
 ```
 
 ### 3. 更新新版本文件元数据
 
-编辑 `src/prompts/versions/v{N+1}.ts` 顶部注释，更新三个字段（`v{N+1}` 即 Step 2 中创建的新版本号）：
+编辑 `src/prompts/versions/v{N+1}.ts` 顶部注释，只写本版本自身的改动（不保留复制来的旧说明）：
 
 ```ts
 /**
@@ -68,29 +70,24 @@ cp src/prompts/versions/v{N}.ts src/prompts/versions/v{N+1}.ts
 
 ### 4. 修改提示词内容
 
-只编辑本需求的工作版本文件 `src/prompts/versions/v{N+1}.ts`，修改对应的导出常量：
+- 模块：编辑 `src/prompts/modules/` 中对应文件的 `zh` 和 `en`。
+- 基础版本：编辑工作版本里的 `BASE`（通用文本）或 `buildAgentSystemPrompt`（组装顺序）。它导出 `AGENT_SYSTEM_PROMPT_OPENAI`（中文）和 `AGENT_SYSTEM_PROMPT_EN`（英文）两个函数。
 
-- `AGENT_SYSTEM_PROMPT` — Anthropic 系模型的系统提示词
-- `AGENT_SYSTEM_PROMPT_OPENAI` — OpenAI 系模型的系统提示词
-- `IMPROVISE_SYSTEM_PROMPT` — 即兴演奏（improvise）模式的系统提示词
+`skill-references.ts` 按 `## 作曲与编曲`、`## Strudel 速查表`、`## 提交前检查` 这些标题抽取 skill 参考文件，改动标题时同步修改它。
 
 ### 5. 切换 active.ts 指向新版本
 
-编辑 `src/prompts/active.ts`，将路径从旧版本改为新版本：
+只在新建了基础版本时需要。编辑 `src/prompts/active.ts`，将路径从旧版本改为新版本：
 
 ```ts
-// 改前
-export { AGENT_SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT_OPENAI, IMPROVISE_SYSTEM_PROMPT } from './versions/v1';
-
-// 改后
-export { AGENT_SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT_OPENAI, IMPROVISE_SYSTEM_PROMPT } from './versions/v2';
+export { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from './versions/v{N+1}';
 ```
 
 > **注意**：若新版本新增或删除了导出名，需同步更新 `{}` 列表。
 
 ### 6. 验证
 
-提示词的音乐创作指导会同步提供给 Codex skill `skills/oddenova-strudel/`。每次修改当前提示词版本或切换 `active.ts` 后，**必须**先重新生成该 skill 的参考提示词；不要手动编辑生成的 reference 文件：
+提示词的音乐创作指导会同步提供给 Codex skill `skills/oddenova-strudel/`。每次修改模块、当前提示词版本或切换 `active.ts` 后，**必须**先重新生成该 skill 的参考提示词；不要手动编辑生成的 reference 文件：
 
 ```bash
 npm run gen:skill-refs
@@ -112,7 +109,7 @@ npm test -- --run                        # 必须所有测试通过
 ### 7. 提交
 
 ```bash
-git add src/prompts/versions/v{N+1}.ts src/prompts/active.ts \
+git add src/prompts/modules/ src/prompts/versions/v{N+1}.ts src/prompts/active.ts \
   skills/oddenova-strudel/references/
 git commit -m "prompts: strengthen music style guidance"  # 根据实际改动替换引号内的描述
 ```
@@ -125,7 +122,7 @@ git commit -m "prompts: strengthen music style guidance"  # 根据实际改动�
 
 ```ts
 // 改回
-export { AGENT_SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT_OPENAI, IMPROVISE_SYSTEM_PROMPT } from './versions/v1';
+export { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from './versions/v{N}';
 ```
 
 然后重新验证并提交：
@@ -142,4 +139,4 @@ git commit -m "prompts: revert to v{N}"  # v{N} 为回滚后的目标版本号
 
 运行 `npm run prompt:diff -- --from v25 --to v26`，生成 `.local/prompt-diffs/v25-v26.html`。直接打开 HTML 可切换中文、英文，查看差异上下文、完整文本并排和源码并排，也可下载 diff。用其他版本号替换参数即可复用。
 
-默认比较实际展开的系统提示词，固定内置 oddeNova 人设，不添加心情或会话上下文；采样清单按当前检出的代码展开。它比较版本函数之间的差异，不复原历史提交中的依赖。工具定义独立于提示词，需要另外检查 `src/agent/tools.ts`。输出保存在本地，不提交 Git。
+默认比较实际展开的系统提示词，固定内置 oddeNova 人设，不添加心情或会话上下文；采样清单按当前检出的代码展开。它比较版本函数之间的差异，不复原历史提交中的依赖；模块没有版本号，两个基础版本引用同一模块时，模块的历史改动要用 Git 查看。工具定义独立于提示词，需要另外检查 `src/agent/tools.ts`。输出保存在本地，不提交 Git。

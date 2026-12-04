@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from '../active';
 import { splitSections, extractSkillReferences, ADAPTER_PREAMBLE_ZH } from '../skill-references';
-import { buildPersonaBlock } from '../../persona/oddenova';
+import { buildPersonaBlock } from '../persona/oddenova';
 
 describe('splitSections', () => {
   it('splits a prompt into heading/body pairs on ## lines', () => {

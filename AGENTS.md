@@ -123,14 +123,18 @@ Key modules:
   construct `new AudioContext()` — context lifecycle is owned by superdough's
   `getAudioContext()`/`setAudioContext()`.
 
-- **`src/prompts/`** — versioned system prompts. A completed prompt version is
-  immutable history; the current in-progress prompt version for one product
-  requirement may be edited repeatedly until that requirement is finished.
-  `active.ts` is the pointer to the current version; `system-prompt.ts` is a
-  forwarding shim and must never be edited directly. To change the prompt,
-  follow `docs/ai/edit-system-prompt.md` (create or reuse the
-  requirement's working `v{N+1}`, update its header comment, point `active.ts`
-  at it).
+- **`src/prompts/`** — every agent's system prompt (map in
+  `src/prompts/README.md`). The Session prompt is a versioned base plus
+  modules: `versions/v{N}.ts` (v32 on) holds only the generic part (identity,
+  Router contract, language, workflow, budget, commit rules) and the order in
+  which it assembles `modules/` (sample selection, composition and
+  arrangement, Strudel cheatsheet, code conventions; each `{ zh, en }`).
+  v31 and earlier are complete, frozen prompts. Edit a module in place for a
+  knowledge change; create or reuse the requirement's working `v{N+1}` only
+  for the generic part or the module set. `active.ts` is the pointer;
+  `system-prompt.ts` is a forwarding shim and must never be edited directly.
+  Follow `docs/ai/edit-system-prompt.md`. Router, session-execution, intent
+  classifier, sample-search and persona prompts sit beside it.
 
 - **`src/hooks/useSessions.ts`** + **`src/lib/session-storage.ts`** — multi-
   session state, persisted to IndexedDB (falls back to in-memory if
@@ -215,7 +219,7 @@ When creating a worktree, run `bash scripts/create-worktree.sh <path> <branch>` 
 
 ## Prompt version comments
 
-`src/prompts/versions/v*.ts` 的文件头注释只保留该版本自身的变更说明，简要概括最终改动。
+`src/prompts/versions/v*.ts` 的文件头注释只保留该版本自身的变更说明，简要概括最终改动（模块的内容改动不写进版本注释，靠 Git 追溯）。
 创建新版本时替换复制来的说明，不保留或累加旧版本的注释；同一版本迭代时更新现有摘要，不追加过程日志。
 历史变更通过对应版本文件和 Git 历史追溯。
 

@@ -1,5 +1,5 @@
 import { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from './system-prompt';
-import { buildPersonaBlock } from '../persona/oddenova';
+import { buildPersonaBlock } from './persona/oddenova';
 import { BUILTIN_PERSONA_ID, getPersonaPrompt, type ActivePersona } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
 

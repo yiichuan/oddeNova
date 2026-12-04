@@ -1,0 +1,60 @@
+# src/prompts — agent 提示词
+
+oddeNova 每个模型调用的系统提示词都在这里。修改 Session 系统提示词前先读
+[`docs/ai/edit-system-prompt.md`](../../docs/ai/edit-system-prompt.md)。
+
+## 目录
+
+```
+src/prompts/
+├── active.ts                 Session 系统提示词的版本指针（当前 v32）
+├── system-prompt.ts          转发 shim，消费方从这里 import，禁止编辑
+├── build-system-prompt.ts    选语言、注入人格块和心情上下文
+├── versions/                 Session 系统提示词的基础版本
+│   ├── v1.ts … v31.ts        历史版本：每个文件是一份完整提示词，只读
+│   └── v32.ts …              基础版本：通用部分 + 模块组装顺序
+├── modules/                  Session 系统提示词的模块（中英文并排，直接修改）
+│   ├── sample-selection.ts   依据声音特征选择采样
+│   ├── composition.ts        作曲与编曲（构思、ABC 记谱、鼓谱、演奏、自检）
+│   ├── strudel-cheatsheet.ts Strudel 速查表（常驻层与函数索引）
+│   ├── code-conventions.ts   工程合法性检查（采样名、轨道写法、注释）
+│   └── types.ts              PromptModule = { zh, en }
+├── persona/oddenova.ts       内置人格 oddeNova（Session 与 Router 共用的人格块）
+├── session-execution.ts      Session 接 Router 任务简报时追加的执行职责
+├── router.ts                 Router：对话与派单、结果回复、进度播报
+├── intent-classifier.ts      意图分类（compose / chat）
+├── sample-search.ts          searchSamples 背后的选样模型
+└── skill-references.ts       从当前提示词抽取 skills/oddenova-strudel 的参考文件
+```
+
+## Session 系统提示词怎样拼起来
+
+`versions/v32.ts` 按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
+
+1. `SAMPLE_SELECTION` 依据声音特征选择采样
+2. 人格块（`persona/oddenova.ts` 或用户自定义人格）
+3. 基础：身份与 Router 契约、语言、工作流程、迭代预算
+4. `COMPOSITION` 作曲与编曲
+5. `STRUDEL_CHEATSHEET` Strudel 速查表
+6. 提交前检查：`CODE_CONVENTIONS` + 基础里的 Commit 规则
+
+Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.ts`）。
+
+## 该改哪里
+
+| 想改的内容 | 文件 |
+|---|---|
+| 某一块音乐或 Strudel 知识（选样、作曲编曲、速查表、代码约定） | `modules/` 中对应模块，不建新版本 |
+| 通用部分（身份、语言、工作流程、迭代预算、Commit 规则），或增删、调换模块 | 新建 `versions/v{N+1}.ts`，改 `active.ts` |
+| 人格的语气 | `persona/oddenova.ts` |
+| Router 的对话、派单、进度播报 | `router.ts` |
+
+模块的中英文必须同步修改。模块没有版本号，历史看 Git；它们对引用它的所有基础版本（v32 起）同时生效，v31 及以前的版本不受影响。
+
+## 不在这里的 agent 文本
+
+这些是工具按需返回给模型的参考资料或工具说明，跟着各自的代码放：
+
+- 风格卡与范例谱子：`src/agent/styles/`（`styleGuide` 工具）
+- Strudel 函数说明：`src/agent/knowledge/`（`strudelDocs` 工具）
+- 工具定义与说明：`src/agent/tools.ts`

@@ -9,7 +9,7 @@ vi.mock('../system-prompt', () => ({
   ),
 }));
 
-vi.mock('../../persona/oddenova', () => ({
+vi.mock('../persona/oddenova', () => ({
   buildPersonaBlock: vi.fn((lang: 'zh' | 'en') => `BUILTIN_${lang}`),
 }));
 
@@ -22,7 +22,7 @@ vi.mock('../../lib/persona-storage', () => ({
   getPersonaPrompt: vi.fn((id: string) => (id === 'custom-1' ? 'CUSTOM_PROMPT' : undefined)),
 }));
 
-import { buildPersonaBlock } from '../../persona/oddenova';
+import { buildPersonaBlock } from '../persona/oddenova';
 import { getPersonaPrompt } from '../../lib/persona-storage';
 import { isZh } from '../../lib/i18n';
 import { AGENT_SYSTEM_PROMPT_EN, AGENT_SYSTEM_PROMPT_OPENAI } from '../system-prompt';

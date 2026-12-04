@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  MODEL_BATCH_SEARCH_PROMPT, MODEL_BATCH_SEARCH_TOOL, resolveModelSearchResults,
+  MODEL_BATCH_SEARCH_TOOL, resolveModelSearchResults,
   type resolveModelCandidates,
 } from '../../src/lib/sample-model-candidates';
+import { MODEL_BATCH_SEARCH_PROMPT } from '../../src/prompts/sample-search';
 import { serializeFullCatalog } from '../../src/lib/sample-catalog-context';
 import type { SearchCatalog } from '../../src/lib/sample-search';
 import { PROVIDER_PRESETS } from '../../src/services/llm-config';

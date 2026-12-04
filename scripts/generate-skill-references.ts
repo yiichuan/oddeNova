@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from '../src/prompts/active';
 import { extractSkillReferences } from '../src/prompts/skill-references';
-import { buildPersonaBlock } from '../src/persona/oddenova';
+import { buildPersonaBlock } from '../src/prompts/persona/oddenova';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const refsDir = resolve(here, '../skills/oddenova-strudel/references');

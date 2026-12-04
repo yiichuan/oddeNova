@@ -43,7 +43,7 @@ vi.mock('../../lib/persona-storage', () => ({
   getPersonaPrompt: vi.fn(() => 'CUSTOM_PERSONA'),
 }));
 
-vi.mock('../../persona/oddenova', () => ({
+vi.mock('../../prompts/persona/oddenova', () => ({
   buildPersonaBlock: vi.fn(() => 'BUILTIN_PERSONA'),
 }));
 
@@ -94,7 +94,7 @@ vi.mock('../../demo/demo-llm', () => ({
 import { runAgent, classifyIntent, getActiveLLMCaller, runConversationTurn, type ConversationRequest } from '../llm';
 import type { ChatMsg, LLMCaller } from '../../agent/loop';
 import { isZh } from '../../lib/i18n';
-import { buildPersonaBlock } from '../../persona/oddenova';
+import { buildPersonaBlock } from '../../prompts/persona/oddenova';
 
 describe('runAgent conversationHistory pass-through', () => {
   beforeEach(() => {
