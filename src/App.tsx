@@ -698,6 +698,10 @@ export default function App() {
    * going back to listen to an earlier version.
    */
   const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
+  /* A turn outlives renders, so it reads the preview through a ref. While an
+     older take is on screen the draft is still `session.code`: that, not the
+     take being read, is what a turn's revision baseline compares against. */
+  const previewDraftRef = useRef<string | null>(null);
 
   /**
    * The arrange() version of the draft, shown and played in the editor on
@@ -1079,6 +1083,10 @@ export default function App() {
   /* Reading an older take is reading, so the editor refuses edits for as long
      as it is showing one. CodeMirror's `readOnly` stops the typist and not the
      program, so `setCode` still puts the next version on screen. */
+  useLayoutEffect(() => {
+    previewDraftRef.current = preview ? current?.code ?? '' : null;
+  }, [preview, current?.code]);
+
   useEffect(() => {
     strudel.setReadOnly(preview !== null || arrangeView.active !== null);
   }, [preview, arrangeView.active, strudel]);
@@ -1170,8 +1178,9 @@ export default function App() {
     strudel,
     sessions,
     currentCode,
-    getLiveEditorCode: () => strudelRef.current.getDisplayedCode?.()
+    getLiveEditorCode: () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode?.()
       ?? (strudelRef.current.code || sessions.currentSession?.code || ''),
+    isPreviewing: () => previewDraftRef.current !== null,
     abortControllersRef,
     currentIdRef,
     setLoadingSessions,

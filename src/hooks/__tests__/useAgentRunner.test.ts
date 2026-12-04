@@ -679,6 +679,20 @@ describe('routed turns', () => {
     );
   });
 
+  it('saves a revision while an older version is previewed, leaving the preview playing', async () => {
+    // The editor shows an older take, but the draft it reports is unchanged.
+    const router = makeRouter({ isPreviewing: () => true });
+    const deps = makeRoutedDeps(router);
+    await runAgentTurn(makeInput(), deps);
+    expect(router.commit).toHaveBeenCalledOnce();
+    expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'not_attempted', t('agentRevisionSaved'));
+    expect(deps.finalizeLastAssistantMessage).not.toHaveBeenCalledWith(
+      t('agentRevisionStale'), expect.anything(), expect.anything(),
+    );
+    expect(router.setEditorCode).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+  });
+
   it('keeps the receipt when cancelled after commit and avoids playback', async () => {
     const controller = new AbortController();
     const router = makeRouter({ flushLocalWrites: async () => controller.abort() });

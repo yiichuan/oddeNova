@@ -80,7 +80,11 @@ export interface AgentTurnDeps {
     updateReceipt: (sessionId: string, revisionId: string, status: PlaybackStatus, text: string,
       metadata?: { inputMode: InputMode; suggestions: string[] }) => void;
     flushLocalWrites: (sessionId: string) => Promise<void>;
+    /** The draft as the editor holds it. While an older version is being previewed this is still
+     *  the draft, not the version on screen: reading is not editing. */
     getLiveEditorCode: () => string;
+    /** Whether the editor is showing another version for reading; a saved revision does not take it over. */
+    isPreviewing?: () => boolean;
     setEditorCode: (code: string) => void;
   };
   makeProgressHandler: (sessionId: string, canPublish?: () => boolean) => (e: ProgressEvent) => void;
@@ -253,8 +257,10 @@ async function applyRoutedExecution(
   await router.flushLocalWrites(ref.sessionId);
   trace?.({ from: 'client', label: '会话已接受修订', data: { ref, revisionId, summary, created } });
   let playback: PlaybackStatus = 'not_attempted';
-  if (ownsTurn() && deps.isCurrentSession(ref.sessionId)
-    && router.getLiveEditorCode() === baseline.editorCode) {
+  // Someone listening to an older version keeps listening; the new one waits behind its own key.
+  const editorIsDraft = () => deps.isCurrentSession(ref.sessionId) && !router.isPreviewing?.()
+    && router.getLiveEditorCode() === baseline.editorCode;
+  if (ownsTurn() && editorIsDraft()) {
     if (!signal.aborted) {
       onPreparingPlayback();
       trace?.({ from: 'client', label: '尝试播放修订', data: { revisionId } });
@@ -266,8 +272,7 @@ async function applyRoutedExecution(
       else if (!signal.aborted) playback = 'failed';
     }
     // When playback could not set the editor, still present the saved revision.
-    if (playback !== 'played' && ownsTurn() && deps.isCurrentSession(ref.sessionId)
-      && router.getLiveEditorCode() === baseline.editorCode) {
+    if (playback !== 'played' && ownsTurn() && editorIsDraft()) {
       router.setEditorCode(result.code);
     }
   }
@@ -638,6 +643,7 @@ export interface UseAgentRunnerConfig {
   sessions: ReturnType<typeof useSessions>;
   currentCode: string;
   getLiveEditorCode?: () => string;
+  isPreviewing?: () => boolean;
   isOwnerActive?: () => boolean;
   abortControllersRef: MutableRefObject<Map<string, AbortController>>;
   currentIdRef: MutableRefObject<string | null>;
@@ -672,6 +678,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
       updateReceipt: sessions.updateAgentReceipt,
       flushLocalWrites: sessions.flushLocalWrites,
       getLiveEditorCode: cfg.getLiveEditorCode ?? (() => strudel.code),
+      isPreviewing: cfg.isPreviewing,
       setEditorCode: strudel.setCode,
     },
     makeProgressHandler,
