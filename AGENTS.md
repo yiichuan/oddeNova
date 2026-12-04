@@ -34,9 +34,11 @@ npm run printer:bridge                  # macOS: local Bluetooth Classic bridge 
 ```
 
 Pre-commit (husky + lint-staged) automatically runs `tsc --noEmit`, ESLint on
-staged `*.ts/*.tsx` (`--max-warnings=0`), and the full test suite. A commit
-that fails any of these did not happen — fix and re-commit, don't bypass with
-`--no-verify`.
+staged `*.ts/*.tsx` (`--max-warnings=0`), and the tests related to those files
+(`vitest related`, on half the cores). The full suite runs in CI on pull
+requests; run `npm test` yourself before a push when a change is broad. A
+commit that fails any of these did not happen — fix and re-commit, don't
+bypass with `--no-verify`.
 
 Eval harness (LLM-in-the-loop scoring of the agent prompts, requires API keys
 in `scripts/eval/.env`):
