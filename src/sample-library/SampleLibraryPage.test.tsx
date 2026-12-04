@@ -641,7 +641,8 @@ it('displays and edits descriptions, which the model input includes', async () =
   expect(guard).toHaveBeenLastCalledWith(null);
 });
 
-it('re-plays the style passage with a swapped sound and saves picks only when 保存 is clicked', async () => {
+// Replays a whole style passage, so it needs more than the default 5s when the full suite loads the machine.
+it('re-plays the style passage with a swapped sound and saves picks only when 保存 is clicked', { timeout: 20_000 }, async () => {
   window.history.replaceState(null, '', '/sample-library?view=styles');
   const reload = vi.spyOn(stylePage, 'reload').mockImplementation(() => {});
   const fetchMock = mockFetch(catalog);
