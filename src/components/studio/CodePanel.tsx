@@ -342,6 +342,15 @@ function PlaybackProgress({
     return () => window.cancelAnimationFrame(frame);
   }, [code, isPaused, isPlaying, totalSeconds, updateElapsedSeconds]);
 
+  // A seek from elsewhere (a time key in a reply) moves the scheduler, not this
+  // clock, so the bar is told and follows.
+  useEffect(() => strudelService.onSeek((cycle) => {
+    if (totalSeconds <= 0 || displayCycles <= 0) return;
+    const seconds = ((cycle % displayCycles) / displayCycles) * totalSeconds;
+    updateElapsedSeconds(seconds);
+    playbackOriginRef.current = { elapsedSeconds: seconds, startedAt: performance.now() };
+  }), [displayCycles, totalSeconds, updateElapsedSeconds]);
+
   // Clamped because a code swap can shorten the loop under a playhead that is
   // already past the new end: the next frame's modulo brings it back, this
   // keeps the one render in between from overrunning the track.

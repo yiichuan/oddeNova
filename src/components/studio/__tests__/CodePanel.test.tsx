@@ -4,6 +4,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const seekListeners = vi.hoisted(() => new Set<(cycle: number) => void>());
+
 vi.mock('../../../services/strudel', () => ({
   strudelService: {
     code: '',
@@ -14,6 +16,7 @@ vi.mock('../../../services/strudel', () => ({
     setAutocompletionEnabled: vi.fn(),
     setLineWrappingEnabled: vi.fn(),
     seekPlayback: vi.fn(),
+    onSeek: vi.fn((listener: (cycle: number) => void) => { seekListeners.add(listener); return () => { seekListeners.delete(listener); }; }),
     sampleAudioSpectrum: vi.fn(() => null),
   },
 }));
@@ -491,6 +494,16 @@ describe('CodePanel editor focus reporting', () => {
     // The edit stops being pending the moment it is swapped in.
     rerender({ isPlaying: true, isDirty: false });
     expect(container.querySelector(updateSelector)).toBeNull();
+  });
+
+  it('follows a seek made elsewhere, such as a time key in a reply', () => {
+    installMatchMedia(false);
+    const { container, root } = renderCodePanel();
+    roots.push(root);
+
+    act(() => seekListeners.forEach((listener) => listener(16)));
+
+    expect(container.querySelector('[data-testid="code-panel-playback-time"]')?.textContent).toBe('00:32/01:04');
   });
 
   it('seeks continuously and keeps the selected time while stopped', () => {

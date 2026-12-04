@@ -1941,7 +1941,7 @@ describe('App session sync boundaries', () => {
 
       await act(async () => { playSegment()('assistant-1', older); });
       // The editor went to look at the older take...
-      expect(mocks.strudel.play).toHaveBeenCalledWith(older, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenCalledWith(older, 'history', expect.any(Object), undefined, undefined);
       mocks.strudel.code = older;
       await renderApp();
 
@@ -1974,7 +1974,7 @@ describe('App session sync boundaries', () => {
       await renderApp();
 
       expect(mocks.strudel.setCode).toHaveBeenCalledWith(edit);
-      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object), undefined, undefined);
     });
 
     it('says the window is read-only, and offers the way back', async () => {
@@ -2000,7 +2000,7 @@ describe('App session sync boundaries', () => {
       await act(async () => { playSegment()('assistant-1', edit); });
       await renderApp();
 
-      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object), undefined, undefined);
       expect(mocks.codePanelProps?.previewing).toBe(false);
       expect(mocks.strudel.setReadOnly).not.toHaveBeenCalledWith(true);
     });

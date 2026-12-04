@@ -5,7 +5,7 @@ import { formatHummingContext } from './humming-context';
 type ConversationMessage = ChatMessage & { role: 'user' | 'assistant' };
 
 function isConversationMessage(message: ChatMessage): message is ConversationMessage {
-  return (message.role === 'user' || message.role === 'assistant') && !message.isGreeting;
+  return (message.role === 'user' || message.role === 'assistant') && !message.isGreeting && !message.manualEdit;
 }
 
 export function conversationHistoryFromMessages(messages: ChatMessage[]): ConversationTurn[] {

@@ -42,9 +42,11 @@ export function useStrudel() {
     void strudelService.attach(el).catch(() => {});
   }, []);
 
-  // play(code?) — if code provided, set it first then evaluate
+  // play(code?) — if code provided, set it first then evaluate. `startCycle`
+  // starts the piece that far in rather than where it was left.
   const play = useCallback(async (
     code?: string, source: PlaybackSource = 'manual', context?: AnalyticsContext, signal?: AbortSignal,
+    startCycle?: number,
   ) => {
     if (signal?.aborted) return false;
     if (!strudelService.isReady) {
@@ -61,6 +63,7 @@ export function useStrudel() {
       if (code !== undefined && code !== currentCode) {
         strudelService.setCode(code);
       }
+      if (startCycle !== undefined) strudelService.seekToCycle(startCycle);
       if (currentCode) {
         historyRef.current.push(currentCode);
         if (historyRef.current.length > MAX_HISTORY) historyRef.current.shift();
@@ -162,6 +165,11 @@ export function useStrudel() {
     [],
   );
 
+  const previewChord = useCallback(
+    (name: string, options: { variant?: number; notes: readonly string[] }) => strudelService.previewChord(name, options),
+    [],
+  );
+
   const describeSounds = useCallback(
     (names: readonly string[]) => strudelService.describeSounds(names),
     [],
@@ -200,6 +208,7 @@ export function useStrudel() {
     exportAudio,
     resetExportState,
     previewSound,
+    previewChord,
     describeSounds,
     scrollCodeToBottom: () => strudelService.scrollCodeToBottom(),
     scrollCodeToPosition: (pos: number) => strudelService.scrollCodeToPosition(pos),
@@ -207,6 +216,7 @@ export function useStrudel() {
     scrollCodePositionIntoViewEased: (from: number, ms: number) => strudelService.scrollCodePositionIntoViewEased(from, ms),
     getCodeRangeRect: (from: number, to: number) => strudelService.getCodeRangeRect(from, to),
     getPlaybackCycle: () => strudelService.getPlaybackCycle(),
+    seekToCycle: (cycle: number) => strudelService.seekToCycle(cycle),
     scrollCodeToBottomEased: (ms: number, easing?: 'out' | 'inOut') => strudelService.scrollCodeToBottomEased(ms, easing),
     // [video] Frame-driven scroll for Remotion rendering (VIDEO_SCROLL_PROGRESS); unused in normal app flow
     scrollCodeToBottomProgress: (p: number) => strudelService.scrollCodeToBottomProgress(p),

@@ -27,6 +27,14 @@ export interface ChatMessage {
   code?: string;
   /** Immutable code boundary produced by this assistant turn. */
   revisionId?: string;
+  /**
+   * A hand edit, saved as a version of its own when the next turn starts: the
+   * editor no longer held the last take. Carries `code` and `revisionId` like a
+   * take, but nobody said anything — it reads as a code widget, not a reply,
+   * and stays out of the model's history (the next turn learns of it from its
+   * receipt instead).
+   */
+  manualEdit?: true;
   /** Input behavior established by this completed assistant turn. */
   inputMode?: InputMode;
   /** For an assistant turn that committed `code`: the agent's short note per layer

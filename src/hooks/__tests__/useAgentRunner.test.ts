@@ -693,6 +693,50 @@ describe('routed turns', () => {
     expect(deps.play).not.toHaveBeenCalled();
   });
 
+  it('saves a hand edit as its own version before the turn builds on it', async () => {
+    const take = 's("bd")';
+    const edited = 's("bd*2")';
+    const router = makeRouter({
+      snapshot: () => ({
+        id: 'S1', title: 'Song', code: edited, createdAt: 0, updatedAt: 0,
+        messages: [{ id: 'reply-0', role: 'assistant', content: 'Done', code: take, revisionId: 'rev-0', timestamp: 1 }],
+        revisions: [{ id: 'rev-0', beforeCode: '', afterCode: take, playbackStatus: 'played', createdAt: 1 }],
+      }),
+      getLiveEditorCode: () => edited,
+    });
+    const recordManualEdit = vi.fn(() => ({ revisionId: 'rev-edit', messageId: 'edit-1' }));
+    const deps = makeRoutedDeps(router, { recordManualEdit });
+
+    await runAgentTurn(makeInput({ text: 'Add a bass line', selectedChoice: true, entryPoint: 'suggestion' }), deps);
+
+    expect(recordManualEdit).toHaveBeenCalledWith('S1', take, edited);
+    expect(recordManualEdit.mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(deps.addUserMessage).mock.invocationCallOrder[0]);
+    const request = vi.mocked(router.run).mock.calls[0][0];
+    expect(request.current).toEqual({ code: edited, revisionId: 'rev-edit' });
+    expect(request.previous).toEqual({ code: take, revisionId: 'rev-0' });
+    expect(JSON.parse(request.lastReceipt!)).toMatchObject({ revisionId: 'rev-edit', manualEdit: true });
+    // The commit follows the saved edit, so it is not mistaken for a stale turn.
+    expect(router.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedRevisionId: 'rev-edit', beforeCode: edited }), expect.any(Function),
+    );
+  });
+
+  it('saves nothing when the editor still holds the last take', async () => {
+    const take = 's("bd")';
+    const router = makeRouter({
+      snapshot: () => ({
+        id: 'S1', title: 'Song', code: take, createdAt: 0, updatedAt: 0,
+        messages: [{ id: 'reply-0', role: 'assistant', content: 'Done', code: take, revisionId: 'rev-0', timestamp: 1 }],
+        revisions: [{ id: 'rev-0', beforeCode: '', afterCode: take, playbackStatus: 'played', createdAt: 1 }],
+      }),
+      getLiveEditorCode: () => take,
+    });
+    const recordManualEdit = vi.fn(() => ({ revisionId: 'rev-edit', messageId: 'edit-1' }));
+    await runAgentTurn(makeInput(), makeRoutedDeps(router, { recordManualEdit }));
+    expect(recordManualEdit).not.toHaveBeenCalled();
+  });
+
   it('keeps the receipt when cancelled after commit and avoids playback', async () => {
     const controller = new AbortController();
     const router = makeRouter({ flushLocalWrites: async () => controller.abort() });

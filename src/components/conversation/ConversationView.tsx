@@ -20,6 +20,9 @@ import { useStreamBatch } from './useStreamBatch';
 import { revealStreamBatch } from './reveal-stream-batch';
 import { streamMarkdownBlocks } from './stream-markdown';
 import { MusicText, rehypeMusicText } from './music-text';
+import { BarSeekContext, barTimingOf, ChordPlayContext, NotePlayContext, rehypeBarTimes, type BarTiming } from './bar-time-keys';
+import { BarTimeKey } from './BarTimeKey';
+import { ChordKey, NoteKey } from './NoteKey';
 import StepwiseChoices from './StepwiseChoices';
 import AgentStageIndicator from './AgentStageIndicator';
 import HummingAudioPlayer from './HummingAudioPlayer';
@@ -154,6 +157,12 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
         {children}
       </code>
     ),
+    // Only rehypeBarTimes and rehypeMusicText make buttons: Markdown here renders no raw HTML.
+    button: ({ children, node }) => typeof node?.properties.dataMusicNote === 'string'
+      ? <NoteKey note={node.properties.dataMusicNote}>{children}</NoteKey>
+      : typeof node?.properties.dataMusicChord === 'string'
+        ? <ChordKey chord={node.properties.dataMusicChord}>{children}</ChordKey>
+        : <BarTimeKey bar={Number(node?.properties.dataBarTime)}>{children}</BarTimeKey>,
     del: ({ children }) => <del className="opacity-75">{children}</del>,
     h1: ({ children }) => <h1 className={`mt-1 text-lg font-semibold leading-snug ${headingColor}`.trim()}>{children}</h1>,
     h2: ({ children, className, id }) => (
@@ -254,20 +263,23 @@ function handleUserBubbleCopy(e: ClipboardEvent<HTMLElement>) {
 /**
  * Memoized so completed messages skip parsing during each streamed token.
  */
-export const MarkdownText = memo(function MarkdownText({ content, tone = 'default', liveBatch = false, completeBlocksOnly = false }: {
+export const MarkdownText = memo(function MarkdownText({ content, tone = 'default', liveBatch = false, completeBlocksOnly = false, barTiming = null }: {
   content: string;
   tone?: MarkdownTone;
   liveBatch?: boolean;
   completeBlocksOnly?: boolean;
+  /** Gives each place named in the text a time key; see `bar-time-keys.tsx`. */
+  barTiming?: BarTiming | null;
 }) {
   const reactId = useId();
   const footnotePrefix = `oddenova-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}-`;
   const remarkRehypeOptions = useMemo(() => ({ clobberPrefix: footnotePrefix }), [footnotePrefix]);
   const components = useMemo(() => createMarkdownComponents(tone, footnotePrefix), [tone, footnotePrefix]);
   const markdown = completeBlocksOnly ? content.slice(0, content.lastIndexOf('\n') + 1) : content;
-  const rehypePlugins = useMemo(() => completeBlocksOnly
-    ? [streamMarkdownBlocks(markdown), ...markdownRehypePlugins]
-    : markdownRehypePlugins, [completeBlocksOnly, markdown]);
+  const rehypePlugins = useMemo(() => {
+    const plugins = barTiming ? [rehypeBarTimes(barTiming), ...markdownRehypePlugins] : markdownRehypePlugins;
+    return completeBlocksOnly ? [streamMarkdownBlocks(markdown), ...plugins] : plugins;
+  }, [barTiming, completeBlocksOnly, markdown]);
   return (
     <div
       data-markdown-text
@@ -499,6 +511,15 @@ interface ConversationViewProps {
    * named is where it can be heard, on either layout.
    */
   onPlaySegment?: (segmentId: string, code: string) => void;
+  /**
+   * A time key in a reply was pressed: play the version the reply is about
+   * (named as `onPlaySegment` names it) from the start of `bar`.
+   */
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
+  /** A note key in a reply was pressed: sound `note` as `code` (the reply's version) plays it. */
+  onPlayNote?: (code: string, note: string) => void | Promise<unknown>;
+  /** A chord key in a reply was pressed: sound the chord `name` as `code` would voice it. */
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
   onPauseCode?: () => void;
   engineReady?: boolean;
@@ -590,6 +611,9 @@ export default function ConversationView({
   onRetry,
   onSelectChoice,
   onPlaySegment,
+  onSeekBar,
+  onPlayNote,
+  onPlayChord,
   onPlayCode,
   onPauseCode,
   engineReady = false,
@@ -826,6 +850,29 @@ export default function ConversationView({
      so the reading is brought to the segment once, when it appears, and then
      left alone for every keystroke that follows. */
   const hasDraftSegment = draftRevision !== null;
+  /**
+   * The version each reply is talking about, for its time keys: the take it
+   * landed, or else the latest take before it; before any take, the editor's.
+   */
+  const takeVersions = useMemo(() => {
+    const versions = new Map<string, { segmentId: string; code: string }>();
+    let latest: { segmentId: string; code: string } | null = null;
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue;
+      if (message.code) {
+        const revision = message.revisionId ? revisionsById.get(message.revisionId) : undefined;
+        latest = { segmentId: message.id, code: revision?.afterCode ?? message.code };
+      }
+      if (latest) versions.set(message.id, latest);
+    }
+    return versions;
+  }, [messages, revisionsById]);
+  const replyVersionOf = (messageId: string) => {
+    const version = takeVersions.get(messageId)
+      ?? (settledDraft.trim() ? { segmentId: DRAFT_SEGMENT_ID, code: settledDraft } : undefined);
+    const timing = version ? barTimingOf(version.code) : null;
+    return version && timing ? { ...version, timing } : undefined;
+  };
 
   /**
    * The one widget that is sounding, or none — resolved here so it cannot be
@@ -1270,11 +1317,12 @@ export default function ConversationView({
   const turnFinalAssistantIds = useMemo(() => {
     const ids = new Set<string>();
     for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role !== 'assistant') continue;
+      if (messages[i].role !== 'assistant' || messages[i].manualEdit) continue;
       let isFinal = true;
       for (let j = i + 1; j < messages.length; j++) {
         if (messages[j].role === 'user') break;
-        if (messages[j].role === 'assistant') { isFinal = false; break; }
+        // A saved hand edit is not a reply: the turn's last reply keeps its actions.
+        if (messages[j].role === 'assistant' && !messages[j].manualEdit) { isFinal = false; break; }
       }
       if (isFinal) ids.add(messages[i].id);
     }
@@ -1795,6 +1843,30 @@ export default function ConversationView({
         if (loadingTurnAssistantIds.has(msg.id) && msg.id !== liveReplyMessageId
           && !msg.code && isCodeMaintenanceText(msg.content)) return null;
 
+        // A hand edit the next turn saved as a version: the same widget the
+        // live draft segment shows, now kept in its place in the reading.
+        if (msg.manualEdit) {
+          const revision = msg.revisionId ? revisionsById.get(msg.revisionId) : undefined;
+          if (!revision) return null;
+          return (
+            <div key={msg.id} data-message-id={msg.id} className="flex justify-start items-start animate-fade-in">
+              <div className="w-full rounded-xl px-2 pb-2">
+                <CodeDiffView
+                  messageId={msg.id}
+                  revision={revision}
+                  variant="draft"
+                  expanded={expandedCode.has(msg.id)}
+                  onToggle={() => toggleCode(msg.id)}
+                  playing={soundingSegmentId === msg.id}
+                  starting={startingSegmentId === msg.id}
+                  onPlay={onPlaySegment ? () => onPlaySegment(msg.id, revision.afterCode) : undefined}
+                  onStop={onStopCode}
+                />
+              </div>
+            </div>
+          );
+        }
+
         // assistant message:
         // A turn can hold several assistant bubbles (mid-loop narration + the
         // final reply). Retry/branch actions — and the mb-16 that reserves the
@@ -1804,7 +1876,16 @@ export default function ConversationView({
         const isLiveAssistant = loadingTurnAssistantIds.has(msg.id);
         const showsTurnActions = turnFinalAssistantIds.has(msg.id) && !isLiveAssistant;
         const replyCode = isLiveAssistant ? undefined : msg.code;
-        const choiceHandler = msg === latestConversationMessage && !turnInProgress && !isVideoMode ? onSelectChoice : undefined;
+        // Keys wait for the reply to land: mid-stream text is still changing.
+        const replyVersion = isLiveAssistant ? undefined : replyVersionOf(msg.id);
+        // Notes sound on the reply's version even when it is too short to time.
+        const replyNoteCode = isLiveAssistant ? undefined
+          : takeVersions.get(msg.id)?.code ?? (settledDraft.trim() ? settledDraft : undefined);
+        // Options answer the take they were offered on. A hand edit since (its widget
+        // is showing) moves the piece away from that take, so they step aside, and
+        // come back if the edit is undone.
+        const choiceHandler = msg === latestConversationMessage && !turnInProgress && !isVideoMode && !hasDraftSegment
+          ? onSelectChoice : undefined;
         const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(msg.content) : null;
         const analyzedHumming = showsTurnActions
           ? messages.slice(0, messageIndex).findLast(message => message.role === 'user')?.humming
@@ -1826,11 +1907,24 @@ export default function ConversationView({
               followsCollapsedActionGroup ? 'pt-0' : 'pt-2'
             }`}>
               {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} />}
-              <MarkdownText liveBatch={isLiveAssistant}
-                completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
-                content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
+              <ChordPlayContext.Provider value={replyNoteCode !== undefined && onPlayChord
+                ? (name) => onPlayChord(replyNoteCode, name)
+                : null}>
+              <NotePlayContext.Provider value={replyNoteCode !== undefined && onPlayNote
+                ? (note) => onPlayNote(replyNoteCode, note)
+                : null}>
+              <BarSeekContext.Provider value={replyVersion && onSeekBar
+                ? (bar) => onSeekBar(replyVersion.segmentId, replyVersion.code, bar)
+                : null}>
+                <MarkdownText liveBatch={isLiveAssistant}
+                  completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
+                  barTiming={onSeekBar ? replyVersion?.timing : null}
+                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
+              </BarSeekContext.Provider>
+              </NotePlayContext.Provider>
+              </ChordPlayContext.Provider>
               {stepwiseChoice && choiceHandler && (
-                <StepwiseChoices options={stepwiseChoice.options} isMobile={isMobile} onSelect={choiceHandler} />
+                <StepwiseChoices options={stepwiseChoice.options} isMobile={isMobile} onSelect={choiceHandler} barTiming={replyVersion?.timing} />
               )}
               {replyCode && msg.revisionId && revisionsById.has(msg.revisionId) && (
                 <CodeDiffView

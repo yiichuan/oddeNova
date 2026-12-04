@@ -4,6 +4,7 @@ import { ownImage, type ImageAttachment } from './lib/image-attachments';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
+import { chordNotes, noteNameOf, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
@@ -1351,7 +1352,7 @@ export default function App() {
    * the editor going to look. The draft's own key is the way back.
    */
   const handlePlaySegment = useCallback(
-    (segmentId: string, code: string) => {
+    (segmentId: string, code: string, startCycle?: number) => {
       const context = analyticsContext(undefined, undefined, code);
       const draft = current?.code ?? '';
       // A take the draft still is — the latest one, untouched since — has
@@ -1359,19 +1360,54 @@ export default function App() {
       if (segmentId === DRAFT_SEGMENT_ID || code === draft) {
         exitPreview();
         setSoundingSegment({ id: segmentId, code: draft });
-        void strudel.play(draft, 'history', context).then(ok => {
+        return strudel.play(draft, 'history', context, undefined, startCycle).then(ok => {
           emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
         });
-        return;
       }
       setPreview({ segmentId, code });
       setSoundingSegment({ id: segmentId, code });
-      void strudel.play(code, 'history', context).then(ok => {
+      return strudel.play(code, 'history', context, undefined, startCycle).then(ok => {
         emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
       });
     },
     [current?.code, exitPreview, strudel],
   );
+
+  /**
+   * A time key in a reply: the playhead goes to the start of `bar` of the
+   * version the reply is about. Already sounding — just move. Otherwise the
+   * version is put on as its own key would put it on, starting at that bar.
+   */
+  const handleSeekBar = useCallback(
+    (segmentId: string, code: string, bar: number) => {
+      const startCycle = bar - 1;
+      const target = segmentId === DRAFT_SEGMENT_ID ? current?.code ?? '' : code;
+      if (strudel.isPlaying && strudel.activeCode === target) {
+        strudel.seekToCycle(startCycle);
+        return;
+      }
+      return handlePlaySegment(segmentId, code, startCycle);
+    },
+    [current?.code, handlePlaySegment, strudel],
+  );
+
+  /** A note key in a reply: the note alone, on the instrument the reply's version plays it with. */
+  // Engine not ready or the sound failed to load: a key press has nothing to
+  // report, and the key's loading dots end either way.
+  const handlePlayNote = useCallback((code: string, note: string) => {
+    const voice = voiceForNote(code, note);
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: strudelNoteName(note) })
+      .catch(() => {});
+  }, [strudel]);
+
+  /** A chord key in a reply: the chord, on the instrument the reply's version plays chords with. */
+  const handlePlayChord = useCallback((code: string, name: string) => {
+    const notes = chordNotes(name);
+    if (!notes.length) return;
+    const voice = voiceForChord(code, notes);
+    return strudel.previewChord(voice.sound, { variant: voice.variant, notes: notes.map(noteNameOf) })
+      .catch(() => {});
+  }, [strudel]);
 
   // Set once the guide is wired up below; a genuine instruction is what ends
   // a practice left at its last step, and what the funnel counts after it.
@@ -2710,6 +2746,9 @@ export default function App() {
                  has already edited away from. */
               playingCode={strudel.activeCode}
               onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}
@@ -3145,6 +3184,9 @@ export default function App() {
               onPauseCode={strudel.pause}
               playingCode={strudel.activeCode}
               onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}

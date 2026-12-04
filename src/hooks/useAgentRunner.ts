@@ -1,3 +1,4 @@
+import { draftBaseCode } from '../lib/draft-diff';
 import type { ImageAttachment } from '../lib/image-attachments';
 import { useCallback, useLayoutEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
@@ -104,6 +105,8 @@ export interface AgentTurnDeps {
     id: string;
     isFirstUserMessage: boolean;
   } | undefined;
+  /** Save a hand edit as a version of its own; see `useSessions.recordManualEdit`. */
+  recordManualEdit?: (sessionId: string, beforeCode: string, afterCode: string) => { revisionId: string; messageId: string };
   addAssistantMessage: (
     text: string,
     code: string | undefined,
@@ -169,12 +172,16 @@ function conversationContext(
     return { current: { code }, previous: { code: latest.afterCode, revisionId: latest.id } };
   }
   const previous = revisions[baseIndex - 1];
-  const capturedSummary = session?.messages.find(message => message.revisionId === latest.id)?.content;
+  const captured = session?.messages.find(message => message.revisionId === latest.id);
+  const capturedSummary = captured?.content;
   return {
     current: { code, revisionId: latest.id },
     previous: { code: latest.beforeCode, revisionId: previous?.afterCode === latest.beforeCode ? previous.id : undefined },
     lastReceipt: capturedSummary && JSON.stringify({
       revisionId: latest.id, summary: capturedSummary, playback: latest.playbackStatus, sessionId: ref.sessionId,
+      // Written in the editor, not by a turn: whatever was offered before it
+      // (options included) was offered against `previous`, not this code.
+      ...(captured?.manualEdit && { manualEdit: true }),
     }),
   };
 }
@@ -315,9 +322,32 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   // The revision baseline is the editor state at turn start. Capture it once:
   // reading live code after the async agent call would include later user edits.
   const router = deps.router;
-  const snapshot = router?.snapshot() ?? null;
+  let snapshot = router?.snapshot() ?? null;
   const editorCode = input.initialCode ?? router?.getLiveEditorCode();
   const beforeCode = editorCode ?? deps.getCurrentCode();
+
+  // A hand edit since the last take becomes a version of its own before this
+  // turn builds on it: it keeps its widget in the reading, and the turn — its
+  // receipt, its commit guard — knows the code it starts from was the user's.
+  if (router && snapshot && editorCode !== undefined && input.initialCode === undefined && !input.skipAddMessage) {
+    const lastTake = draftBaseCode(snapshot.messages);
+    const recorded = lastTake !== null && editorCode !== lastTake
+      ? deps.recordManualEdit?.(snapshot.id, lastTake, editorCode)
+      : undefined;
+    if (recorded) {
+      const now = Date.now();
+      snapshot = {
+        ...snapshot,
+        revisions: [...(snapshot.revisions ?? []), {
+          id: recorded.revisionId, beforeCode: lastTake!, afterCode: editorCode, playbackStatus: 'not_attempted', createdAt: now,
+        }],
+        messages: [...snapshot.messages, {
+          id: recorded.messageId, role: 'assistant', content: t('manualEditReceipt'), code: editorCode,
+          revisionId: recorded.revisionId, manualEdit: true, timestamp: now,
+        }],
+      };
+    }
+  }
   let messageId = input.messageId;
 
   // Snapshot history BEFORE the user message is written, so the current turn is
@@ -691,6 +721,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     getCurrentCode: () => currentCode,
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
     addUserMessage: (text, images, selectedChoice, humming) => sessions.addUserMessage(text, undefined, images, selectedChoice, humming),
+    recordManualEdit: (id, before, after) => sessions.recordManualEdit(id, before, after, t('manualEditReceipt')),
     addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId) =>
       sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId),
     finalizeLastAssistantMessage: (text, id, turnId, mode) => mode

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../services/strudel', () => ({
   strudelService: {
     seekPlayback: vi.fn(),
+    onSeek: vi.fn(() => () => {}),
     setMasterVolume: vi.fn().mockResolvedValue(undefined),
   },
 }));

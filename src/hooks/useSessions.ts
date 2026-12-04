@@ -1327,6 +1327,31 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [getApply]
   );
 
+  /**
+   * Save the editor's hand edit as a version before a turn builds on it, so the
+   * edit keeps its own place (and widget) in the reading instead of vanishing
+   * into the turn's `beforeCode`. Ids are made here, outside the updater, so
+   * the turn can name this revision as the one its commit must follow.
+   */
+  const recordManualEdit = useCallback((sessionId: string, beforeCode: string, afterCode: string, content: string) => {
+    const revisionId = newRevisionId();
+    const messageId = newMessageId();
+    updateSession(sessionId, (session) => {
+      if (ownerKeyRef.current !== ownerKey) return session;
+      const now = Date.now();
+      return {
+        ...session,
+        revisions: [...(session.revisions ?? []), {
+          id: revisionId, beforeCode, afterCode, playbackStatus: 'not_attempted', createdAt: now,
+        }],
+        messages: [...session.messages, {
+          id: messageId, role: 'assistant', content, code: afterCode, revisionId, manualEdit: true, timestamp: now,
+        }],
+      };
+    });
+    return { revisionId, messageId };
+  }, [ownerKey, updateSession]);
+
   const commitAgentRevision = useCallback((commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
     const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, suggestions } = commit;
     const revisionId = `rev-${ref.turnId}`;
@@ -2311,6 +2336,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     truncate,
     addAssistantMessage,
     commitAgentRevision,
+    recordManualEdit,
     updateAgentReceipt,
     markAgentTurnPending,
     hasSession,

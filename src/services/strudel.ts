@@ -382,6 +382,10 @@ export class StrudelService {
   private currentMasterVolume = 1;
   private currentMasterLpfHz = 20000;
   private pendingSeekCycle: number | null = null;
+  /* Set when the pending seek was asked for by name (`seekToCycle`), so the
+     progress bar hears about it once it lands; a rewind or a resume does not. */
+  private announcePendingSeek = false;
+  private seekListeners = new Set<(cycle: number) => void>();
   /* Bumped by every press of play and every stop, so a press still loading
      its opening knows when it has been overtaken and must not start. */
   private playToken = 0;
@@ -931,6 +935,35 @@ export class StrudelService {
     await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
   };
 
+  /**
+   * A chord, as `previewSound` plays a note: every note at once on `name`.
+   * Only the first note joins the audition cut group, so it still silences
+   * the last audition without the chord's own notes cutting one another.
+   */
+  previewChord = async (
+    name: string,
+    options: { variant?: number; notes: readonly string[] },
+  ): Promise<void> => {
+    if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
+    if (!options.notes.length) return;
+    await this.prepareAudioForPlayback();
+    const { superdough, getAudioContext, getSound } = await import('superdough');
+    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const events = options.notes.map((note, index) => {
+      const event = buildPreviewEvent(name, info, { variant: options.variant, note });
+      if (index > 0) delete (event.value as { cut?: number }).cut;
+      return event;
+    });
+    const key = `${name}:${events[0].value.n ?? ''}:chord`;
+    if (!this.warmedPreviews.has(key)) {
+      await Promise.all(events.map(event =>
+        superdough({ ...event.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, event.duration)));
+      this.warmedPreviews.add(key);
+    }
+    const at = getAudioContext().currentTime + PREVIEW_LEAD_SECONDS;
+    await Promise.all(events.map(event => superdough(event.value, at, event.duration)));
+  };
+
   private ensurePlayableAudioGraph = async (): Promise<void> => {
     if (this._isVideoMode) return;
 
@@ -1138,6 +1171,7 @@ export class StrudelService {
 
     if (!this._state.isPlaying) {
       this.pendingSeekCycle = targetCycle;
+      this.announcePendingSeek = false;
       return true;
     }
 
@@ -1160,12 +1194,45 @@ export class StrudelService {
    */
   private rewindOnCodeChange(isStarted: boolean): void {
     this.pendingSeekCycle = isStarted ? null : 0;
+    this.announcePendingSeek = false;
+  }
+
+  /**
+   * Move the playhead to `cycle` from outside the progress bar — a time key in
+   * a reply. Playing: jumps now. Not playing: the next `play()` starts there
+   * (call it after `setCode`, which would otherwise rewind it to 0). Either
+   * way `onSeek` listeners hear the cycle once the scheduler has taken it, so
+   * the bar, which keeps its own clock, can follow.
+   */
+  seekToCycle = (cycle: number): boolean => {
+    if (!Number.isFinite(cycle) || cycle < 0) return false;
+    if (!this._state.isPlaying) {
+      this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
+      return true;
+    }
+    const applied = applySeekCycle(this.editorInstance?.repl.scheduler, cycle);
+    if (applied) this.announceSeek(cycle);
+    return applied;
+  };
+
+  onSeek = (listener: (cycle: number) => void): (() => void) => {
+    this.seekListeners.add(listener);
+    return () => { this.seekListeners.delete(listener); };
+  };
+
+  private announceSeek(cycle: number): void {
+    for (const listener of this.seekListeners) listener(cycle);
   }
 
   private applyPendingSeek(): void {
     if (this.pendingSeekCycle === null) return;
-    if (applySeekCycle(this.editorInstance?.repl.scheduler, this.pendingSeekCycle)) {
+    const cycle = this.pendingSeekCycle;
+    if (applySeekCycle(this.editorInstance?.repl.scheduler, cycle)) {
       this.pendingSeekCycle = null;
+      const announce = this.announcePendingSeek;
+      this.announcePendingSeek = false;
+      if (announce) queueMicrotask(() => this.announceSeek(cycle));
     }
   }
 
@@ -1188,6 +1255,7 @@ export class StrudelService {
 
     const currentCycle = scheduler.now?.();
     if (Number.isFinite(currentCycle)) this.pendingSeekCycle = currentCycle as number;
+    this.announcePendingSeek = false;
 
     if (typeof scheduler.pause === 'function') scheduler.pause();
     else if (typeof scheduler.stop === 'function') scheduler.stop();

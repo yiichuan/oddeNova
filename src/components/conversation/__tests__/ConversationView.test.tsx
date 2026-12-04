@@ -43,6 +43,9 @@ type PlaybackProps = {
   isPlaying?: boolean;
   playingCode?: string;
   onPlaySegment?: (segmentId: string, code: string) => void;
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void;
+  onPlayNote?: (code: string, note: string) => void | Promise<unknown>;
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onStopCode?: () => void;
   draftCode?: string;
   /** Overrides the helper's own, so one render can run a turn and the next end
@@ -461,6 +464,36 @@ describe('ConversationView code revisions', () => {
     expect(container.textContent).toContain('DRUMS');
     expect(container.querySelector('[data-diff-kind="remove"]')?.textContent).toContain('s("bd")');
     expect(container.querySelector('[data-diff-kind="add"]')?.textContent).toContain('s("bd*2")');
+  });
+
+  /* A reply that names a place in the piece carries a key with that place's
+     time, read against the take the reply is about. */
+  it('puts a time key after each bar a reply names, and seeks the take there', () => {
+    setMobileViewport(false);
+    // 16 bars at 0.5 cps: a bar is two seconds.
+    const code = 'setcps(0.5)\nnote("<c d e f g a b c c d e f g a b c>")';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '写好了', code, timestamp: 1 },
+      { id: 'user-2', role: 'user', content: '讲讲结构', timestamp: 2 },
+      {
+        id: 'assistant-2',
+        role: 'assistant',
+        content: '前四小节只有电钢，第五小节鼓进来，九到十二小节抬升，一共 16 小节。',
+        timestamp: 3,
+      },
+    ];
+    const onSeekBar = vi.fn();
+    const { container, root } = renderConversationView(
+      messages, vi.fn(), false, undefined, { onSeekBar },
+    );
+    roots.push(root);
+
+    const keys = [...container.querySelectorAll<HTMLButtonElement>('[data-message-id="assistant-2"] [data-bar-time-key]')];
+    expect(keys.map((key) => key.textContent)).toEqual(['00:00', '00:08', '00:16']);
+    expect(keys[1].previousSibling?.textContent).toMatch(/第五小节$/);
+
+    act(() => keys[2].click());
+    expect(onSeekBar).toHaveBeenCalledWith('assistant-1', code, 9);
   });
 
   /* The phone's code window is shut behind a key in the corner, so the widget
@@ -987,6 +1020,150 @@ describe('ConversationView chat streaming', () => {
     expect(container.textContent).toContain('乐谱替代文字');
     expect(container.querySelector('script')).toBeNull();
     expect(container.textContent).toContain('<script>alert(1)</script>');
+  });
+
+  it('sets the options aside while a hand edit is showing, and brings them back when it is undone', () => {
+    setMobileViewport(false);
+    vi.useFakeTimers();
+    try {
+      const take = 's("bd")';
+      const messages: ChatMessage[] = [{
+        id: 'choice-checkpoint', role: 'assistant', inputMode: 'choice', code: take, timestamp: 1,
+        content: [
+          '加了一层轻轻的合唱，压迫里透出一点悲悯。',
+          '',
+          '1. 加定音鼓，让低音处出现心跳一样的心跳',
+          '2. 让合唱在最后两个和弦处稍微走近、变亮一点',
+          '',
+          '想让我先往哪个方向推，还是你心里已经有画面了？',
+        ].join('\n'),
+      }];
+      const onSelectChoice = vi.fn();
+      const { container, root, render } = renderConversationView(
+        messages, vi.fn(), false, undefined, { onSelectChoice, draftCode: take },
+      );
+      roots.push(root);
+      const options = () => container.querySelectorAll('[data-chat-choice-options] button').length;
+      expect(options()).toBe(2);
+
+      render({ onSelectChoice, draftCode: 's("bd*2")' });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(container.querySelector('[data-code-diff-variant="draft"]')).not.toBeNull();
+      expect(options()).toBe(0);
+
+      render({ onSelectChoice, draftCode: take });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(container.querySelector('[data-code-diff-variant="draft"]')).toBeNull();
+      expect(options()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a saved hand edit in the reading as its widget, not a reply', () => {
+    setMobileViewport(false);
+    const take = 's("bd")';
+    const edited = 's("bd*2")';
+    const messages: ChatMessage[] = [
+      { id: 'reply-0', role: 'assistant', content: '加了鼓。', code: take, revisionId: 'rev-0', timestamp: 1 },
+      { id: 'edit-1', role: 'assistant', content: t('manualEditReceipt'), code: edited, revisionId: 'rev-edit', manualEdit: true, timestamp: 2 },
+      { id: 'user-2', role: 'user', content: '加贝斯', timestamp: 3 },
+    ];
+    const revisions: CodeRevision[] = [
+      { id: 'rev-0', beforeCode: '', afterCode: take, playbackStatus: 'played', createdAt: 1 },
+      { id: 'rev-edit', beforeCode: take, afterCode: edited, playbackStatus: 'not_attempted', createdAt: 2 },
+    ];
+    const { container, root } = renderConversationView(messages, vi.fn(), false, revisions, { draftCode: edited });
+    roots.push(root);
+
+    const saved = container.querySelector('[data-message-id="edit-1"]');
+    expect(saved?.querySelector('[data-code-diff-variant="draft"]')).not.toBeNull();
+    expect(saved?.textContent).not.toContain(t('manualEditReceipt'));
+  });
+
+  it('turns a note in a reply into a key that sounds it on the reply\'s version', () => {
+    setMobileViewport(false);
+    const code = 'note("f#4 a4").s("gm_flute")';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '旋律最后停在 F#4。', code, timestamp: 1 },
+    ];
+    const onPlayNote = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote });
+    roots.push(root);
+
+    const key = container.querySelector<HTMLButtonElement>('[data-message-id="assistant-1"] [data-music-note]');
+    expect(key?.textContent).toBe('F#4');
+    expect(key?.querySelector('kbd.chat-suggestion-key-cap')).not.toBeNull();
+    act(() => key?.click());
+    expect(onPlayNote).toHaveBeenCalledWith(code, 'F#4');
+  });
+
+  it('shows the time of a bar an option names, as text', () => {
+    setMobileViewport(false);
+    // 16 bars at 0.5 cps: a bar is two seconds.
+    const code = 'setcps(0.5)\nnote("<c d e f g a b c c d e f g a b c>")';
+    const messages: ChatMessage[] = [{
+      id: 'choice-checkpoint', role: 'assistant', inputMode: 'choice', code, timestamp: 1,
+      content: [
+        '加了一层轻轻的合唱，压迫里透出一点悲悯。',
+        '',
+        '1. 在第九小节加定音鼓，让低音处出现心跳一样的心跳',
+        '2. 让合唱在最后两个和弦处稍微走近、变亮一点',
+        '',
+        '想让我先往哪个方向推，还是你心里已经有画面了？',
+      ].join('\n'),
+    }];
+    const { container, root } = renderConversationView(
+      messages, vi.fn(), false, undefined, { onSelectChoice: vi.fn(), onSeekBar: vi.fn(), draftCode: code },
+    );
+    roots.push(root);
+    const first = container.querySelector('[data-chat-choice-options] button')!;
+    expect(first.querySelector('[data-bar-time]')?.textContent).toBe('(00:16)');
+    expect(first.querySelector('kbd, [data-bar-time-key]')).toBeNull();
+  });
+
+  it('turns named chords into keys that sound them, but not a line of bare roots', () => {
+    setMobileViewport(false);
+    const code = 'note("<[e3,g#3,b3]>").s("gm_epiano1")';
+    const messages: ChatMessage[] = [{
+      id: 'assistant-1', role: 'assistant', code, timestamp: 1,
+      content: '电钢的 E、F#、G、A 四个和弦往上走，副歌换成 Dadd9–Em7，贝斯根音 D→E→G→A。',
+    }];
+    const onPlayChord = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayChord });
+    roots.push(root);
+
+    const keys = [...container.querySelectorAll<HTMLButtonElement>('[data-music-chord]')];
+    expect(keys.map(key => key.textContent)).toEqual(['E', 'F#', 'G', 'A', 'Dadd9', 'Em7']);
+    act(() => keys[4].click());
+    expect(onPlayChord).toHaveBeenCalledWith(code, 'Dadd9');
+  });
+
+  it('shows three dots on a key while its sound loads', async () => {
+    setMobileViewport(false);
+    vi.useFakeTimers();
+    try {
+      const code = 'note("f#4 a4").s("gm_flute")';
+      const messages: ChatMessage[] = [
+        { id: 'assistant-1', role: 'assistant', content: '旋律最后停在 F#4。', code, timestamp: 1 },
+      ];
+      let finish!: () => void;
+      const onPlayNote = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+      const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote });
+      roots.push(root);
+
+      const key = container.querySelector<HTMLButtonElement>('[data-music-note]')!;
+      act(() => key.click());
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(key.getAttribute('data-pending')).toBe('true');
+      expect(key.querySelectorAll('.reply-key-dots > span')).toHaveLength(3);
+
+      await act(async () => { finish(); await Promise.resolve(); await Promise.resolve(); });
+      expect(key.hasAttribute('data-pending')).toBe(false);
+      expect(key.querySelector('.reply-key-dots')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows checkpoint options under the reply and keeps only the selected user reply', async () => {

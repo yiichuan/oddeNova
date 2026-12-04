@@ -15,10 +15,40 @@ const trModels = Object.values(DRUM_MACHINE_ALIAS_MAP)
   .join('|');
 const tokenPattern = new RegExp(String.raw`(?<!\w)(?:(?<drumMachine>${trModels})|(?<sequence>${chord}(?:[ \t]*[–—→-][ \t]*${chord})+)|(?<pitch>${pitch})|(?<chord>${namedChord})|[A-Za-z0-9_]+(?::\d+)?)(?!\w)`, 'g');
 const sampleLabelPattern = /^[ \t]*(?:（[^（）\r\n]{1,40}）|\([^()\r\n]{1,40}\))/;
+// Bare roots listed as chords: "E、F#、G、A 四个和弦". Only with 和弦 / chord
+// close by, since a lone capital letter is just as often a note or a word.
+const chordListPattern = new RegExp(String.raw`(?<![\w#♯♭])${chord}(?:[ \t]*[、，,][ \t]*${chord})+(?![\w#♯♭])`, 'g');
+const chordWord = /和弦|chords?\b/i;
+const chordToken = new RegExp(chord, 'g');
+const CHORD_CONTEXT = 12;
 
-type TextPiece = { text: string; kind?: 'sample' | 'pitch' | 'harmony' };
+type TextPiece = { text: string; kind?: 'sample' | 'pitch' | 'harmony'; chords?: true };
+
+function nearChordWord(text: string, start: number, end: number): boolean {
+  return chordWord.test(text.slice(Math.max(0, start - CHORD_CONTEXT), start))
+    || chordWord.test(text.slice(end, end + CHORD_CONTEXT));
+}
 
 function musicTextPieces(text: string, context: 'prose' | 'code' | 'sample-label' = 'prose'): TextPiece[] {
+  if (context === 'prose') {
+    const lists = [...text.matchAll(chordListPattern)]
+      .filter(match => nearChordWord(text, match.index, match.index + match[0].length));
+    if (lists.length) {
+      const pieces: TextPiece[] = [];
+      let cursor = 0;
+      for (const match of lists) {
+        pieces.push(...tokenPieces(text.slice(cursor, match.index), context));
+        pieces.push({ text: match[0], kind: 'harmony', chords: true });
+        cursor = match.index + match[0].length;
+      }
+      pieces.push(...tokenPieces(text.slice(cursor), context));
+      return pieces.filter(piece => piece.text);
+    }
+  }
+  return tokenPieces(text, context);
+}
+
+function tokenPieces(text: string, context: 'prose' | 'code' | 'sample-label'): TextPiece[] {
   const inlineCode = context === 'code';
   const pieces: TextPiece[] = [];
   let cursor = 0;
@@ -42,7 +72,10 @@ function musicTextPieces(text: string, context: 'prose' | 'code' | 'sample-label
       if (!inlineCode && !quoted && !label && !/[_\d:]/.test(word) && !musicalName && !sampleLabel) continue;
     }
     if (start > cursor) pieces.push({ text: text.slice(cursor, start) });
-    pieces.push({ text: text.slice(start, end), kind: isPitch ? 'pitch' : isHarmony ? 'harmony' : 'sample' });
+    // A progression of named chords is playable as written; bare roots
+    // ("D→E→G→A") are only chords when the text says so — they may be a bass line.
+    const chords = isHarmony && (Boolean(match.groups?.chord) || /[A-G][#b♯♭]*[a-z0-9/]/.test(word) || nearChordWord(text, start, end));
+    pieces.push({ text: text.slice(start, end), kind: isPitch ? 'pitch' : isHarmony ? 'harmony' : 'sample', ...(chords ? { chords: true as const } : {}) });
     cursor = end;
   }
   if (cursor < text.length) pieces.push({ text: text.slice(cursor) });
@@ -55,6 +88,23 @@ export function MusicText({ text, sampleLabel = false }: { text: string; sampleL
     : value);
 }
 
+// One key per chord in a progression or list; the arrows and commas between stay text.
+function chordKeys(text: string): ElementContent[] {
+  const nodes: ElementContent[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(chordToken)) {
+    if (match.index > cursor) nodes.push({ type: 'text', value: text.slice(cursor, match.index) });
+    nodes.push({
+      type: 'element', tagName: 'button',
+      properties: { type: 'button', 'data-music-token': 'harmony', dataMusicChord: match[0] },
+      children: [{ type: 'text', value: match[0] }],
+    });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) nodes.push({ type: 'text', value: text.slice(cursor) });
+  return nodes;
+}
+
 // Work on parsed Markdown so a match cannot change Markdown syntax or touch
 // fenced code, while inline code, tables and emphasis retain their structure.
 // eslint-disable-next-line react-refresh/only-export-components -- shared token rendering for Markdown and plain text
@@ -63,14 +113,21 @@ export function rehypeMusicText() {
     const visit = (parent: Root | Element) => {
       for (let index = parent.children.length - 1; index >= 0; index--) {
         const child = parent.children[index];
-        if (child.type === 'element' && child.tagName !== 'pre') visit(child);
+        if (child.type === 'element' && child.tagName !== 'pre' && child.tagName !== 'button') visit(child);
         if (child.type !== 'text') continue;
         const pieces = musicTextPieces(child.value, parent.type === 'element' && parent.tagName === 'code' ? 'code' : 'prose');
         if (!pieces.some(piece => piece.kind)) continue;
-        const nodes = pieces.map(({ text, kind }): ElementContent => kind ? {
+        // A note in a Markdown reply is a key that sounds it (see NoteKey in
+        // ConversationView); harmony and sample names stay marked text.
+        const nodes = pieces.flatMap(({ text, kind, chords }): ElementContent[] => kind === 'harmony' && chords
+          ? chordKeys(text)
+          : [kind === 'pitch' ? {
+          type: 'element', tagName: 'button', properties: { type: 'button', 'data-music-token': kind, dataMusicNote: text },
+          children: [{ type: 'text', value: text }],
+        } : kind ? {
           type: 'element', tagName: 'span', properties: { className: musicTokenClass.split(' '), 'data-music-token': kind },
           children: [{ type: 'text', value: text }],
-        } : { type: 'text', value: text });
+        } : { type: 'text', value: text }]);
         parent.children.splice(index, 1, ...nodes);
       }
     };

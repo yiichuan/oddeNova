@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../../lib/i18n';
 import { stepwiseOptionMessage, stepwiseOptionText } from '../../services/suggestions';
+import { withBarTimes, type BarTiming } from './bar-time-keys';
 
-export default function StepwiseChoices({ options, isMobile, onSelect }: {
+export default function StepwiseChoices({ options, isMobile, onSelect, barTiming }: {
   options: string[];
   isMobile: boolean;
+  /** Shows the time of each bar an option names — as text only: the option itself is the button. */
+  barTiming?: BarTiming | null;
   onSelect: (text: string) => boolean | void | Promise<boolean | void>;
 }) {
   const [selected, setSelected] = useState<number | null>(null);
@@ -43,7 +46,9 @@ export default function StepwiseChoices({ options, isMobile, onSelect }: {
               <button type="button" disabled={selected !== null} aria-hidden={dismissed || undefined}
                 onClick={() => choose(index)}
                 className={`min-h-9 max-w-full rounded-[6px] border border-border px-3 py-1.5 text-left ${isMobile ? 'text-base' : 'text-[13px]'} leading-snug text-text-primary [overflow-wrap:anywhere] enabled:cursor-pointer enabled:hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand-accent pointer-coarse:min-h-11 ${selected === index ? 'bg-surface-selected' : 'bg-transparent'}`}>
-                {stepwiseOptionText(option)}
+                {withBarTimes(stepwiseOptionText(option), barTiming).map((piece, pieceIndex) => 'time' in piece
+                  ? <span key={pieceIndex} data-bar-time className="mx-1 tabular-nums">({piece.time})</span>
+                  : piece.text)}
               </button>
             </div>
           </div>

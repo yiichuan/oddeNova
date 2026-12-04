@@ -66,6 +66,9 @@ interface SidebarProps {
   onBranch: (messageId: string) => void;
   onRetry: (messageId: string) => void;
   onPlaySegment?: (segmentId: string, code: string) => void;
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
+  onPlayNote?: (code: string, note: string) => void | Promise<unknown>;
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
   onPauseCode?: () => void;
   isStarting?: boolean;
@@ -132,6 +135,9 @@ export default function Sidebar({
   onBranch,
   onRetry,
   onPlaySegment,
+  onSeekBar,
+  onPlayNote,
+  onPlayChord,
   onPlayCode,
   onPauseCode,
   isStarting = false,
@@ -278,6 +284,9 @@ export default function Sidebar({
             onBranch={onBranch}
             onRetry={onRetry}
             onPlaySegment={onPlaySegment}
+            onSeekBar={onSeekBar}
+            onPlayNote={onPlayNote}
+            onPlayChord={onPlayChord}
             onPlayCode={onPlayCode}
             onPauseCode={onPauseCode}
             engineReady={engineReady}
