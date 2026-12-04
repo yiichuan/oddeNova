@@ -859,6 +859,36 @@ describe('Router and Session integration', () => {
     ]);
   });
 
+  it('executes a picked option that Router first answered by asking for confirmation', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('你选的是把弦乐提前半拍，确认一下？'))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    await expect(runConversationTurn(request('把第 20 小节第 4 拍的弦乐重入提前半拍', { entryPoint: 'suggestion' })))
+      .resolves.toMatchObject({ kind: 'execute', result: { committed: true } });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    const recheck = anthropicStreamMock.mock.calls[1][0].messages;
+    expect(JSON.stringify(recheck.at(-2))).toContain('确认一下');
+    expect(JSON.stringify(recheck.at(-1))).toContain('already chosen');
+    expect(runAgentLoopMock).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a direct reply to a picked option that is a question after one recheck', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('The chorus is bars 9–16.'))
+      .mockReturnValueOnce(respond('The chorus is bars 9–16.'))
+      .mockReturnValueOnce(respond('The chorus is bars 9–16.'));
+    await expect(runConversationTurn(request('Where is the chorus?', { entryPoint: 'suggestion' })))
+      .resolves.toMatchObject({ kind: 'reply', route: 'reply' });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(3);
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('does not recheck a typed message that Router answers directly', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('It would feel lighter.'))
+      .mockReturnValueOnce(respond('It would feel lighter.'));
+    await runConversationTurn(request('What if the drums were quieter?', { entryPoint: 'text' }));
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('already chosen');
+  });
+
   it('passes only the Router brief to Session and keeps the conversation with Router', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
     const text = '把鼓调轻一点';

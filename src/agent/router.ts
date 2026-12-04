@@ -137,17 +137,31 @@ Use the selected persona for user-facing tone. Follow the instructions above.
 ${JSON.stringify({ name: voice.name, prompt: voice.prompt })}`;
 }
 
-export function routeConversation(
+// Sent back when Router answers a picked option in words. Answering in words is
+// right for an option that is a question; for a music change it leaves the user
+// confirming a choice they already made, and nothing gets written.
+const SELECTED_OPTION_CHECK = 'The user picked this option from the ones offered earlier; they have already chosen it, '
+  + 'so asking them to confirm it again repeats the question. If it adds, extends or changes music, call executeSession now. '
+  + 'If the option is itself a question or discussion, give your answer again.';
+
+export async function routeConversation(
   llm: LLMCaller,
   history: ChatMsg[],
   userContent: string,
   sessionContext: RouterContext,
   options: { signal?: AbortSignal; onRetry?: () => void } = {},
 ): Promise<RouterDecision> {
-  return requestRouter(llm, [
+  const messages: ChatMsg[] = [
     { role: 'system', content: ROUTER_PROMPT },
     ...history,
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
+  ];
+  const decision = await requestRouter(llm, messages, ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
+  if (decision.kind !== 'reply' || sessionContext.entryPoint !== 'suggestion') return decision;
+  return requestRouter(llm, [
+    ...messages,
+    { role: 'assistant', content: decision.text },
+    { role: 'user', content: SELECTED_OPTION_CHECK },
   ], ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
 }
 
