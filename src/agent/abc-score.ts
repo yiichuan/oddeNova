@@ -9,7 +9,8 @@
 // numeric Strudel controls such as `room=0.3`; notes with accidentals, octave
 // marks and lengths; rests z/x/Z; ties; chords; tuplets `(3`; broken rhythm
 // `>`/`<`; dynamics `!pp!`…`!fff!`, hairpins, accents `!>!` and staccato `.`.
-// Chord symbols, slurs, grace notes and repeat signs are ignored.
+// Chord symbols, slurs and grace notes are ignored. Repeat signs and volta
+// endings are not expanded: the bars play once as written, with a warning.
 //
 // The written dynamics are then performed (see `perform`): each note's velocity
 // is shaped by beat weight, phrase arch, pitch height and length, and GM voices
@@ -64,6 +65,8 @@ interface Voice {
   level: number;
   hairpins: { from: number; to?: number; dir: 1 | -1 }[];
   dynamicsAt: { index: number; level: number }[];
+  /** Repeat signs and volta endings as written, with where they stand; they are not expanded. */
+  repeats: string[];
 }
 
 export interface ScoreTrack {
@@ -168,7 +171,7 @@ function parseScore(abc: string): ParsedScore {
   const voiceFor = (id: string, attributeText = ''): Voice => {
     let voice = voices.get(id);
     if (!voice) {
-      voice = { id, sound: 'gm_piano', gain: 0.8, controls: [], events: [], time: 0, barStarts: [], level: DYNAMICS.mf, hairpins: [], dynamicsAt: [] };
+      voice = { id, sound: 'gm_piano', gain: 0.8, controls: [], events: [], time: 0, barStarts: [], level: DYNAMICS.mf, hairpins: [], dynamicsAt: [], repeats: [] };
       voices.set(id, voice);
     }
     const attributes = parseAttributes(attributeText);
@@ -317,10 +320,21 @@ function parseScore(abc: string): ParsedScore {
         }
         continue;
       }
+      // Bars finished so far, for naming where a repeat sign stands.
+      const barsDone = () => voice.barStarts.filter(time => time > 0).length;
+      const volta = rest.match(/^\[\d+(?:[,-]\d+)*/);
+      if (volta) {
+        i += volta[0].length;
+        voice.repeats.push(`${volta[0]} at bar ${barsDone() + 1}`);
+        continue;
+      }
       const bar = rest.match(/^(?::*\|[|\]:]*\d*|\[\||::)/);
       if (bar) {
         i += bar[0].length;
         voice.barStarts.push(voice.time);
+        if (/[:\d]/.test(bar[0])) {
+          voice.repeats.push(voice.time > 0 ? `${bar[0]} after bar ${barsDone()}` : `${bar[0]} before bar 1`);
+        }
         st.barAccidentals = {};
         continue;
       }
@@ -855,6 +869,13 @@ export function translateAbc(abc: string): ScoreTranslation {
   const warnings = score.voices.flatMap(voice => barWarnings(voice, score.barTicks));
   const lengths = new Set(score.voices.map(voice => Math.ceil((voice.time + pickup) / score.barTicks - 1e-9)));
   if (lengths.size > 1) warnings.push(`Voices end in different bars: ${score.voices.map(voice => `${voice.id} ${Math.ceil((voice.time + pickup) / score.barTicks - 1e-9)}`).join(', ')}`);
+
+  for (const voice of score.voices) {
+    if (voice.repeats.length) {
+      warnings.push(`Voice ${voice.id} has repeat signs (${voice.repeats.join(', ')}), which are not expanded: `
+        + 'those bars play once as written. Write the repeated bars out in full instead.');
+    }
+  }
 
   const names = new Set<string>();
   const tracks = score.voices.map(voice => {

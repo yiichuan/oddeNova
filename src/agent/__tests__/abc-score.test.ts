@@ -112,6 +112,26 @@ describe('translateAbc', () => {
   });
 });
 
+describe('repeat signs', () => {
+  it('plays repeats and volta endings once as written and warns once per voice', () => {
+    const { warnings, bars, tracks } = translateAbc(
+      'M:4/4\nL:1/8\nK:C\nV:a\n|: C8 | D8 |1 E8 :|2 F8 |]\nV:b\nC8 | D8 | [1 E8 :| [2 F8 |]',
+    );
+    expect(bars).toBe(4);
+    expect(notes(tracks[0].code)).toEqual(['C4', 'D4', 'E4', 'F4']);
+    expect(warnings).toEqual([
+      'Voice a has repeat signs (|: before bar 1, |1 after bar 2, :|2 after bar 3), which are not expanded: '
+        + 'those bars play once as written. Write the repeated bars out in full instead.',
+      'Voice b has repeat signs ([1 at bar 3, :| after bar 3, [2 at bar 4), which are not expanded: '
+        + 'those bars play once as written. Write the repeated bars out in full instead.',
+    ]);
+  });
+
+  it('does not warn about plain, double and final bar lines', () => {
+    expect(translateAbc('M:4/4\nL:1/8\nK:C\nV:a\nC8 || D8 [| E8 |]').warnings).toEqual([]);
+  });
+});
+
 describe('performance', () => {
   const values = (code: string) => velocities(code).map(token => Number(token.split('@')[0]));
   const mean = (list: number[]) => list.reduce((sum, value) => sum + value, 0) / list.length;
