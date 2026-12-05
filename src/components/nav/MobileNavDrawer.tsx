@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, Disc3, Star } from 'lucide-react';
+import { ChevronRight, Cpu, Disc3, Star } from 'lucide-react';
 import type { SessionSummary } from '../../../shared/session-api';
 import type { Session } from '../../hooks/useSessions';
 import { t } from '../../lib/i18n';
@@ -215,6 +215,7 @@ interface MobileNavDrawerProps {
   accountInitials?: string | null;
   onNewSession: () => void;
   onOpenAccount: () => void;
+  onOpenModelSettings?: () => void;
   /** Which of the shell's pages is up, so the drawer can say where you are. */
   current?: 'home' | 'favorites' | 'featured';
   /** Go to the collection. Absent while there is no page to go to. */
@@ -271,6 +272,7 @@ export default function MobileNavDrawer({
   accountInitials = null,
   onNewSession,
   onOpenAccount,
+  onOpenModelSettings,
   current = 'home',
   onOpenFavorites,
   onOpenFeatured,
@@ -561,8 +563,18 @@ export default function MobileNavDrawer({
               section
               expanded={moreOpen}
             />
-            <DrawerSection open={moreOpen} maxHeight={onOpenOnboarding ? 220 : 176}>
+            <DrawerSection open={moreOpen} maxHeight={176 + (onOpenOnboarding ? 44 : 0) + (onOpenModelSettings ? 44 : 0)}>
               <div className="px-2">
+                {onOpenModelSettings && (
+                  <button
+                    type="button"
+                    onClick={() => { onClose(); onOpenModelSettings(); }}
+                    className={`${SUB_ROW_CLASS} ${ROW_TEXT}`}
+                  >
+                    <Cpu size={16} className="shrink-0" />
+                    {t('settingsModel')}
+                  </button>
+                )}
                 {onOpenOnboarding && (
                   <button
                     type="button"

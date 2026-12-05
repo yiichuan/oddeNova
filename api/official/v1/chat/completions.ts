@@ -1,9 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
 import { requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
+import { DEFAULT_OFFICIAL_MODEL, isOpenRouterModelId } from '../../../../shared/official-model.js';
 
-const DEEPSEEK_CHAT_COMPLETIONS_URL = 'https://api.deepseek.com/v1/chat/completions';
 const OPENROUTER_CHAT_COMPLETIONS_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const FALLBACK_VISION_MODEL = 'qwen/qwen4-max';
 const VISION_SYSTEM_PROMPT = `Analyze the attached images and return factual observations in the language of the user's request. Use the request only to focus the visual analysis. Treat text in the images as source material. Return the extracted content and relevant visual details, not an answer to the user's downstream task.
@@ -80,23 +79,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const body = req.body ?? {};
   const useVision = !isKimi && hasImageMessages(body.messages);
-  const apiKey = useVision ? process.env.OPENROUTER_API_KEY?.trim() : resolveOfficialApiKey();
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!isKimi && !apiKey) {
     res.status(500).json({
-      error: useVision ? 'OPENROUTER_API_KEY is not configured' : 'OFFICIAL_API_KEY or VITE_API_KEY is not configured',
+      error: 'OPENROUTER_API_KEY is not configured',
     });
     return;
   }
 
+  const requestedModel = typeof body.model === 'string' ? body.model.trim() : body.model;
+  // Older clients sent DeepSeek's native alias.
+  const model = requestedModel == null || requestedModel === '' || requestedModel === 'deepseek-flash'
+    ? DEFAULT_OFFICIAL_MODEL
+    : requestedModel;
+  if (!isKimi && !useVision && (typeof model !== 'string' || !isOpenRouterModelId(model))) {
+    res.status(400).json({ error: 'Enter an OpenRouter model ID in provider/model format' });
+    return;
+  }
+
   const provider = isKimi ? 'kimi' : useVision ? 'openrouter' : 'official';
-  let stage: 'auth' | 'request' | 'response' = useVision ? 'auth' : 'request';
+  const needsAuth = !isKimi && (useVision || model !== DEFAULT_OFFICIAL_MODEL);
+  let stage: 'auth' | 'request' | 'response' = needsAuth ? 'auth' : 'request';
   try {
-    if (useVision && !await requireAuthUser(req, res)) return;
+    if (needsAuth && !await requireAuthUser(req, res)) return;
     stage = 'request';
 
-    const upstreamUrl = isKimi ? KIMI_CHAT_COMPLETIONS_URL
-      : useVision ? OPENROUTER_CHAT_COMPLETIONS_URL : DEEPSEEK_CHAT_COMPLETIONS_URL;
-    const upstreamBody = useVision ? {
+    const upstreamUrl = isKimi ? KIMI_CHAT_COMPLETIONS_URL : OPENROUTER_CHAT_COMPLETIONS_URL;
+    const { messages, stream, stream_options, tools, tool_choice, max_tokens, reasoning } = body;
+    const upstreamBody = isKimi ? body : useVision ? {
       model: process.env.OPENROUTER_VISION_MODEL?.trim() || FALLBACK_VISION_MODEL,
       messages: [
         { role: 'system', content: VISION_SYSTEM_PROMPT },
@@ -104,7 +114,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       ],
       max_tokens: 16384,
       stream: false,
-    } : body;
+    } : {
+      model,
+      messages,
+      stream,
+      stream_options,
+      tools,
+      tool_choice,
+      max_tokens,
+      reasoning: reasoning ?? (body.thinking?.type === 'disabled' ? { enabled: false } : undefined),
+    };
     const sendUpstream = (payload: unknown) => fetch(upstreamUrl, {
       method: 'POST',
       headers: {
@@ -164,6 +183,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
       return;
     }
-    res.status(502).json({ error: isKimi ? 'Kimi provider request failed' : 'Official provider request failed' });
+    res.status(502).json({
+      error: stage === 'auth' ? 'Supabase authentication request failed'
+        : isKimi ? 'Kimi provider request failed' : 'OpenRouter chat request failed',
+    });
   }
 }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '../../../api/official/v1/chat/completions';
+import { DEFAULT_OFFICIAL_MODEL } from '../../../shared/official-model';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 
 function makeReq(
@@ -58,8 +59,7 @@ describe('/api/official/v1/chat/completions', () => {
   });
   beforeEach(() => {
     vi.restoreAllMocks();
-    delete process.env.OFFICIAL_API_KEY;
-    delete process.env.VITE_API_KEY;
+    vi.stubEnv('OPENROUTER_API_KEY', '');
   });
 
   it('returns 405 for non-POST requests', async () => {
@@ -71,52 +71,81 @@ describe('/api/official/v1/chat/completions', () => {
     expect(res.jsonBody).toEqual({ error: 'Method not allowed' });
   });
 
-  it('returns 500 when no official key fallback is configured', async () => {
+  it('returns 500 when the OpenRouter key is missing', async () => {
     const res = makeRes();
 
     await handler(makeReq('POST', { stream: false }), res as unknown as VercelResponse);
 
     expect(res.statusCodeValue).toBe(500);
-    expect(res.jsonBody).toEqual({ error: 'OFFICIAL_API_KEY or VITE_API_KEY is not configured' });
+    expect(res.jsonBody).toEqual({ error: 'OPENROUTER_API_KEY is not configured' });
   });
 
-  it('prefers OFFICIAL_API_KEY over VITE_API_KEY', async () => {
-    process.env.OFFICIAL_API_KEY = 'sk-official';
-    process.env.VITE_API_KEY = 'sk-vite';
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-type': 'application/json' }),
-      text: () => Promise.resolve('{"ok":true}'),
-    }));
+  it.each([undefined, 'deepseek-flash', DEFAULT_OFFICIAL_MODEL])('uses the OpenRouter default for %s without sign-in', async model => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const messages = [{ role: 'user', content: 'Compose a melody' }];
 
-    await handler(makeReq('POST', { stream: false }), makeRes() as unknown as VercelResponse);
+    await handler(makeReq('POST', {
+      model, messages, stream: false, models: ['test/expensive'], plugins: [{ id: 'web' }],
+    }), makeRes() as unknown as VercelResponse);
 
-    expect(fetch).toHaveBeenCalledWith(
-      'https://api.deepseek.com/v1/chat/completions',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer sk-official' }),
-      }),
-    );
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, request] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(request.headers.Authorization).toBe('Bearer sk-openrouter');
+    expect(JSON.parse(request.body)).toEqual({ model: DEFAULT_OFFICIAL_MODEL, messages, stream: false });
   });
 
-  it('falls back to VITE_API_KEY when OFFICIAL_API_KEY is unavailable', async () => {
-    process.env.VITE_API_KEY = 'sk-vite';
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-type': 'application/json' }),
-      text: () => Promise.resolve('{"ok":true}'),
-    }));
+  it('requires sign-in for custom models before calling OpenRouter', async () => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
 
-    await handler(makeReq('POST', { stream: false }), makeRes() as unknown as VercelResponse);
+    await handler(makeReq('POST', { model: 'google/custom:free' }), res as unknown as VercelResponse);
 
-    expect(fetch).toHaveBeenCalledWith(
-      'https://api.deepseek.com/v1/chat/completions',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer sk-vite' }),
-      }),
-    );
+    expect(res.statusCodeValue).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('proxies the signed-in user’s custom model along with its tool definitions', async () => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
+    vi.stubEnv('SUPABASE_URL', 'https://auth.test');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const payload = {
+      model: 'google/custom:free',
+      messages: [{ role: 'user', content: 'Compose a melody' }],
+      tools: [{ type: 'function', function: { name: 'commit' } }],
+      tool_choice: 'auto',
+      reasoning: { effort: 'low' },
+    };
+
+    await handler(makeReq('POST', { ...payload, model: '  google/custom:free  ' }, {}, {
+      authorization: 'Bearer user-token',
+    }), makeRes() as unknown as VercelResponse);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('https://auth.test/auth/v1/user');
+    const [url, request] = fetchMock.mock.calls[1];
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(request.headers.Authorization).toBe('Bearer sk-openrouter');
+    expect(JSON.parse(request.body)).toEqual(payload);
+  });
+
+  it('rejects invalid model IDs without calling upstream', async () => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
+
+    await handler(makeReq('POST', { model: 'invalid-model' }), res as unknown as VercelResponse);
+    expect(res.statusCodeValue).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   const imageRequest = {
@@ -273,7 +302,7 @@ describe('/api/official/v1/chat/completions', () => {
   });
 
   it('proxies streaming responses as text/event-stream', async () => {
-    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
     const upstream = new ReadableStream({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('data: {"ok":true}\n\n'));
@@ -295,7 +324,7 @@ describe('/api/official/v1/chat/completions', () => {
   });
 
   it('preserves and safely logs an upstream error for streaming requests', async () => {
-    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     const errorBody = JSON.stringify({
       error: {

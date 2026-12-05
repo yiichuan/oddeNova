@@ -1,4 +1,5 @@
 import type { ImageAttachment } from '../lib/image-attachments';
+import { DEFAULT_OFFICIAL_MODEL } from '../../shared/official-model';
 import { prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
@@ -19,6 +20,7 @@ import {
   type ChatMsg,
   type ConversationTurn,
   type LLMCaller,
+  type OpenRouterReasoningDetail,
   type ProgressEvent,
   type RunAgentResult,
   type ThinkingBlock,
@@ -27,7 +29,7 @@ import {
 import {
   getOpenAIToolSchemas,
 } from '../agent/tools';
-import { getActiveModelConfig, getSelectedThinkingLevel } from './llm-config';
+import { getActiveModelConfig, getSelectedThinkingLevel, type ModelConfig } from './llm-config';
 import {
   isAnthropicAdaptiveModel,
   resolveAnthropicThinkingParam,
@@ -45,7 +47,7 @@ import {
 } from '../demo/demo-config';
 import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
-import { isZh } from '../lib/i18n';
+import { isZh, t } from '../lib/i18n';
 import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
 import { appendNextSteps, parseNextSteps } from './suggestions';
 
@@ -61,7 +63,7 @@ import { appendNextSteps, parseNextSteps } from './suggestions';
 // ===========================================================================
 
 let anthropicClient: Anthropic | null = null;
-let openaiClient: OpenAI | null = null;
+let openaiClient: { client: OpenAI; baseURL: string; apiKey: string } | null = null;
 const AGENT_MAX_TOKENS = 131072;
 
 // Synchronous Messages API output caps (platform.claude.com/docs/en/models/overview):
@@ -98,16 +100,23 @@ function getAnthropicClient(): Anthropic {
   return anthropicClient;
 }
 
-function getOpenAIClient(): OpenAI {
-  if (!openaiClient) {
-    const cfg = getActiveModelConfig();
-    openaiClient = new OpenAI({
-      apiKey: cfg.apiKey,
-      baseURL: cfg.baseURL || undefined,
-      dangerouslyAllowBrowser: true,
-    });
+function getOpenAIClient({ baseURL, apiKey }: ModelConfig): OpenAI {
+  if (!openaiClient || openaiClient.baseURL !== baseURL || openaiClient.apiKey !== apiKey) {
+    openaiClient = {
+      baseURL,
+      apiKey,
+      client: new OpenAI({ apiKey, baseURL: baseURL || undefined, dangerouslyAllowBrowser: true }),
+    };
   }
-  return openaiClient;
+  return openaiClient.client;
+}
+
+async function officialModelHeaders(cfg: ModelConfig): Promise<Record<string, string> | undefined> {
+  if (cfg.provider !== 'official' || cfg.model === DEFAULT_OFFICIAL_MODEL) return undefined;
+  const { getAccessToken } = await import('./auth-service');
+  const token = await getAccessToken();
+  if (!token) throw new Error(t('officialModelSignIn'));
+  return { Authorization: `Bearer ${token}` };
 }
 
 /** Clear the client singletons; they will be rebuilt with the latest config on the next call. */
@@ -135,19 +144,19 @@ export async function chatOnce(
   opts: { temperature?: number; maxTokens?: number; thinking?: 'disabled' } = {}
 ): Promise<string> {
   const { temperature = 0.8, maxTokens = 200 } = opts;
+  const cfg = getActiveModelConfig();
 
-  if (isOpenAIProvider()) {
-    const cfg = getActiveModelConfig();
-    const oai = getOpenAIClient();
+  if (cfg.protocol === 'openai') {
+    const oai = getOpenAIClient(cfg);
     const resp = await oai.chat.completions.create({
-      model: getModel(),
+      model: cfg.model,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: userContent },
       ],
       // Kimi fixes temperature server-side when thinking is on, and OpenAI's
       // GPT-5 reasoning models reject caller-set temperature entirely.
-      ...(cfg.provider === 'kimi' || cfg.provider === 'openai' ? {} : { temperature }),
+      ...(cfg.provider === 'kimi' || cfg.provider === 'openai' || cfg.provider === 'official' ? {} : { temperature }),
       // GPT-5 reasoning models dropped max_tokens in favour of
       // max_completion_tokens; DeepSeek/Kimi/GLM still take max_tokens.
       ...(cfg.provider === 'openai'
@@ -155,10 +164,12 @@ export async function chatOnce(
         : { max_tokens: maxTokens }),
       // DeepSeek V4 defaults to thinking enabled. For title generation, make
       // the disabled state explicit; `reasoning_effort` is intentionally omitted.
-      ...(opts.thinking === 'disabled' && (cfg.provider === 'deepseek' || cfg.provider === 'official')
-        ? { thinking: { type: 'disabled' } }
+      ...(opts.thinking === 'disabled'
+        ? cfg.provider === 'deepseek'
+          ? { thinking: { type: 'disabled' } }
+          : cfg.provider === 'official' ? resolveOpenAIClassificationParams(cfg.provider, cfg.model) : {}
         : {}),
-    } as OpenAI.ChatCompletionCreateParamsNonStreaming);
+    } as OpenAI.ChatCompletionCreateParamsNonStreaming, { headers: await officialModelHeaders(cfg) });
     return resp.choices[0]?.message?.content ?? '';
   } else {
     const anthropic = getAnthropicClient();
@@ -373,29 +384,33 @@ const anthropicLLMCaller: LLMCaller = {
 function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCaller {
   return {
     async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
-      const oai = getOpenAIClient();
       const cfg = getActiveModelConfig();
+      const oai = getOpenAIClient(cfg);
       // OpenAI's GPT-5 reasoning models and Kimi's thinking models fix
       // temperature server-side; sending one gets the request rejected.
-      const fixedTemperature = cfg.provider === 'openai' || cfg.provider === 'kimi';
+      const isOfficial = cfg.provider === 'official';
+      const fixedTemperature = cfg.provider === 'openai' || cfg.provider === 'kimi' || isOfficial;
       // DeepSeek defaults to thinking when the request omits this field.
       // DeepSeek thinks unless told otherwise, so a call without thinking says so explicitly.
-      const thinkingParams = (disableDeepSeekThinking || !enableThinking) && (cfg.provider === 'deepseek' || cfg.provider === 'official')
+      const thinkingParams = (disableDeepSeekThinking || !enableThinking) && cfg.provider === 'deepseek'
         ? { thinking: { type: 'disabled' } }
-        : enableThinking
+        : enableThinking && !(disableDeepSeekThinking && isOfficial)
           ? resolveOpenAIThinkingParams(cfg.provider, cfg.model, thinkingLevel)
           : resolveOpenAIClassificationParams(cfg.provider, cfg.model);
+      const outgoingMessages = withoutCacheHints(messages);
+      if (isOfficial) {
+        // The OpenRouter continuation uses reasoning_details. Keep the display
+        // text in reasoning_content for traces without forwarding it.
+        for (const message of outgoingMessages) delete message.reasoning_content;
+      } else if (cfg.provider === 'deepseek' && (thinkingParams as { thinking?: { type?: string } }).thinking?.type === 'enabled') {
+        for (const message of outgoingMessages) {
+          if (message.role === 'assistant') message.reasoning_content ??= '';
+        }
+      }
 
       const stream = await oai.chat.completions.create({
-        model: getModel(),
-        // ChatMsg is already in OpenAI format, can be passed directly
-        messages: (thinkingParams as { thinking?: { type?: string } }).thinking?.type === 'enabled'
-          && (cfg.provider === 'deepseek' || cfg.provider === 'official')
-          // DeepSeek's thinking mode wants reasoning_content on every assistant
-          // message of the turn, including rounds that ran without thinking.
-          ? withoutCacheHints(messages).map(message => message.role === 'assistant' && message.reasoning_content == null
-            ? { ...message, reasoning_content: '' } : message) as OpenAI.ChatCompletionMessageParam[]
-          : withoutCacheHints(messages) as OpenAI.ChatCompletionMessageParam[],
+        model: cfg.model,
+        messages: outgoingMessages as OpenAI.ChatCompletionMessageParam[],
         ...(tools.length > 0
           ? {
               tools: tools as OpenAI.ChatCompletionTool[],
@@ -407,17 +422,18 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
         // max_completion_tokens; DeepSeek/Kimi/GLM still take max_tokens.
         ...(cfg.provider === 'openai'
           ? { max_completion_tokens: AGENT_MAX_TOKENS }
-          : { max_tokens: AGENT_MAX_TOKENS }),
+          : isOfficial && cfg.model !== DEFAULT_OFFICIAL_MODEL ? {} : { max_tokens: AGENT_MAX_TOKENS }),
         stream: true,
         stream_options: { include_usage: true },
         ...thinkingParams,
       // Type assertion needed: `thinking`/`reasoning_effort` are provider-specific
       // fields accepted at runtime by DeepSeek/Kimi/GLM's OpenAI-compatible
       // endpoints but aren't in the OpenAI SDK's own param types.
-      } as OpenAI.ChatCompletionCreateParamsStreaming, { signal });
+      } as OpenAI.ChatCompletionCreateParamsStreaming, { signal, headers: await officialModelHeaders(cfg) });
 
       let text = '';
       let reasoningContent = '';
+      const reasoningDetails = new Map<number | string, OpenRouterReasoningDetail>();
       const toolCallBuffers = new Map<number, { id: string; name: string; args: string }>();
       let streamUsage: ReturnType<typeof openAIUsage> | undefined;
 
@@ -429,15 +445,31 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
         // Cast to access this non-standard field without breaking the TS types.
         const delta = chunk.choices[0]?.delta as (typeof chunk.choices[0]['delta']) & {
           reasoning_content?: string;
+          reasoning?: string;
+          reasoning_details?: OpenRouterReasoningDetail[];
         };
         if (!delta) continue;
 
-        if (delta.reasoning_content) {
-          reasoningContent += delta.reasoning_content;
-          // Fire streaming callback so callers can show reasoning in real time.
-          // DeepSeek reasoner always emits reasoning_content (can't be disabled
-          // via the API), so when thinking is off we simply don't forward it.
-          if (enableThinking) onReasoningDelta?.(delta.reasoning_content);
+        const details = isOfficial ? delta.reasoning_details ?? [] : [];
+        details.forEach((detail, position) => {
+          const key = detail.index ?? detail.id ?? position;
+          const previous = reasoningDetails.get(key);
+          if (!previous) {
+            reasoningDetails.set(key, detail);
+            return;
+          }
+          const merged = { ...previous, ...detail };
+          for (const field of ['text', 'summary', 'data', 'signature'] as const) {
+            if (previous[field] || detail[field]) merged[field] = (previous[field] ?? '') + (detail[field] ?? '');
+          }
+          reasoningDetails.set(key, merged);
+        });
+        const reasoningDelta = isOfficial
+          ? delta.reasoning ?? (details.map(detail => detail.text ?? detail.summary ?? '').join('') || delta.reasoning_content)
+          : delta.reasoning_content;
+        if (reasoningDelta) {
+          reasoningContent += reasoningDelta;
+          if (enableThinking) onReasoningDelta?.(reasoningDelta);
         }
 
         if (delta.content) {
@@ -468,6 +500,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
       return {
         content: text.trim() || null,
         reasoning_content: reasoningContent || null,
+        ...(reasoningDetails.size > 0 ? { reasoning_details: [...reasoningDetails.values()] } : {}),
         toolCalls,
         usage: streamUsage,
       };

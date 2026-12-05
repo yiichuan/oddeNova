@@ -71,11 +71,28 @@ describe('model settings persistence', () => {
     localStorage.setItem('vibe_api_key', 'active-key');
     localStorage.setItem('vibe_api_key_openai', 'saved-openai-key');
 
-    saveProviderSettings('official', { apiKey: '', model: 'deepseek-flash' });
+    saveProviderSettings('official', { apiKey: '', model: '  google/custom:free  ' });
+
+    expect(readModelSettingsSnapshot().drafts.official).toEqual({ apiKey: '', model: 'google/custom:free' });
 
     expect(localStorage.getItem('vibe_provider')).toBe('official');
     expect(localStorage.getItem('vibe_api_key')).toBeNull();
     expect(localStorage.getItem('vibe_api_key_openai')).toBe('saved-openai-key');
+  });
+
+  it('restores the default official model when the field is cleared', () => {
+    localStorage.setItem('vibe_model_official', 'google/custom');
+    const saved = saveProviderSettings('official', { apiKey: '', model: ' ' });
+
+    expect(saved.model).toBe('deepseek/deepseek-v4-flash');
+    expect(localStorage.getItem('vibe_model_official')).toBe(saved.model);
+  });
+
+  it('rejects invalid model IDs before changing the active provider', () => {
+    localStorage.setItem('vibe_provider', 'deepseek');
+    expect(() => saveProviderSettings('official', { apiKey: '', model: 'invalid-model' }))
+      .toThrow('INVALID_OPENROUTER_MODEL');
+    expect(localStorage.getItem('vibe_provider')).toBe('deepseek');
   });
 
   it('saves kimi like the other third-party providers', () => {

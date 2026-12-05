@@ -20,6 +20,15 @@ export function useModelSettingsDraft(onSaved: () => void) {
   const [drafts, setDrafts] = useState(snapshot.drafts);
   const [saveStatus, setSaveStatus] = useState<ModelSettingsSaveStatus>('idle');
 
+  const reloadSavedSettings = useCallback(() => {
+    const saved = readModelSettingsSnapshot();
+    setSnapshot(saved);
+    setSelectedProvider(saved.activeProvider);
+    setDrafts(saved.drafts);
+    setSaveStatus('idle');
+    onSaved();
+  }, [onSaved]);
+
   const selectProvider = useCallback((provider: ProviderType) => {
     setSelectedProvider(provider);
     setSaveStatus('idle');
@@ -66,6 +75,7 @@ export function useModelSettingsDraft(onSaved: () => void) {
     dirtyProviders,
     draft: drafts[selectedProvider],
     drafts,
+    reloadSavedSettings,
     saveSelectedProvider,
     saveStatus,
     selectedIsDirty: isProviderSettingsDirty(selectedProvider, drafts[selectedProvider], snapshot),

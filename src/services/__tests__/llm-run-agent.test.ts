@@ -1,3 +1,4 @@
+import { DEFAULT_OFFICIAL_MODEL } from '../../../shared/official-model';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RunAgentOptions } from '../../agent/loop';
 import type { ConversationTurn } from '../llm';
@@ -59,7 +60,7 @@ vi.mock('../../agent/tools', () => ({
 const officialModelConfig = {
   provider: 'official' as const,
   protocol: 'openai' as const,
-  model: 'test-model',
+  model: DEFAULT_OFFICIAL_MODEL,
   apiKey: 'official-proxy',
   baseURL: '/api/official/v1',
 };
@@ -207,7 +208,7 @@ describe('runAgent conversationHistory pass-through', () => {
 
   it.each(['official', 'glm'])('analyzes images separately before calling %s with text', async provider => {
     getActiveModelConfigMock.mockReturnValue({
-      ...officialModelConfig, provider, model: provider === 'glm' ? 'glm-5.3' : 'deepseek-flash',
+      ...officialModelConfig, provider, model: provider === 'glm' ? 'glm-5.3' : DEFAULT_OFFICIAL_MODEL,
     });
     async function* stream() {
       yield { choices: [{ delta: { content: 'compose' } }] };
@@ -377,7 +378,7 @@ describe('createOpenAILLMCaller thinking params', () => {
     runAgentLoopMock.mockReset();
     openAIChatCreateMock.mockReset();
     runAgentLoopMock.mockResolvedValue({ code: '', explanation: 'done', iterations: 1, committed: true });
-    getActiveModelConfigMock.mockReset().mockReturnValue(officialModelConfig);
+    getActiveModelConfigMock.mockReset().mockReturnValue({ ...officialModelConfig, provider: 'deepseek', model: 'deepseek-flash' });
     getSelectedThinkingLevelMock.mockReset().mockReturnValue('medium');
   });
 
@@ -423,10 +424,10 @@ describe('createOpenAILLMCaller thinking params', () => {
   });
 });
 
-describe('DeepSeek thinking params by request type', () => {
+describe('Thinking params by request type', () => {
   it.each(['deepseek', 'official'] as const)('disables %s thinking for classification and sample retrieval while retaining it for composition', async provider => {
     runAgentLoopMock.mockReset().mockResolvedValue({ code: '', explanation: 'done', iterations: 1, committed: true });
-    getActiveModelConfigMock.mockReset().mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    getActiveModelConfigMock.mockReset().mockReturnValue({ ...officialModelConfig, provider, model: provider === 'official' ? DEFAULT_OFFICIAL_MODEL : 'deepseek-flash' });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
       ok: true,
       json: async () => url.endsWith('/guide.json') ? { piano: 'soft' } : { schemaVersion: 1, samples: [] },
@@ -450,11 +451,14 @@ describe('DeepSeek thinking params by request type', () => {
         .resolves.toEqual([{ id: 'keys', ok: true, candidates: [] }]);
       await llm.chatWithTools([], []);
       const [classification, retrieval, composition] = openAIChatCreateMock.mock.calls.map(([body]) => body);
-      expect(classification.thinking).toEqual({ type: 'disabled' });
+      const disabled = provider === 'official' ? { reasoning: { enabled: false } } : { thinking: { type: 'disabled' } };
+      expect(classification).toMatchObject(disabled);
       expect(classification).not.toHaveProperty('reasoning_effort');
-      expect(retrieval.thinking).toEqual({ type: 'disabled' });
+      expect(retrieval).toMatchObject(disabled);
       expect(retrieval).not.toHaveProperty('reasoning_effort');
-      expect(composition.thinking).toEqual({ type: 'enabled' });
+      expect(composition).toMatchObject(provider === 'official'
+        ? { reasoning: { effort: 'high' } }
+        : { thinking: { type: 'enabled' } });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -634,10 +638,10 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     return openAIChatCreateMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
   }
 
-  it('keeps temperature and max_tokens for deepseek / official', async () => {
+  it('uses default temperature and keeps max_tokens for the default OpenRouter model', async () => {
     const body = await captureAgentBody(officialModelConfig);
 
-    expect(body.temperature).toBe(0.7);
+    expect(body).not.toHaveProperty('temperature');
     expect(body.max_tokens).toBe(131072);
     expect(body).not.toHaveProperty('max_completion_tokens');
   });
@@ -907,7 +911,7 @@ describe('Router and Session integration', () => {
   });
 
   it.each(['deepseek', 'official'] as const)('runs a %s Session that thinks only in writing rounds, at the selected level', async provider => {
-    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: provider === 'official' ? DEFAULT_OFFICIAL_MODEL : 'deepseek-flash' });
     getSelectedThinkingLevelMock.mockReturnValue('high');
     const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
@@ -920,13 +924,47 @@ describe('Router and Session integration', () => {
     await llm.chatWithTools([], [], undefined, undefined, undefined, false);
     await llm.chatWithTools([], [], undefined, undefined, undefined, true, 'high');
     const [lookup, writing] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body);
-    expect(lookup.thinking).toEqual({ type: 'disabled' });
+    expect(lookup).toMatchObject(provider === 'official'
+      ? { reasoning: { enabled: false } }
+      : { thinking: { type: 'disabled' } });
     expect(lookup).not.toHaveProperty('reasoning_effort');
-    expect(writing).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: 'max' });
+    expect(writing).toMatchObject(provider === 'official'
+      ? { reasoning: { effort: 'xhigh' } }
+      : { thinking: { type: 'enabled' }, reasoning_effort: 'max' });
   });
 
-  it.each(['deepseek', 'official'] as const)('gives %s an empty reasoning_content for a round that ran without thinking', async provider => {
-    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+  it('streams and replays custom OpenRouter reasoning details with the signed-in token', async () => {
+    const model = 'google/custom:free';
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model });
+    async function* thoughtStream() {
+      yield { choices: [{ delta: {
+        reasoning: 'First ', reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'First ' }],
+      } }] };
+      yield { choices: [{ delta: {
+        reasoning_details: [{ index: 0, type: 'reasoning.text', text: 'step', signature: 'signed' }],
+        content: 'Done',
+      } }] };
+    }
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(thoughtStream()).mockResolvedValueOnce(thoughtStream());
+    const llm = getActiveLLMCaller();
+    const onReasoning = vi.fn();
+    const result = await llm.chatWithTools([], [], undefined, onReasoning);
+
+    expect(onReasoning.mock.calls).toEqual([['First '], ['step']]);
+    expect(result.reasoning_details).toEqual([{ index: 0, type: 'reasoning.text', text: 'First step', signature: 'signed' }]);
+    await llm.chatWithTools([{
+      role: 'assistant', content: result.content, reasoning_details: result.reasoning_details,
+      reasoning_content: result.reasoning_content,
+    }], []);
+
+    expect(openAIChatCreateMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      model,
+      messages: [{ role: 'assistant', content: 'Done', reasoning_details: result.reasoning_details }],
+    }), expect.objectContaining({ headers: { Authorization: 'Bearer signed-in-token' } }));
+  });
+
+  it('gives DeepSeek an empty reasoning_content for a round that ran without thinking', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider: 'deepseek', model: 'deepseek-flash' });
     const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
       index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },

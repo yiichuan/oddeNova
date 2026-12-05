@@ -39,6 +39,16 @@ import {
 /** Anthropic extended thinking block, must be echoed back verbatim in multi-turn. */
 export type ThinkingBlock = { type: 'thinking'; thinking: string; signature: string };
 
+export interface OpenRouterReasoningDetail {
+  type: string;
+  index?: number;
+  id?: string | null;
+  text?: string | null;
+  signature?: string | null;
+  summary?: string | null;
+  data?: string | null;
+}
+
 /** User-selected reasoning depth for a compose-intent turn (see CONTEXT.md: Thinking level). */
 export type ThinkingLevel = 'low' | 'medium' | 'high';
 
@@ -50,6 +60,7 @@ export interface ChatMsg {
   cachePrefix?: boolean;
   /** DeepSeek thinking mode: must be echoed back on every subsequent turn. */
   reasoning_content?: string | null;
+  reasoning_details?: OpenRouterReasoningDetail[];
   /** Anthropic extended thinking: thinking blocks must be echoed back verbatim. */
   thinking_blocks?: ThinkingBlock[];
   tool_calls?: Array<{
@@ -84,6 +95,7 @@ export interface LLMCaller {
     content: string | null;
     /** DeepSeek thinking mode: pass through so the loop can echo it back. */
     reasoning_content?: string | null;
+    reasoning_details?: OpenRouterReasoningDetail[];
     thinking_blocks?: ThinkingBlock[];
     toolCalls: ToolCallRequest[];
     usage?: LLMUsage;
@@ -519,6 +531,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       role: 'assistant',
       content: resp.content,
       ...(resp.reasoning_content ? { reasoning_content: resp.reasoning_content } : {}),
+      ...(resp.reasoning_details?.length ? { reasoning_details: resp.reasoning_details } : {}),
       ...(resp.thinking_blocks?.length ? { thinking_blocks: resp.thinking_blocks } : {}),
       tool_calls:
         resp.toolCalls.length > 0

@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
+import { isOpenRouterModelId } from '../../../shared/official-model';
+import { saveProviderSettings } from '../../lib/model-settings';
 import { type ProviderType, PROVIDER_PRESETS, getSelectedModel } from '../../services/llm-config';
 import qrCode from '../../assets/oddeNova音乐制作社区二维码.png';
 import { t, zh } from '../../lib/i18n';
@@ -33,7 +35,11 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
   const [model, setModel] = useState(getSelectedModel(
     PROVIDER_ORDER.includes(savedProvider) ? savedProvider : 'official'
   ));
+  const [officialModel, setOfficialModel] = useState(() => getSelectedModel('official'));
+  const officialModelInputId = useId();
   const apiKeyRequired = isApiKeyRequiredForProvider(provider);
+  const modelInvalid = provider === 'official' && !!officialModel.trim() && !isOpenRouterModelId(officialModel.trim());
+  const canSave = !modelInvalid && (!apiKeyRequired || !!apiKey.trim());
   const communityInvite = getCommunityInviteText();
 
   const handleProviderChange = (p: ProviderType) => {
@@ -49,35 +55,21 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
   };
 
   const handleSave = () => {
-    const trimmedKey = apiKey.trim();
-    if (apiKeyRequired && !trimmedKey) return;
-
-    if (apiKeyRequired) {
-      localStorage.setItem(`vibe_api_key_${provider}`, trimmedKey);
-      localStorage.setItem('vibe_api_key', trimmedKey);
-    } else {
-      localStorage.removeItem('vibe_api_key');
-    }
-    localStorage.setItem('vibe_provider', provider);
-    if (PROVIDER_PRESETS[provider].models) {
-      localStorage.setItem(`vibe_model_${provider}`, model);
-    }
-    localStorage.removeItem('vibe_base_url');
-    localStorage.removeItem('vibe_model');
+    if (!canSave) return;
+    saveProviderSettings(provider, { apiKey, model: provider === 'official' ? officialModel : model });
 
     onSaved?.();
     onClose();
   };
 
-  const canSave = !apiKeyRequired || !!apiKey.trim();
   const hasCurrentProviderConfig = savedProvider === 'official' || !!savedKey;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-overlay-backdrop)] backdrop-blur-[2px]">
       <div className="bg-bg-secondary border border-border rounded-dialog p-6 w-[420px] max-w-[90vw] shadow-dialog-overlay">
-        <h2 className="text-lg font-semibold text-text-primary mb-2">{t('setApiKey')}</h2>
+        <h2 className="text-lg font-semibold text-text-primary mb-2">{t('settingsModel')}</h2>
         <p className="text-xs text-text-muted mb-7">
-          {t('apiKeyDesc')}
+          {t(provider === 'official' ? 'officialProviderDescription' : 'apiKeyDesc')}
         </p>
 
         {/* Current active status */}
@@ -86,12 +78,8 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
             <span className="w-1.5 h-1.5 rounded-full bg-green-400 shrink-0 mt-px" />
             <span className="text-xs text-text-muted">{t('currentUsing')}</span>
             <span className="text-xs text-text-secondary font-medium">{savedProvider === 'official' ? t('officialLabel') : PROVIDER_PRESETS[savedProvider].label}</span>
-            {savedProvider !== 'official' && (
-              <>
-                <span className="text-text-muted/40 text-xs">·</span>
-                <span className="text-xs text-text-muted font-mono">{getSelectedModel(savedProvider)}</span>
-              </>
-            )}
+            <span className="text-text-muted/40 text-xs">·</span>
+            <span className="min-w-0 truncate text-xs text-text-muted font-mono">{getSelectedModel(savedProvider)}</span>
           </div>
         )}
 
@@ -133,7 +121,27 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
           )}
 
           {/* Model selection */}
-          {apiKeyRequired && PROVIDER_PRESETS[provider].models && (
+          {provider === 'official' ? (
+            <div>
+              <label htmlFor={officialModelInputId} className="text-xs text-text-secondary mb-1 block">{t('model')}</label>
+              <input
+                id={officialModelInputId}
+                value={officialModel}
+                onChange={(e) => setOfficialModel(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleSave()}
+                placeholder={PROVIDER_PRESETS.official.model}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-invalid={modelInvalid}
+                aria-describedby={`${officialModelInputId}-hint`}
+                className="w-full bg-bg-primary text-text-primary text-base rounded-lg px-3 py-2.5 outline-none border border-border focus:border-accent/50"
+              />
+              <p id={`${officialModelInputId}-hint`} className="mt-1 text-xs text-text-muted">
+                {t(modelInvalid ? 'officialModelInvalid' : 'officialModelHint')}
+              </p>
+            </div>
+          ) : PROVIDER_PRESETS[provider].models && (
             <div>
               <label className="text-xs text-text-secondary mb-1 block">{t('model')}</label>
               <div className="relative">

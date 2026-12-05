@@ -14,6 +14,7 @@
 import type { ThinkingLevel } from '../agent/loop';
 import { THINKING_LEVELS as ALL_LEVELS } from './llm-config';
 import type { ProviderType } from './llm-config';
+import { DEFAULT_OFFICIAL_MODEL } from '../../shared/official-model';
 
 export const ANTHROPIC_THINKING_BUDGET: Record<ThinkingLevel, number> = {
   low: 2000,
@@ -80,8 +81,11 @@ export function resolveOpenAIThinkingParams(
   level: ThinkingLevel,
 ): Record<string, unknown> {
   switch (provider) {
-    case 'deepseek':
     case 'official':
+      return model === DEFAULT_OFFICIAL_MODEL
+        ? { reasoning: { effort: level === 'high' ? 'xhigh' : 'high' } }
+        : {};
+    case 'deepseek':
       // See LMH_EFFORT above: DeepSeek's only real request values are
       // low/high/max, remapped per-model server-side.
       return {
@@ -156,6 +160,9 @@ export function resolveOpenAIClassificationParams(
   provider: ProviderType,
   model: string,
 ): Record<string, unknown> {
+  if (provider === 'official') {
+    return model === DEFAULT_OFFICIAL_MODEL ? { reasoning: { enabled: false } } : { reasoning: { effort: 'low' } };
+  }
   if (provider === 'kimi' && model === 'kimi-k3') {
     return { reasoning_effort: 'low' };
   }
@@ -184,11 +191,12 @@ export function getSupportedThinkingLevels(provider: ProviderType, model: string
       if (model.startsWith('claude-haiku-4-5')) return [];
       return ALL_LEVELS;
     case 'deepseek':
-    case 'official':
       // deepseek-v4-pro collapses low->high server-side, which is what medium
       // already sends, so only medium/high are distinct there; deepseek-flash
       // keeps all three.
       return model === 'deepseek-v4-pro' ? ['medium', 'high'] : ALL_LEVELS;
+    case 'official':
+      return model === DEFAULT_OFFICIAL_MODEL ? ['medium', 'high'] : [];
     case 'kimi':
       // Only kimi-k3 distinguishes the three stops; kimi-k2.6 and
       // kimi-k2.7-code have no effort dial at all.

@@ -2635,7 +2635,7 @@ export default function App() {
           <FeatureLoadBoundary fallback={null}>
             <LazyApiKeyModal
               onClose={closeApiKeyModal}
-              onSaved={resetClient}
+              onSaved={modelSettings.reloadSavedSettings}
               required={!hasApiKeyConfigured()}
             />
           </FeatureLoadBoundary>
@@ -3028,6 +3028,7 @@ export default function App() {
              otherwise have to find your own way to. */
           onNewSession={() => { handlePrimaryNavSelect('home'); handleNewSession(); }}
           onOpenAccount={() => setAccountOpen(true)}
+          onOpenModelSettings={() => setApiKeyModalOpen(true)}
           current={onFavoritesPage ? 'favorites' : onFeaturedPage ? 'featured' : 'home'}
           onOpenFavorites={() => handlePrimaryNavSelect('favorites')}
           onOpenOnboarding={handleOpenOnboarding}
@@ -3104,7 +3105,7 @@ export default function App() {
         <FeatureLoadBoundary fallback={null}>
           <LazyApiKeyModal
             onClose={closeApiKeyModal}
-            onSaved={resetClient}
+            onSaved={modelSettings.reloadSavedSettings}
             required={!hasApiKeyConfigured()}
           />
         </FeatureLoadBoundary>

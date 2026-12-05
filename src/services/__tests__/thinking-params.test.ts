@@ -1,3 +1,4 @@
+import { DEFAULT_OFFICIAL_MODEL } from '../../../shared/official-model';
 import { describe, expect, it } from 'vitest';
 import {
   clampThinkingLevel,
@@ -47,18 +48,16 @@ describe('resolveAnthropicThinkingParam', () => {
   });
 });
 
-describe('resolveOpenAIThinkingParams — deepseek / official', () => {
+describe('resolveOpenAIThinkingParams — deepseek', () => {
   it.each([
     ['low', 'low'],
     ['medium', 'high'],
     ['high', 'max'],
   ] as const)('%s maps to reasoning_effort %s (DeepSeek\'s 3 real request-level values)', (level, effort) => {
-    for (const provider of ['deepseek', 'official'] as const) {
-      expect(resolveOpenAIThinkingParams(provider, 'deepseek-flash', level)).toEqual({
-        thinking: { type: 'enabled' },
-        reasoning_effort: effort,
-      });
-    }
+    expect(resolveOpenAIThinkingParams('deepseek', 'deepseek-flash', level)).toEqual({
+      thinking: { type: 'enabled' },
+      reasoning_effort: effort,
+    });
   });
 
   it('the mapping is identical regardless of which deepseek model is passed (DeepSeek remaps per-model server-side)', () => {
@@ -68,6 +67,20 @@ describe('resolveOpenAIThinkingParams — deepseek / official', () => {
         reasoning_effort: 'max',
       });
     }
+  });
+});
+
+describe('official OpenRouter reasoning', () => {
+  it('uses OpenRouter reasoning fields for the default model', () => {
+    expect(resolveOpenAIThinkingParams('official', DEFAULT_OFFICIAL_MODEL, 'medium')).toEqual({ reasoning: { effort: 'high' } });
+    expect(resolveOpenAIThinkingParams('official', DEFAULT_OFFICIAL_MODEL, 'high')).toEqual({ reasoning: { effort: 'xhigh' } });
+    expect(resolveOpenAIClassificationParams('official', DEFAULT_OFFICIAL_MODEL)).toEqual({ reasoning: { enabled: false } });
+    expect(getSupportedThinkingLevels('official', DEFAULT_OFFICIAL_MODEL)).toEqual(['medium', 'high']);
+  });
+
+  it('uses the custom model’s default reasoning mode for composition', () => {
+    expect(resolveOpenAIThinkingParams('official', 'google/custom', 'high')).toEqual({});
+    expect(getSupportedThinkingLevels('official', 'google/custom')).toEqual([]);
   });
 });
 
@@ -114,7 +127,6 @@ describe('resolveOpenAIClassificationParams (enableThinking=false)', () => {
     expect(resolveOpenAIClassificationParams('kimi', 'kimi-k2.6')).toEqual({});
     expect(resolveOpenAIClassificationParams('glm', 'glm-5.2')).toEqual({});
     expect(resolveOpenAIClassificationParams('openai', 'gpt-5.5')).toEqual({});
-    expect(resolveOpenAIClassificationParams('official', 'deepseek-flash')).toEqual({});
   });
 });
 
@@ -205,7 +217,6 @@ describe('getSupportedThinkingLevels', () => {
 
   it('deepseek-flash supports all 3 levels (low/high/max are all distinct)', () => {
     expect(getSupportedThinkingLevels('deepseek', 'deepseek-flash')).toEqual(['low', 'medium', 'high']);
-    expect(getSupportedThinkingLevels('official', 'deepseek-flash')).toEqual(['low', 'medium', 'high']);
   });
 
   it('deepseek-v4-pro only supports medium/high (low folds into high server-side)', () => {

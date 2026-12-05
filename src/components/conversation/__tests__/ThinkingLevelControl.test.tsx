@@ -93,6 +93,7 @@ describe('ThinkingLevelControl', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem('vibe_provider', 'deepseek');
   });
 
   afterEach(() => {
@@ -336,6 +337,18 @@ describe('ThinkingLevelControl', () => {
     expect(localStorage.getItem('vibe_thinking_level')).toBe('low');
   });
 
+  it('shows the default OpenRouter model’s supported levels and hides the dial for custom IDs', () => {
+    localStorage.setItem('vibe_provider', 'official');
+    const { container, root } = renderControl();
+    roots.push(root);
+    act(() => getTrigger(container).click());
+
+    expect(getSlider(container).max).toBe('1');
+    localStorage.setItem('vibe_model_official', 'google/custom');
+    act(() => root.render(<ThinkingLevelControl disabled />));
+    expect(container.querySelector('button')).toBeNull();
+  });
+
   it('does not render anything for models with no effort dial (kimi)', () => {
     localStorage.setItem('vibe_provider', 'kimi');
     const { container, root } = renderControl();
@@ -370,6 +383,7 @@ describe('ThinkingLevelControl accessibility', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem('vibe_provider', 'deepseek');
   });
 
   afterEach(() => {
@@ -442,6 +456,7 @@ describe('ThinkingLevelControl input focus protection', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem('vibe_provider', 'deepseek');
   });
 
   afterEach(() => {
@@ -528,6 +543,7 @@ describe('ThinkingLevelControl protected slider gesture', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem('vibe_provider', 'deepseek');
   });
 
   afterEach(() => {

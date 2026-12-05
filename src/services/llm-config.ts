@@ -7,12 +7,13 @@
 //   kimi       → VITE_BASE_URL override or same-origin /api/kimi/v1 proxy → api.moonshot.cn
 //                 + built-in model + localStorage vibe_api_key
 //   openai     → api.openai.com   + built-in model + localStorage vibe_api_key
-//   official   → /api/official/v1 + built-in model + server OFFICIAL_API_KEY / VITE_API_KEY
+//   official   → /api/official/v1 + OpenRouter model ID + server OPENROUTER_API_KEY
 //   glm        → open.bigmodel.cn + built-in model + localStorage vibe_api_key
 //   not set     → official
 // ===========================================================================
 
 import { t } from '../lib/i18n';
+import { DEFAULT_OFFICIAL_MODEL, isOpenRouterModelId } from '../../shared/official-model';
 import type { ThinkingLevel } from '../agent/loop';
 
 export type { ThinkingLevel };
@@ -38,7 +39,7 @@ export interface ProviderPreset {
   model: string;
   /** Which SDK protocol to use */
   protocol: Protocol;
-  /** User-selectable models for this provider; first item is the default. Omitted for providers without manual model selection (official). */
+  /** Preset model choices. The official provider accepts an OpenRouter model ID instead. */
   models?: string[];
   /** Non-secret example showing the provider's API key shape. */
   apiKeyPlaceholder?: string;
@@ -81,7 +82,7 @@ export const PROVIDER_PRESETS: Record<ProviderType, ProviderPreset> = {
   official: {
     label: t('officialLabel'),
     baseURL: '/api/official/v1',
-    model: 'deepseek-flash',
+    model: DEFAULT_OFFICIAL_MODEL,
     protocol: 'openai',
   },
   glm: {
@@ -155,6 +156,10 @@ function resolveOfficialBaseURL(): string {
 export function getSelectedModel(provider: ProviderType): string {
   const preset = PROVIDER_PRESETS[provider];
   const override = localStorage.getItem(`vibe_model_${provider}`);
+  if (provider === 'official') {
+    const model = override?.trim();
+    return model && isOpenRouterModelId(model) ? model : DEFAULT_OFFICIAL_MODEL;
+  }
   if (override && preset.models?.includes(override)) {
     return override;
   }

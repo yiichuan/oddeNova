@@ -212,9 +212,15 @@ describe('getSelectedModel', () => {
     expect(getSelectedModel('anthropic')).toBe('claude-opus-5');
   });
 
-  it('returns preset.model for official regardless of any stored override', () => {
+  it('uses the default official model for an invalid or legacy stored ID', () => {
     localStorage.setItem('vibe_model_official', 'whatever');
-    expect(getSelectedModel('official')).toBe('deepseek-flash');
+    expect(getSelectedModel('official')).toBe('deepseek/deepseek-v4-flash');
+  });
+
+  it('uses a saved OpenRouter model ID for the official proxy', () => {
+    localStorage.setItem('vibe_provider', 'official');
+    localStorage.setItem('vibe_model_official', '  google/custom:free  ');
+    expect(getActiveModelConfig().model).toBe('google/custom:free');
   });
 });
 

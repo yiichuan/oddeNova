@@ -88,7 +88,7 @@ describe('model settings workspace components', () => {
       <ModelSettingsPanel
         activeProvider="official"
         onSelectProvider={onSelectProvider}
-        draft={{ apiKey: '', model: 'deepseek-flash' }}
+        draft={{ apiKey: '', model: 'deepseek/deepseek-v4-flash' }}
         isDirty
         onSave={vi.fn(() => true)}
         onUpdate={vi.fn()}
@@ -109,13 +109,13 @@ describe('model settings workspace components', () => {
     expect(onSelectProvider).toHaveBeenCalledWith('openai');
   });
 
-  it('shows the managed official state without an API key input', () => {
+  it('shows an editable official model field without an API key input', () => {
     const onSave = vi.fn(() => true);
     const { container, root } = render(
       <ModelSettingsPanel
         activeProvider="official"
         onSelectProvider={vi.fn()}
-        draft={{ apiKey: '', model: 'deepseek-flash' }}
+        draft={{ apiKey: '', model: 'deepseek/deepseek-v4-flash' }}
         isDirty
         onSave={onSave}
         onUpdate={vi.fn()}
@@ -125,7 +125,10 @@ describe('model settings workspace components', () => {
     );
     roots.push(root);
 
-    expect(container.querySelector('input')).toBeNull();
+    const inputs = container.querySelectorAll('input');
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].value).toBe('deepseek/deepseek-v4-flash');
+    expect(inputs[0].getAttribute('aria-invalid')).toBe('false');
     expect(container.textContent).toContain(t('noApiKeyRequired'));
     const saveButton = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === t('saveSettings'))!;
     act(() => saveButton.click());

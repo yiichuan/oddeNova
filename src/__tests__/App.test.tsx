@@ -245,6 +245,7 @@ vi.mock('../hooks/useModelSettingsDraft', () => ({
     dirtyProviders: new Set(),
     draft: { apiKey: '', model: 'deepseek-v4-flash' },
     drafts: {},
+    reloadSavedSettings: vi.fn(),
     saveSelectedProvider: vi.fn(() => true),
     saveStatus: 'idle',
     selectedIsDirty: false,

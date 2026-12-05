@@ -1,4 +1,5 @@
 import { t } from './i18n';
+import { DEFAULT_OFFICIAL_MODEL, isOpenRouterModelId } from '../../shared/official-model';
 import {
   PROVIDER_PRESETS,
   getSelectedModel,
@@ -84,15 +85,21 @@ export function saveProviderSettings(
   draft: ProviderSettingsDraft,
 ): ProviderSettingsDraft {
   const preset = PROVIDER_PRESETS[provider];
-  const model = preset.models?.includes(draft.model) ? draft.model : preset.model;
-  const apiKey = draft.apiKey.trim();
+  const model = provider === 'official'
+    ? draft.model.trim() || DEFAULT_OFFICIAL_MODEL
+    : preset.models?.includes(draft.model) ? draft.model : preset.model;
+  const apiKey = provider === 'official' ? '' : draft.apiKey.trim();
+
+  if (provider === 'official' && !isOpenRouterModelId(model)) {
+    throw new Error('INVALID_OPENROUTER_MODEL');
+  }
 
   if (provider !== 'official' && !apiKey) {
     throw new Error('API_KEY_REQUIRED');
   }
 
   localStorage.setItem('vibe_provider', provider);
-  if (preset.models) {
+  if (provider === 'official' || preset.models) {
     localStorage.setItem(`vibe_model_${provider}`, model);
   }
 

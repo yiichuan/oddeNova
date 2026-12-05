@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Eye, EyeOff } from 'lucide-react';
+import { isOpenRouterModelId } from '../../../shared/official-model';
 import { t } from '../../lib/i18n';
 import { providerTabId, type ProviderSettingsDraft } from '../../lib/model-settings';
 import { PROVIDER_PRESETS, type ProviderType } from '../../services/llm-config';
@@ -39,12 +40,14 @@ export default function ModelSettingsPanel({
   const selectedModelRef = useRef<HTMLButtonElement>(null);
   const idBase = useId();
   const modelId = `${idBase}-model`;
+  const modelHintId = `${idBase}-model-hint`;
   const modelListId = `${idBase}-model-list`;
   const keyId = `${idBase}-key`;
   const keyErrorId = `${idBase}-key-error`;
   const isOfficial = provider === 'official';
   const keyMissing = !isOfficial && !draft.apiKey.trim();
-  const canSave = isDirty && !keyMissing;
+  const modelInvalid = isOfficial && !!draft.model.trim() && !isOpenRouterModelId(draft.model.trim());
+  const canSave = isDirty && !keyMissing && !modelInvalid;
   const preset = PROVIDER_PRESETS[provider];
 
   // Switching tabs shows another provider's form, so this one's transient bits
@@ -99,7 +102,7 @@ export default function ModelSettingsPanel({
 
   const handleSave = () => {
     setKeyTouched(true);
-    if (keyMissing) return;
+    if (!canSave) return;
     onSave();
   };
 
@@ -145,12 +148,27 @@ export default function ModelSettingsPanel({
               <div className="settings-form-row grid gap-5 py-8 md:grid-cols-[minmax(160px,0.66fr)_minmax(240px,1fr)] md:items-start">
                 <div>
                   <label htmlFor={modelId} className="text-sm font-medium text-text-primary">{t('modelVersion')}</label>
-                  <p className="mt-1 text-xs leading-5 text-text-muted">{t('modelVersionHint')}</p>
+                  <p id={modelHintId} className="mt-1 text-xs leading-5 text-text-muted">
+                    {t(isOfficial ? 'officialModelHint' : 'modelVersionHint')}
+                  </p>
                 </div>
                 {isOfficial ? (
-                  <div id={modelId} className="flex min-h-11 items-center justify-between rounded-[5px] border border-border bg-auth-field px-3.5 text-sm text-text-secondary">
-                    <span>{preset.model}</span>
-                    <span className="text-[10px] uppercase tracking-[0.14em] text-text-muted">{t('managed')}</span>
+                  <div>
+                    <input
+                      id={modelId}
+                      value={draft.model}
+                      onChange={(event) => onUpdate({ model: event.target.value })}
+                      placeholder={preset.model}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      aria-invalid={modelInvalid}
+                      aria-describedby={modelInvalid ? `${modelHintId} ${modelId}-error` : modelHintId}
+                      className="min-h-11 w-full rounded-[5px] border border-border bg-conversation-surface px-3.5 text-sm text-text-primary outline-none transition-colors hover:border-border-hover focus-visible:border-border-focus"
+                    />
+                    {modelInvalid && (
+                      <p id={`${modelId}-error`} className="mt-2 text-xs text-form-error-text">{t('officialModelInvalid')}</p>
+                    )}
                   </div>
                 ) : (
                   <div ref={modelMenuRef} className="relative">

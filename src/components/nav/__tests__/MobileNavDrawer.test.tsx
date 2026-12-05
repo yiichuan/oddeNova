@@ -36,6 +36,7 @@ function renderDrawer(
   roots.push(root);
   const onSwitch = vi.fn();
   const onFavorite = vi.fn();
+  const onOpenModelSettings = vi.fn();
   const draw = (overrides: Partial<MobileNavDrawerHistory> = {}) => {
     const history = {
       sessions,
@@ -55,13 +56,14 @@ function renderDrawer(
           accountLabel="ada@example.com"
           onNewSession={vi.fn()}
           onOpenAccount={vi.fn()}
+          onOpenModelSettings={onOpenModelSettings}
           history={history}
         />,
       );
     });
   };
   draw();
-  return { container, onSwitch, onFavorite, rerender: draw };
+  return { container, onSwitch, onFavorite, onOpenModelSettings, rerender: draw };
 }
 
 const searchKey = (container: HTMLElement) =>
@@ -93,6 +95,16 @@ function type(input: HTMLInputElement, value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+it('opens model settings from the More section', () => {
+  const { container, onOpenModelSettings } = renderDrawer();
+  const findButton = (label: string) => [...container.querySelectorAll('button')].find(button => button.textContent === label)!;
+
+  act(() => findButton(t('navMore')).click());
+  act(() => findButton(t('settingsModel')).click());
+
+  expect(onOpenModelSettings).toHaveBeenCalledOnce();
+});
 
 describe('MobileNavDrawer search', () => {
   it('removes the mouse-only row controls from the mobile hit targets', () => {
