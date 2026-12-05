@@ -87,14 +87,28 @@ describe('/api/official/v1/chat/completions', () => {
     const messages = [{ role: 'user', content: 'Compose a melody' }];
 
     await handler(makeReq('POST', {
-      model, messages, stream: false, models: ['test/expensive'], plugins: [{ id: 'web' }],
+      model, messages, stream: false, session_id: 'conversation-1', models: ['test/expensive'], plugins: [{ id: 'web' }],
     }), makeRes() as unknown as VercelResponse);
 
     expect(fetchMock).toHaveBeenCalledOnce();
     const [url, request] = fetchMock.mock.calls[0];
     expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
     expect(request.headers.Authorization).toBe('Bearer sk-openrouter');
-    expect(JSON.parse(request.body)).toEqual({ model: DEFAULT_OFFICIAL_MODEL, messages, stream: false });
+    expect(JSON.parse(request.body)).toEqual({
+      model: DEFAULT_OFFICIAL_MODEL, messages, stream: false, session_id: 'conversation-1',
+    });
+  });
+
+  it.each(['', '   ', null, 123, 'x'.repeat(257)])('rejects an invalid session_id %s before calling upstream', async sessionId => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-openrouter');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
+
+    await handler(makeReq('POST', { session_id: sessionId }), res as unknown as VercelResponse);
+
+    expect(res.statusCodeValue).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('requires sign-in for custom models before calling OpenRouter', async () => {
@@ -119,6 +133,7 @@ describe('/api/official/v1/chat/completions', () => {
     vi.stubGlobal('fetch', fetchMock);
     const payload = {
       model: 'google/custom:free',
+      session_id: 'x'.repeat(256),
       messages: [{ role: 'user', content: 'Compose a melody' }],
       tools: [{ type: 'function', function: { name: 'commit' } }],
       tool_choice: 'auto',

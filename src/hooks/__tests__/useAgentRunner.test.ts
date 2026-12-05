@@ -70,7 +70,7 @@ describe('runAgentTurn', () => {
     await runAgentTurn(makeInput(), deps);
 
     expect(deps.setStrudelError).not.toHaveBeenCalled();
-    expect(deps.runAgent).toHaveBeenCalled();
+    expect(vi.mocked(deps.runAgent).mock.calls[0]?.[9]).toBe('S1');
   });
 
   it('adds the user message by default', async () => {

@@ -494,9 +494,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       history,
       input.images,
     ] as const;
-    const legacyResult = routed ? null : await (trace
-      ? deps.runAgent(...legacyArgs, waveformAttachment, trace)
-      : waveformAttachment ? deps.runAgent(...legacyArgs, waveformAttachment) : deps.runAgent(...legacyArgs));
+    const legacyResult = routed ? null : await deps.runAgent(...legacyArgs, waveformAttachment, trace, sessionId);
     const result = routed?.result ?? legacyResult;
     if (!result) throw new Error('Missing execution result');
     if (legacyResult) trace?.({ from: 'session', to: 'client', label: '返回执行结果', data: legacyResult });

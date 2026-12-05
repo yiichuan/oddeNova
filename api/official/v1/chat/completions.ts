@@ -96,6 +96,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.status(400).json({ error: 'Enter an OpenRouter model ID in provider/model format' });
     return;
   }
+  const sessionId: unknown = body.session_id;
+  if (!isKimi && !useVision && sessionId !== undefined
+    && (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 256)) {
+    res.status(400).json({ error: 'session_id must be a non-empty string of up to 256 characters' });
+    return;
+  }
 
   const provider = isKimi ? 'kimi' : useVision ? 'openrouter' : 'official';
   const needsAuth = !isKimi && (useVision || model !== DEFAULT_OFFICIAL_MODEL);
@@ -116,6 +122,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       stream: false,
     } : {
       model,
+      session_id: sessionId,
       messages,
       stream,
       stream_options,

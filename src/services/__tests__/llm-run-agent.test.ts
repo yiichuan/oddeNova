@@ -445,12 +445,16 @@ describe('Thinking params by request type', () => {
       }] }))
       .mockResolvedValueOnce(stream({ content: 'done' }));
     try {
-      await runAgent('go', '');
+      await runAgent('go', '', undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'legacy-session');
       const { sampleSearch, llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
       await expect(sampleSearch?.({ queries: [{ id: 'keys', query: 'piano' }] }))
         .resolves.toEqual([{ id: 'keys', ok: true, candidates: [] }]);
       await llm.chatWithTools([], []);
       const [classification, retrieval, composition] = openAIChatCreateMock.mock.calls.map(([body]) => body);
+      for (const body of [classification, retrieval, composition]) {
+        if (provider === 'official') expect(body.session_id).toBe('legacy-session');
+        else expect(body).not.toHaveProperty('session_id');
+      }
       const disabled = provider === 'official' ? { reasoning: { enabled: false } } : { thinking: { type: 'disabled' } };
       expect(classification).toMatchObject(disabled);
       expect(classification).not.toHaveProperty('reasoning_effort');
@@ -924,6 +928,10 @@ describe('Router and Session integration', () => {
     await llm.chatWithTools([], [], undefined, undefined, undefined, false);
     await llm.chatWithTools([], [], undefined, undefined, undefined, true, 'high');
     const [lookup, writing] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body);
+    for (const [body] of openAIChatCreateMock.mock.calls) {
+      if (provider === 'official') expect(body.session_id).toBe('session-1');
+      else expect(body).not.toHaveProperty('session_id');
+    }
     expect(lookup).toMatchObject(provider === 'official'
       ? { reasoning: { enabled: false } }
       : { thinking: { type: 'disabled' } });
@@ -931,6 +939,24 @@ describe('Router and Session integration', () => {
     expect(writing).toMatchObject(provider === 'official'
       ? { reasoning: { effort: 'xhigh' } }
       : { thinking: { type: 'enabled' }, reasoning_effort: 'max' });
+  });
+
+  it('keeps the OpenRouter session ID across turns and changes it for another conversation', async () => {
+    getActiveModelConfigMock.mockReturnValue(officialModelConfig);
+    openAIChatCreateMock.mockReset().mockImplementation(async function* () {
+      yield { choices: [{ delta: { content: 'Certainly.' } }] };
+    });
+    for (const ref of [
+      { sessionId: 'session-1', turnId: 'turn-1', messageId: 'message-1' },
+      { sessionId: 'session-1', turnId: 'turn-2', messageId: 'message-2' },
+      { sessionId: 'session-2', turnId: 'turn-3', messageId: 'message-3' },
+    ]) {
+      const firstCall = openAIChatCreateMock.mock.calls.length;
+      await expect(runConversationTurn(request('Hello', { ref }))).resolves.toMatchObject({ kind: 'reply' });
+      const turnCalls = openAIChatCreateMock.mock.calls.slice(firstCall);
+      expect(turnCalls.length).toBeGreaterThan(0);
+      for (const [body] of turnCalls) expect(body.session_id).toBe(ref.sessionId);
+    }
   });
 
   it('streams and replays custom OpenRouter reasoning details with the signed-in token', async () => {

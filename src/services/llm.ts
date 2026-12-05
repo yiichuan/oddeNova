@@ -294,7 +294,12 @@ function convertTools(
   }));
 }
 
-export function getActiveLLMCaller(options?: { disableDeepSeekThinking?: boolean }): LLMCaller {
+interface LLMCallerOptions {
+  disableDeepSeekThinking?: boolean;
+  sessionId?: string;
+}
+
+export function getActiveLLMCaller(options?: LLMCallerOptions): LLMCaller {
   return isOpenAIProvider() ? createOpenAILLMCaller(options) : anthropicLLMCaller;
 }
 
@@ -381,7 +386,7 @@ const anthropicLLMCaller: LLMCaller = {
 // LLMCaller implementation — OpenAI / OpenAI-compat path
 // ===========================================================================
 
-function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCaller {
+function createOpenAILLMCaller({ disableDeepSeekThinking = false, sessionId }: LLMCallerOptions = {}): LLMCaller {
   return {
     async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
       const cfg = getActiveModelConfig();
@@ -410,6 +415,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
 
       const stream = await oai.chat.completions.create({
         model: cfg.model,
+        ...(isOfficial && sessionId ? { session_id: sessionId } : {}),
         messages: outgoingMessages as OpenAI.ChatCompletionMessageParam[],
         ...(tools.length > 0
           ? {
@@ -578,6 +584,7 @@ export async function runAgent(
   images?: ImageAttachment[],
   humming?: HummingAttachment,
   trace?: AgentTraceSink,
+  sessionId?: string,
 ): Promise<RunAgentResult> {
   const preparedUserContent = await prepareUserText(instruction, images, signal);
   const preparedHistory: ChatMsg[] = await prepareConversationHistory(conversationHistory, signal);
@@ -590,7 +597,7 @@ export async function runAgent(
   const skipClassification = isDemoMode() || isMoodGeneration;
   let intent: Intent = 'compose';
   if (!skipClassification) {
-    const classifier = getActiveLLMCaller({ disableDeepSeekThinking: true });
+    const classifier = getActiveLLMCaller({ disableDeepSeekThinking: true, sessionId });
     intent = await classifyIntent(
       trace ? traceModel(classifier, trace, 'session', '旧入口意图分类', getActiveModelConfig()) : classifier,
       { instruction, currentCode, conversationHistory, signal, images, preparedUserContent, preparedHistory },
@@ -599,7 +606,7 @@ export async function runAgent(
 
   const result = await executeMusic({
     instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
-    preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
+    preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace, sessionId,
   });
   // Without Router the commit explanation is the reply, and its next-steps lines become suggestion chips.
   return result.suggestions?.length && parseNextSteps(result.explanation).length === 0
@@ -612,6 +619,7 @@ interface MusicRequest {
   delegated?: boolean;
   demoInstruction?: string;
   trace?: AgentTraceSink;
+  sessionId?: string;
   instruction: string;
   currentCode: string;
   preparedUserContent: string;
@@ -626,7 +634,7 @@ interface MusicRequest {
 
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
-  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction,
+  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, sessionId,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
@@ -644,7 +652,7 @@ async function executeMusic({
   const isPrefillDemo = isDemoMode() && scenarioInstruction === prefillInstruction;
 
   // Select the LLMCaller implementation corresponding to the current provider
-  const activeLLMCaller = getActiveLLMCaller();
+  const activeLLMCaller = getActiveLLMCaller({ sessionId });
 
   const llm = isDemoMode()
     ? isMoodDemo
@@ -656,7 +664,7 @@ async function executeMusic({
 
   const retrievalUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, calls: 0 };
   const model = trace ? getActiveModelConfig() : undefined;
-  const sampleCaller = isDemoMode() ? undefined : getActiveLLMCaller({ disableDeepSeekThinking: true });
+  const sampleCaller = isDemoMode() ? undefined : getActiveLLMCaller({ disableDeepSeekThinking: true, sessionId });
   const sampleSearch = sampleCaller && createSampleRetriever(
     model ? traceModel(sampleCaller, trace, 'session', '采样检索模型', model) : sampleCaller,
     {
@@ -730,13 +738,14 @@ export type ConversationResult =
 
 export async function runConversationTurn(request: ConversationRequest): Promise<ConversationResult> {
   const { text, history, images, humming, current, previous, lastReceipt, signal, onProgress, trace } = request;
+  const { sessionId } = request.ref;
   const startedAt = Date.now();
   trace?.({ from: 'client', label: '准备用户输入', data: {
     imageIds: images?.map(image => image.id), humming: Boolean(humming), historyTurns: history?.length ?? 0,
   } });
   const persona = resolvePersonaBlock(getActivePersonaSync(), isZh() ? 'zh' : 'en');
   const voice = { name: persona.name, prompt: persona.block };
-  const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true });
+  const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, sessionId });
   const caller = trace ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
   const router: LLMCaller = {
     async chatWithTools(...args) {
@@ -875,6 +884,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     const { explanation, ...result } = await executeMusic({
+      sessionId,
       instruction: brief,
       currentCode: current.code,
       preparedUserContent: brief,
