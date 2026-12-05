@@ -1,9 +1,10 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { LiveCodeDraft } from '../../agent/progress';
 import { diffCodeLines } from '../../lib/code-diff';
-import { t } from '../../lib/i18n';
+import { t, zh } from '../../lib/i18n';
 import { highlightOddenovaLines } from '../../lib/oddenova-syntax-highlight';
 import { diffLiveCodeEdits } from './live-code-edits';
+import { previewEffectFolds, sliceTokens } from './live-code-folds';
 import './live-code-preview.css';
 
 const EXIT_MS = 550;
@@ -124,6 +125,16 @@ export default function LiveCodePreview({ draft, editorRoot, onSettled }: {
   const { step, remaining } = preview;
   const { target } = step;
   const highlighted = useMemo(() => highlightOddenovaLines(step.rows.map(row => row.text).join('\n')), [step.rows]);
+  // Effect runs (velocity, release…) show as their summary while being written.
+  const folds = useMemo(() => previewEffectFolds(step.rows.map(row => row.text), zh), [step.rows]);
+  // A row inside a folded run is not drawn; scrolling to it scrolls to its run.
+  const shownId = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const fold of folds.values()) {
+      for (let index = fold.head + 1; index <= fold.last; index++) map.set(step.rows[index].id, step.rows[fold.head].id);
+    }
+    return (id: number) => map.get(id) ?? id;
+  }, [folds, step.rows]);
 
   useLayoutEffect(() => {
     if (!remaining.length && !step.duration) return;
@@ -151,8 +162,8 @@ export default function LiveCodePreview({ draft, editorRoot, onSettled }: {
   useLayoutEffect(() => {
     const pane = scroller.current;
     if (draft.phase !== 'writing' || !pane || !target) return;
-    const first = pane.querySelector(`[data-live-code-id="${target.first}"]`);
-    const last = pane.querySelector(`[data-live-code-id="${target.last}"]`);
+    const first = pane.querySelector(`[data-live-code-id="${shownId(target.first)}"]`);
+    const last = pane.querySelector(`[data-live-code-id="${shownId(target.last)}"]`);
     if (!first || !last) return;
     const reveal = () => {
       if (!pane.clientHeight) return;
@@ -168,7 +179,7 @@ export default function LiveCodePreview({ draft, editorRoot, onSettled }: {
     const observer = new ResizeObserver(reveal);
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [draft.phase, target]);
+  }, [draft.phase, target, shownId]);
 
   return (
     <div ref={scroller} tabIndex={0} role="region" aria-label={t('strudelCode')}
@@ -179,9 +190,18 @@ export default function LiveCodePreview({ draft, editorRoot, onSettled }: {
       } as CSSProperties}>
       <pre className="m-0">
         {step.rows.map((row, index) => {
-          const tokens = highlighted[index].map(({ text, color }, tokenIndex) => (
-            <span key={tokenIndex} style={color ? { color } : undefined}>{text}</span>
+          if ([...folds.values()].some(fold => index > fold.head && index <= fold.last)) return null;
+          const fold = folds.get(index);
+          const paint = (line: { text: string; color?: string }[], prefix: string) => line.map(({ text, color }, tokenIndex) => (
+            <span key={`${prefix}${tokenIndex}`} style={color ? { color } : undefined}>{text}</span>
           ));
+          const tokens = fold
+            ? [
+              ...paint(sliceTokens(highlighted[index], 0, fold.prefixEnd), 'a'),
+              <span key="fold" className="cm-data-fold" data-kind={fold.kind}>{fold.summary}</span>,
+              ...paint(sliceTokens(highlighted[fold.last], fold.suffixStart), 'b'),
+            ]
+            : paint(highlighted[index], '');
           return (
             <span key={row.id} data-live-code-id={row.id}
               data-live-code-row={step.outgoing?.has(row.id) ? 'removing' : row.phase}

@@ -25,6 +25,7 @@ import { createCodePanelAccent, type CodePanelAccent } from '../lib/codepanel-ac
 import { clearPunchcardBlurLayers, registerPunchcardBlur } from '../lib/punchcard-blur';
 import { installCodeEditorScrollMargins } from '../lib/code-editor-scroll-margins';
 import { installCodeEditorReadOnly, setCodeEditorReadOnly } from '../lib/code-editor-read-only';
+import { installCodeEditorDataFolding } from '../lib/code-editor-data-folding';
 import { installCodeEditorTooltipBounds } from '../lib/code-editor-tooltip-bounds';
 import type { AudioSpectrum } from '../lib/audio-intensity';
 import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
@@ -784,6 +785,9 @@ export class StrudelService {
         });
         installCodeEditorScrollMargins(editor.editor);
         installCodeEditorReadOnly(editor.editor);
+        // Long note / velocity / release runs fold into one-line summaries;
+        // the text itself is untouched — see code-editor-data-folding.ts.
+        installCodeEditorDataFolding(editor.editor);
         // Keeps the completion popup inside the editor instead of under the
         // control bar — see code-editor-tooltip-bounds.ts.
         installCodeEditorTooltipBounds(editor.editor);

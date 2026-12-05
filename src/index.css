@@ -2716,6 +2716,57 @@ html[data-theme='light'] .history-search-field {
   letter-spacing: 0.1em !important;
 }
 
+/* Folded data runs (code-editor-data-folding.ts): a collapsed note / velocity
+   run reads as a quiet summary pill; an open one keeps a small control at the
+   end of its first line to fold it again. */
+.cm-editor .cm-data-fold,
+.live-code-preview .cm-data-fold {
+  display: inline-block;
+  margin: 0 0.15em;
+  padding: 0 0.5em;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--syntax-string) 12%, transparent);
+  color: var(--syntax-string);
+  font: inherit;
+  letter-spacing: inherit;
+  /* Shorter than the 2.0 code line, so pills on neighbouring lines keep a gap. */
+  line-height: 1.5;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.live-code-preview .cm-data-fold {
+  cursor: default;
+}
+
+.cm-editor .cm-data-fold:hover,
+.cm-editor .cm-data-fold:focus-visible {
+  background: color-mix(in srgb, var(--syntax-string) 22%, transparent);
+  outline: none;
+}
+
+.cm-editor .cm-data-fold-collapse {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.5em;
+  padding: 0.15em 0.2em;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--syntax-comment);
+  font: inherit;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.cm-editor .cm-data-fold-collapse:hover,
+.cm-editor .cm-data-fold-collapse:focus-visible {
+  background: color-mix(in srgb, var(--syntax-comment) 15%, transparent);
+  outline: none;
+}
+
 /* Keep the line-number gutter visually continuous with the code area. */
 .cm-editor .cm-scroller > .cm-gutters {
   left: 0;
