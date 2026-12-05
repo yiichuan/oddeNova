@@ -83,11 +83,44 @@ export function resolveModelSearchResults(
       id: query.id, ok: false, error: entries.length ? 'Duplicate query result; retry this id.' : 'Missing query result; retry this id.',
     };
     try {
-      return { id: query.id, ok: true, candidates: resolveCandidateFiles(entries[0][format], rows, format, text) };
+      const candidates = format === 'variantIds' ? readVariantIds(entries[0].variantIds, rows) : entries[0].candidates;
+      return { id: query.id, ok: true, candidates: resolveCandidateFiles(candidates, rows, format, text) };
     } catch (error) {
       return { id: query.id, ok: false, error: error instanceof Error ? error.message : 'Invalid candidates; retry this id.' };
     }
   });
+}
+
+/**
+ * The retrieval model sometimes answers with the `name:index` it sees in each
+ * file's playback column (`s("gm_piano:11")`) instead of the variantId. Map
+ * those to the opened file, and drop ids that match nothing, so one bad id
+ * does not discard the group's valid candidates.
+ */
+function readVariantIds(value: unknown, rows: ReturnType<typeof serializeFullCatalog>['rows']): string[] {
+  if (!Array.isArray(value)) throw Error('Invalid candidates');
+  let byPlayback: Map<string, string> | undefined;
+  const ids = new Set<string>();
+  const unknown: string[] = [];
+  for (const candidate of value) {
+    if (typeof candidate !== 'string') throw Error('Invalid or duplicate candidate');
+    if (rows[candidate]) { ids.add(candidate); continue; }
+    byPlayback ??= playbackIndex(rows);
+    const id = byPlayback.get(candidate.trim());
+    if (id) ids.add(id);
+    else unknown.push(candidate);
+  }
+  if (!ids.size && unknown.length) throw Error(`Unknown variantId: ${unknown.join(', ')}`);
+  return [...ids];
+}
+
+function playbackIndex(rows: ReturnType<typeof serializeFullCatalog>['rows']) {
+  const index = new Map<string, string>();
+  for (const [id, { sample, variant }] of Object.entries(rows)) {
+    const key = `${sample.key}:${variant.index}`;
+    if (!index.has(key)) index.set(key, id);
+  }
+  return index;
 }
 
 export function resolveModelCandidates(value: unknown, rows: ReturnType<typeof serializeFullCatalog>['rows'], input: SampleQuery) {
