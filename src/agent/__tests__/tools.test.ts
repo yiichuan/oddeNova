@@ -294,7 +294,7 @@ describe('writeScore plan reporting', () => {
   it('reports the plan of a rejected score once its resend without a plan lands', async () => {
     const reportSession = vi.fn();
     const ctx = { ...makeCtx(''), reportSession };
-    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A_2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
+    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A#2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
     expect(reportSession).not.toHaveBeenCalled();
     expect(await getHandler('writeScore')({ abc, explanation: 'x' }, ctx)).toMatchObject({ ok: true });
     expect(reportSession).toHaveBeenCalledWith({ kind: 'strategy', facts: { musicalDecisions: expect.stringContaining('Motif: 1-1-5-5-6-6-5') } });

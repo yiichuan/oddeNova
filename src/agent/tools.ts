@@ -493,9 +493,15 @@ function writeScore(input: { abc?: string; drums?: string }, state: AgentState, 
     data: {
       bars: translation?.bars ?? drums!.bars,
       ...(tempo && { bpm: tempo.bpm }),
+      // How long the written score plays, so a requested duration is checked here, not worked out in advance.
+      ...(translation && { seconds: translation.seconds }),
       voices: tracks.map(track => track.name),
       layers: targets.layers.map(({ id, label }) => ({ id, label })),
       ...(warnings.length && { warnings }),
+      // Unambiguous slips already translated as meant; reported so they stop recurring, not to be fixed.
+      ...(translation?.corrections.length && { corrected: zh
+        ? `已按本意翻译这些记号：升降号写在音名前面（${translation.corrections.join('；')}），无需重交。`
+        : `Translated these as meant: an accidental goes before its note (${translation.corrections.join('; ')}); no resend needed.` }),
     },
   };
 }

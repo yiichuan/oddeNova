@@ -2,7 +2,7 @@ import type { ImageAttachment } from '../lib/image-attachments';
 import { prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
-import { answerWithSessionResult, routeConversation, type RouterDecision, type SessionVersion, type TurnRef } from '../agent/router';
+import { answerWithSessionResult, routeConversation, type RouterDecision, type SessionDepth, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
@@ -584,6 +584,8 @@ interface MusicRequest {
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
+  /** A Router task's depth: light work writes its score without thinking and thinks only to repair. */
+  depth?: SessionDepth;
   onProgress?: (event: ProgressEvent) => void;
   moodContext?: string;
   signal?: AbortSignal;
@@ -592,7 +594,7 @@ interface MusicRequest {
 }
 
 async function executeMusic({
-  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
+  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking, depth,
   onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
@@ -653,8 +655,9 @@ async function executeMusic({
     humming,
     enableThinking,
     // A Router task's reasoning is never shown or passed to Router, so Session
-    // thinks only in the rounds that write or repair the score.
-    ...(delegated && { thinkingRounds: 'writing' as const }),
+    // thinks only in the rounds that write or repair the score; light work,
+    // whose music can be written straight down, thinks only to repair it.
+    ...(delegated && { thinkingRounds: depth === 'light' ? 'repair' as const : 'writing' as const }),
     thinkingLevel: getSelectedThinkingLevel(),
   });
   return { ...result, retrievalUsage };
@@ -773,7 +776,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const editTargets = describeEditTargets(current.code);
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision = isDemoMode()
-      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
+      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false, depth: 'full' } }
       : await routeConversation(router, preparedHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
       }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }) });
@@ -823,6 +826,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       ? preparedUserContent.slice(instruction.length).trim() : undefined;
     const brief = JSON.stringify({
       task: task.instruction,
+      depth: task.depth,
       // Current IDs for editCode; the score itself comes with the task.
       ...(hasCode && {
         layers: editTargets.layers.map(({ id, label }) => ({ id, label })),
@@ -851,6 +855,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       signal,
       humming: waveform,
       enableThinking: true,
+      depth: task.depth,
       delegated: true,
       onProgress: event => {
         if (event.kind === 'session_progress') {
