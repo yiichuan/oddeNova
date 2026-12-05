@@ -30,6 +30,7 @@ export interface SkillReferences {
 const MARKERS = {
   zh: {
     composition: '作曲与编曲',
+    soundDesign: '音色设计',
     selfCheck: '提交前检查',
     cheatsheet: 'Strudel 速查表',
     samples: '全量采样名称参考',
@@ -37,6 +38,7 @@ const MARKERS = {
   },
   en: {
     composition: 'Composition and arrangement',
+    soundDesign: 'Sound design',
     selfCheck: 'Pre-commit check',
     cheatsheet: 'Strudel Cheat Sheet',
     samples: 'Sample Name Reference',
@@ -87,9 +89,12 @@ export function extractSkillReferences(prompt: string, lang: 'zh' | 'en'): Skill
   const preamble = lang === 'zh' ? ADAPTER_PREAMBLE_ZH : ADAPTER_PREAMBLE_EN;
 
   const selfCheck = stripSubsection(findBody(sections, m.selfCheck), m.commitSub);
+  // Sound design joined the prompt in v33; earlier versions have no such section.
+  const soundDesign = sections.find((s) => s.heading.startsWith(m.soundDesign));
   const guide = [
     preamble,
     findBody(sections, m.composition),
+    ...(soundDesign ? [`## ${soundDesign.heading}\n${soundDesign.body}`] : []),
     selfCheck,
   ].join('\n\n');
 
