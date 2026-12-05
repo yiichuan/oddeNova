@@ -1,5 +1,6 @@
 // The style catalog: ids, names and aliases only, small enough to load with the
-// tool schemas. Card text and exemplar scores load on first use (./index.ts).
+// tool schemas. Sample search and the sample library tag genres with every id;
+// only the styles in GUIDE_STYLE_IDS have a card (text loads on first use, ./index.ts).
 
 import type { StyleEntry } from './types';
 
@@ -24,6 +25,10 @@ export const STYLE_CATALOG: readonly StyleEntry[] = [
 ];
 
 export const STYLE_IDS = STYLE_CATALOG.map(entry => entry.id);
+
+/** Styles the styleGuide tool has a card for. */
+export const GUIDE_STYLE_IDS: readonly string[] = ['city-pop'];
+export const GUIDE_STYLE_CATALOG = STYLE_CATALOG.filter(entry => GUIDE_STYLE_IDS.includes(entry.id));
 
 /** At most this many styles per lookup: a fusion names two or three, never the whole catalog. */
 export const MAX_STYLES_PER_LOOKUP = 3;

@@ -16,7 +16,7 @@ import { STACCATO_RATIO, articulationRatio, flatSwingWarning, staccatoWarning, s
 import { describeCodeWarning, findCodeWarnings } from './code-warnings';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { MAX_FUNCTIONS_PER_LOOKUP, MAX_TOPICS_PER_LOOKUP, TOPIC_IDS } from './knowledge/topic-ids';
-import { MAX_STYLES_PER_LOOKUP, STYLE_CATALOG, STYLE_IDS } from './styles/catalog';
+import { GUIDE_STYLE_CATALOG, GUIDE_STYLE_IDS, MAX_STYLES_PER_LOOKUP, STYLE_IDS } from './styles/catalog';
 import { buildHummingTurnReport, hasHummingWaveformReport } from '../lib/humming-context';
 import type { HummingAttachment } from '../types/humming';
 import { normalizeGmSampleNames } from '../lib/sample-allowlist';
@@ -655,7 +655,7 @@ export const TOOLS: ToolDef[] = [
       properties: {
         styles: {
           type: 'array',
-          items: { type: 'string', enum: STYLE_IDS },
+          items: { type: 'string', enum: [...GUIDE_STYLE_IDS] },
           description: 'Style ids, one to three',
         },
       },
@@ -671,7 +671,7 @@ export const TOOLS: ToolDef[] = [
       const { lookupStyles } = await import('./styles');
       const result = lookupStyles(ids);
       if (!result.ok) {
-        const known = STYLE_IDS.join(', ');
+        const known = GUIDE_STYLE_IDS.join(', ');
         return { ok: false, error: zh
           ? `没有这些风格：${result.unknown.join(', ')}。可用的风格 id：${known}。`
           : `Unknown styles: ${result.unknown.join(', ')}. Available style ids: ${known}.` };
@@ -927,8 +927,8 @@ export const TOOLS: ToolDef[] = [
 
 // Bilingual schema descriptions — kept separate from handler logic so the
 // schema sent to the LLM is always in the user's language.
-const STYLE_INDEX = STYLE_CATALOG.map(style => `${style.id}（${style.name}；${style.aliases.join('、')}）`).join('；');
-const STYLE_INDEX_EN = STYLE_CATALOG.map(style => `${style.id} (${style.name}; ${style.aliases.join(', ')})`).join('; ');
+const STYLE_INDEX = GUIDE_STYLE_CATALOG.map(style => `${style.id}（${style.name}；${style.aliases.join('、')}）`).join('；');
+const STYLE_INDEX_EN = GUIDE_STYLE_CATALOG.map(style => `${style.id} (${style.name}; ${style.aliases.join(', ')})`).join('; ');
 
 const TOOL_SCHEMAS_ZH = {
   styleGuide: {

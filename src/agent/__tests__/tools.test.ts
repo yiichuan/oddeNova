@@ -581,11 +581,11 @@ describe('validate — 警告与 inspect', () => {
 describe('styleGuide', () => {
   const guide = getHandler('styleGuide');
 
-  it('读出风格卡，融合风格一次读齐', async () => {
-    const result = await guide({ styles: ['lofi', 'chinese-style'] }, makeCtx(''));
+  it('读出风格卡', async () => {
+    const result = await guide({ styles: ['city-pop'] }, makeCtx(''));
     expect(result.ok).toBe(true);
     const data = result.data as { styles: { id: string; card: string; exemplars?: unknown[] }[] };
-    expect(data.styles.map(style => style.id)).toEqual(['lofi', 'chinese-style']);
+    expect(data.styles.map(style => style.id)).toEqual(['city-pop']);
     expect(data.styles[0].card).toContain('### 和声');
   });
 
@@ -593,7 +593,7 @@ describe('styleGuide', () => {
     const result = await guide({ styles: ['polka'] }, makeCtx(''));
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/polka/);
-    expect(result.error).toMatch(/lofi/);
+    expect(result.error).toMatch(/city-pop/);
     expect((await guide({ styles: [] }, makeCtx(''))).ok).toBe(false);
   });
 
