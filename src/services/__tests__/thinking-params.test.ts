@@ -72,13 +72,26 @@ describe('resolveOpenAIThinkingParams — deepseek', () => {
 
 describe('official OpenRouter reasoning', () => {
   it('uses OpenRouter reasoning fields for the default model', () => {
+    expect(resolveOpenAIThinkingParams('official', DEFAULT_OFFICIAL_MODEL, 'low')).toEqual({ reasoning: { effort: 'high' } });
     expect(resolveOpenAIThinkingParams('official', DEFAULT_OFFICIAL_MODEL, 'medium')).toEqual({ reasoning: { effort: 'high' } });
     expect(resolveOpenAIThinkingParams('official', DEFAULT_OFFICIAL_MODEL, 'high')).toEqual({ reasoning: { effort: 'xhigh' } });
     expect(resolveOpenAIClassificationParams('official', DEFAULT_OFFICIAL_MODEL)).toEqual({ reasoning: { enabled: false } });
     expect(getSupportedThinkingLevels('official', DEFAULT_OFFICIAL_MODEL)).toEqual(['medium', 'high']);
   });
 
-  it('uses the custom model’s default reasoning mode for composition', () => {
+  it.each([
+    'anthropic/claude-opus-5.5',
+    'anthropic/claude-sonnet-5.5',
+    'openai/gpt-6.2-sol',
+  ])('maps the three effort levels directly for %s', (model) => {
+    expect(getSupportedThinkingLevels('official', model)).toEqual(['low', 'medium', 'high']);
+    expect(resolveOpenAIThinkingParams('official', model, 'low')).toEqual({ reasoning: { effort: 'low' } });
+    expect(resolveOpenAIThinkingParams('official', model, 'medium')).toEqual({ reasoning: { effort: 'medium' } });
+    expect(resolveOpenAIThinkingParams('official', model, 'high')).toEqual({ reasoning: { effort: 'high' } });
+    expect(resolveOpenAIClassificationParams('official', model)).toEqual({ reasoning: { effort: 'low' } });
+  });
+
+  it('uses default reasoning for other custom models during composition', () => {
     expect(resolveOpenAIThinkingParams('official', 'google/custom', 'high')).toEqual({});
     expect(getSupportedThinkingLevels('official', 'google/custom')).toEqual([]);
   });

@@ -337,15 +337,21 @@ describe('ThinkingLevelControl', () => {
     expect(localStorage.getItem('vibe_thinking_level')).toBe('low');
   });
 
-  it('shows the default OpenRouter model’s supported levels and hides the dial for custom IDs', () => {
+  it('updates the dial after switching between default, supported and unknown OpenRouter models', () => {
     localStorage.setItem('vibe_provider', 'official');
     const { container, root } = renderControl();
     roots.push(root);
     act(() => getTrigger(container).click());
 
     expect(getSlider(container).max).toBe('1');
+    localStorage.setItem('vibe_model_official', 'anthropic/claude-sonnet-5.5');
+    act(() => root.render(<ThinkingLevelControl />));
+    expect(getSlider(container).max).toBe('2');
+    drag(getSlider(container), 2);
+    expect(localStorage.getItem('vibe_thinking_level')).toBe('high');
+
     localStorage.setItem('vibe_model_official', 'google/custom');
-    act(() => root.render(<ThinkingLevelControl disabled />));
+    act(() => root.render(<ThinkingLevelControl />));
     expect(container.querySelector('button')).toBeNull();
   });
 

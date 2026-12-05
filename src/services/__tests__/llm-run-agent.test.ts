@@ -934,7 +934,7 @@ describe('Router and Session integration', () => {
   });
 
   it('streams and replays custom OpenRouter reasoning details with the signed-in token', async () => {
-    const model = 'google/custom:free';
+    const model = 'openai/gpt-6.2-sol';
     getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model });
     async function* thoughtStream() {
       yield { choices: [{ delta: {
@@ -948,17 +948,22 @@ describe('Router and Session integration', () => {
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(thoughtStream()).mockResolvedValueOnce(thoughtStream());
     const llm = getActiveLLMCaller();
     const onReasoning = vi.fn();
-    const result = await llm.chatWithTools([], [], undefined, onReasoning);
+    const result = await llm.chatWithTools([], [], undefined, onReasoning, undefined, true, 'high');
 
     expect(onReasoning.mock.calls).toEqual([['First '], ['step']]);
     expect(result.reasoning_details).toEqual([{ index: 0, type: 'reasoning.text', text: 'First step', signature: 'signed' }]);
+    expect(openAIChatCreateMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model, reasoning: { effort: 'high' } }),
+      expect.any(Object),
+    );
     await llm.chatWithTools([{
       role: 'assistant', content: result.content, reasoning_details: result.reasoning_details,
       reasoning_content: result.reasoning_content,
-    }], []);
+    }], [], undefined, undefined, undefined, false, 'high');
 
     expect(openAIChatCreateMock).toHaveBeenLastCalledWith(expect.objectContaining({
       model,
+      reasoning: { effort: 'low' },
       messages: [{ role: 'assistant', content: 'Done', reasoning_details: result.reasoning_details }],
     }), expect.objectContaining({ headers: { Authorization: 'Bearer signed-in-token' } }));
   });

@@ -6,9 +6,9 @@
 // mirrors this collapsing so the UI only offers levels that produce a
 // genuinely different request for the selected provider/model — models without
 // an effort dial ([] from getSupportedThinkingLevels) don't show the control
-// at all. The dial has three stops (轻=low / 中=medium / 高=high) and 'high' is
-// the top of it: it always lands on the deepest setting the provider/model
-// actually documents (max / xhigh / the largest thinking budget). There is
+// at all. The dial has three stops (轻=low / 中=medium / 高=high). Models with
+// a direct mapping use these effort values; other models adapt them to their
+// provider's available settings. There is
 // deliberately no "off" level anywhere: thinking is always on.
 
 import type { ThinkingLevel } from '../agent/loop';
@@ -51,6 +51,18 @@ const ANTHROPIC_EFFORT: Record<ThinkingLevel, string> = {
   high: 'max',
 };
 
+type OpenRouterEffort = ThinkingLevel | 'xhigh';
+type OpenRouterEfforts = Partial<Record<ThinkingLevel, OpenRouterEffort>> & { medium: OpenRouterEffort };
+
+const OPENROUTER_STANDARD_EFFORTS = { low: 'low', medium: 'medium', high: 'high' } as const;
+
+const OPENROUTER_EFFORTS = new Map<string, OpenRouterEfforts>([
+  [DEFAULT_OFFICIAL_MODEL, { medium: 'high', high: 'xhigh' }],
+  ['anthropic/claude-opus-5.5', OPENROUTER_STANDARD_EFFORTS],
+  ['anthropic/claude-sonnet-5.5', OPENROUTER_STANDARD_EFFORTS],
+  ['openai/gpt-6.2-sol', OPENROUTER_STANDARD_EFFORTS],
+]);
+
 export function isAnthropicAdaptiveModel(model: string): boolean {
   return (
     model.startsWith('claude-opus-4-8')
@@ -81,10 +93,10 @@ export function resolveOpenAIThinkingParams(
   level: ThinkingLevel,
 ): Record<string, unknown> {
   switch (provider) {
-    case 'official':
-      return model === DEFAULT_OFFICIAL_MODEL
-        ? { reasoning: { effort: level === 'high' ? 'xhigh' : 'high' } }
-        : {};
+    case 'official': {
+      const efforts = OPENROUTER_EFFORTS.get(model);
+      return efforts ? { reasoning: { effort: efforts[level] ?? efforts.medium } } : {};
+    }
     case 'deepseek':
       // See LMH_EFFORT above: DeepSeek's only real request values are
       // low/high/max, remapped per-model server-side.
@@ -195,8 +207,10 @@ export function getSupportedThinkingLevels(provider: ProviderType, model: string
       // already sends, so only medium/high are distinct there; deepseek-flash
       // keeps all three.
       return model === 'deepseek-v4-pro' ? ['medium', 'high'] : ALL_LEVELS;
-    case 'official':
-      return model === DEFAULT_OFFICIAL_MODEL ? ['medium', 'high'] : [];
+    case 'official': {
+      const efforts = OPENROUTER_EFFORTS.get(model);
+      return ALL_LEVELS.filter(level => efforts?.[level] !== undefined);
+    }
     case 'kimi':
       // Only kimi-k3 distinguishes the three stops; kimi-k2.6 and
       // kimi-k2.7-code have no effort dial at all.
