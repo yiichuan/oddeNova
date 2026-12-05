@@ -85,13 +85,13 @@ const LAYER_NOTES_EN =
 const LAYER_NOTE_MAX_CHARS = 40;
 
 const SUGGESTIONS_ZH =
-  '接下来最值得做的 3–5 步，按推荐程度排列：分步创作的检查点上它们会变成可点选的选项，其余时候显示为输入栏里的下一步提示。每条一句话、用户点一下就能直接执行：先写动作，再接上听感会变成什么样，如“鼓的开场再拖长两小节，让独奏先悬着”。不写编号、不写成问题。在你最推荐的那一条末尾加上“（推荐）”，只标一条。';
+  '接下来最值得做的 2–3 步（最多 3 条），按推荐程度排列：分步创作的检查点上它们会变成可点选的选项，其余时候显示为输入栏里的下一步提示。每条一句短话、用户点一下就能直接执行：先写动作，再接上听感会变成什么样，如“开头的鼓再多铺两小节，让独奏先悬一会儿”。按用户对作曲编曲的了解程度选择用语（从简报和其中转述的用户原话判断）：用户说话像懂行的人，就用专业说法；用户按感受和画面描述音乐，就用日常说法描述听感。音高、和弦、乐器名这类大众熟知的词不算术语。不写编号、不写成问题。在你最推荐的那一条末尾加上“（推荐）”，只标一条。';
 const SUGGESTIONS_EN =
-  'The 3–5 most worthwhile next steps, most recommended first: at a stepwise checkpoint they become options the user can click, otherwise they are shown as next-step hints in the input field. Each is one sentence the user can act on with one click: the action, then how it will sound, e.g. "Hold the drum intro two more bars so the solo hangs in the air". No numbers, no questions. Append " (recommended)" to the one you recommend most, and only to that one.';
-const SUGGESTION_MAX = 5;
+  'The two or three most worthwhile next steps (three at most), most recommended first: at a stepwise checkpoint they become options the user can click, otherwise they are shown as next-step hints in the input field. Each is one short sentence the user can act on with one click: the action, then how it will sound, e.g. "Let the drums play two more bars before the solo comes in". Word them for the user\'s familiarity with composition and arrangement, judged from the brief and the user\'s words it quotes: technical terms for a user who writes like a musician, everyday descriptions of the sound for one who describes music by feeling or scene. Widely known words such as pitch, chord or instrument names are not jargon. No numbers, no questions. Append " (recommended)" to the one you recommend most, and only to that one.';
+const SUGGESTION_MAX = 3;
 const SUGGESTION_MAX_CHARS = 80;
 
-/** Normalises commit `suggestions` into up to five one-line strings; malformed input yields none. */
+/** Normalises commit `suggestions` into up to three one-line strings; malformed input yields none. */
 export function parseSuggestions(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value
@@ -932,7 +932,7 @@ const STYLE_INDEX_EN = GUIDE_STYLE_CATALOG.map(style => `${style.id} (${style.na
 
 const TOOL_SCHEMAS_ZH = {
   styleGuide: {
-    description: `读取风格卡：这个风格的从业者知道的东西——律动、和声、旋律、低音与伴奏、鼓、配器、曲式、标志手法和反模式；风格有范例谱子时一并返回。卡片是起点，不是模板。可用风格：${STYLE_INDEX}。`,
+    description: `读取风格卡：这个风格的从业者知道的东西——律动、和声、旋律、低音与伴奏、鼓、配器、曲式、标志手法和反模式；风格有范例谱子时一并返回。卡片是起点，不是模板。只在简报有明确的风格需求、且该风格在下列可用风格中时使用；画面、情绪或场景式的请求不要为了凑风格而读卡。可用风格：${STYLE_INDEX}。`,
     params: {
       styles: `要读的风格 id，1–${MAX_STYLES_PER_LOOKUP} 个；融合风格一次读齐`,
     },
@@ -989,7 +989,7 @@ const TOOL_SCHEMAS_ZH = {
 
 const TOOL_SCHEMAS_EN = {
   styleGuide: {
-    description: `Read style cards: what a practitioner of each style knows — groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices and anti-patterns — with exemplar scores when the style has them. A card is a starting point, not a template; cards are written in Chinese. Available styles: ${STYLE_INDEX_EN}.`,
+    description: `Read style cards: what a practitioner of each style knows — groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices and anti-patterns — with exemplar scores when the style has them. A card is a starting point, not a template; cards are written in Chinese. Use it only when the brief carries a clear style requirement for one of the styles below; do not read a card to fit an image, mood or scene request to the nearest style. Available styles: ${STYLE_INDEX_EN}.`,
     params: {
       styles: `Style ids to read, 1–${MAX_STYLES_PER_LOOKUP}; read a fusion's styles together`,
     },

@@ -169,8 +169,18 @@ describe('options block', () => {
     expect(visibleReplyText('这个方向对吗？')).toBe('这个方向对吗？');
   });
 
+  it('holds back a layer tag until it closes', () => {
+    expect(visibleReplyText('铺底停在 {B4@pa')).toBe('铺底停在 ');
+    expect(visibleReplyText('铺底停在 {B4@pad}。')).toBe('铺底停在 {B4@pad}。');
+  });
+
   it('ignores a marker with no options under it', () => {
     expect(parseStepwiseChoice('已保存音乐修改\n\n[[options]]')).toBeNull();
+  });
+
+  it('shows at most three options', () => {
+    const many = '这个方向对吗？\n\n[[options]]\n- 甲\n- 乙\n- 丙\n- 丁';
+    expect(parseStepwiseChoice(many)?.options).toEqual(['甲', '乙', '丙']);
   });
 
   it('writes commit suggestions as next steps for the direct path', () => {

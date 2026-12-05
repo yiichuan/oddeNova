@@ -30,7 +30,7 @@ src/prompts/
 
 ## Session 系统提示词怎样拼起来
 
-`versions/v33.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
+`versions/v34.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
 
 1. `SAMPLE_SELECTION` 依据声音特征选择采样
 2. 人格块（`persona/oddenova.ts` 或用户自定义人格）

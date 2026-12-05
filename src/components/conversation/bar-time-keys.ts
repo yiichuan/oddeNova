@@ -88,8 +88,14 @@ export type KeyAction<T> = (value: T) => void | Promise<unknown>;
 /** What a pressed key does: moves the playhead to the start of `bar`. */
 export const BarSeekContext = createContext<KeyAction<number> | null>(null);
 
+/** A pressed note key: the note, and the layer the reply tagged it with (`{B4@pad}`), if any. */
+export interface NoteKeyPress { note: string; layer?: string }
+
 /** What a pressed note key does: sounds `note` on the instrument the piece plays it with. */
-export const NotePlayContext = createContext<KeyAction<string> | null>(null);
+export const NotePlayContext = createContext<KeyAction<NoteKeyPress> | null>(null);
+
+/** What a pressed instrument key (`{钢琴@piano}`) does: sounds that layer's instrument. */
+export const SoundPlayContext = createContext<KeyAction<string> | null>(null);
 
 /** What a pressed chord key does: sounds the chord `name` on the piece's chord instrument. */
 export const ChordPlayContext = createContext<KeyAction<string> | null>(null);

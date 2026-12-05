@@ -72,6 +72,7 @@ const S: Record<string, readonly [string, string]> = {
   playbackProgress: ['播放进度', 'Playback progress'],
   jumpToBar: ['从第 {bar} 小节播放', 'Play from bar {bar}'],
   playNote: ['试听 {note}', 'Play {note}'],
+  playSound: ['试听{sound}', 'Play {sound}'],
   playChord: ['试听 {chord} 和弦', 'Play the {chord} chord'],
   manualEditReceipt: ['用户在编辑器里手动修改了代码。', 'The user edited the code by hand in the editor.'],
   volume:       ['音量', 'Volume'],

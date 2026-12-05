@@ -4,6 +4,13 @@ import { BUILTIN_SYNTHS, DRUM_MACHINE_ALIAS_MAP, MELODIC_SAMPLES, SAMPLE_ALLOWLI
 const musicTokenClass = 'rounded-[2px] bg-brand-accent/20 px-1 box-decoration-clone';
 
 const knownDrumNames = new Set(['bd', 'sd', 'hh', 'oh', 'cp', 'rim', 'sn']);
+// Sample and synth names that are also ordinary English words ("walking bass",
+// "piano comping", "a square wave"): in prose they are marked only with the
+// same context any other name needs (inline code, quotes, a label, bass:2).
+const proseWords = new Set([
+  'bass', 'piano', 'sax', 'pluck', 'stab', 'sitar',
+  'sine', 'square', 'triangle', 'saw', 'pulse', 'white', 'pink', 'brown', 'crackle',
+]);
 const pitch = String.raw`[A-Ga-g](?:[#b♯♭]{1,2})?(?:-1|\d)`;
 const root = '[A-G](?:[#b♯♭]{1,2})?';
 const chordQuality = '(?:maj(?:6|7|9|11|13)?|(?:min|m|dim|aug)(?:6|7|9|11|13)?|sus[24]?|add(?:2|4|6|9|11|13)|6|7|9|11|13)';
@@ -19,6 +26,18 @@ const sampleLabelPattern = /^[ \t]*(?:（[^（）\r\n]{1,40}）|\([^()\r\n]{1,40
 // close by, since a lone capital letter is just as often a note or a word.
 const chordListPattern = new RegExp(String.raw`(?<![\w#♯♭])${chord}(?:[ \t]*[、，,][ \t]*${chord})+(?![\w#♯♭])`, 'g');
 const chordWord = /和弦|chords?\b/i;
+/**
+ * A note or instrument a reply tags with the layer that plays it: `{B4@pad}`,
+ * `{钢琴@piano}`. Only the text before `@` shows; it becomes a key that sounds
+ * that layer's actual instrument (see NoteKey / SoundKey).
+ */
+const voiceMarkerPattern = /\{([^{}@\n]{1,24})@([^{}@\s]{1,48})\}/g;
+const exactPitch = new RegExp(`^${pitch}$`);
+
+/** The reply text as the reader sees it: tagged notes and instruments without their layer. */
+function stripVoiceMarkers(text: string): string {
+  return text.replace(voiceMarkerPattern, (_, label: string) => label.trim());
+}
 const chordToken = new RegExp(chord, 'g');
 const CHORD_CONTEXT = 12;
 
@@ -66,7 +85,8 @@ function tokenPieces(text: string, context: 'prose' | 'code' | 'sample-label'): 
       // The catalog includes ordinary words such as "if" and "world".
       // Require musical context for identifiers that look like prose.
       const quoted = start > 0 && /["'“‘]/.test(text[start - 1]) && /["'”’]/.test(text[end] ?? '');
-      const musicalName = knownDrumNames.has(name) || MELODIC_SAMPLES.includes(name) || BUILTIN_SYNTHS.has(name);
+      const musicalName = knownDrumNames.has(name)
+        || ((MELODIC_SAMPLES.includes(name) || BUILTIN_SYNTHS.has(name)) && !proseWords.has(name));
       const sampleLabel = context === 'sample-label' && !text.slice(end).trim()
         && (start === 0 || /·[ \t]*$/.test(text.slice(0, start)));
       if (!inlineCode && !quoted && !label && !/[_\d:]/.test(word) && !musicalName && !sampleLabel) continue;
@@ -83,7 +103,7 @@ function tokenPieces(text: string, context: 'prose' | 'code' | 'sample-label'): 
 }
 
 export function MusicText({ text, sampleLabel = false }: { text: string; sampleLabel?: boolean }) {
-  return musicTextPieces(text, sampleLabel ? 'sample-label' : 'prose').map(({ text: value, kind }, index) => kind
+  return musicTextPieces(stripVoiceMarkers(text), sampleLabel ? 'sample-label' : 'prose').map(({ text: value, kind }, index) => kind
     ? <span key={index} data-music-token={kind} className={musicTokenClass}>{value}</span>
     : value);
 }
@@ -105,6 +125,37 @@ function chordKeys(text: string): ElementContent[] {
   return nodes;
 }
 
+// A note in a Markdown reply is a key that sounds it (see NoteKey in
+// ConversationView); harmony and sample names stay marked text.
+function piecesToNodes(pieces: TextPiece[]): ElementContent[] {
+  return pieces.flatMap(({ text, kind, chords }): ElementContent[] => kind === 'harmony' && chords
+    ? chordKeys(text)
+    : [kind === 'pitch' ? {
+      type: 'element', tagName: 'button', properties: { type: 'button', 'data-music-token': kind, dataMusicNote: text },
+      children: [{ type: 'text', value: text }],
+    } : kind ? {
+      type: 'element', tagName: 'span', properties: { className: musicTokenClass.split(' '), 'data-music-token': kind },
+      children: [{ type: 'text', value: text }],
+    } : { type: 'text', value: text }]);
+}
+
+function tokenNodes(text: string, context: 'prose' | 'code'): ElementContent[] {
+  return piecesToNodes(musicTextPieces(text, context));
+}
+
+// A tagged note sounds on its layer; any other tagged text is an instrument key.
+function voiceKey(label: string, layer: string): ElementContent {
+  return exactPitch.test(label) ? {
+    type: 'element', tagName: 'button',
+    properties: { type: 'button', 'data-music-token': 'pitch', dataMusicNote: label, dataMusicLayer: layer },
+    children: [{ type: 'text', value: label }],
+  } : {
+    type: 'element', tagName: 'button',
+    properties: { type: 'button', 'data-music-token': 'sound', dataMusicSound: layer },
+    children: [{ type: 'text', value: label }],
+  };
+}
+
 // Work on parsed Markdown so a match cannot change Markdown syntax or touch
 // fenced code, while inline code, tables and emphasis retain their structure.
 // eslint-disable-next-line react-refresh/only-export-components -- shared token rendering for Markdown and plain text
@@ -115,20 +166,23 @@ export function rehypeMusicText() {
         const child = parent.children[index];
         if (child.type === 'element' && child.tagName !== 'pre' && child.tagName !== 'button') visit(child);
         if (child.type !== 'text') continue;
-        const pieces = musicTextPieces(child.value, parent.type === 'element' && parent.tagName === 'code' ? 'code' : 'prose');
+        const context = parent.type === 'element' && parent.tagName === 'code' ? 'code' : 'prose';
+        const markers = context === 'prose' ? [...child.value.matchAll(voiceMarkerPattern)] : [];
+        if (markers.length) {
+          const nodes: ElementContent[] = [];
+          let cursor = 0;
+          for (const marker of markers) {
+            nodes.push(...tokenNodes(child.value.slice(cursor, marker.index), context));
+            nodes.push(voiceKey(marker[1].trim(), marker[2]));
+            cursor = marker.index + marker[0].length;
+          }
+          nodes.push(...tokenNodes(child.value.slice(cursor), context));
+          parent.children.splice(index, 1, ...nodes.filter(node => node.type !== 'text' || node.value));
+          continue;
+        }
+        const pieces = musicTextPieces(child.value, context);
         if (!pieces.some(piece => piece.kind)) continue;
-        // A note in a Markdown reply is a key that sounds it (see NoteKey in
-        // ConversationView); harmony and sample names stay marked text.
-        const nodes = pieces.flatMap(({ text, kind, chords }): ElementContent[] => kind === 'harmony' && chords
-          ? chordKeys(text)
-          : [kind === 'pitch' ? {
-          type: 'element', tagName: 'button', properties: { type: 'button', 'data-music-token': kind, dataMusicNote: text },
-          children: [{ type: 'text', value: text }],
-        } : kind ? {
-          type: 'element', tagName: 'span', properties: { className: musicTokenClass.split(' '), 'data-music-token': kind },
-          children: [{ type: 'text', value: text }],
-        } : { type: 'text', value: text }]);
-        parent.children.splice(index, 1, ...nodes);
+        parent.children.splice(index, 1, ...piecesToNodes(pieces));
       }
     };
     visit(tree);

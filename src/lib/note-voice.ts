@@ -8,6 +8,9 @@ import { parseScore } from '../agent/parser';
  * notes include that exact pitch wins; then one that has the pitch in another
  * octave; then the first layer that plays notes at all. A layer with notes and
  * no sound plays Strudel's default synth.
+ *
+ * A reply can also name the layer outright — `{B4@pad}`, `{钢琴@piano}` (see
+ * music-text.tsx) — and then that layer's sound is used, with no guessing.
  */
 
 export interface NoteVoice {
@@ -19,7 +22,9 @@ const DEFAULT_SYNTH = 'triangle';
 const STEPS: Record<string, number> = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
 const NOTE_TOKEN = /(?<![A-Za-z])([A-Ga-g])([#bs♯♭]{0,2})(-1|\d)(?![\w#])/g;
 const NOTE_CALL = /\b(?:note|n)\(\s*(["'`])([\s\S]*?)\1/g;
-const SOUND_CALL = /\.(?:s|sound)\(\s*(["'`])([\s\S]*?)\1/;
+// `.s("gm_piano")` on a pitched layer; a drum layer starts with `s(\`…\`)` itself.
+const SOUND_CALL = /(?<![\w$])(?:s|sound)\(\s*(["'`])([\s\S]*?)\1/;
+const BANK_CALL = /\.bank\(\s*(["'`])([\s\S]*?)\1/;
 
 /** MIDI number of a note name such as `F#4`, `eb3` or `Cs5`; NaN if it is not one. */
 export function midiOf(name: string): number {
@@ -47,15 +52,44 @@ export function notesIn(source: string): number[] {
   return notes;
 }
 
+/** The sound a layer plays, as superdough names it: a bank prefixes the sample (`RolandTR808_bd`). */
 export function voiceIn(source: string): NoteVoice {
   const mini = SOUND_CALL.exec(source)?.[2];
   const first = mini?.match(/[A-Za-z][\w-]*(?::\d+)?/)?.[0];
   if (!first) return { sound: DEFAULT_SYNTH };
-  const [sound, variant] = first.split(':');
+  const [name, variant] = first.split(':');
+  const bank = BANK_CALL.exec(source)?.[2].match(/[A-Za-z][\w-]*/)?.[0];
+  const sound = bank ? `${bank}_${name}` : name;
   return variant === undefined ? { sound } : { sound, variant: Number(variant) };
 }
 
-export function voiceForNote(code: string, note: string): NoteVoice {
+/**
+ * The layer a reply tagged a note or instrument with: by its `@layer` name,
+ * else by the sound it plays (`gm_piano`, `bd`, `RolandTR808_bd`). Null when
+ * the piece has no such layer.
+ */
+export function layerNamed(code: string, ref: string): { voice: NoteVoice; notes: number[] } | null {
+  const wanted = ref.trim().toLowerCase();
+  if (!wanted) return null;
+  const layers = parseScore(code).layers.map(layer => ({ name: layer.name, source: layer.source, voice: voiceIn(layer.source) }));
+  const soundOf = (voice: NoteVoice) => [voice.sound, voice.sound.replace(/^[^_]+_/, '')].map(name => name.toLowerCase());
+  const layer = layers.find(candidate => candidate.name.toLowerCase() === wanted)
+    ?? layers.find(candidate => SOUND_CALL.test(candidate.source) && soundOf(candidate.voice).includes(wanted.replace(/:\d+$/, '')));
+  return layer ? { voice: layer.voice, notes: notesIn(layer.source) } : null;
+}
+
+/** An instrument named in a reply: its layer's sound, on a note from the middle of what that layer plays. */
+export function soundForLayer(code: string, ref: string): (NoteVoice & { note?: string }) | null {
+  const layer = layerNamed(code, ref);
+  if (!layer) return null;
+  if (!layer.notes.length) return layer.voice;
+  const sorted = [...layer.notes].sort((a, b) => a - b);
+  return { ...layer.voice, note: noteNameOf(sorted[Math.floor(sorted.length / 2)]) };
+}
+
+export function voiceForNote(code: string, note: string, layerRef?: string): NoteVoice {
+  const tagged = layerRef ? layerNamed(code, layerRef) : null;
+  if (tagged) return tagged.voice;
   const target = midiOf(note);
   const score = parseScore(code);
   const sources = score.layers.length ? score.layers.map(layer => layer.source) : [code];

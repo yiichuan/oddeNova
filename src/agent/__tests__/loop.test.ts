@@ -1136,7 +1136,7 @@ describe('runAgentLoop — share-card layer notes', () => {
     expect(result.layerNotes).toEqual({ horizon: '温暖pad铺出 天空和声', keys: '钢'.repeat(40) });
   });
 
-  it('returns the commit suggestions in order, trimmed and capped at five', async () => {
+  it('returns the commit suggestions in order, trimmed and capped at three', async () => {
     const llm: LLMCaller = {
       async chatWithTools() {
         return { content: null, toolCalls: [{ id: 'c', name: 'commit', arguments: JSON.stringify({
@@ -1146,7 +1146,7 @@ describe('runAgentLoop — share-card layer notes', () => {
       },
     };
     const result = await runAgentLoop({ initialCode: code, instruction: 'x', locale: 'zh', systemPrompt: 'p', llm });
-    expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c', 'd', 'e']);
+    expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c']);
   });
 
   it('commits normally without notes', async () => {
