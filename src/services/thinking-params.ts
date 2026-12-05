@@ -60,6 +60,7 @@ const OPENROUTER_EFFORTS = new Map<string, OpenRouterEfforts>([
   [DEFAULT_OFFICIAL_MODEL, { medium: 'high', high: 'xhigh' }],
   ['anthropic/claude-opus-5.5', OPENROUTER_STANDARD_EFFORTS],
   ['anthropic/claude-sonnet-5.5', OPENROUTER_STANDARD_EFFORTS],
+  ['deepseek/deepseek-v4.1-flash-1017', OPENROUTER_STANDARD_EFFORTS],
   ['openai/gpt-6.2-sol', OPENROUTER_STANDARD_EFFORTS],
 ]);
 

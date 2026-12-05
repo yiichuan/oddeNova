@@ -82,6 +82,7 @@ describe('official OpenRouter reasoning', () => {
   it.each([
     'anthropic/claude-opus-5.5',
     'anthropic/claude-sonnet-5.5',
+    'deepseek/deepseek-v4.1-flash-1017',
     'openai/gpt-6.2-sol',
   ])('maps the three effort levels directly for %s', (model) => {
     expect(getSupportedThinkingLevels('official', model)).toEqual(['low', 'medium', 'high']);
