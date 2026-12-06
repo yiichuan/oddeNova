@@ -79,7 +79,7 @@ export default function AgentStageIndicator({ stage, operation, status }: {
   const animation = operation ? 'drawing' : (stage ? stageAnimation[stage] : fallback) ?? 'thinking';
   return (
     <div aria-hidden="true" data-agent-stage-animation={animation}
-      className="agent-stage-indicator inline-grid size-5 shrink-0 place-items-center text-text-secondary">
+      className="agent-stage-indicator inline-grid size-5 shrink-0 place-items-center text-text-muted">
       {animation === 'humming' && (
         <svg className="agent-stage-waves" viewBox="0 0 20 20" width="20" height="20">
           <path d="M3 11.5 Q1 13.7 3 15.9 M17 11.5 Q19 13.7 17 15.9" fill="none" stroke="currentColor" strokeLinecap="round" />

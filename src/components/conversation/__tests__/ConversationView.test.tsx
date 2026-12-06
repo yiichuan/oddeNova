@@ -788,17 +788,16 @@ describe('ConversationView chat streaming', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders the live status label in the primary text color', () => {
+  it('renders the live status label in the same light gray as its icon', () => {
     setMobileViewport(false);
     const { container, root } = renderConversationView([], vi.fn(), true);
     roots.push(root);
 
-    const statusLabel = Array.from(container.querySelectorAll('div')).find(
-      (element) => element.childElementCount === 0 && element.textContent === 'Thinking...',
-    );
+    const statusLabel = container.querySelector<HTMLElement>('[data-live-reply-heading] [role="status"]');
 
-    expect(statusLabel).toBeDefined();
-    expect(statusLabel?.classList.contains('text-text-primary')).toBe(true);
+    expect(statusLabel?.textContent).toBe('Thinking...');
+    expect(statusLabel?.classList.contains('text-text-muted')).toBe(true);
+    expect(container.querySelector('[data-live-reply-heading] .agent-stage-indicator')?.classList.contains('text-text-muted')).toBe(true);
   });
 
   it('hides retry/branch actions on a greeting bubble but keeps them on a normal assistant message', () => {

@@ -25,6 +25,7 @@ import { BarTimeKey } from './BarTimeKey';
 import { ChordKey, NoteKey, SoundKey } from './NoteKey';
 import StepwiseChoices from './StepwiseChoices';
 import AgentStageIndicator from './AgentStageIndicator';
+import SoftBlurText from './SoftBlurText';
 import HummingAudioPlayer from './HummingAudioPlayer';
 import { getHummingAsset } from '../../lib/humming-storage';
 import { hummingTakes } from '../../lib/humming-transfer';
@@ -1668,18 +1669,18 @@ export default function ConversationView({
               data-live-reasoning-toggle
               onClick={() => setReasoningCollapsed((v) => !v)}
               aria-expanded={reasoningWindowExpanded}
-              className={`flex min-w-0 items-center gap-1.5 text-left ${bodyText} text-text-primary transition-colors hover:text-text-secondary`}
+              className={`flex min-w-0 items-center gap-1.5 text-left ${bodyText} text-text-muted transition-colors hover:text-text-secondary`}
               title={reasoningWindowExpanded ? t('collapseReasoning') : t('expandReasoning')}
             >
-              <span data-live-reasoning-label className="min-w-0">{liveStatusLabel}</span>
+              <span data-live-reasoning-label className="min-w-0"><SoftBlurText text={liveStatusLabel} /></span>
               <ChevronRightIcon
                 size={18}
                 className={`flex-shrink-0 transition-transform ${reasoningWindowExpanded ? 'rotate-90' : ''}`}
               />
             </button>
           ) : (
-            <div role="status" className={`min-w-0 ${bodyText} text-text-primary`}>
-              {liveStatusLabel}
+            <div role="status" className={`min-w-0 ${bodyText} text-text-muted`}>
+              <SoftBlurText text={liveStatusLabel} />
             </div>
           )}
         </div>
@@ -1851,15 +1852,12 @@ export default function ConversationView({
                 </div>
               </div>
               {pending && (
-                <div data-assistant-humming-progress role="status" className="flex min-w-0 items-start gap-1.5 px-2 text-sm text-text-secondary">
+                <div data-assistant-humming-progress role="status" className="flex min-w-0 items-start gap-1.5 px-2 text-sm text-text-muted">
                   <AgentStageIndicator stage="humming" />
                   <div className="min-w-0">
-                    {hummingWaveformToolCalled ? (
-                      <>
-                        {t('hummingReadingWaveform')}
-                        {pending.takes.length > 1 && ` (${pending.takeNumber}/${pending.takes.length})`}
-                      </>
-                    ) : t('hummingTranscribing')}
+                    <SoftBlurText text={hummingWaveformToolCalled
+                      ? `${t('hummingReadingWaveform')}${pending.takes.length > 1 ? ` (${pending.takeNumber}/${pending.takes.length})` : ''}`
+                      : t('hummingTranscribing')} />
                   </div>
                 </div>
               )}
