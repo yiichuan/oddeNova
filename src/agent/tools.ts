@@ -22,11 +22,12 @@ import { GUIDE_STYLE_CATALOG, GUIDE_STYLE_IDS, MAX_STYLES_PER_LOOKUP, STYLE_IDS 
 import { buildHummingTurnReport, hasHummingWaveformReport } from '../lib/humming-context';
 import type { HummingAttachment } from '../types/humming';
 import { normalizeGmSampleNames } from '../lib/sample-allowlist';
-import { AbcError, translateAbc, type ScoreTrack } from './abc-score';
+import { AbcError, layerName, scoreHeader, translateAbc, type ScoreHeader, type ScoreTrack } from './abc-score';
 import { DrumError, translateDrums, type Meter } from './drum-grid';
 import { checkTonality } from './score-tonality';
 import { describeIntegrityIssue, integrityIssues, layersByName, sharedCode, normalizeTrack } from './score-integrity';
-import { DEVELOPMENTS, PlanError, checkPlan, describePlanDecisions, parsePlan, type ScorePlan } from './score-plan';
+import { DEVELOPMENTS, PlanError, checkMelody, checkPlan, describePlanDecisions, parsePlan, type ScorePlan } from './score-plan';
+import { readScore, voiceBars } from './score-readout';
 
 export interface AgentState {
   selectedSound?: CandidateSound;
@@ -36,6 +37,8 @@ export interface AgentState {
   lastScore?: { abc: string; warnings: string[] };
   /** A plan sent with a score that could not be translated; reported once a resend without a plan lands. */
   pendingPlan?: ScorePlan;
+  /** The plan of the last score that landed this run; it stands for later resends of single voices. */
+  plan?: ScorePlan;
   /**
    * Tracks translated from a score, normalized, by layer name: written by
    * writeScore this run or found in the run's starting code. Validate refuses
@@ -48,6 +51,15 @@ export interface AgentState {
   baselineShared?: string;
   /** The meter and bar count of the last score written this run, for a drum grid sent on its own. */
   scoreShape?: { meter: Meter; bars: number };
+  /**
+   * What each score layer plays, bar by bar in the readout's terms, by layer
+   * name, as of the last score written: the before and after a progress note
+   * describes an edit from. Code written any other way makes it stale, so it
+   * is dropped then.
+   */
+  scoreBars?: Record<string, string[]>;
+  /** The meter, unit, tempo and key of the scores written this run: a resent voice that leaves them out is read in them. */
+  scoreHeader?: ScoreHeader;
 }
 
 export interface ToolContext {
@@ -418,11 +430,60 @@ function parseScoreEdits(args: ToolArgs): ScoreEdits | string {
  * each track replaces the layer of the same name or is appended. The ABC
  * score's tempo (or the grid's Q: on an empty draft) becomes the piece's tempo.
  */
+function meterParts(meter: string | undefined): { beats: number; unit: number } {
+  const written = meter?.match(/^\s*(\d+)\s*\/\s*(\d+)/);
+  if (written) return { beats: Number(written[1]), unit: Number(written[2]) };
+  return /^\s*C\|/.test(meter ?? '') ? { beats: 2, unit: 2 } : { beats: 4, unit: 4 };
+}
+
+/**
+ * The header fields a score leaves out, as the piece already has them. Sending
+ * one voice again is how a voice is revised, and it should not reset the
+ * piece's meter, key or tempo to the defaults: they come from the last score
+ * written this run, and the tempo, failing that, from the draft itself, whose
+ * bars then keep their length.
+ */
+function standingHeader(own: ScoreHeader, state: AgentState): ScoreHeader {
+  const given: ScoreHeader = {};
+  for (const field of ['M', 'L', 'Q', 'K'] as const) {
+    if (own[field] === undefined && state.scoreHeader?.[field] !== undefined) given[field] = state.scoreHeader[field];
+  }
+  if (own.Q === undefined && given.Q === undefined && state.code.trim()) {
+    const cps = parseScore(state.code).cps;
+    if (cps) {
+      const { beats, unit } = meterParts(own.M ?? given.M);
+      given.Q = `1/${unit}=${Math.round(cps * 60 * beats * 100) / 100}`;
+    }
+  }
+  return given;
+}
+
+/** Says which header fields a score was read in without writing them, so the composer knows what it was read as. */
+function describeHeader(own: ScoreHeader, given: ScoreHeader, editing: boolean, zh: boolean): string | undefined {
+  const taken = Object.entries(given).map(([field, value]) => `${field}:${value}`);
+  // With a draft already there, a meter or key left out and not known is read in the default, which may not be the piece's.
+  const assumed = editing
+    ? (['M', 'K'] as const).filter(field => own[field] === undefined && given[field] === undefined)
+    : [];
+  if (!taken.length && !assumed.length) return undefined;
+  const defaults = { M: '4/4', K: zh ? 'C 大调（无升降号）' : 'C major (no sharps or flats)' };
+  return zh
+    ? [taken.length && `未写的 ${taken.join('、')} 沿用本曲当前值。`,
+      assumed.length && `未写的 ${assumed.map(field => `${field}:`).join('、')} 取默认值 ${assumed.map(field => defaults[field]).join('、')}；与本曲不符时写明。`]
+      .filter(Boolean).join('')
+    : [taken.length && `Unwritten headers use the piece's current values: ${taken.join(', ')}.`,
+      assumed.length && `${assumed.map(field => `${field}:`).join(' and ')} not written, read as the default ${assumed.map(field => defaults[field]).join(' and ')}; write it if the piece differs.`]
+      .filter(Boolean).join(' ');
+}
+
 function writeScore(input: { abc?: string; drums?: string }, state: AgentState, zh: boolean, plan?: ScorePlan): ToolResult {
   let translation: ReturnType<typeof translateAbc> | undefined;
   let drums: ReturnType<typeof translateDrums> | undefined;
+  const ownHeader = input.abc ? scoreHeader(input.abc) : {};
+  const givenHeader = input.abc ? standingHeader(ownHeader, state) : {};
+  const headerNote = input.abc ? describeHeader(ownHeader, givenHeader, Boolean(state.code.trim()), zh) : undefined;
   try {
-    if (input.abc) translation = translateAbc(input.abc);
+    if (input.abc) translation = translateAbc(input.abc, givenHeader);
   } catch (error) {
     const message = error instanceof AbcError ? error.message : String(error);
     return { ok: false, error: zh ? `谱子无法翻译：${message}` : `The score cannot be translated: ${message}` };
@@ -488,20 +549,27 @@ function writeScore(input: { abc?: string; drums?: string }, state: AgentState, 
   state.code = code;
   state.scoreTracks ??= {};
   for (const track of tracks) state.scoreTracks[track.name] = normalizeTrack(track.code);
-  if (translation) state.scoreShape = { meter: translation.meter, bars: translation.bars };
-  else if (drums && !state.scoreShape) state.scoreShape = { meter: drums.meter, bars: drums.bars };
+  if (translation) {
+    state.scoreShape = { meter: translation.meter, bars: translation.bars };
+    state.scoreBars = { ...state.scoreBars, ...voiceBars(translation, layerName) };
+    state.scoreHeader = { ...state.scoreHeader, ...givenHeader, ...ownHeader };
+  } else if (drums && !state.scoreShape) state.scoreShape = { meter: drums.meter, bars: drums.bars };
 
   const targets = describeEditTargets(code, 0);
+  // The plan stands until a new one replaces it: a resent voice is still read against it.
+  const standing = plan ?? state.plan;
+  const melodyResent = !plan && standing?.melody && translation?.notes.some(note => layerName(note.voice) === layerName(standing.melody!.voice));
   const warnings = [
     ...(translation?.warnings ?? []),
     ...(translation && plan ? checkPlan(plan, translation, zh) : []),
-    ...(translation ? checkTonality(translation, plan, zh) : []),
+    ...(translation && melodyResent ? checkMelody(standing!.melody!, translation, zh) : []),
+    ...(translation ? checkTonality(translation, standing, zh) : []),
   ];
-  const scoreBars = translation?.bars ?? state.scoreShape?.bars;
-  if (drums && scoreBars !== undefined && drums.bars !== scoreBars) {
+  const scoreBarCount = translation?.bars ?? state.scoreShape?.bars;
+  if (drums && scoreBarCount !== undefined && drums.bars !== scoreBarCount) {
     warnings.push(zh
-      ? `鼓谱有 ${drums.bars} 小节，谱子有 ${scoreBars} 小节：鼓谱逐小节对齐谱子（弱起小节也算一小节），不响的小节写 Z。`
-      : `The drum grid has ${drums.bars} bars but the score has ${scoreBars}: align the grid bar for bar with the score (a pickup counts as a bar), writing Z for bars without drums.`);
+      ? `鼓谱有 ${drums.bars} 小节，谱子有 ${scoreBarCount} 小节：鼓谱逐小节对齐谱子（弱起小节也算一小节），不响的小节写 Z。`
+      : `The drum grid has ${drums.bars} bars but the score has ${scoreBarCount}: align the grid bar for bar with the score (a pickup counts as a bar), writing Z for bars without drums.`);
   }
   return {
     ok: true,
@@ -509,10 +577,13 @@ function writeScore(input: { abc?: string; drums?: string }, state: AgentState, 
       bars: translation?.bars ?? drums!.bars,
       ...(tempo && { bpm: tempo.bpm }),
       // How long the written score plays, so a requested duration is checked here, not worked out in advance.
-      ...(translation && { seconds: translation.seconds }),
+      ...(translation && { seconds: translation.seconds, secondsPerBar: Math.round((60 / translation.cpm) * 100) / 100 }),
       voices: tracks.map(track => track.name),
       layers: targets.layers.map(({ id, label }) => ({ id, label })),
       ...(warnings.length && { warnings }),
+      // The notes as they will sound, so the composer hears back what was written, not what was meant.
+      ...(translation && { readout: readScore(translation, zh, standing?.melody?.voice) }),
+      ...(headerNote && { header: headerNote }),
       // Unambiguous slips already translated as meant; reported so they stop recurring, not to be fixed.
       ...(translation?.corrections.length && { corrected: zh
         ? `已按本意翻译这些记号：升降号写在音名前面（${translation.corrections.join('；')}），无需重交。`
@@ -804,6 +875,14 @@ export const TOOLS: ToolDef[] = [
               },
             },
             harmony: { type: 'string' },
+            melody: {
+              type: 'object',
+              properties: {
+                voice: { type: 'string' },
+                outline: { type: 'string' },
+              },
+              required: ['voice', 'outline'],
+            },
           },
           required: ['motif', 'sections', 'harmony'],
         },
@@ -818,7 +897,12 @@ export const TOOLS: ToolDef[] = [
       const abc = typeof args.abc === 'string' && args.abc.trim() ? args.abc : undefined;
       const drums = typeof args.drums === 'string' && args.drums.trim() ? args.drums : undefined;
       if (!abc && !drums) {
-        return { ok: false, error: zh ? 'abc 和 drums 至少交一个' : 'Send abc, drums or both' };
+        const received = Object.keys(args).join(', ') || (zh ? '无' : 'none');
+        return {
+          ok: false,
+          error: zh ? `这次调用收到的字段：${received}。abc 和 drums 至少交一个，写在这次调用的参数里。`
+            : `This call carried: ${received}. Send abc, drums or both as arguments of the call.`,
+        };
       }
       let plan: ScorePlan | undefined;
       if (args.plan !== undefined && args.plan !== null) {
@@ -829,14 +913,15 @@ export const TOOLS: ToolDef[] = [
           return { ok: false, error: zh ? `plan 不完整：${message}` : `The plan is incomplete: ${message}` };
         }
       }
-      const normalized = `${abc ?? ''}\n%drums\n${drums ?? ''}`.replace(/\s+/g, ' ').trim();
+      const normalized = `${abc ?? ''}\n%drums\n${drums ?? ''}\n%plan\n${plan ? JSON.stringify(plan) : ''}`.replace(/\s+/g, ' ').trim();
       const last = ctx.state.lastScore;
       if (last && last.abc === normalized) {
         return { ok: false, error: zh
           ? `这份谱子和上一次交的完全相同，上次的警告仍然存在：${last.warnings.join('；')}。请改动警告指出的小节后再交。`
           : `This score is identical to the one you sent last time, so its warnings still stand: ${last.warnings.join('; ')}. Change the bars they name before sending it again.` };
       }
-      const result = writeScore({ abc, drums }, ctx.state, zh, plan);
+      // A plan whose score was rejected is checked when its resend without a plan lands.
+      const result = writeScore({ abc, drums }, ctx.state, zh, plan ?? (abc ? ctx.state.pendingPlan : undefined));
       const warnings = result.ok ? (result.data as { warnings?: string[] }).warnings : undefined;
       ctx.state.lastScore = warnings?.length ? { abc: normalized, warnings } : undefined;
       // The plan is the piece's musical decisions; Router reports them without a reasoning trace.
@@ -847,6 +932,7 @@ export const TOOLS: ToolDef[] = [
       }
       const decided = abc ? plan ?? ctx.state.pendingPlan : undefined;
       if (abc) ctx.state.pendingPlan = undefined;
+      if (decided) ctx.state.plan = decided;
       if (decided && abc) ctx.reportSession?.({ kind: 'strategy', facts: { musicalDecisions: describePlanDecisions(decided, abc) } });
       return result;
     },
@@ -947,9 +1033,9 @@ const TOOL_SCHEMAS_ZH = {
   },
   writeScore: {
     description:
-      '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，并把鼓组和打击乐写成鼓谱（drums），程序把它们逐音、逐格翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子的速度成为整首的速度。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音；翻译出的轨道不手改，要改就只重交要改的声部。从零创作或整首重写时同时交 plan（动机、段落表、逐小节和声），程序会核对谱子与它是否一致。返回各声部的音层、小节数，以及小节长度对不上、谱子与 plan 不一致、调外音、强拍非和弦长音、鼓谱与谱子小节数不同之类的 warnings。之后 validate，通过后 commit。',
+      '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，并把鼓组和打击乐写成鼓谱（drums），程序把它们逐音、逐格翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子写出的速度即整首的速度；重交时未写的 M:、L:、Q:、K: 沿用本曲当前值。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音；翻译出的轨道不手改，要改就只重交要改的声部。从零创作或整首重写时同时交 plan（动机、段落表、逐小节和声、旋律骨干音），程序会核对谱子与它是否一致；之后只重交个别声部时，仍按这份 plan 核对。返回各声部的音层、小节数、实际秒数和每小节秒数；readout 回读每个声部实际发出的音（带八度的音名、以拍计的时值、音域、结束音；plan.melody 所指声部另报最高音所在小节与出现次数，以及大跳），用于核对写下的音是否符合意图；以及小节长度对不上、谱子与 plan 不一致、旋律没经过骨干音、调外音、强拍上前后无级进的非和弦长音、鼓谱与谱子小节数不同之类的 warnings。之后 validate，通过后 commit。',
     params: {
-      plan: '动笔前的构思，自上而下写：motif（contour 音程轮廓、rhythm 节奏型、character 性格）；sections 段落表（每段 name、bars 小节数、energy 能量 0–10、development 这段拿动机做什么：repeat 原样重复、sequence 模进、extend 扩充、contract 减缩、fragment 裁截、vary 变奏、augment 宽放或紧收、counterpoint 对位模仿、new 新材料、recap 再现；可加 note）；harmony 逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对段落总小节数、和声格数、每小节强拍最低音是否属于计划和弦',
+      plan: '动笔前的构思，自上而下写：motif（contour 音程轮廓、rhythm 节奏型、character 性格）；sections 段落表（每段 name、bars 小节数、energy 能量 0–10、development 这段拿动机做什么：repeat 原样重复、sequence 模进、extend 扩充、contract 减缩、fragment 裁截、vary 变奏、augment 宽放或紧收、counterpoint 对位模仿、new 新材料、recap 再现；可加 note）；harmony 逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"；melody 有主导旋律时写：voice 承担旋律的 V: 声部，outline 旋律的骨干音，每小节一格、带八度，如 "| E5 | D5 C5 | B4 | C5 |"，没有骨干音的小节写 "-"。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对段落总小节数、和声格数、每小节强拍最低音是否属于计划和弦、旋律是否经过骨干音',
       abc: 'ABC 谱子：头部 T/M/L/Q/K，然后每个声部一行 `V:音层名 sound=音色 gain=0到1 name="中文说明"`（可加 room=0.3 这类数值效果），接着写这个声部从头到尾的音符。写法见《作曲与编曲》中的记谱格式。只改鼓时可省略',
       drums: '鼓谱：第一行 `M:` 拍号（与 abc 相同），每件鼓一行 `V:音层名 sound=采样名`（可加 bank=、gain=、name=、nudge= 和数值效果），接着写它从头到尾的小节：每小节按拍分组、组间空格隔开，格子平分这一拍，X 重音、x 普通、g 鬼音、. 不响，% 重复上一小节，Z 整小节不响。与 abc 逐小节对齐。写法见《作曲与编曲》中的鼓谱',
       explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步在写什么，会作为进度消息展示给用户。如 "写下钢琴的主题和左手伴奏"。',
@@ -1004,9 +1090,9 @@ const TOOL_SCHEMAS_EN = {
   },
   writeScore: {
     description:
-      'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and the score\'s tempo becomes the piece\'s tempo. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays; never hand-edit the translated tracks, resend just the voices that change. When composing from scratch or rewriting the whole piece, hand in the plan too (motif, section table, harmony bar by bar); the runtime checks the score against it. Returns each voice\'s layer, the bar count, and warnings such as bars whose length does not match the meter, a score that disagrees with its plan, notes outside the key, long strong-beat notes outside the planned chord, or a drum grid whose bar count differs from the score. Then validate, and commit once it passes.',
+      'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and a tempo written in the score becomes the piece\'s tempo; M:, L:, Q: or K: left out of a resend keep the piece\'s current values. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays; never hand-edit the translated tracks, resend just the voices that change. When composing from scratch or rewriting the whole piece, hand in the plan too (motif, section table, harmony bar by bar, the melody outline); the runtime checks the score against it, and keeps checking later resends of single voices against it. Returns each voice\'s layer, the bar count, the actual seconds and seconds per bar; a readout of what each voice actually plays (pitch names with octave, lengths in beats, range, last note; for the plan.melody voice also the bars and number of times its highest note occurs, and its wide leaps) to check the written notes against the intent; and warnings such as bars whose length does not match the meter, a score that disagrees with its plan, a melody that misses its outline, notes outside the key, long strong-beat notes outside the planned chord with no step to the notes around them, or a drum grid whose bar count differs from the score. Then validate, and commit once it passes.',
     params: {
-      plan: 'The composition plan, written top down before the notes: motif (contour, rhythm, character); sections (each with name, bars, energy 0–10 and development — what the section does with the motif: repeat, sequence, extend, contract, fragment, vary, augment (augmentation or diminution), counterpoint (imitation), new, recap — plus an optional note); harmony, the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |". Required when composing from scratch or rewriting the whole piece; may be left out when changing a single voice. After translation the runtime checks the section total, the harmony cell count and whether each downbeat\'s lowest note belongs to the planned chord',
+      plan: 'The composition plan, written top down before the notes: motif (contour, rhythm, character); sections (each with name, bars, energy 0–10 and development — what the section does with the motif: repeat, sequence, extend, contract, fragment, vary, augment (augmentation or diminution), counterpoint (imitation), new, recap — plus an optional note); harmony, the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |"; melody, when there is a leading line: voice, the V: voice that carries it, and outline, its structural notes one cell per bar with octave, e.g. "| E5 | D5 C5 | B4 | C5 |", "-" for a bar without one. Required when composing from scratch or rewriting the whole piece; may be left out when changing a single voice. After translation the runtime checks the section total, the harmony cell count, whether each downbeat\'s lowest note belongs to the planned chord, and whether the melody passes through its outline',
       abc: 'The ABC score: headers T/M/L/Q/K, then for each voice a line `V:ID sound=SOUND gain=0-1 name="short description"` (numeric effects such as room=0.3 may follow), then that voice\'s notes from start to end. See the notation section in Composition and arrangement. May be left out when only the drums change',
       drums: 'The drum grid: an `M:` line (the abc score\'s meter), then for each drum a line `V:ID sound=SAMPLE` (bank=, gain=, name=, nudge= and numeric effects may follow) and its bars from start to end: one group per beat separated by spaces, the cells dividing the beat evenly, X accent, x hit, g ghost, . silence, % repeats the previous bar, Z rests a whole bar. Lines up bar for bar with the abc score. See the drum grid in Composition and arrangement',
       explanation: '[Required] In your persona voice, one present-tense sentence on what this step writes; shown to the user as a progress message. E.g. "Writing the piano theme and the left-hand accompaniment".',

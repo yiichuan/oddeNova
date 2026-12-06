@@ -97,6 +97,33 @@ it('reports a removed layer by name without reporting its renumbered neighbor as
     } }]);
 });
 
+it('describes a score edit by the bars that changed and the sound settings, not by the pattern code', async () => {
+  const writeScore = (id: string, abc: string) => ({ id, name: 'writeScore', arguments: JSON.stringify({ abc }) });
+  const head = 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\n';
+  const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+    .mockResolvedValueOnce({ content: null, toolCalls: [
+      writeScore('first', `${head}V:MEL sound=gm_piano\nc2 e2 g2 e2 | d8 |]\nV:LH sound=gm_piano\nC,8 | G,,8 |]`),
+    ] })
+    .mockResolvedValueOnce({ content: null, toolCalls: [
+      writeScore('edit', `${head}V:MEL sound=gm_piano pan=0.2\nc2 e2 g2 e2 | d4 c4 |]`),
+      { id: 'commit', name: 'commit', arguments: '{}' },
+    ] });
+  const onProgress = vi.fn();
+  await runAgentLoop({ llm: { chatWithTools }, initialCode: '', instruction: 'Write a tune', locale: 'en', systemPrompt: '', delegated: true, onProgress });
+  const operations = onProgress.mock.calls.flat()
+    .filter(event => event.kind === 'session_progress' && event.entry.kind === 'operation')
+    .map(event => event.entry.facts);
+  expect(operations[0]).toMatchObject({ layer: 'MEL', action: 'added to draft', bars: ['1| C5 E5 G5 E5', '2| D5:4'] });
+  expect(operations[0].sound).toContain('note(`…`)');
+  expect(operations[0].sound).not.toContain('C5');
+  expect(operations[1]).toMatchObject({ layer: 'LH', action: 'added to draft', bars: ['1| C3:4', '2| G2:4'] });
+  const edit = operations[2];
+  expect(edit).toMatchObject({ layer: 'MEL', action: 'changed in draft', changedBars: ['2| D5:4 → D5:2 C5:2'] });
+  expect(edit.soundAfter).toContain('.pan(0.2)');
+  expect(edit).not.toHaveProperty('after');
+  expect(operations).toHaveLength(3);
+});
+
 describe('sample search diagnostics', () => {
   it('reports zero calls when the model does not search', async () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});

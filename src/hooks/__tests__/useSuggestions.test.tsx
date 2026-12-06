@@ -101,6 +101,7 @@ describe('useSuggestions', () => {
     roots.push(view.root);
 
     expect(view.latest()?.suggestions).toEqual(expect.arrayContaining(STATIC_SUGGESTIONS));
+    expect(view.latest()?.startersOnly).toBe(true);
 
     view.rerender({ currentCode: 's("bd sd")' });
 
@@ -123,6 +124,7 @@ describe('useSuggestions', () => {
     });
 
     expect(latest?.suggestions).toEqual(['加入贝斯', '让鼓点更密']);
+    expect(latest?.startersOnly).toBe(false);
     expect(onSuggestions).toHaveBeenCalledWith(['加入贝斯', '让鼓点更密'], 's("bd sd")');
   });
 

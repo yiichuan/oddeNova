@@ -138,5 +138,7 @@ export function useSuggestions(opts: {
     }
   }, [commitSuggestions, persisted, state.source]);
 
-  return { suggestions: state.items };
+  // Static or daily defaults open a new piece: picking one is the user's own
+  // request, not a choice among options this conversation offered.
+  return { suggestions: state.items, startersOnly: state.source === 'default' };
 }

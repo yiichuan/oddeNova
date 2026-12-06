@@ -1058,6 +1058,25 @@ describe('Router and Session integration', () => {
     });
   });
 
+  it('offers Router no inspection while the score is empty', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    await runConversationTurn(request('鼓是“咚 哒 咚咚 哒”，按这个感觉', {
+      current: { code: '', revisionId: 'rev-empty' }, previous: undefined,
+    }));
+    const routerTools = anthropicStreamMock.mock.calls[0][0].tools.map((tool: { name: string }) => tool.name);
+    expect(routerTools).toEqual(['executeSession']);
+  });
+
+  it('tells the answer outright when the inspected score is empty', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What did the old version have?' }))
+      .mockReturnValueOnce(respond('The current score is empty.'));
+    await runConversationTurn(request('What was in the earlier version?', {
+      current: { code: '', revisionId: 'rev-cleared' },
+    }));
+    expect(JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages)).toContain('\\"empty\\":true');
+  });
+
   it('passes both versions to a read-only answer, with no generation or write tools', async () => {
     anthropicStreamMock
       .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What gain changed?' }))

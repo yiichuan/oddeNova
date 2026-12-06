@@ -1,10 +1,17 @@
 // Tonality checks for a translated score (writeScore warnings). They compare
 // the notes with the key the score declares (K:) and, when a plan comes with
 // it, with the planned chords — the same facts a teacher marks on a student's
-// exercise. They do not judge taste: an intended blue note or suspension is
-// kept, and the warning says so.
+// exercise. They do not judge taste: an intended blue note is kept, and the
+// warning says so.
+//
+// A tone outside the chord is how a line creates tension, and a step is how
+// the ear hears that tension as leaning toward somewhere: a suspension is held
+// over from the note before, an appoggiatura or passing note moves on by step.
+// Only a tone with no step on either side sounds like a wrong note rather than
+// an embellishment, so only that is reported.
 
 import type { ScoreNote } from './abc-score';
+import { midi } from './score-readout';
 import { chordTones, harmonyCells, pitchClass, type ScorePlan } from './score-plan';
 
 export interface TonalityInput {
@@ -45,9 +52,16 @@ function list(items: string[], zh: boolean): string {
   return more > 0 ? (zh ? `${shown}；另有 ${more} 处` : `${shown}; and ${more} more`) : shown;
 }
 
+/** Whether a pitch is held over from, or a step away from, a note of the event before or after it. */
+function connectedByStep(pitch: string, before: ScoreNote | undefined, after: ScoreNote | undefined): boolean {
+  const own = midi(pitch);
+  return [before, after].some(note => note?.pitches.some(other => Math.abs(midi(other) - own) <= 2));
+}
+
 /**
  * Notes outside the key that the plan's chord does not explain, and long notes
- * on strong beats that are not in the planned chord.
+ * on strong beats outside the planned chord that no step ties to the notes
+ * around them.
  */
 export function checkTonality(input: TonalityInput, plan: ScorePlan | undefined, zh: boolean): string[] {
   const { beats, unit } = input.meter;
@@ -57,6 +71,16 @@ export function checkTonality(input: TonalityInput, plan: ScorePlan | undefined,
   const chordAt = chordLookup(plan, input);
   const outOfKey: string[] = [];
   const strongClashes: string[] = [];
+
+  const byVoice = new Map<string, ScoreNote[]>();
+  for (const note of [...input.notes].sort((a, b) => a.at - b.at)) {
+    if (note.pitches.length) byVoice.set(note.voice, [...(byVoice.get(note.voice) ?? []), note]);
+  }
+  const neighbours = (note: ScoreNote) => {
+    const line = byVoice.get(note.voice) ?? [];
+    const index = line.indexOf(note);
+    return [line[index - 1], line[index + 1]] as const;
+  };
 
   for (const note of [...input.notes].sort((a, b) => a.at - b.at)) {
     const bar = Math.floor(note.at + EPSILON) + 1;
@@ -71,7 +95,7 @@ export function checkTonality(input: TonalityInput, plan: ScorePlan | undefined,
       if (note.scale.length && !note.scale.includes(pc) && !chord?.tones.has(pc) && (onBeat || long)) {
         outOfKey.push(`${note.voice} ${bar}: ${pitch}`);
       }
-      if (chord && strong && long && !chord.tones.has(pc)) {
+      if (chord && strong && long && !chord.tones.has(pc) && !connectedByStep(pitch, ...neighbours(note))) {
         strongClashes.push(`${note.voice} ${bar}: ${chord.symbol} / ${pitch}`);
       }
     }
@@ -85,8 +109,8 @@ export function checkTonality(input: TonalityInput, plan: ScorePlan | undefined,
   }
   if (strongClashes.length) {
     warnings.push(zh
-      ? `这些强拍上的长音不是计划和弦的音（声部 小节: 和弦 / 音）：${list(strongClashes, zh)}。强拍落在和弦音上，非和弦音放到弱拍并解决到和弦音；有意的挂留或倚音可以保留，否则改音或改计划的和弦。`
-      : `These long notes on strong beats are not in the planned chord (voice bar: chord / note): ${list(strongClashes, zh)}. Land strong beats on chord tones and put non-chord tones on weak beats, resolving to a chord tone; keep an intended suspension or appoggiatura, otherwise change the note or the planned chord.`);
+      ? `以下强拍长音不属于计划和弦，且与前后音无级进连接，听感上是错音而非装饰（声部 小节: 和弦 / 音）：${list(strongClashes, zh)}。由前一音延续或级进解决到和弦音，即成为挂留或倚音；否则是音写错，或计划和弦需更改。`
+      : `These long strong-beat notes are outside the planned chord with no stepwise connection to adjacent notes, so they are heard as wrong notes, not embellishments (voice bar: chord / note): ${list(strongClashes, zh)}. Held over from the previous note or resolved by step to a chord tone, such a note becomes a suspension or appoggiatura; otherwise the note or the planned chord is wrong.`);
   }
   return warnings;
 }

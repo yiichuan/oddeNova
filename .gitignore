@@ -66,3 +66,6 @@ videos/
 .env*
 
 .worktrees
+
+# Eval run outputs
+scripts/eval/real/*/out/

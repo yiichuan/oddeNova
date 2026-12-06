@@ -165,7 +165,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     onSend: (text, entryPoint, attachment) => send(text, entryPoint, undefined, attachment),
   });
   const defaults = useDailySuggestions(zh);
-  const { suggestions } = useSuggestions({
+  const { suggestions, startersOnly } = useSuggestions({
     key: sessionId ?? '',
     currentCode: code,
     defaults,
@@ -279,7 +279,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
               engineReady={strudel.engineReady} engineStatus={strudel.engineStatus} onReinitEngine={strudel.reinit}
               onStop={() => { if (sessionId) abortControllersRef.current.get(sessionId)?.abort(); }}
               onSendText={send} onMoodGenerate={mood} humming={humming}
-              inputMode={choice ? 'choice' : 'normal'} suggestions={suggestions}
+              inputMode={choice ? 'choice' : 'normal'} suggestions={suggestions} starterSuggestions={startersOnly}
               prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} />
           </div>
         </section>

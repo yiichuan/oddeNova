@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PlanError, bassTones, checkPlan, harmonyCells, parsePlan } from '../score-plan';
+import { PlanError, bassTones, checkMelody, checkPlan, describePlanDecisions, harmonyCells, parsePlan } from '../score-plan';
 import { translateAbc } from '../abc-score';
 
 const PLAN = {
@@ -82,5 +82,41 @@ describe('checkPlan', () => {
     expect(translateAbc(score).pickup).toBe(true);
     const plan = parsePlan({ ...PLAN, sections: [{ name: 'A', bars: 3, energy: 3, development: 'new' }], harmony: '| C | N.C. | Am |' });
     expect(checkPlan(plan, translateAbc(score), false)).toEqual([]);
+  });
+});
+
+describe('plan.melody', () => {
+  const withMelody = (outline: string, voice = 'RH') => parsePlan({ ...PLAN, melody: { voice, outline } });
+
+  it('reads the outline and refuses pitches without an octave', () => {
+    expect(withMelody(' | E4 | A4 | G4 | C5 | ').melody).toEqual({ voice: 'RH', outline: '| E4 | A4 | G4 | C5 |' });
+    expect(() => withMelody('| E | A4 | G4 | C5 |')).toThrow(/E cannot be read/);
+    expect(() => parsePlan({ ...PLAN, melody: { voice: 'rh' } })).toThrow(/needs voice .* and outline/);
+    expect(parsePlan(PLAN).melody).toBeUndefined();
+  });
+
+  it('finds nothing when the line passes through its outline, a held note and "-" included', () => {
+    expect(checkPlan(withMelody('| E4 | C4 A4 | - | C5 |'), translateAbc(SCORE), true)).toEqual([]);
+    const held = translateAbc('M:4/4\nL:1/8\nK:C\nV:rh\nc8- | c4 B4 |]');
+    expect(checkMelody({ voice: 'rh', outline: '| C5 | C5 B4 |' }, held, true)).toEqual([]);
+  });
+
+  it('names bars where the line misses its outline, with what plays there instead', () => {
+    const [warning] = checkMelody({ voice: 'rh', outline: '| E5 | A4 | G4 | C5 |' }, translateAbc(SCORE), false);
+    expect(warning).toContain('1: E5 / E4 G4 E4');
+    expect(warning).not.toContain('2:');
+  });
+
+  it('says when the voice is missing or the outline has the wrong number of cells', () => {
+    expect(checkMelody({ voice: 'lead', outline: '| E4 | A4 | G4 | C5 |' }, translateAbc(SCORE), false)).toEqual([
+      expect.stringContaining('names voice lead'),
+    ]);
+    expect(checkMelody({ voice: 'rh', outline: '| E4 | A4 |' }, translateAbc(SCORE), false)).toEqual([
+      expect.stringContaining('2 cells but the score has 4 bars'),
+    ]);
+  });
+
+  it('reports the outline with the musical decisions', () => {
+    expect(describePlanDecisions(withMelody('| E4 | A4 | G4 | C5 |'), SCORE)).toContain('Melody outline (RH): | E4 | A4 | G4 | C5 |');
   });
 });

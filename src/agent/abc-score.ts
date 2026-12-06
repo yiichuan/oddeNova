@@ -71,6 +71,8 @@ interface Voice {
   dynamicsAt: { index: number; level: number }[];
   /** Repeat signs and volta endings as written, with where they stand; they are not expanded. */
   repeats: string[];
+  /** Runs of notes written without a space between them, as the beat groups of the score. */
+  groups: { from: number; to: number; text: string }[];
 }
 
 export interface ScoreTrack {
@@ -193,27 +195,42 @@ interface ParsedScore {
   voices: Voice[];
   /** Slips the parser corrected because their meaning was unambiguous. */
   corrections: string[];
+  /** Sharps written after a note and followed by a digit (`F#5`), read with the digit as a length. */
+  sharpsBeforeDigits: { voice: Voice; line: number; written: string }[];
 }
 
-// A sharp or flat written after its note (`B_`, `F^,`) where no note follows
-// it, so it cannot be the next note's accidental: the writer meant `_B`, `^F,`.
+// Accidentals written after their note, where only one reading is possible.
+// `#` means nothing in ABC, so a `#` after a note (`F#,`, `c#'`) can only be
+// that note's sharp. `_` and `^` do mean an accidental, of the note after
+// them, so after a note they are moved only where no note follows (`B_`,
+// `F^,`); in `A_B` the flat stays with the B.
+const POSTFIX_SHARP = /(?<![_^=])([A-Ga-g])([,']*)(##?)([,']*)/g;
 const POSTFIX_ACCIDENTAL = /(?<![_^=])([A-Ga-g])([,']*)(__|\^\^|[_^])([,']*)(?![_^=A-Ga-g])/g;
 // Text the notes pass through untouched: chord symbols, decorations, inline fields.
 const NOT_NOTES = /("[^"]*"|![^!]*!|\[[A-Za-z]:[^\]]*\])/;
 
-/** Moves accidentals written after their note to the front, and lists each one moved. */
-function movePostfixAccidentals(text: string): { text: string; moved: string[] } {
+/**
+ * Moves accidentals written after their note to the front, and lists each one moved.
+ * A sharp followed by a digit (`F#5`) is listed apart: the digit is read as a length,
+ * which holds only if the bars still fit; it may instead be an octave number.
+ */
+function movePostfixAccidentals(text: string): { text: string; moved: string[]; beforeDigits: string[] } {
   const moved: string[] = [];
+  const beforeDigits: string[] = [];
+  const move = (whole: string, letter: string, before: string, accidental: string, after: string,
+    offset: number, part: string) => {
+    const note = `${accidental.replace(/#/g, '^')}${letter}${before}${after}`;
+    moved.push(`${whole} → ${note}`);
+    const digit = part.slice(offset + whole.length).match(/^\d+/);
+    if (whole.includes('#') && digit) beforeDigits.push(`${whole}${digit[0]}`);
+    return note;
+  };
   const fixed = text.split(NOT_NOTES).map((part, index) => (index % 2 ? part
-    : part.replace(POSTFIX_ACCIDENTAL, (whole, letter: string, before: string, accidental: string, after: string) => {
-      const note = `${accidental}${letter}${before}${after}`;
-      moved.push(`${whole} → ${note}`);
-      return note;
-    }))).join('');
-  return { text: fixed, moved };
+    : part.replace(POSTFIX_SHARP, move).replace(POSTFIX_ACCIDENTAL, move))).join('');
+  return { text: fixed, moved, beforeDigits };
 }
 
-function parseScore(abc: string): ParsedScore {
+function parseScore(abc: string, given: ScoreHeader = {}): ParsedScore {
   let title = '';
   let meter = 1;
   let signature = { beats: 4, unit: 4 };
@@ -229,7 +246,7 @@ function parseScore(abc: string): ParsedScore {
   const voiceFor = (id: string, attributeText = ''): Voice => {
     let voice = voices.get(id);
     if (!voice) {
-      voice = { id, sound: 'gm_piano', gain: 0.8, controls: [], events: [], time: 0, barStarts: [], level: DYNAMICS.mf, hairpins: [], dynamicsAt: [], repeats: [] };
+      voice = { id, sound: 'gm_piano', gain: 0.8, controls: [], events: [], time: 0, barStarts: [], level: DYNAMICS.mf, hairpins: [], dynamicsAt: [], repeats: [], groups: [] };
       voices.set(id, voice);
     }
     const attributes = parseAttributes(attributeText);
@@ -285,8 +302,12 @@ function parseScore(abc: string): ParsedScore {
     }
   };
 
+  // Header fields the score leaves out, read as if written at its top.
+  for (const [field, value] of Object.entries(given)) if (value !== undefined) header(field, value);
+
   const body: { voice: Voice; text: string; line: number }[] = [];
   const corrections: string[] = [];
+  const sharpsBeforeDigits: ParsedScore['sharpsBeforeDigits'] = [];
   abc.split(/\r?\n/).forEach((raw, index) => {
     const line = raw.replace(/%.*$/, '').trimEnd();
     if (!line.trim()) return;
@@ -297,8 +318,9 @@ function parseScore(abc: string): ParsedScore {
     }
     current ??= voiceFor('1');
     stateFor(current);
-    const { text, moved } = movePostfixAccidentals(line);
+    const { text, moved, beforeDigits } = movePostfixAccidentals(line);
     if (moved.length) corrections.push(`Line ${index + 1}: ${moved.join(', ')}`);
+    for (const written of beforeDigits) sharpsBeforeDigits.push({ voice: current, line: index + 1, written });
     body.push({ voice: current, text, line: index + 1 });
   });
   if (!unitSet) unit = meter < 0.75 ? 1 / 16 : 1 / 8;
@@ -308,6 +330,15 @@ function parseScore(abc: string): ParsedScore {
     let voice = lineVoice;
     let st = stateFor(voice);
     let i = 0;
+    // The notes written together since the last space or bar line: one beat group.
+    let groupAt = 0;
+    let groupTime = voice.time;
+    const closeGroup = () => {
+      const text = s.slice(groupAt, i).trim();
+      if (voice.time > groupTime && text) voice.groups.push({ from: groupTime, to: voice.time, text });
+      groupAt = i;
+      groupTime = voice.time;
+    };
     const fail = (message: string): never => {
       // `C#` is chord-symbol spelling, and `A_` / `E^` put the accidental on the
       // wrong side; ABC writes accidentals before the note.
@@ -370,14 +401,18 @@ function parseScore(abc: string): ParsedScore {
     while (i < s.length) {
       const ch = s[i];
       const rest = s.slice(i);
-      if (/\s/.test(ch) || ch === '\\' || ch === 'y' || ch === '`') { i++; continue; }
+      if (/\s/.test(ch)) { closeGroup(); i++; continue; }
+      if (ch === '\\' || ch === 'y' || ch === '`') { i++; continue; }
       const inlineField = rest.match(/^\[([A-Za-z]):([^\]]*)\]/);
       if (inlineField) {
         i += inlineField[0].length;
         if (inlineField[1] === 'V') {
           const [id, ...attributes] = inlineField[2].trim().split(/\s+/);
+          closeGroup();
           voice = voiceFor(id, attributes.join(' '));
           st = stateFor(voice);
+          groupAt = i;
+          groupTime = voice.time;
         } else if (inlineField[1] === 'K') {
           st.key = keyAccidentals(inlineField[2]);
           st.scale = /^\s*none\b/i.test(inlineField[2]) || !inlineField[2].trim() ? [] : keyScale(inlineField[2]);
@@ -394,7 +429,9 @@ function parseScore(abc: string): ParsedScore {
       }
       const bar = rest.match(/^(?::*\|[|\]:]*\d*|\[\||::)/);
       if (bar) {
+        closeGroup();
         i += bar[0].length;
+        groupAt = i;
         voice.barStarts.push(voice.time);
         if (/[:\d]/.test(bar[0])) {
           voice.repeats.push(voice.time > 0 ? `${bar[0]} after bar ${barsDone()}` : `${bar[0]} before bar 1`);
@@ -502,6 +539,7 @@ function parseScore(abc: string): ParsedScore {
       }
       fail('unsupported ABC');
     }
+    closeGroup();
   }
 
   const sounding = [...voices.values()].filter(voice => voice.events.length);
@@ -521,7 +559,7 @@ function parseScore(abc: string): ParsedScore {
       }
     }
   }
-  return { title, meter, signature, barTicks, tempo, voices: sounding, corrections };
+  return { title, meter, signature, barTicks, tempo, voices: sounding, corrections, sharpsBeforeDigits };
 }
 
 // ============================================================================
@@ -804,10 +842,52 @@ function barContents(voice: Voice, from: number, to: number): string {
 
 const SHORT_NOTE_HINT = '; `C/` is half a unit, and in `C>D` / `C<D` the `>` or `<` already halves the other note, so do not add `/` to it';
 
-/** Bars that are longer or shorter than the meter, except a pickup and the last bar. */
-function barWarnings(voice: Voice, barTicks: number): string[] {
+function barEdges(voice: Voice): number[] {
   const edges = [0, ...voice.barStarts.filter(time => time > 0)];
   if (edges.at(-1)! < voice.time) edges.push(voice.time);
+  return edges;
+}
+
+/**
+ * `F#5` was read as F sharp lasting 5 units. When the bars of that voice then overrun
+ * the meter, the digit was more likely an octave number, and the score is returned.
+ */
+function checkSharpsBeforeDigits(score: ParsedScore): void {
+  const overrun = new Set(score.voices.filter(voice => barEdges(voice)
+    .some((edge, index, edges) => index > 0 && edge - edges[index - 1] > score.barTicks)));
+  const doubtful = score.sharpsBeforeDigits.filter(({ voice }) => overrun.has(voice));
+  if (!doubtful.length) return;
+  const { line, written } = doubtful[0];
+  throw new AbcError(`Line ${line}: "${written}" was read as a sharp lasting ${written.match(/\d+$/)![0]} L: units, `
+    + 'and with that reading the bars of this voice run longer than the meter. If the digit is an octave number: '
+    + 'ABC shows the octave by letter case with , and \' (C3 = C,; C4 = C; C5 = c; C6 = c\'), writes the sharp '
+    + 'before the note, and reads a digit after a note as its length (F#5 → ^f, D5 → d, A4 → A). '
+    + 'Rewrite every note of the score in ABC form.');
+}
+
+/** The length of one beat: the dotted quarter in compound meters (6/8, 9/8, 12/8), else the meter's unit. */
+function beatTicks(score: ParsedScore): number {
+  const { beats, unit } = score.signature;
+  const compound = unit === 8 && beats % 3 === 0 && beats > 3;
+  return score.barTicks / (compound ? beats / 3 : beats);
+}
+
+/**
+ * In a bar written in beat groups, the groups that are not a whole number of beats,
+ * which is where the bar's length went wrong. Empty when most groups are not whole
+ * beats, as when every note stands apart.
+ */
+function brokenGroups(voice: Voice, from: number, to: number, beat: number): string {
+  const groups = voice.groups.filter(group => group.from >= from && group.to <= to);
+  const broken = groups.filter(group => (group.to - group.from) % beat !== 0);
+  if (!broken.length || broken.length * 2 > groups.length) return '';
+  return `; groups that are not whole beats: ${broken
+    .map(group => `"${group.text}" ${round((group.to - group.from) / beat)} beats`).join(', ')}`;
+}
+
+/** Bars that are longer or shorter than the meter, except a pickup and the last bar. */
+function barWarnings(voice: Voice, barTicks: number, beat: number): string[] {
+  const edges = barEdges(voice);
   const warnings: string[] = [];
   let hinted = false;
   for (let index = 1; index < edges.length; index++) {
@@ -821,7 +901,8 @@ function barWarnings(voice: Voice, barTicks: number): string[] {
       const hint: string = fractional && !hinted ? SHORT_NOTE_HINT : '';
       hinted ||= Boolean(hint);
       warnings.push(`Voice ${voice.id}, bar ${index}: ${round(length / barTicks)} of a bar long `
-        + `(${round(length / TICKS_PER_UNIT)} of ${round(barTicks / TICKS_PER_UNIT)} L: units: ${contents}${hint})`);
+        + `(${round(length / TICKS_PER_UNIT)} of ${round(barTicks / TICKS_PER_UNIT)} L: units: ${contents}`
+        + `${brokenGroups(voice, edges[index - 1], edges[index], beat)}${hint})`);
     }
   }
   return warnings;
@@ -924,8 +1005,27 @@ function barLines(sequences: string[][][], rowBars: number[], bars: number) {
 }
 
 /** Translates an ABC score into one Strudel track per voice, note for note. */
-export function translateAbc(abc: string): ScoreTranslation {
-  const score = parseScore(abc);
+/** The header fields that set how a score's notes are read and played: meter, unit length, tempo, key. */
+export type ScoreHeader = Partial<Record<'M' | 'L' | 'Q' | 'K', string>>;
+
+/** The meter, unit length, tempo and key a score writes as header lines, each as first written. */
+export function scoreHeader(abc: string): ScoreHeader {
+  const header: ScoreHeader = {};
+  for (const raw of abc.split(/\r?\n/)) {
+    const field = raw.replace(/%.*$/, '').match(/^([MLQK]):(.*)$/);
+    if (field && !(field[1] in header)) header[field[1] as keyof ScoreHeader] = field[2].trim();
+  }
+  return header;
+}
+
+/**
+ * Translates a score. `given` stands for header fields the score does not
+ * write — a voice resent on its own is read in the piece's meter, key and
+ * tempo, not in the defaults.
+ */
+export function translateAbc(abc: string, given: ScoreHeader = {}): ScoreTranslation {
+  const score = parseScore(abc, given);
+  checkSharpsBeforeDigits(score);
   const leader = score.voices[0];
   const firstBar = leader.barStarts.find(time => time > 0) ?? leader.time;
   const pickup = firstBar < score.barTicks ? score.barTicks - firstBar : 0;
@@ -938,7 +1038,7 @@ export function translateAbc(abc: string): ScoreTranslation {
   const cpm = Math.round((score.tempo.bpm * score.tempo.beat * 4 / quartersPerBar) * 1000) / 1000;
   const envelopes = perform(score, 60 / cpm / score.barTicks);
 
-  const warnings = score.voices.flatMap(voice => barWarnings(voice, score.barTicks));
+  const warnings = score.voices.flatMap(voice => barWarnings(voice, score.barTicks, beatTicks(score)));
   const lengths = new Set(score.voices.map(voice => Math.ceil((voice.time + pickup) / score.barTicks - 1e-9)));
   if (lengths.size > 1) warnings.push(`Voices end in different bars: ${score.voices.map(voice => `${voice.id} ${Math.ceil((voice.time + pickup) / score.barTicks - 1e-9)}`).join(', ')}`);
 

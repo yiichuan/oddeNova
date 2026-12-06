@@ -593,7 +593,7 @@ interface MusicRequest {
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
-  /** A Router task's depth: light work writes its score without thinking and thinks only to repair. */
+  /** A Router task's depth: light work, whose notes are given or kept, writes without thinking and thinks only to repair. */
   depth?: SessionDepth;
   onProgress?: (event: ProgressEvent) => void;
   moodContext?: string;
@@ -665,7 +665,7 @@ async function executeMusic({
     enableThinking,
     // A Router task's reasoning is never shown or passed to Router, so Session
     // thinks only in the rounds that write or repair the score; light work,
-    // whose music can be written straight down, thinks only to repair it.
+    // whose notes are given or kept, thinks only to repair it.
     ...(delegated && { thinkingRounds: depth === 'light' ? 'repair' as const : 'writing' as const }),
     thinkingLevel: getSelectedThinkingLevel(),
   });
@@ -836,6 +836,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       progress?.add({ kind: 'tool', facts: {
         action: 'inspect score versions',
         question: decision.question,
+        currentEmpty: facts.current.empty,
         currentScore: facts.current.score,
         previousScore: facts.previous?.score,
       } });

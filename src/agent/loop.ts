@@ -311,12 +311,22 @@ function formatTimeoutMinutes(timeoutMs: number, isZh: boolean): string {
   return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
+/** Layer code with its patterns elided: what is left is how the layer sounds — instrument, level, effects. */
+function soundSettings(code: string): string {
+  return code.replace(/`[^`]*`/g, '`…`');
+}
+
 /**
  * What one accepted write did to each layer (or, for a score without layers,
  * each section). Layers are matched by their @layer name when names are
  * unique, so removing a layer does not report its renumbered neighbours.
+ *
+ * A layer written from the score is described by what it plays: its bars in
+ * the readout's terms (only the bars that changed, before → after, for an
+ * edit), with the code cut down to its sound settings. Raw pattern code would
+ * invite reading its layout — where the lines break — as musical phrasing.
  */
-function draftOperations(beforeCode: string, afterCode: string) {
+function draftOperations(beforeCode: string, afterCode: string, bars: { before?: Record<string, string[]>; after?: Record<string, string[]> } = {}) {
   const before = describeEditTargets(beforeCode, Infinity);
   const after = describeEditTargets(afterCode, Infinity);
   const useLayers = after.layers.length > 0 || before.layers.length > 0;
@@ -327,15 +337,35 @@ function draftOperations(beforeCode: string, afterCode: string) {
   };
   const previous = keyed(useLayers ? before.layers : before.sections);
   const next = keyed(useLayers ? after.layers : after.sections);
-  const operations: Record<string, string | undefined>[] = [];
+  const operations: Record<string, unknown>[] = [];
   for (const [key, item] of previous) {
     if (!next.has(key)) operations.push({ layer: item.label ?? item.id, action: 'removed from draft', before: item.preview.slice(0, 800) });
   }
   for (const [key, item] of next) {
     const old = previous.get(key);
     if (old?.preview === item.preview) continue;
+    const layer = item.label ?? item.id;
+    const played = item.label ? bars.after?.[item.label.toUpperCase()] : undefined;
+    const wasPlayed = item.label ? bars.before?.[item.label.toUpperCase()] : undefined;
+    if (played && (!old || wasPlayed)) {
+      const settings = { before: old && soundSettings(old.preview), after: soundSettings(item.preview) };
+      const changedBars = wasPlayed
+        ? played.flatMap((content, index) => (content === wasPlayed[index] ? []
+          : [`${index + 1}| ${wasPlayed[index] ?? '—'} → ${content}`]))
+          .concat(wasPlayed.slice(played.length).map((content, index) => `${played.length + index + 1}| ${content} → —`))
+        : undefined;
+      operations.push({
+        layer, action: old ? 'changed in draft' : 'added to draft',
+        ...(old
+          ? { changedBars: changedBars!.length ? changedBars : 'none: the notes are as before' }
+          : { bars: played.map((content, index) => `${index + 1}| ${content}`) }),
+        ...(old && settings.before !== settings.after ? { soundBefore: settings.before, soundAfter: settings.after } : {}),
+        ...(!old && { sound: settings.after }),
+      });
+      continue;
+    }
     operations.push({
-      layer: item.label ?? item.id, action: old ? 'changed in draft' : 'added to draft',
+      layer, action: old ? 'changed in draft' : 'added to draft',
       before: old?.preview.slice(0, 800), after: item.preview.slice(0, 1800),
     });
   }
@@ -591,6 +621,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       if (call.name === 'validate' || call.name === 'commit') checkingCode = true;
       const toolStarted = performance.now();
       const beforeEdit = state.code;
+      const barsBefore = state.scoreBars;
       const startFacts = reportSession && toolProgressFacts(call.name, parsedArgs);
       if (startFacts) reportSession!({ kind: 'tool', facts: startFacts });
       trace?.({ from: 'session', to: 'tool', label: '调用 · ' + call.name,
@@ -616,8 +647,11 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           sampleDebug('result', { iteration: i + 1, callId: call.id,
             durationMs: Math.round(performance.now() - toolStarted), result: outcome.result });
         }
+        // Only writeScore keeps the per-bar record; code written any other way leaves it stale.
+        if (writesCode(call.name) && call.name !== 'writeScore' && outcome.result.ok && beforeEdit !== state.code) state.scoreBars = undefined;
         if (reportSession && writesCode(call.name) && outcome.result.ok && beforeEdit !== state.code) {
-          for (const facts of draftOperations(beforeEdit, state.code)) reportSession({ kind: 'operation', facts });
+          const bars = call.name === 'writeScore' ? { before: barsBefore, after: state.scoreBars } : {};
+          for (const facts of draftOperations(beforeEdit, state.code, bars)) reportSession({ kind: 'operation', facts });
         }
         const finishFacts = reportSession && toolProgressFacts(call.name, parsedArgs, outcome.result);
         if (finishFacts) reportSession!({ kind: 'tool', facts: finishFacts });

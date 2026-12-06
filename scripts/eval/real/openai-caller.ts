@@ -32,6 +32,15 @@ export interface OpenAICallerOptions {
   thinkingParams?: (enableThinking: boolean) => Record<string, unknown>;
   /** Leave temperature out: Kimi and OpenAI reasoning models reject a caller-set one. */
   omitTemperature?: boolean;
+  /**
+   * OpenRouter's unified reasoning switch: `reasoning: { effort }` on thinking
+   * rounds, `reasoning: { enabled: false }` otherwise. The reasoning_details a
+   * response carries are sent back on that assistant message in later rounds,
+   * which is how OpenRouter preserves reasoning across tool calls.
+   */
+  openrouterReasoning?: { effort: 'low' | 'medium' | 'high' };
+  /** Called with the upstream provider OpenRouter routed each request to. */
+  onProvider?: (provider: string) => void;
 }
 
 function toWire(message: ChatMsg): Record<string, unknown> {
@@ -46,9 +55,20 @@ function toWire(message: ChatMsg): Record<string, unknown> {
 
 export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
   const url = `${options.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  // OpenRouter: reasoning_details by the first tool call id of the message that carried them.
+  const reasoningDetails = new Map<string, unknown>();
+  const openrouterWire = (wire: Record<string, unknown>) => {
+    if (!options.openrouterReasoning || wire.role !== 'assistant') return wire;
+    const { reasoning_content: _reasoning, ...rest } = wire;
+    const calls = wire.tool_calls as { id: string }[] | undefined;
+    const details = calls?.length ? reasoningDetails.get(calls[0].id) : undefined;
+    return details ? { ...rest, reasoning_details: details } : rest;
+  };
   return {
     async chatWithTools(messages, tools, _onText, _onReasoning, signal, enableThinking = true) {
-      const thinking = options.deepseekThinking
+      const thinking = options.openrouterReasoning
+        ? { reasoning: enableThinking ? { effort: options.openrouterReasoning.effort } : { enabled: false } }
+        : options.deepseekThinking
         ? enableThinking
           ? { thinking: { type: 'enabled' }, reasoning_effort: options.deepseekThinking.effort }
           : { thinking: { type: 'disabled' } }
@@ -63,7 +83,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
           // DeepSeek's thinking mode wants reasoning_content on every assistant
           // message of the turn, including rounds that ran without thinking.
           messages: messages.map(toWire).map(wire => options.deepseekThinking && enableThinking && wire.role === 'assistant'
-            && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire),
+            && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire).map(openrouterWire),
           tools: tools.length ? tools : undefined,
           ...(options.omitTemperature ? {} : { temperature: options.temperature ?? 0.7 }),
           max_tokens: options.maxTokens ?? 8192,
@@ -76,7 +96,8 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
         throw error;
       }
       const json = await response.json() as {
-        choices?: { message?: { content?: string | null; reasoning_content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[];
+        provider?: string;
+        choices?: { message?: { content?: string | null; reasoning_content?: string | null; reasoning?: string | null; reasoning_details?: unknown[]; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[];
         usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
       };
       const message = json.choices?.[0]?.message ?? {};
@@ -86,9 +107,13 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
         cachedInputTokens: json.usage.prompt_tokens_details?.cached_tokens ?? 0,
       } : undefined;
       if (usage) options.onUsage?.(usage);
+      if (json.provider) options.onProvider?.(json.provider);
+      if (options.openrouterReasoning && message.reasoning_details?.length && message.tool_calls?.length) {
+        reasoningDetails.set(message.tool_calls[0].id, message.reasoning_details);
+      }
       return {
         content: message.content ?? null,
-        reasoning_content: message.reasoning_content ?? null,
+        reasoning_content: message.reasoning_content ?? message.reasoning ?? null,
         toolCalls: (message.tool_calls ?? []).map(call => ({
           id: call.id,
           name: call.function.name,
