@@ -38,6 +38,7 @@ export function entryLoadingView(): ReactNode {
   return (
     <div
       data-entry-loading
+      data-nosnippet
       className="grid min-h-dvh place-items-center bg-[var(--color-bg-primary,#0D0D0D)]"
     >
       <span
@@ -53,6 +54,7 @@ export function entryErrorView(_error: unknown): ReactNode {
   return (
     <div
       data-entry-error
+      data-nosnippet
       className="grid min-h-dvh place-items-center bg-[var(--color-bg-primary,#0D0D0D)] text-center"
     >
       <div>

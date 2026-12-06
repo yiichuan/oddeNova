@@ -14,7 +14,7 @@
     {"source": "/_nova/:path(.*)", "destination": "https://us.i.posthog.com/:path"},
     {"source": "/api/daily-suggestions-generate", "destination": "/api/daily-suggestions-maintain?trigger=primary"},
     {"source": "/api/daily-suggestions-repair", "destination": "/api/daily-suggestions-maintain?trigger=repair"},
-    {"source": "/((?!api/).*)", "destination": "/index.html"}
+    {"source": "/((?!api/|assets/).*)", "destination": "/index.html"}
   ],
   "crons": [
     {"path": "/api/cleanup", "schedule": "0 0 * * *"},

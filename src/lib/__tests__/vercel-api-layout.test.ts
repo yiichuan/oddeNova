@@ -87,7 +87,7 @@ describe('Vercel API layout', () => {
         destination: '/api/daily-suggestions-maintain?trigger=repair',
       },
       {
-        source: '/((?!api/).*)',
+        source: '/((?!api/|assets/).*)',
         destination: '/index.html',
       },
     ]);
@@ -148,13 +148,13 @@ describe('Vercel API layout', () => {
     ]));
   });
 
-  it('keeps the SPA fallback from rewriting API requests', async () => {
+  it('keeps the SPA fallback from rewriting API and asset requests', async () => {
     const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
       rewrites: Array<{ source: string; destination: string }>;
     };
     const spaFallback = config.rewrites.find((rewrite) => rewrite.destination === '/index.html');
 
-    expect(spaFallback?.source).toBe('/((?!api/).*)');
+    expect(spaFallback?.source).toBe('/((?!api/|assets/).*)');
   });
 
   it('parses collection, detail, favorite, and continue paths for the dev adapter', async () => {
