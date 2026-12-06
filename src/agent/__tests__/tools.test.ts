@@ -268,6 +268,75 @@ describe('writeScore unchanged resend', () => {
     expect(await writeScore({ ...short, abc: short.abc.replace('D6', 'D8') }, ctx)).toMatchObject({ ok: true });
     expect(await writeScore({ ...short, abc: short.abc.replace('D6', 'D8') }, ctx)).toMatchObject({ ok: true });
   });
+
+  it('takes the same score again when its plan changed, as when a chord is renamed to explain a note', async () => {
+    const ctx = makeCtx('');
+    const plan = (harmony: string) => ({ motif: { contour: 'x', rhythm: 'y' }, sections: [{ name: 'A', bars: 2, energy: 3, development: 'new' }], harmony });
+    const abc = 'M:4/4\nL:1/8\nK:C\nV:m\nC2 A2 D4 | G8 |]';
+    expect(await writeScore({ abc, plan: plan('| C | G |'), explanation: 'x' }, ctx)).toMatchObject({ ok: true, data: { warnings: [expect.stringContaining('m 1: C / D4')] } });
+    const renamed = await writeScore({ abc, plan: plan('| Dm7/C | G |'), explanation: 'x' }, ctx);
+    expect(renamed).toMatchObject({ ok: true });
+    expect((renamed as { data: { warnings?: string[] } }).data.warnings).toBeUndefined();
+  });
+});
+
+describe('writeScore resends in the piece\'s own header', () => {
+  const writeScore = getHandler('writeScore');
+  const first = 'M:3/4\nL:1/8\nQ:1/4=60\nK:F\nV:MEL sound=piano\nA2 c2 f2 | e6 |]\nV:PAD sound=piano\nF,6 | C,6 |]';
+  type Data = { bpm: number; seconds: number; readout: string[]; header?: string; warnings?: string[] };
+
+  it('reads a voice sent again without its header in the meter, key and tempo the piece already has', async () => {
+    const ctx = makeCtx('');
+    await writeScore({ abc: first, explanation: 'x' }, ctx);
+    const result = await writeScore({ abc: 'V:MEL sound=piano\nB2 c2 f2 | e6 |]', explanation: 'x' }, ctx) as { ok: boolean; data: Data };
+    // 3/4 at 60, so two bars take six seconds; in F the B is B flat.
+    expect(result).toMatchObject({ ok: true, data: { bpm: 60, seconds: 6 } });
+    expect(result.data.warnings).toBeUndefined();
+    expect(result.data.readout).toContain('  1| Bb4 C5 F5');
+    expect(result.data.header).toBe('未写的 M:3/4、L:1/8、Q:1/4=60、K:F 沿用本曲当前值。');
+    expect(ctx.state.code).toMatch(/setcpm\(20\)/);
+  });
+
+  it('keeps the draft\'s tempo for a first resend in a later turn, and says which defaults it read the rest in', async () => {
+    const ctx = makeCtx('');
+    await writeScore({ abc: first, explanation: 'x' }, ctx);
+    const later = makeCtx(ctx.state.code);
+    const result = await writeScore({ abc: 'M:3/4\nV:MEL sound=piano\nA2 c2 f2 | e6 |]', explanation: 'x' }, later) as { ok: boolean; data: Data };
+    expect(result).toMatchObject({ ok: true, data: { bpm: 60, seconds: 6 } });
+    expect(result.data.header).toBe('未写的 Q:1/4=60 沿用本曲当前值。未写的 K: 取默认值 C 大调（无升降号）；与本曲不符时写明。');
+    expect(later.state.code).toMatch(/setcpm\(20\)/);
+  });
+
+  it('says nothing about the header of a first score that writes its own', async () => {
+    const result = await writeScore({ abc: first, explanation: 'x' }, makeCtx('')) as { data: Data };
+    expect(result.data.header).toBeUndefined();
+  });
+});
+
+describe('writeScore readout and standing plan', () => {
+  const writeScore = getHandler('writeScore');
+  const plan = {
+    motif: { contour: 'up then down', rhythm: 'quarters' },
+    sections: [{ name: 'A', bars: 2, energy: 3, development: 'new' }],
+    harmony: '| C | G |',
+    melody: { voice: 'RH', outline: '| E4 | D4 |' },
+  };
+  const abc = 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:RH sound=piano\nC2 E2 G2 E2 | D8 |]\nV:LH sound=piano\nC,8 | G,,8 |]';
+
+  it('reads back what each voice plays, with the seconds per bar', async () => {
+    const result = await writeScore({ abc, plan, explanation: 'x' }, makeCtx(''));
+    expect(result).toMatchObject({ ok: true, data: { seconds: 4, secondsPerBar: 2, readout: expect.arrayContaining(['  1| C4 E4 G4 E4', '  2| D4:4']) } });
+    expect((result as { data: { warnings?: string[] } }).data.warnings).toBeUndefined();
+  });
+
+  it('keeps checking a resent voice against the plan that came before', async () => {
+    const ctx = makeCtx('');
+    await writeScore({ abc, plan, explanation: 'x' }, ctx);
+    const resent = await writeScore({ abc: 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:RH sound=piano\nc2 e2 g2 e2 | d8 |]', explanation: 'x' }, ctx);
+    expect(resent).toMatchObject({ ok: true, data: { warnings: [expect.stringContaining('1: E4 / C5 E5 G5 E5')] } });
+    const other = await writeScore({ abc: 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:LH sound=piano\nC,8 | G,,8 |]', explanation: 'x' }, ctx);
+    expect((other as { data: { warnings?: string[] } }).data.warnings).toBeUndefined();
+  });
 });
 
 describe('writeScore plan reporting', () => {
@@ -294,7 +363,7 @@ describe('writeScore plan reporting', () => {
   it('reports the plan of a rejected score once its resend without a plan lands', async () => {
     const reportSession = vi.fn();
     const ctx = { ...makeCtx(''), reportSession };
-    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A#2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
+    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A2 & A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
     expect(reportSession).not.toHaveBeenCalled();
     expect(await getHandler('writeScore')({ abc, explanation: 'x' }, ctx)).toMatchObject({ ok: true });
     expect(reportSession).toHaveBeenCalledWith({ kind: 'strategy', facts: { musicalDecisions: expect.stringContaining('Motif: 1-1-5-5-6-6-5') } });

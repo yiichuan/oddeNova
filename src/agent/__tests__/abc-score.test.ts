@@ -75,9 +75,32 @@ describe('translateAbc', () => {
     ]);
   });
 
-  it('explains that a sharp goes before the note', () => {
-    expect(() => translateAbc('K:C\nV:a\n[C#EG]8 |]')).toThrow(/inside a chord at "#EG\]8 \|\]"; ABC writes a sharp before the note \(\^C, \^F\)/);
-    expect(() => translateAbc('K:C\nV:a\nC#8 |]')).toThrow(/unsupported ABC at "#8.*sharp before the note/);
+  it('names the beat group that is not a whole beat when a bar is written in beat groups', () => {
+    const { warnings } = translateAbc('M:4/4\nL:1/8\nK:C\nV:a\nC2 DE F2 G2 | A2 B c2 d2 | A B c d e f g | c8 |]');
+    expect(warnings[0]).toMatch(/^Voice a, bar 2: 0\.875 of a bar long .*; groups that are not whole beats: "B" 0\.5 beats\)$/);
+    // Notes written apart are not beat groups, so no group is named.
+    expect(warnings[1]).toMatch(/^Voice a, bar 3: 0\.875 of a bar long \([^;]*\)$/);
+    const compound = translateAbc('M:6/8\nL:1/8\nK:C\nV:a\nC2D EF G3 | c6 |]').warnings;
+    expect(compound[0]).toMatch(/groups that are not whole beats: "EF" 0\.667 beats\)$/);
+  });
+
+  it('reads a sharp written after its note as that note\'s sharp, and says so', () => {
+    // # means nothing else in ABC; the chord symbol in quotes keeps its own spelling.
+    const fixed = translateAbc('L:1/8\nK:C\nV:a\n"C#m"[C#EG]4 F#,2 c#\'2 | G##8 |]');
+    const written = translateAbc('L:1/8\nK:C\nV:a\n"C#m"[^CEG]4 ^F,2 ^c\'2 | ^^G8 |]');
+    expect(fixed.tracks).toEqual(written.tracks);
+    expect(fixed.corrections).toEqual(["Line 4: C# → ^C, F#, → ^F,, c#' → ^c', G## → ^^G"]);
+  });
+
+  it('reads the digit after a postfix sharp as a length only while the bars still fit', () => {
+    // `c#3` as ^c lasting 3 units fills the bar; `F#5` among octave-numbered names overruns it.
+    expect(translateAbc('L:1/8\nK:D\nV:a\nA2 c#3 e2 c# | d8 |]').corrections).toEqual(['Line 4: c# → ^c, c# → ^c']);
+    expect(() => translateAbc('L:1/8\nK:D\nV:a\nA4 D5 F#5 D5 E5 z | d8 |]'))
+      .toThrow(/Line 4: "F#5" was read as a sharp lasting 5 L: units.*octave number.*F#5 → \^f/);
+  });
+
+  it('explains that a sharp goes before the note when a note carries one on both sides', () => {
+    expect(() => translateAbc('K:C\nV:a\n^C#8 |]')).toThrow(/unsupported ABC at "#8.*sharp before the note/);
   });
 
   it('translates an accidental written after its note as that note\'s accidental, and says so', () => {

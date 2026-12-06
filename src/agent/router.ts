@@ -24,7 +24,7 @@ export type SessionDepth = 'light' | 'full';
 export interface SessionTask {
   instruction: string;
   needsSynthesis: boolean;
-  /** How much composing the brief needs; 'light' work writes its score without a thinking pass. */
+  /** Whether the brief invents musical material; 'light' work, whose notes are given or kept, writes without a thinking pass. */
   depth: SessionDepth;
 }
 
@@ -65,7 +65,7 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
           depth: {
             type: 'string',
             enum: ['light', 'full'],
-            description: 'How much composing the work needs. light: the target is already clear and small, so the music can be written straight down (a short piece with a few voices, a familiar tune, a stepwise sketch, or an edit to one or two voices, the tempo or the mix). full: musical decisions are still open across the piece (an original complete piece, a style change, a multi-section arrangement, or extending the form).',
+            description: 'Whether the work invents musical material. light: the notes are given or kept (a familiar or hummed tune; a change of sound, tempo or mix; an edit that keeps the existing material). full: the work invents a melody, theme, harmony or form, at any length (an original piece, an accompaniment, a stepwise sketch, a style change, an extension of the form).',
           },
         },
         required: ['instruction', 'needsSynthesis', 'depth'],

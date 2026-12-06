@@ -22,11 +22,20 @@ describe('checkTonality', () => {
     expect(warning).not.toContain('Ab');
   });
 
-  it('names long strong-beat notes that are not in the planned chord', () => {
-    const score = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nD4 E4 | G8 |]');
+  it('names long strong-beat notes outside the planned chord that no step joins to the notes around them', () => {
+    const score = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nC2 A2 D4 | G8 |]');
     expect(checkTonality(score, plan('| C | G |', 2), true)).toEqual([
       expect.stringContaining('m 1: C / D4'),
     ]);
+  });
+
+  it('hears appoggiaturas, suspensions and passing notes on strong beats as embellishments', () => {
+    const appoggiatura = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nD4 C4 | G8 |]');
+    expect(checkTonality(appoggiatura, plan('| C | G |', 2), true)).toEqual([]);
+    const suspension = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nc8 | c4 B4 |]');
+    expect(checkTonality(suspension, plan('| C | G |', 2), true)).toEqual([]);
+    const passing = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nE2 G2 A2 B2 | c8 |]');
+    expect(checkTonality(passing, plan('| C | C |', 2), true)).toEqual([]);
   });
 
   it('checks only the key when there is no plan', () => {
