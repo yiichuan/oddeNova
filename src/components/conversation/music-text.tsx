@@ -1,5 +1,10 @@
 import type { Element, ElementContent, Root } from 'hast';
 import { BUILTIN_SYNTHS, DRUM_MACHINE_ALIAS_MAP, MELODIC_SAMPLES, SAMPLE_ALLOWLIST } from '../../lib/sample-allowlist';
+import {
+  CANDIDATE_LABEL_MAX_LENGTH,
+  CANDIDATE_SOUND_TARGET_SOURCE,
+  extractCandidateSoundId,
+} from '../../lib/conversation-sounds';
 
 const musicTokenClass = 'rounded-[2px] bg-brand-accent/20 px-1 box-decoration-clone';
 
@@ -31,7 +36,10 @@ const chordWord = /和弦|chords?\b/i;
  * `{钢琴@piano}`. Only the text before `@` shows; it becomes a key that sounds
  * that layer's actual instrument (see NoteKey / SoundKey).
  */
-const voiceMarkerPattern = /\{([^{}@\n]{1,48})@(sample:[^{}@\s]{1,128}|[^{}@\s]{1,48})\}/g;
+const voiceMarkerPattern = new RegExp(
+  `\\{([^{}@\\n]{1,${CANDIDATE_LABEL_MAX_LENGTH}})@(${CANDIDATE_SOUND_TARGET_SOURCE}|[^{}@\\s]{1,48})\\}`,
+  'g',
+);
 const exactPitch = new RegExp(`^${pitch}$`);
 
 /** The reply text as the reader sees it: tagged notes and instruments without their layer. */
@@ -145,9 +153,10 @@ function tokenNodes(text: string, context: 'prose' | 'code'): ElementContent[] {
 
 // A tagged note sounds on its layer; any other tagged text is an instrument key.
 function voiceKey(label: string, layer: string): ElementContent {
-  if (layer.startsWith('sample:')) return {
+  const candidateId = extractCandidateSoundId(layer);
+  if (candidateId !== null) return {
     type: 'element', tagName: 'button',
-    properties: { type: 'button', 'data-music-token': 'sound', dataMusicCandidate: layer.slice('sample:'.length) },
+    properties: { type: 'button', 'data-music-token': 'sound', dataMusicCandidate: candidateId },
     children: [{ type: 'text', value: label }],
   };
   return exactPitch.test(label) ? {

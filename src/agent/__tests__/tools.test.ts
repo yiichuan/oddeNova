@@ -43,7 +43,7 @@ it('rejects the wrong selected variant at validate, commit and implicit finaliza
   expect(await validateCommittedCode(state.code, true, state)).toMatchObject(mismatch);
   state.code = 's("hh:1")';
   vi.mocked(inspectTracks).mockResolvedValueOnce([{ track: 'main', events: 1, pitchless: 0,
-    nanGain: 0, preview: 'hh', usesSelectedSound: true }]);
+    nanGain: 0, preview: 'hh', sounds: [{ sound: 'hh', variant: 1 }] }]);
   await expect(getHandler('commit')({}, { state })).rejects.toBeInstanceOf(CommitSignal);
 });
 

@@ -15,7 +15,10 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
 vi.mock('../../../lib/humming-storage', () => hummingMocks);
-vi.mock('../../../lib/conversation-sounds', () => ({ findCandidateSound: vi.fn() }));
+vi.mock('../../../lib/conversation-sounds', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../lib/conversation-sounds')>(),
+  findCandidateSound: vi.fn(),
+}));
 
 function setMobileViewport(matches: boolean) {
   const listeners = new Set<(event: MediaQueryListEvent) => void>();

@@ -4,7 +4,7 @@
 // terminal — it throws CommitSignal which the loop catches.
 
 import { FEATURE_OPTIONS } from '../lib/sample-search';
-import type { CandidateSound } from '../lib/conversation-sounds';
+import { matchesCandidateSound, type CandidateSound } from '../lib/conversation-sounds';
 import { searchSamples } from './search-samples';
 import { DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } from '../lib/sample-search-batch';
 import type { SessionProgress } from './progress';
@@ -312,9 +312,10 @@ async function validateState(state: AgentState, zh: boolean): Promise<ToolResult
     const selected = state.selectedSound;
     const layers = layersByName(state.code);
     const sameShared = state.baselineShared === sharedCode(state.code);
-    const tracks = await inspectTracks(state.code, Math.max(1, getStrudelLoopCycles(state.code)), selected);
-    const applied = tracks.some(track => track.usesSelectedSound && !(sameShared && layers[track.track] !== undefined
-      && state.baselineLayers?.[track.track] === layers[track.track]));
+    const tracks = await inspectTracks(state.code, Math.max(1, getStrudelLoopCycles(state.code)));
+    const applied = tracks.some(track => track.sounds?.some(played => matchesCandidateSound(played, selected))
+      && !(sameShared && layers[track.track] !== undefined
+        && state.baselineLayers?.[track.track] === layers[track.track]));
     if (!applied) return { ok: false, error: zh
       ? `新建或修改的声部没有演奏所选音色 ${selected.playback}。请修正对应声部的 sound=，保留变体编号，再校验。`
       : `No edited or new part plays the selected sound ${selected.playback}. Correct the voice's sound= including its variant index, then validate again.` };

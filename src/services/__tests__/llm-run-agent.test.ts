@@ -804,6 +804,34 @@ describe('Router and Session integration', () => {
     expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 
+  it('routes an ungrounded audition draft through the catalog before replying', async () => {
+    const text = '主音旋律的音色我想换下，再提供几个选择';
+    const variantId = 'cd'.repeat(32);
+    loadSampleCatalogMock.mockResolvedValueOnce({
+      schemaVersion: 1,
+      samples: [{ key: 'gm_epiano1', aliases: [], summary: 'Electric piano', variants: [
+        { id: variantId, index: 0, playback: 's("gm_epiano1:0")', rootNote: null, features: null },
+      ] }],
+    });
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('点开听 {轻微颤音锯齿@sample:invented}'))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['gm_epiano1'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond(`试试 {柔和电钢琴@sample:${variantId}}。`));
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ gm_epiano1: 'Electric piano' }) })));
+    try {
+      await expect(runConversationTurn(request(text))).resolves.toEqual({
+        kind: 'reply', route: 'inspect', text: `试试 {柔和电钢琴@sample:${variantId}}。`,
+      });
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).toContain(text);
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).not.toContain('invented');
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('offers verified catalog sounds in prose and applies the same variant when the user names one', async () => {
     const variantId = 'ab'.repeat(32);
     const openHat = { id: variantId, index: 2, playback: 's("oh:2")', rootNote: null, articulation: null, features: null };

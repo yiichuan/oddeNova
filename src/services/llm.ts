@@ -48,7 +48,13 @@ import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
 import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
 import { appendNextSteps, parseNextSteps, visibleReplyText } from './suggestions';
-import { type CandidateSound, candidateSoundMarker, findCandidateSound, keepCandidateSoundMarkers } from '../lib/conversation-sounds';
+import {
+  type CandidateSound,
+  containsCandidateSoundId,
+  findCandidateSound,
+  formatScoreVoiceSound,
+  keepCandidateSoundMarkers,
+} from '../lib/conversation-sounds';
 
 // ===========================================================================
 // Dual-provider client management.
@@ -733,14 +739,22 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     activeStage = value;
     onProgress?.({ kind: 'router_stage', stage: value });
   };
-  const answerUser = async (history: ChatMsg[], message: string, result: unknown, soundIds?: ReadonlySet<string>) => {
+  const answerUser = async (
+    history: ChatMsg[],
+    message: string,
+    result: unknown,
+    options?: { auditionSoundIds?: ReadonlySet<string> },
+  ) => {
     stage('reply');
     try {
-      const onDelta = onProgress && !soundIds ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
+      const auditionMode = options?.auditionSoundIds !== undefined;
+      const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
       const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta);
-      const body = soundIds ? visibleReplyText(answer) : answer;
-      const reply = keepCandidateSoundMarkers(body, soundIds) || (isZh()
-        ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.');
+      const body = auditionMode ? visibleReplyText(answer) : answer;
+      const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
+      const reply = stripped || (auditionMode
+        ? (isZh() ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
+        : answer);
       if (onProgress) {
         onProgress({ kind: 'router_reply_complete', text: reply });
         await waitForProgress(ROUTER_STREAM_BATCH_MS + ROUTER_STREAM_LINE_REVEAL_MS, signal);
@@ -821,8 +835,12 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       } });
       trace?.({ from: 'session', to: 'router', label: '返回作品证据', data: facts, durationMs: performance.now() - inspectionStarted });
       await progress?.finish();
-      const answer = await answerUser(preparedHistory, preparedUserContent, facts,
-        soundCandidates && new Set(soundCandidates.map(candidate => candidate.variantId)));
+      const answer = await answerUser(
+        preparedHistory,
+        preparedUserContent,
+        facts,
+        soundCandidates ? { auditionSoundIds: new Set(soundCandidates.map(candidate => candidate.variantId)) } : undefined,
+      );
       trace?.({ from: 'router', to: 'client', label: '根据作品证据回复', data: { answer } });
       return { kind: 'reply', route: 'inspect', text: answer };
     }
@@ -831,7 +849,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const candidateId = task.sampleCandidateId;
     const offered = candidateId && preparedHistory.some(message => message.role === 'assistant'
       && typeof message.content === 'string'
-      && [...message.content.matchAll(candidateSoundMarker)].some(match => match[2] === candidateId));
+      && containsCandidateSoundId(message.content, candidateId));
     const candidate = offered ? await findCandidateSound(candidateId).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if (candidateId && !candidate) {
@@ -852,7 +870,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       ...(candidate && { selectedSound: {
         variantId: candidateId,
         playback: candidate.playback,
-        scoreVoiceSound: candidate.sound + (candidate.variant === undefined ? '' : ':' + candidate.variant),
+        scoreVoiceSound: formatScoreVoiceSound(candidate),
         instruction: 'The user explicitly chose this exact catalog variant. Set sound= in the requested ABC/drum voice to the complete scoreVoiceSound including its index. The preview note only demonstrates the sound; keep the part’s notes unless the user asks to change them. Reuse this catalog result and do not substitute another sound.',
       } }),
       // Current IDs for editCode; the score itself comes with the task.

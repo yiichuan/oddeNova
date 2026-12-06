@@ -1,4 +1,5 @@
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
+import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
@@ -111,7 +112,7 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     && typeof properties.instruction === 'string' && properties.instruction.trim()
     && typeof properties.needsSynthesis === 'boolean'
     && (properties.depth === undefined || properties.depth === 'light' || properties.depth === 'full')
-    && (properties.sampleCandidateId === undefined || typeof properties.sampleCandidateId === 'string' && /^[\w-]{1,128}$/.test(properties.sampleCandidateId))) {
+    && (properties.sampleCandidateId === undefined || typeof properties.sampleCandidateId === 'string' && isValidCandidateSoundId(properties.sampleCandidateId))) {
     return { kind: 'execute', task: {
       instruction: properties.instruction.trim(),
       needsSynthesis: properties.needsSynthesis,
@@ -183,12 +184,18 @@ export async function routeConversation(
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
   ];
   const decision = await requestRouter(llm, messages, ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
-  if (decision.kind !== 'reply' || sessionContext.entryPoint !== 'suggestion') return decision;
-  return requestRouter(llm, [
-    ...messages,
-    { role: 'assistant', content: decision.text },
-    { role: 'user', content: SELECTED_OPTION_CHECK },
-  ], ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
+  const resolved = decision.kind === 'reply' && sessionContext.entryPoint === 'suggestion'
+    ? await requestRouter(llm, [
+      ...messages,
+      { role: 'assistant', content: decision.text },
+      { role: 'user', content: SELECTED_OPTION_CHECK },
+    ], ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry)
+    : decision;
+  if (resolved.kind === 'reply' && hasCandidateSoundMarker(resolved.text)) {
+    // A reply cannot supply its own candidate IDs. Inspect using the user's request.
+    return { kind: 'inspect', question: userContent.trim().slice(0, 500), includeSoundCandidates: true };
+  }
+  return resolved;
 }
 
 export async function answerWithSessionResult(

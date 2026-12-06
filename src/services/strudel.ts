@@ -5,8 +5,7 @@ import { renderOfflineAudio } from '../lib/offline-render';
 import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors';
 import { encodeWav16 } from '../lib/wav';
 import { t } from '../lib/i18n';
-import type { CandidateSound } from '../lib/conversation-sounds';
-import { findUnknownSamples, normalizeGmSampleNames } from '../lib/sample-allowlist';
+import { findUnknownSamples } from '../lib/sample-allowlist';
 import { findUnknownChords, type VoicingRegistry } from '../lib/chord-symbols';
 import { registerSoundfonts } from '../lib/soundfont-loader';
 import { FEATURED_SAMPLE_INDEX, loadSampleIndex } from '../lib/sample-index-hosts';
@@ -2626,7 +2625,8 @@ export interface TrackInspection {
   preview: string;
   /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
   pitchless: number;
-  usesSelectedSound?: boolean;
+  /** Distinct sound + variant index pairs played by this track (with bank prefix applied). */
+  sounds?: { sound: string; variant: number }[];
   /** Onsets whose gain is not a number. */
   nanGain: number;
   /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
@@ -2645,14 +2645,14 @@ const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr
  * NaN gain, and a one-line preview of the first sounding cycle. Needs the
  * engine's evalScope to have run.
  */
-export async function inspectTracks(code: string, cycles: number, selectedSound?: CandidateSound): Promise<TrackInspection[]> {
+export async function inspectTracks(code: string, cycles: number): Promise<TrackInspection[]> {
   const instrumented = instrumentTracks(code);
   const slot = instrumented
     ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
     : { name: 'main', code: cleanForQuery(code) };
   const names = instrumented ? instrumented.names : ['main'];
-  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[] }>(
-    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [] }]),
+  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[]; soundKeys: Set<string> }>(
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [], sounds: [], soundKeys: new Set() }]),
   );
   await forEachOnset([slot], cycles, (part, hap) => {
     const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
@@ -2662,10 +2662,14 @@ export async function inspectTracks(code: string, cycles: number, selectedSound?
     const begin = Number((hap.whole ?? hap.part).begin.valueOf());
     entry.events++;
     const sound = typeof value.s === 'string' ? value.s : undefined;
-    if (selectedSound && sound) {
+    if (sound) {
       const name = value.bank ? `${value.bank}_${sound}` : sound;
-      if (normalizeGmSampleNames(name.toLowerCase()) === normalizeGmSampleNames(selectedSound.sound.toLowerCase())
-        && Number(value.n ?? 0) === (selectedSound.variant ?? 0)) entry.usesSelectedSound = true;
+      const variant = Number(value.n ?? 0);
+      const key = `${name.toLowerCase()}:${variant}`;
+      if (!entry.soundKeys.has(key)) {
+        entry.soundKeys.add(key);
+        entry.sounds!.push({ sound: name, variant });
+      }
     }
     if (value.note === undefined && value.freq === undefined && value.n !== undefined
       && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
@@ -2684,7 +2688,7 @@ export async function inspectTracks(code: string, cycles: number, selectedSound?
       entry.tokens.push({ begin, text: String(value.note ?? value.freq ?? value.n ?? sound ?? value.value ?? '?') });
     }
   });
-  return [...stats.values()].map(({ tokens, firstCycle, ...entry }) => ({
+  return [...stats.values()].map(({ tokens, firstCycle, soundKeys: _, ...entry }) => ({
     ...entry,
     preview: tokens.length
       ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`
