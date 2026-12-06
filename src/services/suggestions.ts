@@ -71,7 +71,7 @@ function parseOptionsBlock(text: string): StepwiseChoice | null {
 }
 
 /** The start of a `{note@layer}` / `{钢琴@layer}` tag at the end of a streaming reply. */
-const PARTIAL_VOICE_MARKER = /\{[^{}\n]{0,72}$/;
+const PARTIAL_VOICE_MARKER = /\{[^{}\n]{0,184}$/;
 
 /**
  * The part of a streaming reply to show while it arrives: everything before

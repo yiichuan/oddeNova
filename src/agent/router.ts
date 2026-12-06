@@ -16,7 +16,7 @@ export interface SessionVersion {
 
 export type RouterDecision =
   | { kind: 'reply'; text: string }
-  | { kind: 'inspect'; question: string }
+  | { kind: 'inspect'; question: string; includeSoundCandidates?: boolean }
   | { kind: 'execute'; task: SessionTask };
 
 export type SessionDepth = 'light' | 'full';
@@ -26,6 +26,8 @@ export interface SessionTask {
   needsSynthesis: boolean;
   /** How much composing the brief needs; 'light' work writes its score without a thinking pass. */
   depth: SessionDepth;
+  /** A catalog variant explicitly adopted from a prior reply. */
+  sampleCandidateId?: string;
 }
 
 interface RouterContext {
@@ -43,10 +45,13 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'inspectSession',
-      description: 'Read facts from the current composition and its preceding version.',
+      description: 'Read composition facts or request playable catalog candidates for the user to compare.',
       parameters: {
         type: 'object',
-        properties: { question: { type: 'string' } },
+        properties: {
+          question: { type: 'string' },
+          includeSoundCandidates: { type: 'boolean', description: 'Include playable catalog candidates when the user asks to compare sounds.' },
+        },
         required: ['question'],
         additionalProperties: false,
       },
@@ -62,6 +67,7 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
         properties: {
           instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and for a stepwise step, the step (sketch, development or finish) and what it develops (a role, or a stretch of form).' },
           needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
+          sampleCandidateId: { type: 'string', description: 'Exact variant ID from an earlier {label@sample:ID} in this conversation, when the user has chosen it.' },
           depth: {
             type: 'string',
             enum: ['light', 'full'],
@@ -93,20 +99,25 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     throw new InvalidRouterResponse('Expected a delegation object');
   }
   const properties = args as Record<string, unknown>;
-  if (name === 'inspectSession' && Object.keys(properties).length === 1
+  if (name === 'inspectSession'
+    && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates')
+    && (properties.includeSoundCandidates === undefined || typeof properties.includeSoundCandidates === 'boolean')
     && typeof properties.question === 'string' && properties.question.trim()) {
-    return { kind: 'inspect', question: properties.question.trim() };
+    return { kind: 'inspect', question: properties.question.trim(),
+      ...(properties.includeSoundCandidates && { includeSoundCandidates: true }) };
   }
   if (name === 'executeSession'
-    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis', 'depth'].includes(key))
+    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis', 'depth', 'sampleCandidateId'].includes(key))
     && typeof properties.instruction === 'string' && properties.instruction.trim()
     && typeof properties.needsSynthesis === 'boolean'
-    && (properties.depth === undefined || properties.depth === 'light' || properties.depth === 'full')) {
+    && (properties.depth === undefined || properties.depth === 'light' || properties.depth === 'full')
+    && (properties.sampleCandidateId === undefined || typeof properties.sampleCandidateId === 'string' && /^[\w-]{1,128}$/.test(properties.sampleCandidateId))) {
     return { kind: 'execute', task: {
       instruction: properties.instruction.trim(),
       needsSynthesis: properties.needsSynthesis,
       // A missing depth keeps the thorough path.
       depth: properties.depth === 'light' ? 'light' : 'full',
+      ...(properties.sampleCandidateId && { sampleCandidateId: properties.sampleCandidateId }),
     } };
   }
   throw new InvalidRouterResponse('Invalid delegation');

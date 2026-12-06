@@ -126,6 +126,7 @@ export interface RunAgentOptions {
   locale: 'zh' | 'en';
   systemPrompt: string;
   llm: LLMCaller;
+  selectedSound?: AgentState['selectedSound'];
   sampleSearch?: ToolContext['sampleSearch'];
   maxIter?: number;
   timeoutMs?: number;
@@ -401,6 +402,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
   const state: AgentState = {
     code: initialCode || '',
+    selectedSound: opts.selectedSound,
     finalCode: null,
     // Score tracks and layers the run starts with: validate keeps score tracks
     // as written and leaves untouched layers of older pieces alone.

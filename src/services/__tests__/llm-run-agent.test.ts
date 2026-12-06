@@ -11,6 +11,13 @@ const getActivePersonaSyncMock = vi.hoisted(() => vi.fn((): { id: string; name: 
   prompt: 'CUSTOM_PERSONA',
 })));
 const openAIChatCreateMock = vi.hoisted(() => vi.fn());
+const loadSampleCatalogMock = vi.hoisted(() => vi.fn());
+
+vi.mock('../../lib/sample-search', async importOriginal => {
+  const sampleSearch = await importOriginal<typeof import('../../lib/sample-search')>();
+  loadSampleCatalogMock.mockImplementation(sampleSearch.loadSampleCatalog);
+  return { ...sampleSearch, loadSampleCatalog: loadSampleCatalogMock };
+});
 
 vi.mock('../auth-service', () => ({ getAccessToken: async () => 'signed-in-token' }));
 
@@ -797,6 +804,51 @@ describe('Router and Session integration', () => {
     expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 
+  it('offers verified catalog sounds in prose and applies the same variant when the user names one', async () => {
+    const variantId = 'ab'.repeat(32);
+    const openHat = { id: variantId, index: 2, playback: 's("oh:2")', rootNote: null, articulation: null, features: null };
+    const catalog = { schemaVersion: 1, samples: [{ key: 'oh', aliases: [], category: 'hi-hat', summary: 'short open hat', variants: [openHat] }] };
+    loadSampleCatalogMock.mockResolvedValueOnce(catalog).mockResolvedValueOnce(catalog);
+    const label = `{短尾开镲@sample:${variantId}}`;
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'inspectSession', { question: 'Short, light hi-hat', includeSoundCandidates: true }))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['oh'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond(`试试 ${label}。{沙锤@sample:invented} 也可以作为方向。\n\n[[options]]\n- 换开镲`));
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true,
+      json: async () => url.endsWith('/guide.json') ? { oh: 'short open hat' } : {},
+    })));
+    try {
+      const offer = await runConversationTurn(request('踩镲的声音不好听，给几个选择'));
+      expect(offer).toEqual({ kind: 'reply', route: 'inspect', text: `试试 ${label}。沙锤 也可以作为方向。` });
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).toContain(variantId);
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+        ...editTask(), instruction: 'Replace the hi-hat with the short open hat.', sampleCandidateId: variantId,
+      }));
+      runAgentLoopMock.mockResolvedValueOnce({ code: openHat.playback, explanation: 'Changed the hi-hat', iterations: 1, committed: true });
+      const result = await runConversationTurn(request('用刚才那个短尾开镲', {
+        history: [{ role: 'assistant', content: offer.kind === 'reply' ? offer.text : '' }],
+      }));
+      expect(result).toMatchObject({ kind: 'execute', result: { committed: true, code: openHat.playback } });
+      const brief = JSON.parse(runAgentLoopMock.mock.calls[0][0].instruction);
+      expect(brief.selectedSound).toMatchObject({ variantId, playback: openHat.playback, scoreVoiceSound: 'oh:2' });
+      expect(runAgentLoopMock.mock.calls[0][0].selectedSound).toMatchObject({ sound: 'oh', variant: 2 });
+      expect(anthropicStreamMock).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not edit the score if Router references a candidate it did not offer', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', { ...editTask(), sampleCandidateId: 'invented' }));
+    await expect(runConversationTurn(request('Use that one', {
+      history: [{ role: 'user', content: '{made up@sample:invented}' }],
+    }))).resolves.toMatchObject({ kind: 'reply', route: 'reply' });
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
   it('gives routing and read-only replies the already transcribed humming notes', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('The note is C sharp.'))
       .mockReturnValueOnce(respond('You hummed C♯4.'));
@@ -1157,7 +1209,8 @@ describe('Router and Session integration', () => {
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream());
     await expect(runConversationTurn(request('Lower the kick.'))).resolves.toMatchObject({ kind: 'execute' });
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
-    expect(openAIChatCreateMock.mock.calls[0][0].tools).toHaveLength(2);
+    expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
+      .toEqual(['inspectSession', 'executeSession']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
   });
 });

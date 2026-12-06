@@ -4,7 +4,9 @@
 // terminal — it throws CommitSignal which the loop catches.
 
 import { FEATURE_OPTIONS } from '../lib/sample-search';
-import { parseSampleSearchInput, DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } from '../lib/sample-search-batch';
+import type { CandidateSound } from '../lib/conversation-sounds';
+import { searchSamples } from './search-samples';
+import { DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } from '../lib/sample-search-batch';
 import type { SessionProgress } from './progress';
 import { applyScoreEdits, type ScoreEdits } from './score-edits';
 import { describeEditTargets } from './score-layout';
@@ -23,10 +25,11 @@ import { normalizeGmSampleNames } from '../lib/sample-allowlist';
 import { AbcError, translateAbc, type ScoreTrack } from './abc-score';
 import { DrumError, translateDrums, type Meter } from './drum-grid';
 import { checkTonality } from './score-tonality';
-import { describeIntegrityIssue, integrityIssues, normalizeTrack } from './score-integrity';
+import { describeIntegrityIssue, integrityIssues, layersByName, sharedCode, normalizeTrack } from './score-integrity';
 import { DEVELOPMENTS, PlanError, checkPlan, describePlanDecisions, parsePlan, type ScorePlan } from './score-plan';
 
 export interface AgentState {
+  selectedSound?: CandidateSound;
   code: string;
   finalCode: string | null;
   /** The last score writeScore accepted with warnings, to catch an unchanged resend. */
@@ -305,6 +308,17 @@ async function validateState(state: AgentState, zh: boolean): Promise<ToolResult
     return { ok: false, error: (zh ? '代码与谱子不对应: ' : 'Code does not match the score: ')
       + issues.map(issue => describeIntegrityIssue(issue, zh)).join(' ') };
   }
+  if (state.selectedSound) {
+    const selected = state.selectedSound;
+    const layers = layersByName(state.code);
+    const sameShared = state.baselineShared === sharedCode(state.code);
+    const tracks = await inspectTracks(state.code, Math.max(1, getStrudelLoopCycles(state.code)), selected);
+    const applied = tracks.some(track => track.usesSelectedSound && !(sameShared && layers[track.track] !== undefined
+      && state.baselineLayers?.[track.track] === layers[track.track]));
+    if (!applied) return { ok: false, error: zh
+      ? `新建或修改的声部没有演奏所选音色 ${selected.playback}。请修正对应声部的 sound=，保留变体编号，再校验。`
+      : `No edited or new part plays the selected sound ${selected.playback}. Correct the voice's sound= including its variant index, then validate again.` };
+  }
   return result;
 }
 
@@ -316,7 +330,7 @@ async function validateState(state: AgentState, zh: boolean): Promise<ToolResult
 export async function validateCommittedCode(
   code: string,
   isZh = true,
-  baseline: Pick<AgentState, 'scoreTracks' | 'baselineLayers' | 'baselineShared'> = {},
+  baseline: Pick<AgentState, 'selectedSound' | 'scoreTracks' | 'baselineLayers' | 'baselineShared'> = {},
 ): Promise<ToolResult> {
   return validateState({ code, finalCode: null, ...baseline }, isZh);
 }
@@ -569,38 +583,7 @@ export const TOOLS: ToolDef[] = [
     name: 'searchSamples',
     description: '按声部类别和听感批量查找内置采样，一次检索多组已确定需求，结果按 id 分组。新增或替换已标注库音色前使用；同需求结果可复用，需后续判断的需求可补查。目录类别优先；听感是软参考。',
     parameters: sampleSearchParameters(true),
-    handler: async (args, ctx) => {
-      const zh = ctx.isZh ?? true;
-      let input: ReturnType<typeof parseSampleSearchInput>;
-      try {
-        input = parseSampleSearchInput(args);
-      } catch {
-        return { ok: false, error: zh
-          ? '无效的采样查询：queries 需为非空数组且 id 唯一，limit 需为正整数。请检查听感条件与曲风 ID。'
-          : 'Invalid sample queries: provide a nonempty queries array with unique ids, positive integer target limits, and valid listening features and style IDs.' };
-      }
-      if (!ctx.sampleSearch) {
-        return { ok: false, error: zh ? '当前会话未启用音色检索。' : 'Sample search is unavailable in this session.' };
-      }
-      try {
-        const results = await ctx.sampleSearch({ queries: input.queries });
-        const withNotices = results.map(result => result.ok ? {
-          ...result, notice: result.candidates.length ? undefined : zh
-            ? '没有匹配候选，可调整此组条件补查，或改用速查表中的内置合成器与常用鼓名。'
-            : 'No matches; refine this query, or fall back to the built-in synths and common drum names in the cheat sheet.',
-        } : result);
-        // Historical calls/replays keep their single-query result shape.
-        if (input.legacy) {
-          const result = withNotices[0];
-          return result.ok
-            ? { ok: true, data: { candidates: result.candidates, notice: result.notice } }
-            : { ok: false, error: result.error };
-        }
-        return { ok: true, data: { results: withNotices } };
-      } catch {
-        return { ok: false, error: zh ? '音色检索暂不可用，可稍后补查，或改用速查表中的内置合成器与常用鼓名继续创作。' : 'Sample search unavailable; retry later, or continue with the built-in synths and common drum names in the cheat sheet.' };
-      }
-    },
+    handler: searchSamples,
   },
 
   {

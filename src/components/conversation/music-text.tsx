@@ -31,7 +31,7 @@ const chordWord = /和弦|chords?\b/i;
  * `{钢琴@piano}`. Only the text before `@` shows; it becomes a key that sounds
  * that layer's actual instrument (see NoteKey / SoundKey).
  */
-const voiceMarkerPattern = /\{([^{}@\n]{1,24})@([^{}@\s]{1,48})\}/g;
+const voiceMarkerPattern = /\{([^{}@\n]{1,48})@(sample:[^{}@\s]{1,128}|[^{}@\s]{1,48})\}/g;
 const exactPitch = new RegExp(`^${pitch}$`);
 
 /** The reply text as the reader sees it: tagged notes and instruments without their layer. */
@@ -145,6 +145,11 @@ function tokenNodes(text: string, context: 'prose' | 'code'): ElementContent[] {
 
 // A tagged note sounds on its layer; any other tagged text is an instrument key.
 function voiceKey(label: string, layer: string): ElementContent {
+  if (layer.startsWith('sample:')) return {
+    type: 'element', tagName: 'button',
+    properties: { type: 'button', 'data-music-token': 'sound', dataMusicCandidate: layer.slice('sample:'.length) },
+    children: [{ type: 'text', value: label }],
+  };
   return exactPitch.test(label) ? {
     type: 'element', tagName: 'button',
     properties: { type: 'button', 'data-music-token': 'pitch', dataMusicNote: label, dataMusicLayer: layer },

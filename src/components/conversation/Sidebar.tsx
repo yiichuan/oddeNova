@@ -1,5 +1,6 @@
 import type { ImageAttachment } from '../../lib/image-attachments';
 import { useEffect, useRef, useState } from 'react';
+import type { CandidateSound } from '../../lib/conversation-sounds';
 import type { SessionSummary } from '../../../shared/session-api';
 import type { ChatEntryPoint, ChatMessage, InputMode } from '../../hooks/useChat';
 import { t } from '../../lib/i18n';
@@ -69,6 +70,7 @@ interface SidebarProps {
   onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
   onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
   onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: (sound: CandidateSound) => void | Promise<unknown>;
   onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
   onPauseCode?: () => void;
@@ -139,6 +141,7 @@ export default function Sidebar({
   onSeekBar,
   onPlayNote,
   onPlaySound,
+  onPlayCandidateSound,
   onPlayChord,
   onPlayCode,
   onPauseCode,
@@ -289,6 +292,7 @@ export default function Sidebar({
             onSeekBar={onSeekBar}
             onPlayNote={onPlayNote}
             onPlaySound={onPlaySound}
+            onPlayCandidateSound={onPlayCandidateSound}
             onPlayChord={onPlayChord}
             onPlayCode={onPlayCode}
             onPauseCode={onPauseCode}

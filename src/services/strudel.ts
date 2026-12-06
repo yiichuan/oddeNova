@@ -5,7 +5,8 @@ import { renderOfflineAudio } from '../lib/offline-render';
 import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors';
 import { encodeWav16 } from '../lib/wav';
 import { t } from '../lib/i18n';
-import { findUnknownSamples } from '../lib/sample-allowlist';
+import type { CandidateSound } from '../lib/conversation-sounds';
+import { findUnknownSamples, normalizeGmSampleNames } from '../lib/sample-allowlist';
 import { findUnknownChords, type VoicingRegistry } from '../lib/chord-symbols';
 import { registerSoundfonts } from '../lib/soundfont-loader';
 import { FEATURED_SAMPLE_INDEX, loadSampleIndex } from '../lib/sample-index-hosts';
@@ -14,6 +15,7 @@ import {
   describeRegisteredSound,
   type RegisteredSoundData,
   type SoundInfo,
+  type SoundPreviewOptions,
 } from '../lib/sample-preview';
 import { trackWavExportCompleted } from '../lib/analytics';
 import { installOddenovaSyntaxHighlight } from '../lib/oddenova-syntax-highlight';
@@ -923,19 +925,25 @@ export class StrudelService {
    */
   previewSound = async (
     name: string,
-    options: { variant?: number; note?: string } = {},
+    options: SoundPreviewOptions = {},
   ): Promise<void> => {
+    options.signal?.throwIfAborted();
     if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
     await this.prepareAudioForPlayback();
     const { superdough, getAudioContext, getSound } = await import('superdough');
     const info = describeRegisteredSound(getSound(name)?.data, name);
+    if (options.exact && (!info || (options.variant ?? 0) >= info.variants)) {
+      throw new Error(t('auditionUnavailable'));
+    }
     const play = buildPreviewEvent(name, info, options);
 
     const key = `${name}:${play.value.n ?? ''}:${play.value.note ?? ''}`;
     if (!this.warmedPreviews.has(key)) {
+      options.signal?.throwIfAborted();
       await superdough({ ...play.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
       this.warmedPreviews.add(key);
     }
+    options.signal?.throwIfAborted();
     await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
   };
 
@@ -2618,6 +2626,7 @@ export interface TrackInspection {
   preview: string;
   /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
   pitchless: number;
+  usesSelectedSound?: boolean;
   /** Onsets whose gain is not a number. */
   nanGain: number;
   /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
@@ -2636,7 +2645,7 @@ const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr
  * NaN gain, and a one-line preview of the first sounding cycle. Needs the
  * engine's evalScope to have run.
  */
-export async function inspectTracks(code: string, cycles: number): Promise<TrackInspection[]> {
+export async function inspectTracks(code: string, cycles: number, selectedSound?: CandidateSound): Promise<TrackInspection[]> {
   const instrumented = instrumentTracks(code);
   const slot = instrumented
     ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
@@ -2653,6 +2662,11 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
     const begin = Number((hap.whole ?? hap.part).begin.valueOf());
     entry.events++;
     const sound = typeof value.s === 'string' ? value.s : undefined;
+    if (selectedSound && sound) {
+      const name = value.bank ? `${value.bank}_${sound}` : sound;
+      if (normalizeGmSampleNames(name.toLowerCase()) === normalizeGmSampleNames(selectedSound.sound.toLowerCase())
+        && Number(value.n ?? 0) === (selectedSound.variant ?? 0)) entry.usesSelectedSound = true;
+    }
     if (value.note === undefined && value.freq === undefined && value.n !== undefined
       && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
     if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;

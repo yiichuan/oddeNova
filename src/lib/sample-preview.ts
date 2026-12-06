@@ -78,6 +78,13 @@ export interface PreviewEvent {
   duration: number;
 }
 
+export interface SoundPreviewOptions {
+  variant?: number;
+  note?: string;
+  exact?: boolean;
+  signal?: AbortSignal;
+}
+
 export function buildPreviewEvent(
   name: string,
   info: SoundInfo | null,

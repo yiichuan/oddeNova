@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
 import { chordNotes, noteNameOf, soundForLayer, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
+import type { CandidateSound } from './lib/conversation-sounds';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
@@ -1408,6 +1409,20 @@ export default function App() {
       .catch(() => {});
   }, [strudel]);
 
+  const candidatePreview = useRef<AbortController | null>(null);
+  useEffect(() => () => candidatePreview.current?.abort(), [ownerKey, sessions.currentId, primaryNavItem]);
+  const { previewSound } = strudel;
+  const handlePlayCandidateSound = useCallback(async ({ sound, variant, note }: CandidateSound) => {
+    candidatePreview.current?.abort();
+    const controller = new AbortController();
+    candidatePreview.current = controller;
+    try {
+      await previewSound(sound, { variant, note, exact: true, signal: controller.signal });
+    } finally {
+      if (candidatePreview.current === controller) candidatePreview.current = null;
+    }
+  }, [previewSound]);
+
   /** A chord key in a reply: the chord, on the instrument the reply's version plays chords with. */
   const handlePlayChord = useCallback((code: string, name: string) => {
     const notes = chordNotes(name);
@@ -2757,6 +2772,7 @@ export default function App() {
               onSeekBar={handleSeekBar}
               onPlayNote={handlePlayNote}
               onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
               onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
@@ -3196,6 +3212,7 @@ export default function App() {
               onSeekBar={handleSeekBar}
               onPlayNote={handlePlayNote}
               onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
               onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}

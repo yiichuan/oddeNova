@@ -5,6 +5,7 @@ import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { getErrorMessage, isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
 import { strudelService, type StrudelState } from '../services/strudel';
+import type { SoundPreviewOptions } from '../lib/sample-preview';
 
 const MAX_HISTORY = 50;
 const unavailablePlayback = new PlaybackTelemetry();
@@ -161,7 +162,7 @@ export function useStrudel() {
   );
 
   const previewSound = useCallback(
-    (name: string, options?: { variant?: number; note?: string }) => strudelService.previewSound(name, options),
+    (name: string, options?: SoundPreviewOptions) => strudelService.previewSound(name, options),
     [],
   );
 

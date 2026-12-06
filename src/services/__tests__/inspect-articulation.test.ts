@@ -31,6 +31,14 @@ describe('inspectTracks articulation with the real Strudel engine', () => {
     await evalScope(import('@strudel/core'), import('@strudel/mini'), import('@strudel/tonal'));
   });
 
+  it('distinguishes the auditioned hi-hat variant from a bare hh in actual Strudel events', async () => {
+    const selected = { sound: 'hh', variant: 1, playback: 's("hh:1")' };
+    for (const [source, matches] of [['hh', false], ['hh:0', false], ['hh:1', true]] as const) {
+      const [hat] = await inspectTracks(`stack(/* @layer HAT */ s("<[${source} ~ ${source} ~]>"))`, 2, selected);
+      expect(Boolean(hat.usesSelectedSound)).toBe(matches);
+    }
+  });
+
   it('reads a dotted, off-beat lead as staccato with flat swing', async () => {
     const [lead] = await inspectTracks(DOTTED, 4);
     expect(articulationRatio(lead.notes!, CPS)).toBeLessThan(0.5);
