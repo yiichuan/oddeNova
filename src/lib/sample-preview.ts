@@ -29,7 +29,7 @@ export interface RegisteredSoundData {
   fonts?: readonly string[];
 }
 
-const BYTEBEAT_PRESET_COUNT = 15;
+export const BYTEBEAT_PRESET_COUNT = 15;
 
 export function describeRegisteredSound(
   data: RegisteredSoundData | undefined,

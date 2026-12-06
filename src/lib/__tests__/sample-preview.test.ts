@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { AUDITION_CUT_GROUP, buildPreviewEvent, describeRegisteredSound } from '../sample-preview';
+import { AUDITION_CUT_GROUP, BYTEBEAT_PRESET_COUNT, buildPreviewEvent, describeRegisteredSound } from '../sample-preview';
 // @ts-expect-error The GM registry is a plain JS module.
 import gmFonts from '../gm-fonts.js';
 
@@ -17,6 +19,18 @@ describe('describeRegisteredSound', () => {
   it('音色库与合成器：需要音符', () => {
     expect(describeRegisteredSound({ type: 'soundfont' })).toEqual({ kind: 'pitched', variants: 1 });
     expect(describeRegisteredSound({ type: 'synth' })).toEqual({ kind: 'pitched', variants: 1 });
+  });
+
+  it('bytebeat：预设数与目录中的所有候选下标一致', () => {
+    const info = describeRegisteredSound({ type: 'synth' }, 'bytebeat');
+    expect(info).toEqual({ kind: 'pitched', variants: BYTEBEAT_PRESET_COUNT });
+    const catalog = JSON.parse(readFileSync(resolve(process.cwd(), 'public/sample-annotations/catalog.json'), 'utf8')) as {
+      samples: Array<{ key: string; variants: Array<{ index: number }> }>;
+    };
+    const bytebeat = catalog.samples.find(sample => sample.key === 'bytebeat');
+    expect(bytebeat?.variants.map(variant => variant.index)).toEqual(
+      Array.from({ length: BYTEBEAT_PRESET_COUNT }, (_, index) => index),
+    );
   });
 
   it('未注册的名字返回 null', () => {

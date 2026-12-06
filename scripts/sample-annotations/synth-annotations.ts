@@ -36,10 +36,6 @@ function noise(timbre: Timbre, text: string, associations: string[], eventForm =
 const t = (brightness: string, body: string, texture_tags: string[], distortion = 'not_obvious'): Timbre =>
   ({ brightness, body, texture_tags, distortion });
 
-const bytebeatSquareSweep = voice(t('bright', 'balanced', ['buzzy', 'grainy'], 'audible'),
-  '8 位数字合成音：方波的占空比随时间缓慢扫动，音色在空洞和尖细之间来回变化，颗粒感明显。适合芯片音乐的主奏或带动态的电子音效。',
-  ['芯片音乐', 'PWM 方波', '8 位游戏机']);
-
 export const SYNTH_ANNOTATIONS: Record<string, SynthAnnotation> = {
   'sine:0': voice(t('dark', 'light', ['smooth']),
     '纯正弦波，只有基音没有泛音，圆润、干净、偏暗。低音区是贴地的次低音，中高音区像电子提示音或口哨。适合次低音、柔和铺底或做叠加的底层。',
@@ -83,7 +79,9 @@ export const SYNTH_ANNOTATIONS: Record<string, SynthAnnotation> = {
   'crackle:0': noise(t('bright', 'light', ['grainy']),
     '稀疏的随机爆裂声，一下一下的细小噼啪，像黑胶唱片的底噪或柴火的爆裂。适合 lo-fi 质感层和复古氛围。',
     ['黑胶底噪', '柴火噼啪', 'lo-fi 质感'], 'repeated_events'),
-  'bytebeat:0': bytebeatSquareSweep,
+  'bytebeat:0': voice(t('bright', 'balanced', ['buzzy', 'grainy'], 'audible'),
+    '8 位数字合成音：方波的占空比随时间缓慢扫动，音色在空洞和尖细之间来回变化，颗粒感明显。适合芯片音乐的主奏或带动态的电子音效。',
+    ['芯片音乐', 'PWM 方波', '8 位游戏机']),
   'bytebeat:1': voice(t('bright', 'balanced', ['grainy', 'rough'], 'audible'),
     '数字故障感的 bytebeat：音高和音量被公式切成断断续续的碎片，夹杂下滑的噪声，粗糙、躁动。适合故障电子乐的音效和过渡，不适合作稳定旋律。',
     ['故障音效', '电路弯曲', '数字噪声'], 'mixed'),
@@ -126,5 +124,4 @@ export const SYNTH_ANNOTATIONS: Record<string, SynthAnnotation> = {
   'bytebeat:14': voice(t('balanced', 'balanced', ['rough', 'buzzy'], 'audible'),
     '只有极少几级的阶梯波，量化非常粗，像低位深的复古数字设备，嗡鸣粗糙。适合低保真的芯片音色和刻意破碎的质感。',
     ['低位深', '复古数字设备', '降采样']),
-  'bytebeat:15': bytebeatSquareSweep,
 };

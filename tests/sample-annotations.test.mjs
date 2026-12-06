@@ -17,7 +17,7 @@ describe('sample inventory and category policy',()=>{
   expect(files.find(f=>f.key==='piano').rootNote).not.toBeNull();
   expect(files.filter(f=>f.catalogKey?.startsWith('dirt_'))).toHaveLength(118);
   expect(files.filter(f=>f.library==='gm')).toHaveLength(869);
-  expect(files.filter(f=>f.key==='bytebeat')).toHaveLength(16);
+  expect(files.filter(f=>f.key==='bytebeat')).toHaveLength(15);
   expect(files.filter(f=>f.library==='featured').map(f=>f.key))
     .toEqual(['cover360_camera_flash','cover360_vocals']);
  });
