@@ -2,26 +2,26 @@ import { zh } from '../lib/i18n';
 
 const STATIC_SUGGESTIONS_ZH = [
   '最近有点失眠，想做一段安静但舒缓的旋律',
-  '140 BPM左右、情绪灰一点的Drum\'n\'Bass',
+  '节奏很快、有点灰暗的电子乐，适合深夜开车',
   '鼓是“咚 哒 咚咚 哒”，按这个感觉',
   '像走在废土上，在荒芜中前进的那种配乐',
-  '来一段Footwork，鼓点切碎',
+  '鼓点碎碎的、停不下来的跳舞音乐',
   '游乐园摩天轮升到最高处，大家突然欢呼起来',
-  '一段 House 吧，sidechain压得明显一点，像在呼吸',
-  '试试UK Garage，贝斯要有滑音，鼓组切得利落一点',
+  '一首让人想跟着点头的舞曲，低音一下一下像在呼吸',
+  '轻快的周末早晨，阳光照进厨房',
   '想要一种空灵、温柔、被治愈的感觉',
   '从简单的旋律，开始创作',
 ];
 
 const STATIC_SUGGESTIONS_EN = [
   'I\'ve been having trouble sleeping lately, want something quiet and soothing',
-  'A drum\'n\'bass around 140 BPM, kind of moody',
+  'Fast, slightly gloomy electronic music for a late-night drive',
   'The drums go "boom tss boom-boom tss," something like that',
   'Like walking through a wasteland, pushing forward through the emptiness',
-  'Give me a footwork beat, chop the drums up',
+  'Restless dance music with choppy, skittering drums',
   'The ferris wheel hits the top and everyone suddenly cheers',
-  'A house track, pump the sidechain harder, make it breathe',
-  'Try a UK garage track, slide the bass around, chop the drums up cleanly',
+  'A dance track that makes you nod along, the bass pulsing like breath',
+  'A bright weekend morning, sunlight in the kitchen',
   'I want something ethereal, gentle, healing',
   'Start with a simple melody, build it out from there',
 ];
@@ -54,6 +54,8 @@ export function stepwiseOptionMessage(option: string): string {
  * it is never shown as text.
  */
 const OPTIONS_MARKER = '[[options]]';
+/** A reply shows at most this many option buttons; extra lines in the block are dropped. */
+const MAX_OPTIONS = 3;
 const optionsMarkerLine = /^[ \t]*\[\[options\]\][ \t]*$/m;
 
 /** Reads an options block, if the reply has one. */
@@ -62,10 +64,14 @@ function parseOptionsBlock(text: string): StepwiseChoice | null {
   if (!marker) return null;
   const options = text.slice(marker.index + marker[0].length).split('\n')
     .map(line => /^\s*(?:[-*•]|\d+[.)、])\s+(.*\S)\s*$/.exec(line)?.[1])
-    .filter((option): option is string => Boolean(option));
+    .filter((option): option is string => Boolean(option))
+    .slice(0, MAX_OPTIONS);
   if (options.length === 0) return null;
   return { content: text.slice(0, marker.index).trim(), options };
 }
+
+/** The start of a `{note@layer}` / `{钢琴@layer}` tag at the end of a streaming reply. */
+const PARTIAL_VOICE_MARKER = /\{[^{}\n]{0,72}$/;
 
 /**
  * The part of a streaming reply to show while it arrives: everything before
@@ -75,7 +81,9 @@ export function visibleReplyText(text: string): string {
   const marker = optionsMarkerLine.exec(text);
   if (marker) return text.slice(0, marker.index).trimEnd();
   const lastLine = text.slice(text.lastIndexOf('\n') + 1).trim();
-  return lastLine && OPTIONS_MARKER.startsWith(lastLine) ? text.slice(0, text.lastIndexOf('\n') + 1).trimEnd() : text;
+  const visible = lastLine && OPTIONS_MARKER.startsWith(lastLine) ? text.slice(0, text.lastIndexOf('\n') + 1).trimEnd() : text;
+  // A layer tag still arriving (`{B4@pa`) waits until it closes and can become a key.
+  return visible.replace(PARTIAL_VOICE_MARKER, '');
 }
 
 const numberedOption = /^[ \t]{0,3}(\d+)(?:[.)][ \t]+|[、．][ \t]*)(\S.*?)\s*$/;

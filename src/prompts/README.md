@@ -16,6 +16,7 @@ src/prompts/
 ├── modules/                  Session 系统提示词的模块（中英文并排，直接修改）
 │   ├── sample-selection.ts   依据声音特征选择采样
 │   ├── composition.ts        作曲与编曲（构思、ABC 记谱、鼓谱、演奏、自检）
+│   ├── sound-design.ts       音色设计（按发声家族设计音的轮廓、效果链参数、引擎默认与补全规则）
 │   ├── strudel-cheatsheet.ts Strudel 速查表（常驻层与函数索引）
 │   ├── code-conventions.ts   工程合法性检查（采样名、轨道写法、注释）
 │   └── types.ts              PromptModule = { zh, en }
@@ -29,14 +30,15 @@ src/prompts/
 
 ## Session 系统提示词怎样拼起来
 
-`versions/v32.ts` 按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
+`versions/v34.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
 
 1. `SAMPLE_SELECTION` 依据声音特征选择采样
 2. 人格块（`persona/oddenova.ts` 或用户自定义人格）
 3. 基础：身份与 Router 契约、语言、工作流程、迭代预算
 4. `COMPOSITION` 作曲与编曲
-5. `STRUDEL_CHEATSHEET` Strudel 速查表
-6. 提交前检查：`CODE_CONVENTIONS` + 基础里的 Commit 规则
+5. `SOUND_DESIGN` 音色设计
+6. `STRUDEL_CHEATSHEET` Strudel 速查表
+7. 提交前检查：`CODE_CONVENTIONS` + 基础里的 Commit 规则
 
 Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.ts`）。
 
@@ -44,7 +46,7 @@ Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.t
 
 | 想改的内容 | 文件 |
 |---|---|
-| 某一块音乐或 Strudel 知识（选样、作曲编曲、速查表、代码约定） | `modules/` 中对应模块，不建新版本 |
+| 某一块音乐或 Strudel 知识（选样、作曲编曲、音色设计、速查表、代码约定） | `modules/` 中对应模块，不建新版本 |
 | 通用部分（身份、语言、工作流程、迭代预算、Commit 规则），或增删、调换模块 | 新建 `versions/v{N+1}.ts`，改 `active.ts` |
 | 人格的语气 | `persona/oddenova.ts` |
 | Router 的对话、派单、进度播报 | `router.ts` |

@@ -78,8 +78,19 @@ describe('translateAbc', () => {
   it('explains that a sharp goes before the note', () => {
     expect(() => translateAbc('K:C\nV:a\n[C#EG]8 |]')).toThrow(/inside a chord at "#EG\]8 \|\]"; ABC writes a sharp before the note \(\^C, \^F\)/);
     expect(() => translateAbc('K:C\nV:a\nC#8 |]')).toThrow(/unsupported ABC at "#8.*sharp before the note/);
-    expect(() => translateAbc('K:C\nV:a\nA_2 G6 |]')).toThrow(/at "_2 G6 \|\]"; ABC writes a flat before the note \(_A, _E\)/);
-    expect(() => translateAbc('K:C\nV:a\nF^2 G6 |]')).toThrow(/sharp before the note \(\^F\), not after it/);
+  });
+
+  it('translates an accidental written after its note as that note\'s accidental, and says so', () => {
+    const fixed = translateAbc('L:1/8\nK:F\nV:a\n"Bb"B_,,2 F^ A_ _B2 | B_ =B C2 c2 |]\nV:b !mf!A_B4 z4 | Z |]'.replace('V:b ', 'V:b\n'));
+    const written = translateAbc('L:1/8\nK:F\nV:a\n"Bb"_B,,2 ^F _A _B2 | _B =B C2 c2 |]\nV:b\n!mf!A_B4 z4 | Z |]');
+    // A_B in voice b stays A then B flat: there the flat belongs to the note after it.
+    expect(fixed.tracks).toEqual(written.tracks);
+    expect(fixed.corrections).toEqual(['Line 4: B_,, → _B,,, F^ → ^F, A_ → _A, B_ → _B']);
+    expect(written.corrections).toEqual([]);
+  });
+
+  it('reports how long the score plays', () => {
+    expect(translateAbc('M:3/4\nL:1/8\nQ:1/4=120\nK:C\nV:a\nC6 | C6 | C6 | C6 |]').seconds).toBe(6);
   });
 
   it('puts as many bars on a line as fit, the same bars on every sequence line, with bar lines as wider gaps', () => {

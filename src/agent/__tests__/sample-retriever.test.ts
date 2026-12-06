@@ -41,6 +41,20 @@ it('rejects real files that were not read in this lookup',async()=>{
  const results=await createSampleRetriever({chatWithTools:async()=>reply('v1')})({queries:[{id:'keys',query:'piano'}]});
  expect(results).toEqual([{id:'keys',ok:false,error:'Unknown variantId: v1'}]);
 });
+it('maps name:index answers to opened files and drops ids that match nothing',async()=>{
+ mockCatalog();
+ const {createSampleRetriever}=await import('../sample-retriever');
+ const answer=(variantIds:string[])=>({...reply(),toolCalls:[{id:'child',name:'returnCandidates',arguments:JSON.stringify({results:[{id:'keys',variantIds}]})}]});
+ const chat=vi.fn<LLMCaller['chatWithTools']>()
+  .mockResolvedValueOnce(expand()).mockResolvedValueOnce(answer(['piano:2','gm_piano:11','v1']))
+  .mockResolvedValueOnce(expand()).mockResolvedValueOnce(answer(['piano:9','gm_piano:11']));
+ const search=createSampleRetriever({chatWithTools:chat});
+ const [mapped]=await search({queries:[{id:'keys',query:'piano'}]});
+ expect(mapped).toMatchObject({id:'keys',ok:true,candidates:[{name:'piano',index:2}]});
+ expect(mapped.ok && mapped.candidates).toHaveLength(1);
+ expect(await search({queries:[{id:'keys',query:'piano'}]}))
+  .toEqual([{id:'keys',ok:false,error:'Unknown variantId: piano:9, gm_piano:11'}]);
+});
 it('sends genre matches before expansion and matching recommendations with variant details', async () => {
  const valid = catalog.samples[0].variants[0];
  const stale = { ...valid, id: 'stale-id', index: 3 };

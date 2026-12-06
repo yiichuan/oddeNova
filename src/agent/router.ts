@@ -19,9 +19,13 @@ export type RouterDecision =
   | { kind: 'inspect'; question: string }
   | { kind: 'execute'; task: SessionTask };
 
+export type SessionDepth = 'light' | 'full';
+
 export interface SessionTask {
   instruction: string;
   needsSynthesis: boolean;
+  /** How much composing the brief needs; 'light' work writes its score without a thinking pass. */
+  depth: SessionDepth;
 }
 
 interface RouterContext {
@@ -58,8 +62,13 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
         properties: {
           instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and for a stepwise step, the step (sketch, development or finish) and what it develops (a role, or a stretch of form).' },
           needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
+          depth: {
+            type: 'string',
+            enum: ['light', 'full'],
+            description: 'How much composing the work needs. light: the target is already clear and small, so the music can be written straight down (a short piece with a few voices, a familiar tune, a stepwise sketch, or an edit to one or two voices, the tempo or the mix). full: musical decisions are still open across the piece (an original complete piece, a style change, a multi-section arrangement, or extending the form).',
+          },
         },
-        required: ['instruction', 'needsSynthesis'],
+        required: ['instruction', 'needsSynthesis', 'depth'],
         additionalProperties: false,
       },
     },
@@ -89,10 +98,16 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     return { kind: 'inspect', question: properties.question.trim() };
   }
   if (name === 'executeSession'
-    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis'].includes(key))
+    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis', 'depth'].includes(key))
     && typeof properties.instruction === 'string' && properties.instruction.trim()
-    && typeof properties.needsSynthesis === 'boolean') {
-    return { kind: 'execute', task: { instruction: properties.instruction.trim(), needsSynthesis: properties.needsSynthesis } };
+    && typeof properties.needsSynthesis === 'boolean'
+    && (properties.depth === undefined || properties.depth === 'light' || properties.depth === 'full')) {
+    return { kind: 'execute', task: {
+      instruction: properties.instruction.trim(),
+      needsSynthesis: properties.needsSynthesis,
+      // A missing depth keeps the thorough path.
+      depth: properties.depth === 'light' ? 'light' : 'full',
+    } };
   }
   throw new InvalidRouterResponse('Invalid delegation');
 }

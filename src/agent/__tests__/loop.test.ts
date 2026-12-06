@@ -324,6 +324,30 @@ describe('runAgentLoop — thinking only in writing rounds', () => {
     expect(seen).toEqual([false, true, true, false, false]);
   });
 
+  it('thinks only to repair in repair rounds, never to write the first draft', async () => {
+    const call = (name: string, args: object) => ({ id: name, name, arguments: JSON.stringify(args) });
+    const score = (bars: string) => ({ abc: `M:4/4\nL:1/8\nK:C\nV:RH sound=gm_piano\n${bars} |]`, explanation: 'x' });
+    const rounds = [
+      [call('styleGuide', { styles: ['classical-piano'] })],
+      [call('writeScore', score('C8 | D6 | E8'))],
+      [call('writeScore', score('C8 | D8 | E8'))],
+      [call('validate', {})],
+      [call('commit', { explanation: 'done' })],
+    ];
+    const seen: Array<boolean | undefined> = [];
+    const llm: LLMCaller = {
+      async chatWithTools(_messages, _tools, _text, _reasoning, _signal, enableThinking) {
+        seen.push(enableThinking);
+        return { content: null, toolCalls: rounds[seen.length - 1] };
+      },
+    };
+    const result = await runAgentLoop({
+      initialCode: '', instruction: 'write', locale: 'en', systemPrompt: 'x', llm, thinkingRounds: 'repair',
+    });
+    expect(result.committed).toBe(true);
+    expect(seen).toEqual([false, false, true, false, false]);
+  });
+
   it('never thinks in writing rounds when thinking is off', async () => {
     const seen: Array<boolean | undefined> = [];
     const llm: LLMCaller = {
@@ -1112,7 +1136,7 @@ describe('runAgentLoop — share-card layer notes', () => {
     expect(result.layerNotes).toEqual({ horizon: '温暖pad铺出 天空和声', keys: '钢'.repeat(40) });
   });
 
-  it('returns the commit suggestions in order, trimmed and capped at five', async () => {
+  it('returns the commit suggestions in order, trimmed and capped at three', async () => {
     const llm: LLMCaller = {
       async chatWithTools() {
         return { content: null, toolCalls: [{ id: 'c', name: 'commit', arguments: JSON.stringify({
@@ -1122,7 +1146,7 @@ describe('runAgentLoop — share-card layer notes', () => {
       },
     };
     const result = await runAgentLoop({ initialCode: code, instruction: 'x', locale: 'zh', systemPrompt: 'p', llm });
-    expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c', 'd', 'e']);
+    expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c']);
   });
 
   it('commits normally without notes', async () => {

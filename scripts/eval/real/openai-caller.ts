@@ -3,6 +3,12 @@
 // Works with OpenRouter and any OpenAI-compatible /chat/completions endpoint.
 
 import type { ChatMsg, LLMCaller, LLMUsage } from '../../../src/agent/loop';
+import { Agent, fetch } from 'undici';
+
+// Thinking models can take longer than Node's default 5-minute wait for response
+// headers on a non-streaming request (Kimi K3 writing a full score does), which
+// surfaces as "fetch failed" and restarts the round. Wait up to 30 minutes.
+const patient = new Agent({ headersTimeout: 30 * 60_000, bodyTimeout: 30 * 60_000 });
 
 export interface OpenAICallerOptions {
   baseUrl: string;
@@ -18,6 +24,14 @@ export interface OpenAICallerOptions {
    * or `{ thinking: { type: 'disabled' } }`. Unset leaves the provider default.
    */
   deepseekThinking?: { effort: 'low' | 'high' | 'max' };
+  /**
+   * Any other provider's thinking fields, chosen per request from the loop's
+   * enableThinking argument (e.g. the app's resolveOpenAIThinkingParams).
+   * Ignored when deepseekThinking is set.
+   */
+  thinkingParams?: (enableThinking: boolean) => Record<string, unknown>;
+  /** Leave temperature out: Kimi and OpenAI reasoning models reject a caller-set one. */
+  omitTemperature?: boolean;
 }
 
 function toWire(message: ChatMsg): Record<string, unknown> {
@@ -38,10 +52,11 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
         ? enableThinking
           ? { thinking: { type: 'enabled' }, reasoning_effort: options.deepseekThinking.effort }
           : { thinking: { type: 'disabled' } }
-        : {};
+        : options.thinkingParams?.(enableThinking) ?? {};
       const response = await fetch(url, {
         method: 'POST',
         signal,
+        dispatcher: patient,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${options.apiKey}` },
         body: JSON.stringify({
           model: options.model,
@@ -50,7 +65,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
           messages: messages.map(toWire).map(wire => options.deepseekThinking && enableThinking && wire.role === 'assistant'
             && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire),
           tools: tools.length ? tools : undefined,
-          temperature: options.temperature ?? 0.7,
+          ...(options.omitTemperature ? {} : { temperature: options.temperature ?? 0.7 }),
           max_tokens: options.maxTokens ?? 8192,
           ...thinking,
         }),

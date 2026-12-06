@@ -294,7 +294,7 @@
 
 | 参数 | 别名 | 作用 |
 | --- | --- | --- |
-| `gain(x)` | — | 音量（指数曲线），常用 0–1，可以超过 1 |
+| `gain(x)` | — | 音量，线性（本项目没有调用 `setGainCurve`，0.5 约为 −6 dB），常用 0–1，可以超过 1 |
 | `velocity(x)` | `vel` | 力度 0–1，与 gain 相乘 |
 | `postgain(x)` | — | 所有效果之后的音量 |
 | `compressor("thr:ratio:knee:att:rel")` | — | 压缩器 |

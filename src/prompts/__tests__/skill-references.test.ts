@@ -48,6 +48,15 @@ describe('extractSkillReferences', () => {
     expect(refs.samples).toBe('samples body');
   });
 
+  it('adds the sound design section, with its heading, between composition and the pre-commit check', () => {
+    const withSoundDesign = FAKE_ZH.replace('## Strudel 速查表', '## 音色设计\nsound design body\n## Strudel 速查表');
+    const { guide } = extractSkillReferences(withSoundDesign, 'zh');
+    expect(guide).toContain('## 音色设计\nsound design body');
+    expect(guide.indexOf('composition body')).toBeLessThan(guide.indexOf('sound design body'));
+    expect(guide.indexOf('sound design body')).toBeLessThan(guide.indexOf('selfcheck head'));
+    expect(extractSkillReferences(FAKE_ZH, 'zh').guide).not.toContain('音色设计');
+  });
+
   it('throws when an expected section is missing', () => {
     expect(() => extractSkillReferences('## 语言\nx', 'zh')).toThrow(/section not found/);
   });

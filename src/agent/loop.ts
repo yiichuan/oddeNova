@@ -150,11 +150,12 @@ export interface RunAgentOptions {
   /** How deep to think when enabled; ignored when enableThinking is false (default 'medium'). */
   thinkingLevel?: ThinkingLevel;
   /**
-   * Which rounds think when thinking is enabled: every round (default), or only
+   * Which rounds think when thinking is enabled: every round (default); only
    * 'writing' rounds: each round after the first until a write lands cleanly,
-   * and each round after a write or validate that failed or warned.
+   * and each round after a write or validate that failed or warned; or only
+   * 'repair' rounds: each round after a write or validate that failed or warned.
    */
-  thinkingRounds?: 'all' | 'writing';
+  thinkingRounds?: 'all' | 'writing' | 'repair';
 }
 
 export interface TokenUsage {
@@ -496,7 +497,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     onProgress?.({ kind: 'iteration', index: iterations });
 
     const thinkThisRound = enableThinking
-      && (thinkingRounds === 'all' || needsRepair || (i > 0 && !wroteCleanly));
+      && (thinkingRounds === 'all' || needsRepair || (thinkingRounds === 'writing' && i > 0 && !wroteCleanly));
     needsRepair = false;
     const resp = await chatWithToolsWithRetry({
       llm,

@@ -96,8 +96,12 @@ export interface ScoreTranslation {
   meter: { beats: number; unit: number };
   /** Every sounding note, timed in bars from the start of bar 1 (a pickup bar counts as bar 1). */
   notes: ScoreNote[];
+  /** How long the piece plays, in seconds: every bar once at the score's tempo. */
+  seconds: number;
   /** Bars whose length does not match the meter, and similar slips worth checking. */
   warnings: string[];
+  /** Notation slips translated as their unambiguous meaning; nothing to fix. */
+  corrections: string[];
 }
 
 export interface ScoreNote {
@@ -187,6 +191,26 @@ interface ParsedScore {
   barTicks: number;
   tempo: { beat: number; bpm: number };
   voices: Voice[];
+  /** Slips the parser corrected because their meaning was unambiguous. */
+  corrections: string[];
+}
+
+// A sharp or flat written after its note (`B_`, `F^,`) where no note follows
+// it, so it cannot be the next note's accidental: the writer meant `_B`, `^F,`.
+const POSTFIX_ACCIDENTAL = /(?<![_^=])([A-Ga-g])([,']*)(__|\^\^|[_^])([,']*)(?![_^=A-Ga-g])/g;
+// Text the notes pass through untouched: chord symbols, decorations, inline fields.
+const NOT_NOTES = /("[^"]*"|![^!]*!|\[[A-Za-z]:[^\]]*\])/;
+
+/** Moves accidentals written after their note to the front, and lists each one moved. */
+function movePostfixAccidentals(text: string): { text: string; moved: string[] } {
+  const moved: string[] = [];
+  const fixed = text.split(NOT_NOTES).map((part, index) => (index % 2 ? part
+    : part.replace(POSTFIX_ACCIDENTAL, (whole, letter: string, before: string, accidental: string, after: string) => {
+      const note = `${accidental}${letter}${before}${after}`;
+      moved.push(`${whole} → ${note}`);
+      return note;
+    }))).join('');
+  return { text: fixed, moved };
 }
 
 function parseScore(abc: string): ParsedScore {
@@ -262,6 +286,7 @@ function parseScore(abc: string): ParsedScore {
   };
 
   const body: { voice: Voice; text: string; line: number }[] = [];
+  const corrections: string[] = [];
   abc.split(/\r?\n/).forEach((raw, index) => {
     const line = raw.replace(/%.*$/, '').trimEnd();
     if (!line.trim()) return;
@@ -272,7 +297,9 @@ function parseScore(abc: string): ParsedScore {
     }
     current ??= voiceFor('1');
     stateFor(current);
-    body.push({ voice: current, text: line, line: index + 1 });
+    const { text, moved } = movePostfixAccidentals(line);
+    if (moved.length) corrections.push(`Line ${index + 1}: ${moved.join(', ')}`);
+    body.push({ voice: current, text, line: index + 1 });
   });
   if (!unitSet) unit = meter < 0.75 ? 1 / 16 : 1 / 8;
   const barTicks = Math.round((meter / unit) * TICKS_PER_UNIT);
@@ -494,7 +521,7 @@ function parseScore(abc: string): ParsedScore {
       }
     }
   }
-  return { title, meter, signature, barTicks, tempo, voices: sounding };
+  return { title, meter, signature, barTicks, tempo, voices: sounding, corrections };
 }
 
 // ============================================================================
@@ -967,7 +994,9 @@ export function translateAbc(abc: string): ScoreTranslation {
       pitches: event.pitches,
       scale: event.scale,
     }))),
+    seconds: Math.round((bars * 60 / cpm) * 10) / 10,
     warnings,
+    corrections: score.corrections,
   };
 }
 

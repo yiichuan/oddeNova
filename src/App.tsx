@@ -4,7 +4,7 @@ import { ownImage, type ImageAttachment } from './lib/image-attachments';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
-import { chordNotes, noteNameOf, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
+import { chordNotes, noteNameOf, soundForLayer, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
@@ -1394,9 +1394,17 @@ export default function App() {
   /** A note key in a reply: the note alone, on the instrument the reply's version plays it with. */
   // Engine not ready or the sound failed to load: a key press has nothing to
   // report, and the key's loading dots end either way.
-  const handlePlayNote = useCallback((code: string, note: string) => {
-    const voice = voiceForNote(code, note);
+  const handlePlayNote = useCallback((code: string, note: string, layer?: string) => {
+    const voice = voiceForNote(code, note, layer);
     return strudel.previewSound(voice.sound, { variant: voice.variant, note: strudelNoteName(note) })
+      .catch(() => {});
+  }, [strudel]);
+
+  /** An instrument key in a reply: the tagged layer's sound, as that version plays it. */
+  const handlePlaySound = useCallback((code: string, layer: string) => {
+    const voice = soundForLayer(code, layer);
+    if (!voice) return;
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: voice.note })
       .catch(() => {});
   }, [strudel]);
 
@@ -2748,6 +2756,7 @@ export default function App() {
               onPlaySegment={handlePlaySegment}
               onSeekBar={handleSeekBar}
               onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
               onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
@@ -3187,6 +3196,7 @@ export default function App() {
               onPlaySegment={handlePlaySegment}
               onSeekBar={handleSeekBar}
               onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
               onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}

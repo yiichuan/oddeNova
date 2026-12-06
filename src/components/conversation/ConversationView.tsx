@@ -20,9 +20,9 @@ import { useStreamBatch } from './useStreamBatch';
 import { revealStreamBatch } from './reveal-stream-batch';
 import { streamMarkdownBlocks } from './stream-markdown';
 import { MusicText, rehypeMusicText } from './music-text';
-import { BarSeekContext, barTimingOf, ChordPlayContext, NotePlayContext, rehypeBarTimes, type BarTiming } from './bar-time-keys';
+import { BarSeekContext, barTimingOf, ChordPlayContext, NotePlayContext, rehypeBarTimes, SoundPlayContext, type BarTiming } from './bar-time-keys';
 import { BarTimeKey } from './BarTimeKey';
-import { ChordKey, NoteKey } from './NoteKey';
+import { ChordKey, NoteKey, SoundKey } from './NoteKey';
 import StepwiseChoices from './StepwiseChoices';
 import AgentStageIndicator from './AgentStageIndicator';
 import HummingAudioPlayer from './HummingAudioPlayer';
@@ -70,6 +70,16 @@ const JUMP_LATEST_EPS = 48;
 const SCROLL_GESTURE_MS = 700;
 const LIVE_FOLLOW_MS = 220;
 const LIVE_FOLLOW_EASING = 'cubic-bezier(0.333333, 0, 0.666667, 1)';
+// Retargeting a live glide (the scroll or the status) while it runs. Text can
+// grow every frame; restarting the ease-in-out glide each time starts it from
+// rest, so it barely moves. A retarget instead finishes by the running glide's
+// deadline (at least LIVE_RETARGET_MIN_MS away) on an ease-out curve that
+// starts at speed. Scroll and status use the same rule, so neither runs ahead
+// of the other and the status does not bob on screen.
+const LIVE_RETARGET_MIN_MS = 80;
+// Quadratic ease-out, 1 - (1 - t)^2, written as a cubic Bézier.
+const LIVE_RETARGET_EASING = 'cubic-bezier(0.333333, 0.666667, 0.666667, 1)';
+const liveRetargetMs = (remaining: number) => Math.max(LIVE_RETARGET_MIN_MS, remaining);
 
 /**
  * How far the streamed text runs past the bottom of its window, in px. Read
@@ -159,7 +169,10 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
     ),
     // Only rehypeBarTimes and rehypeMusicText make buttons: Markdown here renders no raw HTML.
     button: ({ children, node }) => typeof node?.properties.dataMusicNote === 'string'
-      ? <NoteKey note={node.properties.dataMusicNote}>{children}</NoteKey>
+      ? <NoteKey note={node.properties.dataMusicNote}
+        layer={typeof node.properties.dataMusicLayer === 'string' ? node.properties.dataMusicLayer : undefined}>{children}</NoteKey>
+      : typeof node?.properties.dataMusicSound === 'string'
+        ? <SoundKey layer={node.properties.dataMusicSound}>{children}</SoundKey>
       : typeof node?.properties.dataMusicChord === 'string'
         ? <ChordKey chord={node.properties.dataMusicChord}>{children}</ChordKey>
         : <BarTimeKey bar={Number(node?.properties.dataBarTime)}>{children}</BarTimeKey>,
@@ -517,7 +530,10 @@ interface ConversationViewProps {
    */
   onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
   /** A note key in a reply was pressed: sound `note` as `code` (the reply's version) plays it. */
-  onPlayNote?: (code: string, note: string) => void | Promise<unknown>;
+  /** `layer`: the layer the reply tagged the note with (`{B4@pad}`), when it did. */
+  onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
+  /** An instrument key in a reply (`{钢琴@piano}`): play `layer`'s sound in `code`. */
+  onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
   /** A chord key in a reply was pressed: sound the chord `name` as `code` would voice it. */
   onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
@@ -613,6 +629,7 @@ export default function ConversationView({
   onPlaySegment,
   onSeekBar,
   onPlayNote,
+  onPlaySound,
   onPlayChord,
   onPlayCode,
   onPauseCode,
@@ -652,6 +669,8 @@ export default function ConversationView({
   const liveStatusContentRef = useRef<HTMLDivElement>(null);
   const liveStatusPosition = useRef<{ node: HTMLElement; top: number } | null>(null);
   const liveStatusAnimation = useRef<Animation | null>(null);
+  // When the running status glide is due to land (performance.now() time).
+  const liveStatusGlideEnd = useRef(0);
   const previousReplyLayout = useRef<{ receiptId?: string; body: 'waiting' | 'partial' | 'visible' } | null>(null);
   const completedReplyCodeId = useRef<string | undefined>(undefined);
   // Track programmatic moves so their scroll events never count as a gesture.
@@ -662,16 +681,20 @@ export default function ConversationView({
     liveScroll.current = null;
   }, []);
   const glideLiveScroll = useCallback((scroll: HTMLElement, target: number) => {
-    const nativeGlide = autoScrollRef.current && !liveScroll.current;
+    const running = liveScroll.current;
+    const nativeGlide = autoScrollRef.current && !running;
     cancelLiveScroll();
     const from = scroll.scrollTop;
     if (nativeGlide) scroll.scrollTop = from;
     const start = performance.now();
-    const end = start + LIVE_FOLLOW_MS;
+    const remaining = running ? running.end - start : 0;
+    const retarget = remaining > 0;
+    const duration = retarget ? liveRetargetMs(remaining) : LIVE_FOLLOW_MS;
+    const end = start + duration;
     autoScrollRef.current = { target, until: end + 100 };
     function advance(now: number) {
-      const fraction = Math.min(1, Math.max(0, (now - start) / LIVE_FOLLOW_MS));
-      const eased = fraction * fraction * (3 - 2 * fraction);
+      const fraction = Math.min(1, Math.max(0, (now - start) / duration));
+      const eased = retarget ? 1 - (1 - fraction) ** 2 : fraction * fraction * (3 - 2 * fraction);
       scroll.scrollTop = from + (target - from) * eased;
       liveScroll.current = fraction < 1 ? { frame: requestAnimationFrame(advance), end } : null;
     }
@@ -1197,11 +1220,15 @@ export default function ConversationView({
           const previous = liveStatusPosition.current;
           if (previous?.node === moving && Math.abs(previous.top - contentTop) > 1 && allowMotion && !replyLayoutChanged) {
             const offset = moving.getBoundingClientRect().top - status.top - moving.offsetTop;
+            const now = performance.now();
+            const remaining = liveStatusAnimation.current ? liveStatusGlideEnd.current - now : 0;
+            const duration = remaining > 0 ? liveRetargetMs(remaining) : LIVE_FOLLOW_MS;
             liveStatusAnimation.current?.cancel();
             liveStatusAnimation.current = moving.animate?.([
               { transform: `translateY(${previous.top - contentTop + offset}px)` },
               { transform: 'translateY(0)' },
-            ], { duration: LIVE_FOLLOW_MS, easing: LIVE_FOLLOW_EASING }) ?? null;
+            ], { duration, easing: remaining > 0 ? LIVE_RETARGET_EASING : LIVE_FOLLOW_EASING }) ?? null;
+            liveStatusGlideEnd.current = now + duration;
           }
           liveStatusPosition.current = { node: moving, top: contentTop };
         }
@@ -1911,7 +1938,10 @@ export default function ConversationView({
                 ? (name) => onPlayChord(replyNoteCode, name)
                 : null}>
               <NotePlayContext.Provider value={replyNoteCode !== undefined && onPlayNote
-                ? (note) => onPlayNote(replyNoteCode, note)
+                ? ({ note, layer }) => (layer ? onPlayNote(replyNoteCode, note, layer) : onPlayNote(replyNoteCode, note))
+                : null}>
+              <SoundPlayContext.Provider value={replyNoteCode !== undefined && onPlaySound
+                ? (layer) => onPlaySound(replyNoteCode, layer)
                 : null}>
               <BarSeekContext.Provider value={replyVersion && onSeekBar
                 ? (bar) => onSeekBar(replyVersion.segmentId, replyVersion.code, bar)
@@ -1921,6 +1951,7 @@ export default function ConversationView({
                   barTiming={onSeekBar ? replyVersion?.timing : null}
                   content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
               </BarSeekContext.Provider>
+              </SoundPlayContext.Provider>
               </NotePlayContext.Provider>
               </ChordPlayContext.Provider>
               {stepwiseChoice && choiceHandler && (

@@ -44,7 +44,8 @@ type PlaybackProps = {
   playingCode?: string;
   onPlaySegment?: (segmentId: string, code: string) => void;
   onSeekBar?: (segmentId: string, code: string, bar: number) => void;
-  onPlayNote?: (code: string, note: string) => void | Promise<unknown>;
+  onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
+  onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
   onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onStopCode?: () => void;
   draftCode?: string;
@@ -926,6 +927,18 @@ describe('ConversationView chat streaming', () => {
       .toEqual(['TR-909']);
   });
 
+  it('leaves sample names that are ordinary words unmarked in prose', () => {
+    setMobileViewport(false);
+    const messages: ChatMessage[] = [{
+      id: 'prose', role: 'assistant', timestamp: 1,
+      content: '钢琴 piano comping、低音提琴 walking bass，一点 square wave；换成 `bass`、bass:2 和 arpy，鼓用 bd。',
+    }];
+    const { container, root } = renderConversationView(messages);
+    roots.push(root);
+    expect(Array.from(container.querySelectorAll('[data-music-token="sample"]'), item => item.textContent))
+      .toEqual(['bass', 'bass:2', 'arpy', 'bd']);
+  });
+
   it('renders aligned Chinese GFM tables with formatted and escaped cell content', () => {
     setMobileViewport(false);
     const messages: ChatMessage[] = [{
@@ -1096,6 +1109,30 @@ describe('ConversationView chat streaming', () => {
     expect(key?.querySelector('kbd.chat-suggestion-key-cap')).not.toBeNull();
     act(() => key?.click());
     expect(onPlayNote).toHaveBeenCalledWith(code, 'F#4');
+  });
+
+  it('plays tagged notes and instruments on the layer the reply names, showing only the label', () => {
+    setMobileViewport(false);
+    const code = 'stack(\n/* @layer chords */\nnote("b4 c5").s("gm_epiano1"),\n/* @layer piano */\nnote("c#3").s("gm_piano")\n)';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '{钢琴@piano}的 {C#3@piano} 留着，{B4@chords} 和 {C5@chords} 不再相撞。', code, timestamp: 1 },
+    ];
+    const onPlayNote = vi.fn();
+    const onPlaySound = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote, onPlaySound });
+    roots.push(root);
+
+    const reply = container.querySelector('[data-message-id="assistant-1"]');
+    expect(reply?.textContent).not.toContain('@');
+    const note = reply?.querySelector<HTMLButtonElement>('[data-music-note="B4"]');
+    expect(note?.getAttribute('data-music-layer')).toBe('chords');
+    act(() => note?.click());
+    expect(onPlayNote).toHaveBeenCalledWith(code, 'B4', 'chords');
+
+    const instrument = reply?.querySelector<HTMLButtonElement>('[data-music-token="sound"][data-music-layer="piano"]');
+    expect(instrument?.textContent).toBe('钢琴');
+    act(() => instrument?.click());
+    expect(onPlaySound).toHaveBeenCalledWith(code, 'piano');
   });
 
   it('shows the time of a bar an option names, as text', () => {

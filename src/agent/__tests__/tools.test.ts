@@ -294,7 +294,7 @@ describe('writeScore plan reporting', () => {
   it('reports the plan of a rejected score once its resend without a plan lands', async () => {
     const reportSession = vi.fn();
     const ctx = { ...makeCtx(''), reportSession };
-    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A_2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
+    expect(await getHandler('writeScore')({ plan, abc: abc.replace('A2 A2', 'A#2 A2'), explanation: 'x' }, ctx)).toMatchObject({ ok: false });
     expect(reportSession).not.toHaveBeenCalled();
     expect(await getHandler('writeScore')({ abc, explanation: 'x' }, ctx)).toMatchObject({ ok: true });
     expect(reportSession).toHaveBeenCalledWith({ kind: 'strategy', facts: { musicalDecisions: expect.stringContaining('Motif: 1-1-5-5-6-6-5') } });
@@ -581,11 +581,11 @@ describe('validate — 警告与 inspect', () => {
 describe('styleGuide', () => {
   const guide = getHandler('styleGuide');
 
-  it('读出风格卡，融合风格一次读齐', async () => {
-    const result = await guide({ styles: ['lofi', 'chinese-style'] }, makeCtx(''));
+  it('读出风格卡', async () => {
+    const result = await guide({ styles: ['city-pop'] }, makeCtx(''));
     expect(result.ok).toBe(true);
     const data = result.data as { styles: { id: string; card: string; exemplars?: unknown[] }[] };
-    expect(data.styles.map(style => style.id)).toEqual(['lofi', 'chinese-style']);
+    expect(data.styles.map(style => style.id)).toEqual(['city-pop']);
     expect(data.styles[0].card).toContain('### 和声');
   });
 
@@ -593,7 +593,7 @@ describe('styleGuide', () => {
     const result = await guide({ styles: ['polka'] }, makeCtx(''));
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/polka/);
-    expect(result.error).toMatch(/lofi/);
+    expect(result.error).toMatch(/city-pop/);
     expect((await guide({ styles: [] }, makeCtx(''))).ok).toBe(false);
   });
 
