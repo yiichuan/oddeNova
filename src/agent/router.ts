@@ -171,13 +171,18 @@ export async function routeConversation(
     ...history,
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
   ];
-  const decision = await requestRouter(llm, messages, ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
+  // With no score there is nothing to inspect, and an inspection always ends
+  // the turn in a reply, so offering it only lets a request go unwritten.
+  const tools = sessionContext.hasCode
+    ? ROUTER_TOOLS
+    : ROUTER_TOOLS.filter(tool => tool.function.name !== 'inspectSession');
+  const decision = await requestRouter(llm, messages, tools, decisionFrom, options.signal, options.onRetry);
   if (decision.kind !== 'reply' || sessionContext.entryPoint !== 'suggestion') return decision;
   return requestRouter(llm, [
     ...messages,
     { role: 'assistant', content: decision.text },
     { role: 'user', content: SELECTED_OPTION_CHECK },
-  ], ROUTER_TOOLS, decisionFrom, options.signal, options.onRetry);
+  ], tools, decisionFrom, options.signal, options.onRetry);
 }
 
 export async function answerWithSessionResult(

@@ -103,6 +103,12 @@ interface ChatInputProps {
   /** Guidance suggestions, rotated as placeholder text; Tab adopts the current one. */
   suggestions?: string[];
   /**
+   * The suggestions are starter requests (defaults before any music exists),
+   * not options this conversation offered: an adopted one is sent as the
+   * user's own text instead of as a picked suggestion.
+   */
+  starterSuggestions?: boolean;
+  /**
    * Triggers mood-based generation (fetches AirJelly context, then runs a
    * no-history turn). When provided, a "mood generate" suggestion is appended
    * to the rotation — but only once AirJelly is confirmed reachable. Adopting
@@ -154,6 +160,7 @@ export default function ChatInput({
   onFocusChange,
   inputMode = 'normal',
   suggestions,
+  starterSuggestions = false,
   onMoodGenerate,
   presetLock,
   guided = false,
@@ -509,7 +516,8 @@ export default function ChatInput({
       || humming?.replacementCandidate
     ) return;
     if (!value && !images.length && !humming?.draft) return;
-    const hummingEntryPoint = adoptedSuggestionRef.current === value ? 'suggestion' : 'text';
+    const pickedOffered = !starterSuggestions && adoptedSuggestionRef.current === value;
+    const hummingEntryPoint = pickedOffered ? 'suggestion' : 'text';
     if (humming?.draft) {
       void humming.submit(value || t('hummingDefaultInstruction'), hummingEntryPoint).then((accepted) => {
         if (accepted) setText('');
@@ -519,8 +527,7 @@ export default function ChatInput({
     if ((!value && !images.length && !humming?.draft) || isLoading || pendingSend || imageBusy) return;
     const sendMood = moodSuggestionActive && value === moodSuggestion;
     if (!beginSend(sendMood ? 'mood' : 'message')) return;
-    const entryPoint: ChatEntryPoint =
-      adoptedSuggestionRef.current === value ? 'suggestion' : 'text';
+    const entryPoint: ChatEntryPoint = pickedOffered ? 'suggestion' : 'text';
     adoptedSuggestionRef.current = null;
     setText('');
     if (sendMood) {

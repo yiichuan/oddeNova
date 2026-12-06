@@ -262,6 +262,27 @@ describe('ChatInput engine initialization status', () => {
     expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'suggestion');
   });
 
+  it('sends an adopted starter suggestion as the user\'s own text', () => {
+    const onSendText = vi.fn();
+    const { container, root } = renderChatInput({
+      onSendText,
+      suggestions: ['Try a sparse jazz groove'],
+      starterSuggestions: true,
+    });
+    roots.push(root);
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
+    if (!textarea) throw new Error('textarea not found');
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+
+    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'text');
+  });
+
   it('reports manually edited text as the text entry point', () => {
     const onSendText = vi.fn();
     const { container, root } = renderChatInput({

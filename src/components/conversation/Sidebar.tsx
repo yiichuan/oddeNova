@@ -27,6 +27,8 @@ interface SidebarProps {
   currentId: string | null;
   inputMode?: InputMode;
   suggestions: string[];
+  /** The suggestions start a new piece; see ChatInput's prop of the same name. */
+  starterSuggestions?: boolean;
   onSendText: (
     text: string,
     entryPoint: ChatEntryPoint,
@@ -102,6 +104,7 @@ export default function Sidebar({
   currentId,
   inputMode = 'normal',
   suggestions,
+  starterSuggestions,
   onSendText,
   humming,
   onStop,
@@ -305,7 +308,7 @@ export default function Sidebar({
       </div>
 
       <div data-sidebar-composer className="-mt-px w-full shrink-0">
-        <ChatInput recordingScope={`${ownerKey ?? ""}:${currentId ?? ""}`} key={currentId} isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} humming={humming} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} guided={guided} signedIn={signedIn} onRequestSignIn={onRequestSignIn} />
+        <ChatInput recordingScope={`${ownerKey ?? ""}:${currentId ?? ""}`} key={currentId} isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} humming={humming} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} starterSuggestions={starterSuggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} guided={guided} signedIn={signedIn} onRequestSignIn={onRequestSignIn} />
       </div>
     </aside>
   );

@@ -827,7 +827,7 @@ export default function App() {
     });
   }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, openCloudSession]);
 
-  const { suggestions } = useSuggestions({
+  const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
     currentCode: current?.code ?? '',
     defaults: dailySuggestionDefaults,
@@ -840,6 +840,8 @@ export default function App() {
     ? (demoStep < activeSet.length ? [activeSet[demoStep].prompt] : [])
     : suggestions;
   const visibleSuggestions = demoSuggestions;
+  // Demo prompts, like default chips, are requests rather than offered options.
+  const suggestionsAreStarters = isDemoMode() || startersOnly;
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
@@ -2804,6 +2806,7 @@ export default function App() {
               onFocusChange={handleChatFocusChange}
               inputMode={composerInputMode}
               suggestions={isVideoMode ? [] : visibleSuggestions}
+              starterSuggestions={suggestionsAreStarters}
               isVideoMode={isVideoMode}
               signedIn={Boolean(auth.user)}
               onRequestSignIn={openAccount}
@@ -3151,6 +3154,7 @@ export default function App() {
               sessions={historyItems}
               currentId={sessions.currentId}
               inputMode={composerInputMode}
+              starterSuggestions={suggestionsAreStarters}
               suggestions={isVideoMode ? [] : visibleSuggestions}  // [video] Hide suggestion chips in video mode to avoid obscuring the frame
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal

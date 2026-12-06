@@ -806,6 +806,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       progress?.add({ kind: 'tool', facts: {
         action: 'inspect score versions',
         question: decision.question,
+        currentEmpty: facts.current.empty,
         currentScore: facts.current.score,
         previousScore: facts.previous?.score,
       } });

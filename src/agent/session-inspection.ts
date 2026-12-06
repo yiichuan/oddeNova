@@ -8,6 +8,9 @@ function inspectVersion(version: SessionVersion) {
   const score = code.trim() ? summariseScore(parseScore(code)) : undefined;
   return {
     revisionId,
+    // Stated outright: an absent score drops out of the JSON the models read,
+    // and a reader left with only the question invents the score it asks about.
+    empty: !code.trim(),
     score,
     source: code.slice(0, MAX_SOURCE_LENGTH),
     sourceTruncated: code.length > MAX_SOURCE_LENGTH,
