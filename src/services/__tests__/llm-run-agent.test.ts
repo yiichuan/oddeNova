@@ -1058,13 +1058,42 @@ describe('Router and Session integration', () => {
     });
   });
 
-  it('offers Router no inspection while the score is empty', async () => {
-    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
-    await runConversationTurn(request('鼓是“咚 哒 咚咚 哒”，按这个感觉', {
-      current: { code: '', revisionId: 'rev-empty' }, previous: undefined,
-    }));
-    const routerTools = anthropicStreamMock.mock.calls[0][0].tools.map((tool: { name: string }) => tool.name);
-    expect(routerTools).toEqual(['executeSession']);
+  it('narrows Router inspection to sound-candidate auditions while the score is empty', async () => {
+    const variantId = 'cd'.repeat(32);
+    loadSampleCatalogMock.mockResolvedValueOnce({
+      schemaVersion: 1,
+      samples: [{ key: 'gm_acoustic_bass', aliases: [], summary: 'Warm acoustic bass', variants: [
+        { id: variantId, index: 0, playback: 's("gm_acoustic_bass:0")', rootNote: null, features: null },
+      ] }],
+    });
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'Bass sounds to audition', includeSoundCandidates: true }))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['gm_acoustic_bass'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond('先听听 {温暖原声贝斯@sample:c1}。'));
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true,
+      json: async () => url.endsWith('/guide.json') ? { gm_acoustic_bass: 'Warm acoustic bass' } : {},
+    })));
+    try {
+      const result = await runConversationTurn(request('先给我听几个贝斯音色', {
+        current: { code: '', revisionId: 'rev-empty' }, previous: undefined,
+      }));
+      const routerTools = anthropicStreamMock.mock.calls[0][0].tools as Array<{
+        name: string;
+        input_schema: { required?: string[] };
+      }>;
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession']);
+      expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
+      expect(result).toEqual({
+        kind: 'reply',
+        route: 'inspect',
+        text: `先听听 {温暖原声贝斯@sample:${variantId}}。`,
+      });
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('tells the answer outright when the inspected score is empty', async () => {

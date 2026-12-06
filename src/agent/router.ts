@@ -82,6 +82,28 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
   },
 ];
 
+const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
+  type: 'function',
+  function: {
+    name: 'inspectSession',
+    description: 'Request playable catalog sound candidates for the user to audition and compare. No score exists yet, so use this only with includeSoundCandidates: true when the user asks to hear or compare sounds.',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string' },
+        includeSoundCandidates: { type: 'boolean', description: 'Must be true on an empty score to request playable catalog sound candidates.' },
+      },
+      required: ['question', 'includeSoundCandidates'],
+      additionalProperties: false,
+    },
+  },
+};
+
+const EMPTY_SCORE_ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
+  EMPTY_SCORE_INSPECT_TOOL,
+  ...ROUTER_TOOLS.filter(tool => tool.function.name !== 'inspectSession'),
+];
+
 class InvalidRouterResponse extends Error {}
 
 function decisionFrom(response: RouterResponse): RouterDecision {
@@ -183,11 +205,9 @@ export async function routeConversation(
     ...history,
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
   ];
-  // With no score there is nothing to inspect, and an inspection always ends
-  // the turn in a reply, so offering it only lets a request go unwritten.
-  const tools = sessionContext.hasCode
-    ? ROUTER_TOOLS
-    : ROUTER_TOOLS.filter(tool => tool.function.name !== 'inspectSession');
+  // With no score there are no composition facts to inspect, so narrow
+  // inspectSession to sound-candidate auditions instead of hiding it.
+  const tools = sessionContext.hasCode ? ROUTER_TOOLS : EMPTY_SCORE_ROUTER_TOOLS;
   const decision = await requestRouter(llm, messages, tools, decisionFrom, options.signal, options.onRetry);
   const resolved = decision.kind === 'reply' && sessionContext.entryPoint === 'suggestion'
     ? await requestRouter(llm, [
