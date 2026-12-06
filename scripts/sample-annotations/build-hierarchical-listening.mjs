@@ -13,7 +13,7 @@ const [config, inventory, catalog] = await Promise.all([
   read('public/sample-annotations/catalog.json'),
 ]);
 const byName = new Map(catalog.samples.map(sample => [sample.key, sample]));
-const byId = new Map(inventory.map(file => [file.id, file]));
+const byId = new Map(inventory.flatMap(file => [[file.id, file], [file.id.slice(0, 12), file]]));
 const audioDirectory = join(directory, 'listening-audio');
 await mkdir(audioDirectory, { recursive: true });
 

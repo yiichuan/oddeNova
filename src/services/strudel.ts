@@ -209,6 +209,7 @@ function isTouchDevice(): boolean {
 /* How far ahead of the audio clock an audition is scheduled. Superdough drops
    anything aimed at the past, and the call itself takes a moment to get there. */
 const PREVIEW_LEAD_SECONDS = 0.03;
+const WORKLET_PREVIEW_SYNTHS = new Set(['pulse', 'supersaw', 'bytebeat']);
 /*
  * How much of a piece is loaded before its transport starts, in seconds of
  * music from where it will start playing.
@@ -910,6 +911,7 @@ export class StrudelService {
 
   /* Sound, variant and pitch combinations whose audio has already been fetched. */
   private warmedPreviews = new Set<string>();
+  private auditionWorkletsReady = new WeakSet<BaseAudioContext>();
 
   /**
    * Sound one name once, now — the audition page's press. Straight to
@@ -929,12 +931,25 @@ export class StrudelService {
     options.signal?.throwIfAborted();
     if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
     await this.prepareAudioForPlayback();
-    const { superdough, getAudioContext, getSound } = await import('superdough');
-    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const { superdough, getAudioContext, getSound, loadWorklets } = await import('superdough');
+    const data = getSound(name)?.data;
+    const info = describeRegisteredSound(data, name);
     if (options.exact && (!info || (options.variant ?? 0) >= info.variants)) {
       throw new Error(t('auditionUnavailable'));
     }
     const play = buildPreviewEvent(name, info, options);
+
+    if (data?.type === 'synth' && WORKLET_PREVIEW_SYNTHS.has(name.toLowerCase())) {
+      const context = getAudioContext();
+      if (!this.auditionWorkletsReady.has(context)) {
+        await loadWorklets();
+        this.auditionWorkletsReady.add(context);
+      }
+      // Oscillators are generated on demand and have no sample to prefetch.
+      options.signal?.throwIfAborted();
+      await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+      return;
+    }
 
     const key = `${name}:${play.value.n ?? ''}:${play.value.note ?? ''}`;
     if (!this.warmedPreviews.has(key)) {

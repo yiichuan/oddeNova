@@ -833,7 +833,7 @@ describe('Router and Session integration', () => {
   });
 
   it('offers verified catalog sounds in prose and applies the same variant when the user names one', async () => {
-    const variantId = 'ab'.repeat(32);
+    const variantId = 'abababababab';
     const openHat = { id: variantId, index: 2, playback: 's("oh:2")', rootNote: null, articulation: null, features: null };
     const catalog = { schemaVersion: 1, samples: [{ key: 'oh', aliases: [], category: 'hi-hat', summary: 'short open hat', variants: [openHat] }] };
     loadSampleCatalogMock.mockResolvedValueOnce(catalog).mockResolvedValueOnce(catalog);
@@ -841,7 +841,7 @@ describe('Router and Session integration', () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'inspectSession', { question: 'Short, light hi-hat', includeSoundCandidates: true }))
       .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['oh'] }))
       .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
-      .mockReturnValueOnce(respond(`试试 ${label}。{沙锤@sample:invented} 也可以作为方向。\n\n[[options]]\n- 换开镲`));
+      .mockReturnValueOnce(respond('试试 {短尾开镲@sample:c1}。{沙锤@sample:invented} 也可以作为方向。\n\n[[options]]\n- 换开镲'));
 
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true,
       json: async () => url.endsWith('/guide.json') ? { oh: 'short open hat' } : {},
@@ -849,16 +849,19 @@ describe('Router and Session integration', () => {
     try {
       const offer = await runConversationTurn(request('踩镲的声音不好听，给几个选择'));
       expect(offer).toEqual({ kind: 'reply', route: 'inspect', text: `试试 ${label}。沙锤 也可以作为方向。` });
-      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).toContain(variantId);
+      expect(String(anthropicStreamMock.mock.calls[3][0].messages[0].content)).toContain('"variantId":"c1"');
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).not.toContain(variantId);
       expect(runAgentLoopMock).not.toHaveBeenCalled();
 
       anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
-        ...editTask(), instruction: 'Replace the hi-hat with the short open hat.', sampleCandidateId: variantId,
+        ...editTask(), instruction: 'Replace the hi-hat with the short open hat.', sampleCandidateId: 's1',
       }));
       runAgentLoopMock.mockResolvedValueOnce({ code: openHat.playback, explanation: 'Changed the hi-hat', iterations: 1, committed: true });
       const result = await runConversationTurn(request('用刚才那个短尾开镲', {
         history: [{ role: 'assistant', content: offer.kind === 'reply' ? offer.text : '' }],
       }));
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[4][0].messages)).toContain('{短尾开镲@sample:s1}');
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[4][0].messages)).not.toContain(variantId);
       expect(result).toMatchObject({ kind: 'execute', result: { committed: true, code: openHat.playback } });
       const brief = JSON.parse(runAgentLoopMock.mock.calls[0][0].instruction);
       expect(brief.selectedSound).toMatchObject({ variantId, playback: openHat.playback, scoreVoiceSound: 'oh:2' });

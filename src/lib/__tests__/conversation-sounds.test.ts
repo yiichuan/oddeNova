@@ -8,6 +8,8 @@ vi.mock('../sample-search', () => ({
 import {
   CANDIDATE_ID_MAX_LENGTH,
   CANDIDATE_MARKER_MAX_INNER_LENGTH,
+  aliasHistoryCandidateSounds,
+  aliasSoundCandidates,
   candidateSoundFromPlayback,
   containsCandidateSoundId,
   extractCandidateSoundId,
@@ -56,6 +58,34 @@ describe('conversation-sounds', () => {
       const text = '试试 { 短尾开镲 @sample:ok-1} 和 {沙锤@sample:bad:2}。';
       expect(keepCandidateSoundMarkers(text)).toBe('试试 短尾开镲 和 沙锤。');
       expect(keepCandidateSoundMarkers(text, new Set(['ok-1']))).toBe('试试 { 短尾开镲 @sample:ok-1} 和 沙锤。');
+    });
+
+    it('resolves short handles via map and strips unknown handles', () => {
+      const { candidates, resolveIds } = aliasSoundCandidates([
+        { variantId: '2d003c84162f', name: 'sawtooth' },
+        { variantId: '95117ce11d1b', name: 'supersaw' },
+      ]);
+      expect(candidates.map(c => c.variantId)).toEqual(['c1', 'c2']);
+      const text = '试试 {原始锯齿@sample:c1}、{超锯齿@sample:95117ce11d1b} 和 {编造@sample:c3}。';
+      expect(keepCandidateSoundMarkers(text, resolveIds)).toBe(
+        '试试 {原始锯齿@sample:2d003c84162f}、{超锯齿@sample:95117ce11d1b} 和 编造。',
+      );
+    });
+
+    it('aliases assistant history candidate ids into s1/s2 handles while ignoring user messages', () => {
+      const { history, resolveId } = aliasHistoryCandidateSounds([
+        { role: 'user', content: '{编造@sample:user-fake}' },
+        { role: 'assistant', content: '试试 {锯齿@sample:2d003c84162f} 和 {脉冲@sample:341d7af8731c}。' },
+        { role: 'assistant', content: '再次推荐 {锯齿@sample:2d003c84162f}。' },
+      ]);
+      expect(history[0].content).toBe('{编造@sample:user-fake}');
+      expect(history[1].content).toBe('试试 {锯齿@sample:s1} 和 {脉冲@sample:s2}。');
+      expect(history[2].content).toBe('再次推荐 {锯齿@sample:s1}。');
+      expect(resolveId('s1')).toBe('2d003c84162f');
+      expect(resolveId('s2')).toBe('341d7af8731c');
+      expect(resolveId('2d003c84162f')).toBe('2d003c84162f');
+      expect(resolveId('user-fake')).toBeUndefined();
+      expect(resolveId('s3')).toBeUndefined();
     });
 
     it('computes the maximum inner marker length from label, separator, prefix, and id', () => {
@@ -123,17 +153,20 @@ describe('conversation-sounds', () => {
         samples: [{
           key: 'oh',
           variants: [
-            { id: 'valid-id', playback: 's("oh:2")' },
+            { id: '0123456789ab', playback: 's("oh:2")' },
             { id: 'bad-playback', playback: 's("oh").lpf(800)' },
           ],
         }],
       });
       const mod = await import('../conversation-sounds');
 
-      await expect(mod.findCandidateSound('valid-id')).resolves.toEqual({
+      await expect(mod.findCandidateSound('0123456789ab')).resolves.toEqual({
         sound: 'oh',
         variant: 2,
         playback: 's("oh:2")',
+      });
+      await expect(mod.findCandidateSound('0123456789ab' + 'c'.repeat(52))).resolves.toEqual({
+        sound: 'oh', variant: 2, playback: 's("oh:2")',
       });
       await expect(mod.findCandidateSound('bad-playback')).resolves.toBeUndefined();
       expect(loadSampleCatalogMock).toHaveBeenCalledTimes(1);
