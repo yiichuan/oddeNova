@@ -29,6 +29,8 @@ import {
 import type { HummingAttachment } from '../types/humming';
 import type { PlanShape } from './score-plan';
 import { parseScore, summariseScore } from './parser';
+import { describeSounding } from './groove';
+import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import {
   getErrorMessage,
   getErrorStatus,
@@ -131,6 +133,8 @@ export interface RunAgentOptions {
   llm: LLMCaller;
   selectedSound?: AgentState['selectedSound'];
   sampleSearch?: ToolContext['sampleSearch'];
+  /** Queries what the code's layers play; the existing groove is shown to the model and writeScore checks against it. */
+  sounding?: ToolContext['sounding'];
   maxIter?: number;
   timeoutMs?: number;
   onProgress?: (e: ProgressEvent) => void;
@@ -298,6 +302,8 @@ export interface RunAgentResult {
   layerNotes?: Record<string, string>;
   /** Next steps from `commit`, most recommended first; one may end with （推荐）/(recommended). */
   suggestions?: string[];
+  /** From `commit`: where the result departs from the brief or the initial plan, and why. */
+  deviation?: string;
   iterations: number;
   committed: boolean;
   tokenUsage?: TokenUsage;
@@ -314,10 +320,32 @@ function formatTimeoutMinutes(timeoutMs: number, isZh: boolean): string {
   return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
+/** Code with its whitespace collapsed, for showing the narrator. */
+function compactCode(code: string): string {
+  return code.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * What a layer's code does regardless of layout and comments: comments and the
+ * whitespace outside strings dropped, whitespace inside strings collapsed.
+ */
+function layoutFree(code: string): string {
+  return code.replace(/`[^`]*`|"[^"]*"|'[^']*'|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\s+/g,
+    part => (/^(?:\s|\/[/*])/.test(part) ? '' : compactCode(part)));
+}
+
 /** Layer code with its patterns elided: what is left is how the layer sounds — instrument, level, effects. */
 function soundSettings(code: string): string {
-  return code.replace(/`[^`]*`/g, '`…`');
+  return compactCode(code.replace(/`[^`]*`/g, '`…`'));
 }
+
+/** A layer's patterns (the backtick strings), whitespace-insensitive. */
+function patternsOf(code: string): string {
+  return JSON.stringify((code.match(/`[^`]*`/g) ?? []).map(compactCode));
+}
+
+/** Code length handed to the narrator; the same for before and after, so a cut never reads as a change. */
+const OPERATION_CODE_CHARS = 1800;
 
 /**
  * What one accepted write did to each layer (or, for a score without layers,
@@ -328,6 +356,9 @@ function soundSettings(code: string): string {
  * the readout's terms (only the bars that changed, before → after, for an
  * edit), with the code cut down to its sound settings. Raw pattern code would
  * invite reading its layout — where the lines break — as musical phrasing.
+ * Any other layer is compared with whitespace collapsed: unchanged patterns are
+ * stated rather than shown, and changed sound settings are listed on their own,
+ * so an edit to the end of a long chain is never cut out of view.
  */
 function draftOperations(beforeCode: string, afterCode: string, bars: { before?: Record<string, string[]>; after?: Record<string, string[]> } = {}) {
   const before = describeEditTargets(beforeCode, Infinity);
@@ -342,7 +373,7 @@ function draftOperations(beforeCode: string, afterCode: string, bars: { before?:
   const next = keyed(useLayers ? after.layers : after.sections);
   const operations: Record<string, unknown>[] = [];
   for (const [key, item] of previous) {
-    if (!next.has(key)) operations.push({ layer: item.label ?? item.id, action: 'removed from draft', before: item.preview.slice(0, 800) });
+    if (!next.has(key)) operations.push({ layer: item.label ?? item.id, action: 'removed from draft', before: compactCode(item.preview).slice(0, OPERATION_CODE_CHARS) });
   }
   for (const [key, item] of next) {
     const old = previous.get(key);
@@ -362,14 +393,27 @@ function draftOperations(beforeCode: string, afterCode: string, bars: { before?:
         ...(old
           ? { changedBars: changedBars!.length ? changedBars : 'none: the notes are as before' }
           : { bars: played.map((content, index) => `${index + 1}| ${content}`) }),
-        ...(old && settings.before !== settings.after ? { soundBefore: settings.before, soundAfter: settings.after } : {}),
+        ...(old && layoutFree(settings.before!) !== layoutFree(settings.after) ? { soundBefore: settings.before, soundAfter: settings.after } : {}),
         ...(!old && { sound: settings.after }),
       });
       continue;
     }
+    if (!old) {
+      operations.push({ layer, action: 'added to draft', after: compactCode(item.preview).slice(0, OPERATION_CODE_CHARS) });
+      continue;
+    }
+    if (layoutFree(old.preview) === layoutFree(item.preview)) continue;
+    const soundBefore = soundSettings(old.preview);
+    const soundAfter = soundSettings(item.preview);
     operations.push({
-      layer, action: old ? 'changed in draft' : 'added to draft',
-      before: old?.preview.slice(0, 800), after: item.preview.slice(0, 1800),
+      layer, action: 'changed in draft',
+      ...(patternsOf(old.preview) === patternsOf(item.preview)
+        ? { patterns: 'unchanged: the notes and rhythms are as before' }
+        : {
+          before: compactCode(old.preview).slice(0, OPERATION_CODE_CHARS),
+          after: compactCode(item.preview).slice(0, OPERATION_CODE_CHARS),
+        }),
+      ...(layoutFree(soundBefore) !== layoutFree(soundAfter) && { soundBefore, soundAfter }),
     });
   }
   return operations;
@@ -402,6 +446,23 @@ export function needsToolNudge(text: string, context: { delegated: boolean; wrot
   if (!text) return false;
   if (UNSENT_TOOL_CALL.some(pattern => pattern.test(text))) return true;
   return context.delegated && !context.wroteCode && text.length > PLANNING_DUMP_LENGTH;
+}
+
+/** The longest stretch of the existing piece shown bar by bar to the model. */
+const SOUNDING_BARS = 64;
+
+/**
+ * The existing layers, bar by bar as queried from the code (4 beats a bar;
+ * score tracks play one bar per cycle). Nothing when the query fails: the
+ * code itself is still there to read.
+ */
+async function describeExisting(code: string, sounding: NonNullable<ToolContext['sounding']>, zh: boolean): Promise<string | undefined> {
+  try {
+    const bars = Math.min(SOUNDING_BARS, Math.max(1, Math.ceil(getStrudelLoopCycles(code))));
+    return describeSounding(await sounding(code, bars), bars, 4, zh);
+  } catch {
+    return undefined;
+  }
 }
 
 export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResult> {
@@ -460,7 +521,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       entry: entry.kind === 'strategy' ? { ...entry, durationMs: performance.now() - iterationStarted } : entry,
     }) : undefined;
   const ctx: ToolContext = {
-    state, isZh, humming, sampleSearch: opts.sampleSearch, reportSession,
+    state, isZh, humming, sampleSearch: opts.sampleSearch, sounding: opts.sounding, reportSession,
   };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
   let userTurn: string;
@@ -474,9 +535,12 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       ? layers.length > 0 ? `音层: ${layers.map(layerLabel).join(' / ')}` : '（无音层）'
       : layers.length > 0 ? `Layers: ${layers.map(layerLabel).join(' / ')}` : '(no layers)';
     const meta = [bpmStr, layersStr].filter(Boolean).join(isZh ? '，' : ', ');
+    // What the layers actually play, so a new voice is written against the real groove, not one read from the source.
+    const sounding = opts.sounding ? await describeExisting(initialCode, opts.sounding, isZh) : undefined;
+    const heard = sounding ? `\n\n${sounding}` : '';
     userTurn = isZh
-      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`\n\n用户指令: ${userText}`
-      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`\n\nUser instruction: ${userText}`;
+      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`${heard}\n\n用户指令: ${userText}`
+      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`${heard}\n\nUser instruction: ${userText}`;
   } else {
     userTurn = isZh ? `用户指令: ${userText}` : `User instruction: ${userText}`;
   }
@@ -494,6 +558,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   let explanation = '';
   let layerNotes: Record<string, string> | undefined;
   let suggestions: string[] | undefined;
+  let deviation: string | undefined;
   let committed = false;
   let finalCode = state.code;
   let isChatReply = false;
@@ -707,6 +772,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
               if (Object.keys(notes).length > 0) layerNotes = notes;
               const nextSteps = parseSuggestions(commitArgs.suggestions);
               if (nextSteps.length > 0) suggestions = nextSteps;
+              if (typeof commitArgs.deviation === 'string' && commitArgs.deviation.trim()) deviation = commitArgs.deviation.trim();
             } catch {
               /* ignore */
             }
@@ -714,7 +780,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           const commitResultJson = JSON.stringify({ ok: true, committed: true });
           iterResultCache.set(dedupKey, commitResultJson);
           trace?.({ from: 'tool', to: 'session', label: '提交候选版本 · ' + call.name,
-            data: { callId: call.id, code: e.code, explanation, layerNotes, suggestions }, durationMs: performance.now() - toolStarted });
+            data: { callId: call.id, code: e.code, explanation, layerNotes, suggestions, deviation }, durationMs: performance.now() - toolStarted });
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
@@ -836,6 +902,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     explanation,
     ...(committed && layerNotes ? { layerNotes } : {}),
     ...(committed && suggestions ? { suggestions } : {}),
+    ...(committed && deviation ? { deviation } : {}),
     iterations,
     committed,
     tokenUsage,

@@ -1,10 +1,10 @@
 /**
  * @version v35
  * @date 2026-12-07
- * @description 作曲与编曲换成关注版模块（modules/composition-minimal.ts）：保留 v34 的作曲与编曲知识，但写成要关注的方面、好作品的特征和判据，去掉写作顺序和逐条使用的手法清单；plan 改用 form 结构（段落与小节数、可选和声、可选主旋律声部与要核对的音），不再写动机、能量、development 和逐小节骨干音。通用部分与其余模块同 v34。
+ * @description 作曲与编曲模块（modules/composition.ts）改为关注版：保留原有的作曲与编曲知识，但写成要关注的方面、好作品的特征和判据，去掉写作顺序和逐条使用的手法清单；plan 改用 form 结构（段落与小节数、可选和声、可选主旋律声部与要核对的音）。Commit 规则新增“如实交代结果”：说明、音层说明和注释描述最终代码实际做到的音乐和声音；结果与简报或开始的计划不一致时，用 commit 的 deviation 告诉 Router 遇到的问题、最终做法和差异。
  */
 import { CODE_CONVENTIONS } from '../modules/code-conventions';
-import { COMPOSITION_MINIMAL } from '../modules/composition-minimal';
+import { COMPOSITION } from '../modules/composition';
 import { SAMPLE_SELECTION } from '../modules/sample-selection';
 import { SOUND_DESIGN } from '../modules/sound-design';
 import { STRUDEL_CHEATSHEET } from '../modules/strudel-cheatsheet';
@@ -61,6 +61,7 @@ const BASE: Record<PromptLanguage, (personaName: string) => BasePrompt> = {
       '示例（**仅示范写法**，按当前作品拟定，不照抄）：`explanation`: "给鼓组换成了刷子音色，整段松弛了下来。"；`suggestions`: ["补一条低音线，整段会更有支撑、听着更稳（推荐）", "让中段突然安静，留出落差，声音回来时冲击更强", "把旋律移高八度，让它从伴奏里浮出来、情绪更亮"]。',
       '',
       '- **音层说明（只印在分享小票上）**：`commit` 时用 `layerNotes` 为最终代码中的**每个**音层写一句约 12 字以内的说明，讲这一层用什么乐器起什么作用，如 `{ layer: "horizon", note: "温暖pad铺出天空和声" }`。读者是普通听众：乐器写中文常用名，不照抄音色名（`gm_piano` → 钢琴、`gm_acoustic_bass` → 原声贝斯），作用写听感而不是参数。说明不写进代码，`//` 注释照常写。即使本轮只改了一层，也为所有音层写说明。',
+      '- **如实交代结果**：`explanation`、`layerNotes` 和代码 `//` 注释描述最终代码实际做到的音乐和实际用到的声音。结果与简报的要求或你开始的计划不一致时，用 `deviation` 告诉 Router 遇到了什么问题、最终怎么做的、与要求相比有什么不同；完全按简报完成时省略。',
       '- **描述音色与低频**：`explanation` 描述低频与音色时，说明它们在编曲中的听感和作用；只在用户询问播放设备或把设备列为要求时说明设备限制。',
       '- **Commit 后结束**：调用 `commit` 后不再调用工具、修改代码或生成其他内容。',
     ].join('\n'),
@@ -99,6 +100,7 @@ const BASE: Record<PromptLanguage, (personaName: string) => BasePrompt> = {
       'Example (**shape only** — write them from the actual piece; do not copy): `explanation`: "Swapped the kit for brushes, and the whole thing loosened up."; `suggestions`: ["Add a bass line so the whole thing feels grounded (recommended)", "Drop the middle to near silence so the return hits harder", "Move the melody up an octave so it lifts clear of the backing"].',
       '',
       '- **Layer notes (printed only on the share card)**: in `commit`, give **every** layer in the final code a `layerNotes` entry of about six words saying which instrument does what, e.g. `{ layer: "horizon", note: "warm pad spreads sky harmony" }`. The reader is an ordinary listener: name instruments in plain words, not sound names (`gm_piano` → piano, `gm_acoustic_bass` → acoustic bass), and describe the layer\'s effect on the ear, not its parameters. Notes stay out of the code; keep writing `//` comments as usual. Cover all layers even when this round changed only one.',
+      '- **Report the result as it is**: `explanation`, `layerNotes` and code `//` comments describe the music the final code actually makes and the sounds it actually uses. When the result differs from what the brief asked or from your initial plan, use `deviation` to tell Router what problem came up, what you did in the end and how that differs from what was asked; omit it when the brief was carried out as asked.',
       '- **Describing sound and low end**: when `explanation` describes bass or timbre, focus on their sound and role in the arrangement; discuss playback-device limitations only when the user asks about equipment or names it as a requirement.',
       '- **After commit, stop**: after `commit`, call no tool, change no code and generate nothing more.',
     ].join('\n'),
@@ -117,7 +119,7 @@ function buildAgentSystemPrompt(lang: PromptLanguage, personaBlock: string, pers
     '',
     base.role,
     '',
-    COMPOSITION_MINIMAL[lang],
+    COMPOSITION[lang],
     '',
     SOUND_DESIGN[lang],
     '',

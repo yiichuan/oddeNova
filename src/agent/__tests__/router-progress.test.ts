@@ -33,6 +33,17 @@ it('presents all four kinds in source order and rejects ungrounded indexes', asy
   expect(chatWithTools.mock.calls[0][0][1].content).toContain('.release(3.2)');
 });
 
+it('hands narration the delegated brief once Router has set it', async () => {
+  const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: '[]' });
+  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn());
+  progress.setTask('Swap both layers to the chosen piano; keep every note.');
+  progress.add({ kind: 'operation', facts: { layer: 'BASS', patterns: 'unchanged' } });
+  await progress.finish();
+  expect(JSON.parse(chatWithTools.mock.calls[0][0][1].content)).toMatchObject({
+    message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
+  });
+});
+
 it('does not publish an update after cancellation', async () => {
   const controller = new AbortController();
   const publish = vi.fn();

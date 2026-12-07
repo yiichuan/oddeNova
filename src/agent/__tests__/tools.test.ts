@@ -368,6 +368,33 @@ describe('writeScore with a form plan', () => {
     expect(resent).toMatchObject({ ok: true, data: { warnings: [expect.stringContaining('2: D4 / D5')] } });
   });
 
+  it('reports how each appearance of the planned motif compares with its first statement', async () => {
+    const ctx = makeCtx('');
+    const withMotif = { ...plan, motif: { voice: 'RH', bars: [1, 2] } };
+    const result = await writeScore({ abc, plan: withMotif, explanation: 'x' }, ctx);
+    expect(result).toMatchObject({ ok: true, data: { motif: expect.stringContaining('第 2 小节 不同') } });
+    const resent = await writeScore({ abc: 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:RH sound=piano\nC2 E2 G2 E2 | C2 E2 G2 E2 |]', explanation: 'x' }, ctx);
+    expect(resent).toMatchObject({ ok: true, data: { motif: expect.stringContaining('第 2 小节 原样') } });
+    const other = await writeScore({ abc: 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:LH sound=piano\nC,8 | G,,8 |]', explanation: 'x' }, ctx);
+    expect((other as { data: { motif?: string } }).data.motif).toBeUndefined();
+  });
+
+  it('checks a voice sent alone against the layers it sounds with, and places the lead in their groove', async () => {
+    const ctx = makeCtx('');
+    ctx.sounding = async () => ({
+      BASS: [{ begin: 0, end: 1, midi: 45 }, { begin: 1, end: 2, midi: 45 }],
+      KICK: [0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75].map(begin => ({ begin, end: begin + 0.1, sound: 'bd' })),
+      LEAD: [],
+    });
+    const lead = 'M:4/4\nL:1/8\nQ:1/4=120\nK:Am\nV:LEAD sound=piano\nc2 e2 c2 e2 | _B2 A2 z4 |]';
+    const withBass = { form: [{ name: 'A', bars: 2 }], harmony: '| Am | Am |', lead: { voice: 'LEAD', anchors: [{ bar: 1, note: 'C5' }] } };
+    const result = await writeScore({ abc: lead, plan: withBass, explanation: 'x' }, ctx) as { ok: boolean; data: { warnings?: string[]; groove?: string } };
+    expect(result.ok).toBe(true);
+    expect(result.data.warnings ?? []).not.toContainEqual(expect.stringContaining('强拍上的最低音'));
+    expect(result.data.groove).toContain('LEAD 的 6 个起音：拍点 6');
+    expect(result.data.groove).toContain('KICK（拍点 8，八分反拍 0，十六分位置 0）同时起音 6');
+  });
+
   it('offers each prompt version only the fields of the plan shape it teaches', () => {
     for (const zh of [true, false]) {
       const plan = (shape?: 'sections' | 'form') => {
@@ -377,9 +404,9 @@ describe('writeScore with a form plan', () => {
       expect(plan().schema).toEqual(plan('sections').schema);
       expect(Object.keys(plan().plan.properties)).toEqual(['motif', 'sections', 'harmony', 'melody']);
       const form = plan('form');
-      expect(Object.keys(form.plan.properties)).toEqual(['form', 'harmony', 'lead']);
+      expect(Object.keys(form.plan.properties)).toEqual(['form', 'harmony', 'motif', 'lead']);
       expect(form.plan.required).toEqual(['form']);
-      expect(JSON.stringify(form.schema)).not.toMatch(/motif|plan\.melody|outline/);
+      expect(JSON.stringify(form.schema)).not.toMatch(/contour|plan\.melody|outline|development/);
     }
   });
 });

@@ -577,10 +577,12 @@ export async function runAgent(
     instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
     preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
   });
-  // Without Router the commit explanation is the reply, and its next-steps lines become suggestion chips.
-  return result.suggestions?.length && parseNextSteps(result.explanation).length === 0
-    ? { ...result, explanation: appendNextSteps(result.explanation, result.suggestions) }
-    : result;
+  // Without Router the commit explanation is the reply: any departure from the request follows it,
+  // and its next-steps lines become suggestion chips.
+  const reply = result.deviation ? { ...result, explanation: `${result.explanation}\n\n${result.deviation}` } : result;
+  return reply.suggestions?.length && parseNextSteps(reply.explanation).length === 0
+    ? { ...reply, explanation: appendNextSteps(reply.explanation, reply.suggestions) }
+    : reply;
 }
 
 interface MusicRequest {
@@ -650,6 +652,8 @@ async function executeMusic({
   );
   const result = await runAgentLoop({
     sampleSearch, selectedSound,
+    // Loaded on use: the audio service is heavy and only the query is needed here.
+    sounding: async (code, cycles) => (await import('./strudel')).soundingEvents(code, cycles),
     preparedUserContent,
     preparedHistory,
     instruction,
@@ -898,6 +902,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         : undefined,
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
+    progress?.setTask(task.instruction);
     const { explanation, ...result } = await executeMusic({
       selectedSound: candidate,
       instruction: brief,
@@ -972,13 +977,16 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       status,
       result,
       // A new piece always gets a reply about the music; a bare "saved" receipt tells the user nothing.
-      synthesize: task.needsSynthesis || !isDemoMode() && (Boolean(humming) || !hasCode)
+      // So does a result that departs from the brief: the user hears what differs and why.
+      synthesize: task.needsSynthesis || Boolean(result.deviation) || !isDemoMode() && (Boolean(humming) || !hasCode)
         ? receipt => answerUser(routerHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
           terminationReason: result.terminationReason,
           // Session's next steps, most recommended first; Router turns them into the reply's options.
           ...(receipt.status === 'saved' && result.suggestions?.length && { suggestions: result.suggestions }),
+          // Session's account of where the result departs from the brief or its initial plan.
+          ...(result.deviation && { deviation: result.deviation }),
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })
         : undefined,

@@ -92,6 +92,8 @@ export function createRouterProgress(
   publish: (entry: RouterProgress) => void,
 ) {
   let pending: SessionProgress[] = [];
+  /** The brief the Session is carrying out, once Router has delegated. */
+  let task: string | undefined;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
   let active: Promise<void> | undefined;
   let closed = false;
@@ -147,7 +149,7 @@ export function createRouterProgress(
     try {
       const result = await llm.chatWithTools([
         { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT, voice) },
-        { role: 'user', content: JSON.stringify({ message, events: batch }) },
+        { role: 'user', content: JSON.stringify({ message, ...(task && { task }), events: batch }) },
       ], [], read, undefined, deadline, false);
       if (!deadline.aborted && !result.toolCalls.length) {
         const entries: unknown = JSON.parse((result.content ?? '').trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
@@ -174,6 +176,10 @@ export function createRouterProgress(
   };
 
   return {
+    /** Give later narration the brief Router delegated, so edits are read against its intent. */
+    setTask(instruction: string) {
+      task = instruction.trim() || undefined;
+    },
     add(event: SessionProgress) {
       if (closed || signal.aborted) return;
       if (pending.length >= MAX_PENDING) pending.shift();

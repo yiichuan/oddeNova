@@ -33,6 +33,7 @@ import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
 import { parseScore } from '../agent/parser';
 import { analyzeScore, trackExpressions } from '../agent/score-model';
 import { TRACK_MARK } from './printing/receipt-tracks';
+import type { SoundingLayers } from '../agent/groove';
 import { claimTransport } from './transport';
 
 type SafariAudioContextState = AudioContextState | 'interrupted';
@@ -2709,6 +2710,39 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
       ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`
       : '',
   }));
+}
+
+/**
+ * Every audible onset of each track over [0, cycles), in cycles: the pitch of
+ * a pitched event as a MIDI number, the sound of the rest. The agent reads the
+ * piece's groove from this when it writes a voice against layers it did not
+ * write in this run.
+ */
+export async function soundingEvents(code: string, cycles: number): Promise<SoundingLayers> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const { noteToMidi, freqToMidi } = await import('@strudel/core');
+  const layers: SoundingLayers = Object.fromEntries((instrumented ? instrumented.names : ['main']).map(name => [name, []]));
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !layers[track]) return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const end = Number(span.end.valueOf());
+    let midi: number | undefined;
+    try {
+      if (typeof value.note === 'number') midi = value.note;
+      else if (typeof value.note === 'string') midi = noteToMidi(value.note);
+      else if (typeof value.freq === 'number') midi = Math.round(freqToMidi(value.freq));
+    } catch { midi = undefined; }
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    layers[track].push({ begin, end, ...(midi !== undefined && Number.isFinite(midi) && { midi }), ...(sound && { sound }) });
+  });
+  for (const events of Object.values(layers)) events.sort((a, b) => a.begin - b.begin);
+  return layers;
 }
 
 /** Marks every event of `pattern` with `name`, unless an inner mark already did. */

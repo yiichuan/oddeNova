@@ -50,6 +50,14 @@ export interface PlanLead {
   anchors?: PlanAnchor[];
 }
 
+/** The form shape's motif: the voice it sounds in, the bars where it starts (its first statement first) and how many bars it lasts. */
+export interface PlanMotifPlacement {
+  voice: string;
+  bars: number[];
+  length: number;
+  about?: string;
+}
+
 /** The two plan shapes: motif and sections (up to v34), or form (v35). */
 export type PlanShape = 'sections' | 'form';
 
@@ -63,6 +71,8 @@ export interface ScorePlan {
   harmony?: string;
   /** The sections shape's `melody`, or the form shape's `lead`. */
   melody?: PlanLead;
+  /** The form shape's `motif`: where the piece's memorable idea sounds. */
+  motifPlacement?: PlanMotifPlacement;
 }
 
 export class PlanError extends Error {}
@@ -101,6 +111,22 @@ function parseLead(raw: unknown): PlanLead | undefined {
   return { voice: l.voice.trim(), anchors };
 }
 
+function parseMotifPlacement(raw: unknown): PlanMotifPlacement | undefined {
+  if (absent(raw)) return undefined;
+  const m = raw as Record<string, unknown>;
+  const bars = Array.isArray(m.bars) ? m.bars : [];
+  if (!text(m.voice) || !bars.length || !bars.every(bar => Number.isInteger(bar) && (bar as number) >= 1)) {
+    throw new PlanError('plan.motif needs voice (the V: id it sounds in) and bars, the whole bar numbers where it starts, its first statement first, e.g. { "voice": "BASS", "bars": [1, 3, 9] }.');
+  }
+  if (!absent(m.length) && (!Number.isInteger(m.length) || (m.length as number) < 1)) {
+    throw new PlanError('plan.motif.length is how many bars the motif lasts, a whole number.');
+  }
+  return {
+    voice: m.voice.trim(), bars: bars as number[], length: (m.length as number | undefined) ?? 1,
+    ...(text(m.about) && { about: m.about.trim() }),
+  };
+}
+
 /** The sections shape: motif, sections with energy and development, harmony, and an optional melody outline. */
 function parseSectionsPlan(raw: Record<string, unknown>): ScorePlan {
   const { motif, sections, harmony, melody } = raw;
@@ -134,7 +160,7 @@ function parseSectionsPlan(raw: Record<string, unknown>): ScorePlan {
 
 /** The form shape: form with lengths and the composer's own words, optional harmony, optional lead with anchors. */
 function parseFormPlan(raw: Record<string, unknown>): ScorePlan {
-  const { form, harmony, lead } = raw;
+  const { form, harmony, lead, motif } = raw;
   if (!Array.isArray(form) || !form.length) throw new PlanError('plan.form needs at least one section or phrase.');
   const parsed = form.map((section, index): PlanSection => {
     const s = (section ?? {}) as Record<string, unknown>;
@@ -145,11 +171,13 @@ function parseFormPlan(raw: Record<string, unknown>): ScorePlan {
   });
   if (!absent(harmony) && typeof harmony !== 'string') throw new PlanError('plan.harmony is the chords bar by bar as text, e.g. "| Am | F | C G | E7 |".');
   const parsedLead = parseLead(lead);
+  const placement = parseMotifPlacement(motif);
   return {
     shape: 'form',
     sections: parsed,
     ...(text(harmony) && { harmony: harmony.trim() }),
     ...(parsedLead && { melody: parsedLead }),
+    ...(placement && { motifPlacement: placement }),
   };
 }
 
@@ -312,6 +340,73 @@ export function checkMelody(lead: PlanLead, score: Omit<PlanCheckInput, 'bassAtD
   return lead.anchors?.length ? checkAnchors({ ...lead, anchors: lead.anchors }, notes, score, zh) : [];
 }
 
+const SAME_TIME = 1e-4;
+
+/** A voice's notes starting within `length` bars from a 1-based bar, timed from that bar's start. */
+function statement(notes: ScoreNote[], bar: number, length: number) {
+  return notes
+    .filter(note => note.at >= bar - 1 - SAME_TIME && note.at < bar - 1 + length - SAME_TIME)
+    .map(note => ({ at: note.at - (bar - 1), length: note.length, top: Math.max(...note.pitches.map(midi)) }));
+}
+
+/**
+ * How each later appearance of the motif compares with its first statement:
+ * the same notes, the same notes moved by an interval, the same rhythm on
+ * other pitches, the same pitches in another rhythm, or something else. It
+ * reports what was written; whether to repeat or vary is the composer's call.
+ * The last note's length is not compared, since a phrase may end it early or
+ * hold it.
+ */
+export function compareMotif(motif: PlanMotifPlacement, score: Omit<PlanCheckInput, 'bassAtDownbeats'>, zh: boolean): { report?: string; warnings: string[] } {
+  const voice = layerName(motif.voice);
+  const notes = score.notes.filter(note => layerName(note.voice) === voice && note.pitches.length);
+  if (!notes.length) {
+    return { warnings: [zh
+      ? `plan.motif 指向声部 ${motif.voice}，但这次的谱子里没有它：写明动机所在的 V: 声部。`
+      : `plan.motif names voice ${motif.voice}, which this score does not have: name the V: voice the motif sounds in.`] };
+  }
+  const beyond = motif.bars.filter(bar => bar + motif.length - 1 > score.bars);
+  if (beyond.length) {
+    return { warnings: [zh
+      ? `plan.motif 的小节 ${beyond.join('、')} 加上长度 ${motif.length} 超出了谱子（共 ${score.bars} 小节，弱起算第 1 小节）。`
+      : `plan.motif bars ${beyond.join(', ')} with length ${motif.length} run past the score (${score.bars} bars, a pickup counted as bar 1).`] };
+  }
+  const [first, ...later] = motif.bars;
+  const original = statement(notes, first, motif.length);
+  if (!original.length) {
+    return { warnings: [zh
+      ? `plan.motif 说动机在第 ${first} 小节首次出现，但 ${motif.voice} 在那里没有起音。`
+      : `plan.motif says the motif is first stated in bar ${first}, but ${motif.voice} starts no note there.`] };
+  }
+  const describe = (bar: number): string => {
+    const take = statement(notes, bar, motif.length);
+    if (!take.length) return zh ? `第 ${bar} 小节 没有起音` : `bar ${bar}: no notes`;
+    const sameCount = take.length === original.length;
+    const sameRhythm = sameCount && take.every((note, i) => Math.abs(note.at - original[i].at) < SAME_TIME
+      && (i === take.length - 1 || Math.abs(note.length - original[i].length) < SAME_TIME));
+    const shift = sameCount ? take[0].top - original[0].top : NaN;
+    const moved = sameCount && take.every((note, i) => note.top - original[i].top === shift);
+    const samePitches = sameCount && take.every((note, i) => note.top === original[i].top);
+    // The same contour within a semitone per step: a sequence that follows the key rather than an exact transposition.
+    const sameContour = sameCount && take.every((note, i) => i === 0
+      || Math.abs((note.top - take[i - 1].top) - (original[i].top - original[i - 1].top)) <= 1);
+    const what = sameRhythm && moved
+      ? shift === 0 ? (zh ? '原样' : 'the same')
+        : zh ? `原样整体${shift > 0 ? '上' : '下'}移 ${Math.abs(shift)} 个半音` : `the same, moved ${shift > 0 ? 'up' : 'down'} ${Math.abs(shift)} semitones`
+      : sameRhythm && sameContour
+        ? zh ? `节奏与轮廓相同，起音${shift > 0 ? '高' : '低'} ${Math.abs(shift)} 个半音` : `same rhythm and contour, starting ${Math.abs(shift)} semitones ${shift > 0 ? 'higher' : 'lower'}`
+      : sameRhythm ? (zh ? '节奏相同，音高不同' : 'same rhythm, other pitches')
+        : samePitches ? (zh ? '音高相同，节奏不同' : 'same pitches, other rhythm')
+          : zh ? `不同（${take.length} 个音，首次出现是 ${original.length} 个）` : `different (${take.length} notes; the first statement has ${original.length})`;
+    return zh ? `第 ${bar} 小节 ${what}` : `bar ${bar}: ${what}`;
+  };
+  const where = zh ? `${motif.voice} 第 ${first} 小节起 ${motif.length} 小节` : `${motif.voice}, ${motif.length} bar${motif.length > 1 ? 's' : ''} from bar ${first}`;
+  const report = later.length
+    ? (zh ? `动机（${where}）各次出现与首次相比：${later.map(describe).join('；')}。` : `Motif (${where}), each appearance against the first: ${later.map(describe).join('; ')}.`)
+    : (zh ? `动机（${where}）在 plan 中只出现一次。` : `Motif (${where}) appears only once in the plan.`);
+  return { report, warnings: [] };
+}
+
 /** Where the score and its plan disagree: bar counts, the harmony grid, the bass on downbeats, the lead voice. */
 export function checkPlan(plan: ScorePlan, score: PlanCheckInput, zh: boolean): string[] {
   const warnings: string[] = [];
@@ -385,6 +480,9 @@ export function describePlanDecisions(plan: ScorePlan, abc: string): string {
     const cells = harmonyCells(value);
     return cells.slice(0, 16).join(' | ') + (cells.length > 16 ? ` | … (${cells.length} bars)` : '');
   };
+  const placement = plan.motifPlacement;
+  const placementLine = placement
+    && `Motif: ${placement.voice}, ${placement.length} bar${placement.length > 1 ? 's' : ''} at bars ${placement.bars.join(', ')}${placement.about ? ` — ${placement.about}` : ''}.`;
   const lead = plan.melody;
   const leadLine = !lead ? undefined
     : lead.outline !== undefined ? `Melody outline (${lead.voice}): | ${grid(lead.outline)} |`
@@ -392,6 +490,7 @@ export function describePlanDecisions(plan: ScorePlan, abc: string): string {
   return [
     `Score: ${basics}.`,
     ...(motif ? [`Motif: ${motif}.`] : []),
+    ...(placementLine ? [placementLine] : []),
     `Sections: ${sections}.`,
     ...(voices.length ? [`Voices: ${voices.join(', ')}.`] : []),
     ...(leadLine ? [leadLine] : []),

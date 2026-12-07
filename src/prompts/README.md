@@ -15,8 +15,7 @@ src/prompts/
 │   └── v32.ts …              基础版本：通用部分 + 模块组装顺序
 ├── modules/                  Session 系统提示词的模块（中英文并排，直接修改）
 │   ├── sample-selection.ts   依据声音特征选择采样
-│   ├── composition.ts        作曲与编曲（构思、ABC 记谱、鼓谱、演奏、自检），v32–v34 使用
-│   ├── composition-minimal.ts 作曲与编曲（关注版：同样的知识写成要关注的方面与判据），v35 起使用
+│   ├── composition.ts        作曲与编曲（要关注的方面与判据、ABC 记谱、鼓谱、自检）
 │   ├── sound-design.ts       音色设计（按发声家族设计音的轮廓、效果链参数、引擎默认与补全规则）
 │   ├── strudel-cheatsheet.ts Strudel 速查表（常驻层与函数索引）
 │   ├── code-conventions.ts   工程合法性检查（采样名、轨道写法、注释）
@@ -36,7 +35,7 @@ src/prompts/
 1. `SAMPLE_SELECTION` 依据声音特征选择采样
 2. 人格块（`persona/oddenova.ts` 或用户自定义人格）
 3. 基础：身份与 Router 契约、语言、工作流程、迭代预算
-4. `COMPOSITION_MINIMAL` 作曲与编曲（`writeScore` 的 plan 用 form 结构，见 `PLAN_SHAPE`）
+4. `COMPOSITION` 作曲与编曲（`writeScore` 的 plan 用 form 结构，见 `PLAN_SHAPE`）
 5. `SOUND_DESIGN` 音色设计
 6. `STRUDEL_CHEATSHEET` Strudel 速查表
 7. 提交前检查：`CODE_CONVENTIONS` + 基础里的 Commit 规则

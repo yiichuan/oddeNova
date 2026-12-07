@@ -1137,6 +1137,23 @@ describe('Router and Session integration', () => {
     expect(answerMessages).toContain('Drop the middle to near silence');
   });
 
+  it('hands Router the Session deviation and replies even when the brief needed no synthesis', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValue(respond('There is no 808 bass in the library, so this is a synth bass.'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+      deviation: 'No 808 bass in the library; used a synth bass instead.',
+    });
+    const input = request('Lower the kick.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    expect(result.synthesize).toBeDefined();
+    await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+    expect(JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages))
+      .toContain('No 808 bass in the library; used a synth bass instead.');
+  });
+
   it('waits for an execution receipt before synthesizing and gives that call no tools', async () => {
     anthropicStreamMock
       .mockReturnValueOnce(respond('Working on it', 'executeSession', editTask(true)))

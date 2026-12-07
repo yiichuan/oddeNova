@@ -97,6 +97,27 @@ it('reports a removed layer by name without reporting its renumbered neighbor as
     } }]);
 });
 
+it('describes a code edit by its sound settings when the patterns are unchanged, and skips layout-only edits', async () => {
+  const notes = Array.from({ length: 120 }, (_, i) => ['d2', 'f3', 'a2'][i % 3]).join(' ');
+  const layer = (sound: string, indent: string) =>
+    `/* @layer BASS */\n${indent}note(\`\n${indent}  ${notes}\n${indent}\`).s("${sound}").gain(0.5)`;
+  const baseline = `stack(\n  ${layer('gm_piano', '  ')},\n  /* @layer RH */ note("a4").s("gm_piano")\n)`;
+  const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+    .mockResolvedValueOnce({ content: null, toolCalls: [{ id: 'swap', name: 'editCode', arguments: JSON.stringify({
+      layers: [{ id: 'layer-1', code: layer('steinway:0', '    ') }, { id: 'layer-2', code: '/* @layer RH */\n    // piano, right hand\n    note("a4")\n      .s("gm_piano")' }],
+    }) }] })
+    .mockResolvedValueOnce({ content: null, toolCalls: [{ id: 'commit', name: 'commit', arguments: '{}' }] });
+  const onProgress = vi.fn();
+  await runAgentLoop({ llm: { chatWithTools }, initialCode: baseline, instruction: 'Swap the piano', locale: 'en', systemPrompt: '', delegated: true, onProgress });
+  const operations = onProgress.mock.calls.flat()
+    .filter(event => event.kind === 'session_progress' && event.entry.kind === 'operation')
+    .map(event => event.entry.facts);
+  expect(operations).toEqual([{
+    layer: 'BASS', action: 'changed in draft', patterns: 'unchanged: the notes and rhythms are as before',
+    soundBefore: 'note(`…`).s("gm_piano").gain(0.5)', soundAfter: 'note(`…`).s("steinway:0").gain(0.5)',
+  }]);
+});
+
 it('describes a score edit by the bars that changed and the sound settings, not by the pattern code', async () => {
   const writeScore = (id: string, abc: string) => ({ id, name: 'writeScore', arguments: JSON.stringify({ abc }) });
   const head = 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\n';
@@ -1176,6 +1197,17 @@ describe('runAgentLoop — share-card layer notes', () => {
     expect(result.suggestions).toEqual(['补一条低音线（推荐）', '让中段突然安静', 'c']);
   });
 
+  it('returns the commit deviation trimmed, and none when it is blank', async () => {
+    const run = (deviation: unknown) => runAgentLoop({ initialCode: code, instruction: 'x', locale: 'zh', systemPrompt: 'p', llm: {
+      async chatWithTools() {
+        return { content: null, toolCalls: [{ id: 'c', name: 'commit', arguments: JSON.stringify({ explanation: 'ok', deviation }) }] };
+      },
+    } });
+    expect((await run('  曲库没有 808 低音，改用合成低音  ')).deviation).toBe('曲库没有 808 低音，改用合成低音');
+    expect((await run('   ')).deviation).toBeUndefined();
+    expect((await run(7)).deviation).toBeUndefined();
+  });
+
   it('commits normally without notes', async () => {
     const llm: LLMCaller = {
       async chatWithTools() {
@@ -1315,4 +1347,18 @@ describe('tool-use nudge for tool calls written as text', () => {
     expect(needsToolNudge(plan, { delegated: false, wroteCode: false })).toBe(false);
     expect(needsToolNudge('Cannot add a vocal: no vocal samples exist.', { delegated: true, wroteCode: false })).toBe(false);
   });
+});
+
+it('shows the model what the existing layers play, bar by bar, next to the code', async () => {
+  const baseline = 'setcpm(30)\nstack(\n  /* @layer KICK */ s("bd*4")\n)';
+  let userTurn = '';
+  const chatWithTools: LLMCaller['chatWithTools'] = async messages => {
+    userTurn = String(messages.at(-1)?.content ?? '');
+    return { content: null, toolCalls: [{ id: 'commit', name: 'commit', arguments: '{}' }] };
+  };
+  const sounding = vi.fn(async () => ({ KICK: [0, 0.25, 0.5, 0.75].map(begin => ({ begin, end: begin + 0.1, sound: 'bd' })) }));
+  await runAgentLoop({ llm: { chatWithTools }, initialCode: baseline, instruction: 'Add a lead', locale: 'en', systemPrompt: '', sounding });
+  expect(sounding).toHaveBeenCalledWith(baseline, 1);
+  expect(userTurn).toContain('KICK (unpitched, 1 step per beat)\n  1| x x x x');
+  expect(userTurn.indexOf('KICK (unpitched')).toBeLessThan(userTurn.indexOf('User instruction: Add a lead'));
 });

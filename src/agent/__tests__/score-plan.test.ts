@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PlanError, bassTones, checkMelody, checkPlan, describePlanDecisions, harmonyCells, parsePlan } from '../score-plan';
+import { PlanError, bassTones, checkMelody, checkPlan, compareMotif, describePlanDecisions, harmonyCells, parsePlan } from '../score-plan';
 import { translateAbc } from '../abc-score';
 
 const PLAN = {
@@ -170,5 +170,34 @@ describe('the form shape', () => {
     expect(decisions).toContain('Sections: 问句 (2 bars: 轻轻提出) → 答句 (2 bars).');
     expect(decisions).toContain('Lead: RH, C5 in bar 4.');
     expect(decisions).not.toMatch(/Motif|Harmony/);
+  });
+});
+
+describe('motif placement (form plan)', () => {
+  const form = [{ name: 'A', bars: 4 }];
+  // Bar 1 states the motif; bar 2 repeats it; bar 3 is a sequence a step higher; bar 4 keeps only its pitches.
+  const score = 'M:4/4\nL:1/8\nK:C\nV:HOOK\nC2 E2 G4 | C2 E2 G4 | D2 F2 A4 | C4 E2 G2 |]';
+
+  it('reads voice, bars, length and about, and refuses what it cannot read', () => {
+    expect(parsePlan({ form, motif: { voice: 'HOOK', bars: [1, 2, 3], about: ' 三音上行 ' } }).motifPlacement)
+      .toEqual({ voice: 'HOOK', bars: [1, 2, 3], length: 1, about: '三音上行' });
+    expect(() => parsePlan({ form, motif: { voice: 'HOOK', bars: [] } })).toThrow(/plan.motif needs voice/);
+    expect(() => parsePlan({ form, motif: { voice: 'HOOK', bars: [1], length: 0 } })).toThrow(/length/);
+  });
+
+  it('reports how each appearance compares with the first statement', () => {
+    const plan = parsePlan({ form, motif: { voice: 'HOOK', bars: [1, 2, 3, 4] } });
+    expect(compareMotif(plan.motifPlacement!, translateAbc(score), false)).toEqual({
+      warnings: [],
+      report: 'Motif (HOOK, 1 bar from bar 1), each appearance against the first: bar 2: the same; bar 3: same rhythm and contour, starting 2 semitones higher; bar 4: same pitches, other rhythm.',
+    });
+    const moved = 'M:4/4\nL:1/8\nK:C\nV:HOOK\nC2 E2 G4 | D2 ^F2 A4 |]';
+    expect(compareMotif({ voice: 'HOOK', bars: [1, 2], length: 1 }, translateAbc(moved), true).report)
+      .toBe('动机（HOOK 第 1 小节起 1 小节）各次出现与首次相比：第 2 小节 原样整体上移 2 个半音。');
+  });
+
+  it('warns when the voice is missing or the bars run past the score', () => {
+    expect(compareMotif({ voice: 'LEAD', bars: [1], length: 1 }, translateAbc(score), false).warnings[0]).toMatch(/names voice LEAD/);
+    expect(compareMotif({ voice: 'HOOK', bars: [1, 4], length: 2 }, translateAbc(score), false).warnings[0]).toMatch(/run past the score/);
   });
 });
