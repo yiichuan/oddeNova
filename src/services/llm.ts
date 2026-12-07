@@ -4,7 +4,7 @@ import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
-import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type SessionDepth, type SessionVersion, type TurnRef } from '../agent/router';
+import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
@@ -598,8 +598,6 @@ interface MusicRequest {
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
-  /** A Router task's depth: light work, whose notes are given or kept, writes without thinking and thinks only to repair. */
-  depth?: SessionDepth;
   onProgress?: (event: ProgressEvent) => void;
   moodContext?: string;
   signal?: AbortSignal;
@@ -608,7 +606,7 @@ interface MusicRequest {
 }
 
 async function executeMusic({
-  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking, depth,
+  instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
   onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
@@ -672,9 +670,8 @@ async function executeMusic({
     humming,
     enableThinking,
     // A Router task's reasoning is never shown or passed to Router, so Session
-    // thinks only in the rounds that write or repair the score; light work,
-    // whose notes are given or kept, thinks only to repair it.
-    ...(delegated && { thinkingRounds: depth === 'light' ? 'repair' as const : 'writing' as const }),
+    // thinks only in the rounds that write or repair the score, at any depth.
+    ...(delegated && { thinkingRounds: 'writing' as const }),
     thinkingLevel: getSelectedThinkingLevel(),
   });
   return { ...result, retrievalUsage };
@@ -935,7 +932,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       signal,
       humming: waveform,
       enableThinking: true,
-      depth: task.depth,
       delegated: true,
       onProgress: event => {
         if (event.kind === 'session_progress') {

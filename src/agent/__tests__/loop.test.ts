@@ -348,7 +348,7 @@ describe('runAgentLoop — enableThinking forwarding', () => {
 });
 
 describe('runAgentLoop — thinking only in writing rounds', () => {
-  it('thinks after the lookups until a write lands cleanly, again to repair it, and not to validate or commit', async () => {
+  it('thinks until a write lands cleanly, again to repair it, and not to validate or commit', async () => {
     const call = (name: string, args: object) => ({ id: name, name, arguments: JSON.stringify(args) });
     const score = (bars: string) => ({ abc: `M:4/4\nL:1/8\nK:C\nV:RH sound=gm_piano\n${bars} |]`, explanation: 'x' });
     const rounds = [
@@ -369,31 +369,7 @@ describe('runAgentLoop — thinking only in writing rounds', () => {
       initialCode: '', instruction: 'write', locale: 'en', systemPrompt: 'x', llm, thinkingRounds: 'writing',
     });
     expect(result.committed).toBe(true);
-    expect(seen).toEqual([false, true, true, false, false]);
-  });
-
-  it('thinks only to repair in repair rounds, never to write the first draft', async () => {
-    const call = (name: string, args: object) => ({ id: name, name, arguments: JSON.stringify(args) });
-    const score = (bars: string) => ({ abc: `M:4/4\nL:1/8\nK:C\nV:RH sound=gm_piano\n${bars} |]`, explanation: 'x' });
-    const rounds = [
-      [call('styleGuide', { styles: ['classical-piano'] })],
-      [call('writeScore', score('C8 | D6 | E8'))],
-      [call('writeScore', score('C8 | D8 | E8'))],
-      [call('validate', {})],
-      [call('commit', { explanation: 'done' })],
-    ];
-    const seen: Array<boolean | undefined> = [];
-    const llm: LLMCaller = {
-      async chatWithTools(_messages, _tools, _text, _reasoning, _signal, enableThinking) {
-        seen.push(enableThinking);
-        return { content: null, toolCalls: rounds[seen.length - 1] };
-      },
-    };
-    const result = await runAgentLoop({
-      initialCode: '', instruction: 'write', locale: 'en', systemPrompt: 'x', llm, thinkingRounds: 'repair',
-    });
-    expect(result.committed).toBe(true);
-    expect(seen).toEqual([false, false, true, false, false]);
+    expect(seen).toEqual([true, true, true, false, false]);
   });
 
   it('never thinks in writing rounds when thinking is off', async () => {

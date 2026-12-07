@@ -1008,7 +1008,7 @@ describe('Router and Session integration', () => {
     expect(writing).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: 'max' });
   });
 
-  it('runs light work without thinking except to repair, and tells the Session its depth', async () => {
+  it('thinks while writing light work too, and tells the Session its depth', async () => {
     getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
     const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
@@ -1016,7 +1016,7 @@ describe('Router and Session integration', () => {
     }] }));
     await runConversationTurn(request('把鼓调轻一点'));
     const { thinkingRounds, instruction } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(thinkingRounds).toBe('repair');
+    expect(thinkingRounds).toBe('writing');
     expect(JSON.parse(instruction)).toMatchObject({ depth: 'light' });
   });
 
