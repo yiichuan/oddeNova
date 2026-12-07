@@ -10,7 +10,7 @@ import { DEFAULT_SAMPLE_LIMIT, type SampleBatchQuery, type SampleSearchResult } 
 import type { SessionProgress } from './progress';
 import { applyScoreEdits, type ScoreEdits } from './score-edits';
 import { describeEditTargets } from './score-layout';
-import { parseScore } from './parser';
+import { codeTopComment, parseScore } from './parser';
 import { analyzeScore, trackViewIssues, type TrackViewIssue } from './score-model';
 import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, inspectTracks } from '../services/strudel';
 import { wrapMiniStrings } from '../lib/mini-string-format';
@@ -533,7 +533,7 @@ async function writeScore(
   if (!state.code.trim()) {
     const indent = (text: string) => text.split('\n').map(line => (line ? `  ${line}` : line)).join('\n');
     code = [
-      `// ${translation?.title ? `${translation.title} | ` : ''}BPM: ${tempo!.bpm}`,
+      codeTopComment(translation?.title, tempo!.cpm, (translation ?? drums)!.meter),
       `setcpm(${tempo!.cpm})`,
       '',
       'stack(',

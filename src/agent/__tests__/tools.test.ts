@@ -603,7 +603,7 @@ describe('writeScore', () => {
     const ctx = makeCtx('');
     const result = await writeScore({ abc: SCORE, explanation: 'x' }, ctx);
     expect(result).toMatchObject({ ok: true, data: { bars: 2, bpm: 80, voices: ['RH', 'BASS'] } });
-    expect(ctx.state.code).toMatch(/^\/\/ Dusk \| BPM: 80\nsetcpm\(20\)\n\nstack\(\n {2}\/\* @layer RH \*\/\n {2}\/\/ 主旋律\n {2}note\(`/);
+    expect(ctx.state.code).toMatch(/^\/\/ Dusk \| BPM: 80 \| 4\/4\nsetcpm\(20\)\n\nstack\(\n {2}\/\* @layer RH \*\/\n {2}\/\/ 主旋律\n {2}note\(`/);
     expect(ctx.state.code).toContain('/* @layer BASS */');
   });
 

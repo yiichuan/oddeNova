@@ -26,8 +26,7 @@ const EPS = 1e-4;
 
 export function pieceFacts(code: string, layers: SoundingLayers, bars: number, intent?: PieceIntent): PieceFacts {
   const score = parseScore(code);
-  const titled = /BPM:\s*([\d.]+)/i.exec(code.split('\n')[0] ?? '');
-  const bpm = titled ? Number(titled[1]) : score.bpm ?? undefined;
+  const bpm = score.bpm ?? undefined;
   return {
     layers,
     bars,

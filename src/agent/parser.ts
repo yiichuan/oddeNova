@@ -84,7 +84,11 @@ export function parseScore(code: string): ParsedScore {
   const setcps = findSetcps(code);
   if (setcps) {
     result.cps = setcps.cps;
-    result.bpm = Math.round(setcps.cps * 240);
+    // One cycle is one bar. The top comment's meter gives the beats in it, so
+    // the tempo follows the code even after a hand edit; an older comment
+    // states only the BPM, and code without one counts four beats to the bar.
+    const meter = headerMeter(code);
+    result.bpm = Math.round(meter ? setcps.cps * 60 * beatsPerBar(meter) : headerBpm(code) ?? setcps.cps * 240);
     result.setcpsMatch = { start: setcps.start, end: setcps.end };
   }
 
@@ -354,6 +358,37 @@ function evalArithmetic(expr: string): number | null {
 }
 
 // Helpers used by tools.ts -----------------------------------------------------
+
+export interface Meter { beats: number; unit: number }
+
+/** Beats per bar as a player counts them: dotted quarters in compound meter (6/8, 9/8, 12/8). */
+export function beatsPerBar(meter: Meter): number {
+  return meter.unit === 8 && meter.beats % 3 === 0 && meter.beats > 3 ? meter.beats / 3 : meter.beats;
+}
+
+/** The top comment of a written score: title, tempo in the meter's beat, and meter. */
+export function codeTopComment(title: string | undefined, cpm: number, meter: Meter): string {
+  const bpm = Math.round(cpm * beatsPerBar(meter) * 10) / 10;
+  return `// ${title ? `${title} | ` : ''}BPM: ${bpm} | ${meter.beats}/${meter.unit}`;
+}
+
+const topLine = (code: string) => code.trimStart().split('\n')[0] ?? '';
+
+/** The tempo the top comment states (`// TITLE | BPM: 84`), in the score's own beat. */
+export function headerBpm(code: string): number | undefined {
+  const match = /BPM:\s*(\d+(?:\.\d+)?)/i.exec(topLine(code));
+  const bpm = match ? Number(match[1]) : NaN;
+  return Number.isFinite(bpm) && bpm > 0 ? bpm : undefined;
+}
+
+/** The meter the top comment states (`// TITLE | BPM: 84 | 5/4`). */
+export function headerMeter(code: string): Meter | undefined {
+  const line = topLine(code);
+  if (!/^\/\/.*BPM:/i.test(line)) return undefined;
+  const match = /\|\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(line);
+  const meter = match ? { beats: Number(match[1]), unit: Number(match[2]) } : undefined;
+  return meter && meter.beats > 0 && meter.unit > 0 ? meter : undefined;
+}
 
 export function bpmToCps(bpm: number): number {
   return Math.max(0.05, Math.min(8, bpm / 240));

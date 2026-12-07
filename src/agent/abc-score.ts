@@ -18,6 +18,7 @@
 // timing stay exactly as written.
 
 import { MINI_LINE_WIDTH, pack } from '../lib/mini-string-format';
+import { codeTopComment } from './parser';
 
 // One L unit. Divisible by every tuplet size up to 9 and by the halves and
 // quarters of a unit inside them, so `(5`, `(7` and `(9` groups add up exactly.
@@ -1105,7 +1106,7 @@ export function abcToStrudel(abc: string): string {
   const translation = translateAbc(abc);
   const indent = (code: string) => code.split('\n').map(line => (line ? `  ${line}` : line)).join('\n');
   return [
-    `// ${translation.title ? `${translation.title} | ` : ''}BPM: ${translation.bpm}`,
+    codeTopComment(translation.title, translation.cpm, translation.meter),
     `setcpm(${translation.cpm})`,
     '',
     'stack(',

@@ -17,10 +17,11 @@
 // In compound meter (6/8, 9/8, 12/8) the beat is the dotted quarter.
 
 import { layerName, type ScoreTrack } from './abc-score';
+import { beatsPerBar, type Meter } from './parser';
 
 export class DrumError extends Error {}
 
-export interface Meter { beats: number; unit: number }
+export { beatsPerBar, type Meter };
 
 export interface DrumTranslation {
   bars: number;
@@ -40,11 +41,6 @@ function readMeter(text: string): Meter {
   const match = value.match(/^(\d+)\s*\/\s*(\d+)$/);
   if (!match) throw new DrumError(`Cannot read the meter "M:${value}"; write it like M:4/4 or M:6/8.`);
   return { beats: Number(match[1]), unit: Number(match[2]) };
-}
-
-/** Beats per bar as the grid groups them: dotted quarters in compound meter. */
-export function beatsPerBar(meter: Meter): number {
-  return meter.unit === 8 && meter.beats % 3 === 0 && meter.beats > 3 ? meter.beats / 3 : meter.beats;
 }
 
 function readTempo(text: string, meter: Meter): { bpm: number; cpm: number } {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyScoreEdits, type EditResult } from '../score-edits';
+import { parseScore } from '../parser';
 
 const piano = [
   '// Piano | BPM: 86',
@@ -115,5 +116,12 @@ describe('applyScoreEdits', () => {
     expect(codeOf(applyScoreEdits(arranged, { tempo: '132/240' }))).toBe(arranged.replace('0.5', '132/240'));
     expect(applyScoreEdits(arranged, { tempo: 'speed()' }))
       .toMatchObject({ ok: false, error: expect.stringMatching(/number or simple arithmetic/) });
+  });
+
+  it('keeps the top comment BPM in step with a tempo change, in the score\'s own beats', () => {
+    const fiveFour = '// Five Notes | BPM: 84\nsetcpm(16.8)\nstack(\n  /* @layer LEAD */\n  note("a3 b3")\n)';
+    const code = codeOf(applyScoreEdits(fiveFour, { tempo: '21' }));
+    expect(code.split('\n')[0]).toBe('// Five Notes | BPM: 105');
+    expect(parseScore(code).bpm).toBe(105);
   });
 });

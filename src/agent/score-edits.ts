@@ -5,6 +5,7 @@
 
 import { parse } from 'acorn';
 import { isTempoNumber, scoreLayout, type ScoreLayout, type Span } from './score-layout';
+import { headerBpm, parseScore } from './parser';
 
 export interface ScoreEdits {
   /** Replacements for whole layers: marker, comment and pattern. */
@@ -189,8 +190,9 @@ export function applyScoreEdits(code: string, edits: ScoreEdits): EditResult {
     changed.push('tempo');
   }
 
-  const result = applySplices(code, splices);
-  if (result === undefined) return fail('Two edits overlap; edit each layer or section once.');
+  const spliced = applySplices(code, splices);
+  if (spliced === undefined) return fail('Two edits overlap; edit each layer or section once.');
+  const result = edits.tempo !== undefined ? rescaleHeaderBpm(code, spliced) : spliced;
 
   const after = scoreLayout(result);
   if (!after.valid) return fail(`The edited score does not parse: ${after.error}. Check the code you supplied.`);
@@ -205,4 +207,14 @@ export function applyScoreEdits(code: string, edits: ScoreEdits): EditResult {
   }
   if (added) changed.push(...after.layers.slice(expected - added).map(layer => layer.label ?? layer.id));
   return { ok: true, code: result, changed };
+}
+
+/** Keeps the top comment's BPM in step with a tempo change, so it still counts the score's own beats. */
+function rescaleHeaderBpm(before: string, after: string): string {
+  const stated = headerBpm(before);
+  const from = parseScore(before).cps;
+  const to = parseScore(after).cps;
+  if (stated === undefined || !from || !to) return after;
+  const bpm = Math.round(stated * to / from * 100) / 100;
+  return after.replace(/(BPM:\s*)\d+(?:\.\d+)?/i, `$1${bpm}`);
 }

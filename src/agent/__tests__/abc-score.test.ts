@@ -294,9 +294,15 @@ describe('performance', () => {
 });
 
 describe('abcToStrudel', () => {
+  it('heads a 5/4 or 6/8 score with its meter and the tempo in its beat', () => {
+    expect(abcToStrudel('T:Five\nM:5/4\nL:1/8\nQ:1/4=84\nK:A\nV:rh\nA2 B2 c2 e2 f2 |]').split('\n').slice(0, 2))
+      .toEqual(['// Five | BPM: 84 | 5/4', 'setcpm(16.8)']);
+    expect(abcToStrudel('T:Jig\nM:6/8\nL:1/8\nQ:1/8=180\nK:D\nV:rh\nd3 f3 |]').split('\n')[0]).toBe('// Jig | BPM: 60 | 6/8');
+  });
+
   it('writes a complete script with the tempo and one stack', () => {
     const code = abcToStrudel('T:Dusk\nM:4/4\nL:1/8\nQ:1/4=76\nK:C\nV:rh\nC8 |]\nV:lh\nC,8 |]');
-    expect(code).toMatch(/^\/\/ Dusk \| BPM: 76\nsetcpm\(19\)\n\nstack\(\n {2}\/\* @layer RH \*\//);
+    expect(code).toMatch(/^\/\/ Dusk \| BPM: 76 \| 4\/4\nsetcpm\(19\)\n\nstack\(\n {2}\/\* @layer RH \*\//);
     expect(code).toContain(',\n\n  /* @layer LH */');
   });
 });
