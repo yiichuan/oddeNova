@@ -6,6 +6,7 @@ import type { useStrudel } from './useStrudel';
 import type { useSessions, AgentRevisionCommit, CodeRevisionDraft, PlaybackStatus, Session } from './useSessions';
 import { runAgent, runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
+import type { PieceIntent } from '../agent/piece-form';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
@@ -115,6 +116,7 @@ export interface AgentTurnDeps {
     inputMode?: InputMode,
     layerNotes?: Record<string, string>,
     analyticsTurnId?: string,
+    intent?: PieceIntent,
   ) => void;
   finalizeLastAssistantMessage: (text: string, sessionId: string, turnId?: string, inputMode?: InputMode) => void;
   setCurrentCode: (code: string, sessionId: string) => void;
@@ -167,15 +169,21 @@ function conversationContext(
     ? revisions.findIndex(revision => revision.id === initialRevisionId)
     : revisions.length - 1;
   const latest = revisions[baseIndex];
-  if (!latest) return { current: { code } };
+  // The plan of the newest version that had one, up to this base: an edit
+  // without a new plan keeps the sections it was written in.
+  const messages = session?.messages ?? [];
+  const baseMessage = latest ? messages.findIndex(message => message.revisionId === latest.id) : -1;
+  const intent = (baseMessage === -1 ? messages : messages.slice(0, baseMessage + 1)).findLast(message => message.intent)?.intent;
+  const planned = intent && { intent };
+  if (!latest) return { current: { code, ...planned } };
   if (latest.afterCode !== code) {
-    return { current: { code }, previous: { code: latest.afterCode, revisionId: latest.id } };
+    return { current: { code, ...planned }, previous: { code: latest.afterCode, revisionId: latest.id } };
   }
   const previous = revisions[baseIndex - 1];
-  const captured = session?.messages.find(message => message.revisionId === latest.id);
+  const captured = messages[baseMessage];
   const capturedSummary = captured?.content;
   return {
-    current: { code, revisionId: latest.id },
+    current: { code, revisionId: latest.id, ...planned },
     previous: { code: latest.beforeCode, revisionId: previous?.afterCode === latest.beforeCode ? previous.id : undefined },
     lastReceipt: capturedSummary && JSON.stringify({
       revisionId: latest.id, summary: capturedSummary, playback: latest.playbackStatus, sessionId: ref.sessionId,
@@ -245,6 +253,7 @@ async function applyRoutedExecution(
     code: result.code,
     summary,
     layerNotes: result.layerNotes,
+    intent: result.intent,
     inputMode: 'normal',
     suggestions: nextSteps,
   }, canCommit);
@@ -576,7 +585,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           }
           const inputMode: InputMode = isStepwiseChoice(explanation) ? 'choice' : 'normal';
           if (revision) {
-            deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id);
+            deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id, ...(result.intent ? [result.intent] : []));
           } else {
             deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId);
           }
@@ -598,7 +607,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           : undefined;
         if (revision) {
           const inputMode: InputMode = isStepwiseChoice(explanation) ? 'choice' : 'normal';
-          deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id);
+          deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId, revision, inputMode, result.layerNotes, context.turn_id, ...(result.intent ? [result.intent] : []));
         } else {
           deps.addAssistantMessage(stripNextSteps(explanation), result.code, sessionId);
         }
@@ -722,8 +731,8 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
     addUserMessage: (text, images, selectedChoice, humming) => sessions.addUserMessage(text, undefined, images, selectedChoice, humming),
     recordManualEdit: (id, before, after) => sessions.recordManualEdit(id, before, after, t('manualEditReceipt')),
-    addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId) =>
-      sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId),
+    addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId, ...intent) =>
+      sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId, ...intent),
     finalizeLastAssistantMessage: (text, id, turnId, mode) => mode
       ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
       : sessions.finalizeLastAssistantMessage(text, id, turnId),

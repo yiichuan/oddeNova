@@ -1,6 +1,7 @@
 import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-context';
 import type { ImageAttachment } from '../lib/image-attachments';
 import type { TurnRef } from '../agent/router';
+import type { PieceIntent } from '../agent/piece-form';
 import type { LiveRouterProgress } from '../agent/progress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatMessage, InputMode, ProgressKind } from './useChat';
@@ -149,6 +150,7 @@ export interface AgentRevisionCommit {
   code: string;
   summary: string;
   layerNotes?: Record<string, string>;
+  intent?: PieceIntent;
   inputMode: InputMode;
   suggestions: string[];
 }
@@ -1295,6 +1297,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       inputMode?: InputMode,
       layerNotes?: Record<string, string>,
       analyticsTurnId?: string,
+      intent?: PieceIntent,
     ): void => {
       const apply = getApply(sessionId);
       apply((s) => {
@@ -1318,6 +1321,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
               revisionId: revision?.id,
               inputMode,
               ...(layerNotes ? { layerNotes } : {}),
+              ...(intent ? { intent } : {}),
               timestamp: now,
             },
           ],
@@ -1353,7 +1357,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [ownerKey, updateSession]);
 
   const commitAgentRevision = useCallback((commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, suggestions } = commit;
     const revisionId = `rev-${ref.turnId}`;
     const messageId = `reply-${ref.turnId}`;
     const now = Date.now();
@@ -1388,7 +1392,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
           messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, timestamp: now,
+            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }), timestamp: now,
           }],
         };
         rememberAnalyticsMessage(session.id, messageId, ref.turnId);

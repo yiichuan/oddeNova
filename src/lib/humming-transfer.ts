@@ -2,6 +2,7 @@ import { isImageAttachments } from './image-types.js';
 import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
 import type { ChatMessage } from '../hooks/useChat';
+import { isPieceIntent } from '../agent/piece-form.js';
 import {
   BASIC_PITCH_MODEL_VERSION,
   HUMMING_AGENT_PREPROCESSING_VERSION,
@@ -67,6 +68,7 @@ const MESSAGE_KEYS = new Set([
   'images',
   'selectedChoice',
   'layerNotes',
+  'intent',
   // Briefly stored on committing messages (an agent-written section view);
   // still accepted from older sessions, but no longer carried along.
   'sectionCode',
@@ -247,6 +249,7 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.selectedChoice !== undefined && value.selectedChoice !== true) return false;
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
+  if (value.intent !== undefined && !isPieceIntent(value.intent)) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
   if (value.sectionCode !== undefined && typeof value.sectionCode !== 'string') return false;
   if (value.revisionId !== undefined && typeof value.revisionId !== 'string') return false;
@@ -292,6 +295,7 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.images !== undefined ? { images: value.images } : {}),
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
+    ...(value.intent !== undefined ? { intent: value.intent } : {}),
     ...(humming ? { humming } : {}),
     ...(value.code !== undefined ? { code: value.code } : {}),
     ...(value.revisionId !== undefined ? { revisionId: value.revisionId } : {}),

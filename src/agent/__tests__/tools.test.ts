@@ -395,6 +395,13 @@ describe('writeScore with a form plan', () => {
     expect(result.data.groove).toContain('KICK（拍点 8，八分反拍 0，十六分位置 0）同时起音 6');
   });
 
+  it('keeps the plan beside the code, not in it, so later turns can read where its sections are', async () => {
+    const ctx = makeCtx('');
+    await writeScore({ abc, plan, explanation: 'x' }, ctx);
+    expect(ctx.state.intent).toMatchObject({ form: [{ name: 'A', from: 1, to: 2, about: 'rises and settles' }], lead: 'RH' });
+    expect(ctx.state.code).not.toContain('@form');
+  });
+
   it('offers each prompt version only the fields of the plan shape it teaches', () => {
     for (const zh of [true, false]) {
       const plan = (shape?: 'sections' | 'form') => {

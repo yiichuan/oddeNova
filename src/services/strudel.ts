@@ -2739,7 +2739,9 @@ export async function soundingEvents(code: string, cycles: number): Promise<Soun
       else if (typeof value.freq === 'number') midi = Math.round(freqToMidi(value.freq));
     } catch { midi = undefined; }
     const sound = typeof value.s === 'string' ? value.s : undefined;
-    layers[track].push({ begin, end, ...(midi !== undefined && Number.isFinite(midi) && { midi }), ...(sound && { sound }) });
+    const factor = (key: string) => (typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] as number : 1);
+    const level = factor('gain') * factor('velocity') * factor('postgain');
+    layers[track].push({ begin, end, level, ...(midi !== undefined && Number.isFinite(midi) && { midi }), ...(sound && { sound }) });
   });
   for (const events of Object.values(layers)) events.sort((a, b) => a.begin - b.begin);
   return layers;

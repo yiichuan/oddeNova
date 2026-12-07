@@ -1,8 +1,10 @@
 import type { ImageAttachment } from '../lib/image-attachments';
+import { PIECE_READ_TOOLS, pieceFacts, readPiece, type PieceFacts, type PieceReadTool } from '../agent/piece-query';
+import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
-import { answerWithSessionResult, routeConversation, type RouterDecision, type SessionDepth, type SessionVersion, type TurnRef } from '../agent/router';
+import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type SessionDepth, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
@@ -801,12 +803,28 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         previousRevision: previous?.revisionId, hasCode: Boolean(current.code.trim()), lastReceipt, humming } });
     const hasCode = Boolean(current.code.trim());
     const editTargets = describeEditTargets(current.code);
+    // Router reads the current piece itself, from what the code actually plays.
+    let facts: Promise<PieceFacts> | undefined;
+    const readCurrentPiece = async (tool: string, args: Record<string, unknown>) => {
+      if (!(PIECE_READ_TOOLS as readonly string[]).includes(tool)) throw new Error(`Unknown read ${tool}`);
+      facts ??= (async () => {
+        const { soundingEvents } = await import('./strudel');
+        const bars = Math.max(1, Math.ceil(getStrudelLoopCycles(current.code)));
+        return pieceFacts(current.code, await soundingEvents(current.code, bars), bars, current.intent);
+      })();
+      const result = readPiece(await facts, tool as PieceReadTool, args, isZh());
+      trace?.({ from: 'router', label: `读取作品 · ${tool}`, data: { args, result } });
+      progress?.add({ kind: 'tool', facts: { action: 'read the piece', view: tool, args, observation: result.slice(0, 1200) } });
+      return result;
+    };
     if (!isDemoMode()) stage('routing');
-    const decision: RouterDecision = isDemoMode()
+    const decision: RouterDecision & { readings?: PieceReading[] } = isDemoMode()
       ? { kind: 'execute', task: { instruction: text, needsSynthesis: false, depth: 'full' } }
       : await routeConversation(router, routerHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
-      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }) });
+      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), readPiece: readCurrentPiece });
+    // What Router read of the piece: the evidence behind its answer.
+    const pieceReadings = decision.readings;
     onProgress?.({ kind: 'route_decision', route: decision.kind, preparationMs });
 
     trace?.({ from: 'router', to: decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
@@ -818,7 +836,9 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       try {
         // No Session ran: state it so the persona pass cannot echo a draft
         // that claims an edit, playback or save.
-        reply = await answerUser(routerHistory, preparedUserContent, { conversationDraft: reply, scoreChanged: false });
+        reply = await answerUser(routerHistory, preparedUserContent, {
+          conversationDraft: reply, scoreChanged: false, ...(pieceReadings && { pieceReadings }),
+        });
       } catch {
         signal.throwIfAborted();
         trace?.({ from: 'router', label: '角色回复生成失败，使用对话草稿', failed: true });
@@ -835,7 +855,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       signal.throwIfAborted();
       const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
       const facts = { ...inspectSession(decision.question, current, previous),
-        ...(soundCandidates && { soundCandidates, scoreChanged: false }) };
+        ...(soundCandidates && { soundCandidates, scoreChanged: false }),
+        ...(pieceReadings && { pieceReadings }) };
       const modelFacts = aliasedCandidates
         ? { ...facts, soundCandidates: aliasedCandidates.candidates }
         : facts;

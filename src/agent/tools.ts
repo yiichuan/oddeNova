@@ -28,6 +28,7 @@ import { checkTonality } from './score-tonality';
 import { describeIntegrityIssue, integrityIssues, layersByName, sharedCode, normalizeTrack } from './score-integrity';
 import { DEVELOPMENTS, PlanError, checkMelody, checkPlan, compareMotif, describePlanDecisions, parsePlan, type PlanShape, type ScorePlan } from './score-plan';
 import { readScore, voiceBars } from './score-readout';
+import { pieceIntent, type PieceIntent } from './piece-form';
 import { describePlacement, lowestAtDownbeats, mergeDownbeats, type SoundingLayers } from './groove';
 
 export interface AgentState {
@@ -40,6 +41,8 @@ export interface AgentState {
   pendingPlan?: ScorePlan;
   /** The plan of the last score that landed this run; it stands for later resends of single voices. */
   plan?: ScorePlan;
+  /** The form, lead and motif of the last plan that landed, stored with the committed version. */
+  intent?: PieceIntent;
   /**
    * Tracks translated from a score, normalized, by layer name: written by
    * writeScore this run or found in the run's starting code. Validate refuses
@@ -559,6 +562,8 @@ async function writeScore(
     if (!result.ok) return { ok: false, error: result.error };
     code = result.code;
   }
+  // Kept beside the code, so later turns can say where its sections are.
+  if (plan) state.intent = pieceIntent(plan);
   state.code = code;
   state.scoreTracks ??= {};
   for (const track of tracks) state.scoreTracks[track.name] = normalizeTrack(track.code);

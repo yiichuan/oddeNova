@@ -722,6 +722,28 @@ describe('routed turns', () => {
     );
   });
 
+  it('stores the plan beside the code and hands the newest one to the next turn', async () => {
+    const intent = { form: [{ name: 'A', from: 1, to: 4 }], lead: 'RH' };
+    const router = makeRouter({
+      run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: { ...makeResult(), intent } }),
+      snapshot: () => ({
+        id: 'S1', title: 'Song', code: 'B', createdAt: 0, updatedAt: 0,
+        messages: [
+          { id: 'reply-0', role: 'assistant', content: 'Done', code: 'A', revisionId: 'rev-0', intent, timestamp: 1 },
+          { id: 'reply-1', role: 'assistant', content: 'Edited', code: 'B', revisionId: 'rev-1', timestamp: 2 },
+        ],
+        revisions: [
+          { id: 'rev-0', beforeCode: '', afterCode: 'A', playbackStatus: 'played', createdAt: 1 },
+          { id: 'rev-1', beforeCode: 'A', afterCode: 'B', playbackStatus: 'played', createdAt: 2 },
+        ],
+      }),
+      getLiveEditorCode: () => 'B',
+    });
+    await runAgentTurn(makeInput({ text: 'Where is the climax?' }), makeRoutedDeps(router));
+    expect(vi.mocked(router.run).mock.calls[0][0].current).toEqual({ code: 'B', revisionId: 'rev-1', intent });
+    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ intent }), expect.any(Function));
+  });
+
   it('saves nothing when the editor still holds the last take', async () => {
     const take = 's("bd")';
     const router = makeRouter({

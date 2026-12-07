@@ -1306,7 +1306,7 @@ describe('Router and Session integration', () => {
     await expect(runConversationTurn(request('Lower the kick.'))).resolves.toMatchObject({ kind: 'execute' });
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
-      .toEqual(['inspectSession', 'executeSession']);
+      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
   });
 });

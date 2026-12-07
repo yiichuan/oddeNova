@@ -16,6 +16,8 @@ export interface SoundingEvent {
   midi?: number;
   /** Sound name of an unpitched (or any) event. */
   sound?: string;
+  /** Loudness as written: gain × velocity × postgain (1 when unset). */
+  level?: number;
 }
 
 /** Each layer's audible onsets, by layer name. */
@@ -30,7 +32,7 @@ export function pitchName(value: number): string {
   return `${NAMES[((rounded % 12) + 12) % 12]}${Math.floor(rounded / 12) - 1}`;
 }
 
-const pitched = (events: SoundingEvent[]) => events.length > 0
+export const pitched = (events: SoundingEvent[]) => events.length > 0
   && events.filter(event => event.midi !== undefined).length * 2 > events.length;
 
 const onGrid = (time: number, steps: number) => Math.abs(time * steps - Math.round(time * steps)) < EPS * steps;
@@ -70,10 +72,10 @@ function barCells(events: SoundingEvent[], bar: number, beats: number, steps: nu
  * What every layer plays, bar by bar, as a step grid the composer can read
  * like its own drum grid: the existing groove to write a new voice against.
  */
-export function describeSounding(layers: SoundingLayers, bars: number, beats: number, zh: boolean): string | undefined {
+export function describeSounding(layers: SoundingLayers, bars: number, beats: number, zh: boolean, from = 0): string | undefined {
   const lines: string[] = [];
   for (const [name, all] of Object.entries(layers)) {
-    const events = all.filter(event => event.begin < bars - EPS);
+    const events = all.filter(event => event.begin < bars - EPS && event.end > from + EPS);
     if (!events.length) continue;
     const withPitch = pitched(events);
     const { steps, exact } = stepsPerBeat(events, beats);
@@ -81,7 +83,7 @@ export function describeSounding(layers: SoundingLayers, bars: number, beats: nu
       ? `${name}（${withPitch ? '有音高' : '无音高'}，每拍 ${steps} 格${exact ? '' : '，有些起音不在格上，取最近的格'}）`
       : `${name} (${withPitch ? 'pitched' : 'unpitched'}, ${steps} step${steps === 1 ? '' : 's'} per beat${exact ? '' : '; some onsets fall between steps and are shown at the nearest'})`);
     let previous: string | undefined;
-    for (let bar = 0; bar < bars; bar++) {
+    for (let bar = from; bar < bars; bar++) {
       const row = barCells(events, bar, beats, steps, withPitch);
       lines.push(`${String(bar + 1).padStart(3)}| ${row === previous ? '%' : row}`);
       previous = row;

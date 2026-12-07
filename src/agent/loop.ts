@@ -30,6 +30,7 @@ import type { HummingAttachment } from '../types/humming';
 import type { PlanShape } from './score-plan';
 import { parseScore, summariseScore } from './parser';
 import { describeSounding } from './groove';
+import type { PieceIntent } from './piece-form';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import {
   getErrorMessage,
@@ -304,6 +305,8 @@ export interface RunAgentResult {
   suggestions?: string[];
   /** From `commit`: where the result departs from the brief or the initial plan, and why. */
   deviation?: string;
+  /** The plan's form, lead and motif, when a plan landed this run; stored beside the code. */
+  intent?: PieceIntent;
   iterations: number;
   committed: boolean;
   tokenUsage?: TokenUsage;
@@ -903,6 +906,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     ...(committed && layerNotes ? { layerNotes } : {}),
     ...(committed && suggestions ? { suggestions } : {}),
     ...(committed && deviation ? { deviation } : {}),
+    ...(committed && state.intent ? { intent: state.intent } : {}),
     iterations,
     committed,
     tokenUsage,

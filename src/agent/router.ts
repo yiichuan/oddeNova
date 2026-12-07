@@ -3,6 +3,7 @@ import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/convers
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
+import type { PieceIntent } from './piece-form';
 
 export interface TurnRef {
   sessionId: string;
@@ -13,6 +14,8 @@ export interface TurnRef {
 export interface SessionVersion {
   code: string;
   revisionId?: string;
+  /** The composer's plan for this version, stored beside the code. */
+  intent?: PieceIntent;
 }
 
 export type RouterDecision =
@@ -81,6 +84,67 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     },
   },
 ];
+
+const BAR = { type: 'integer', minimum: 1, description: 'Bar number, counted from 1.' };
+const LAYERS = { type: 'array', items: { type: 'string' }, description: 'Layer names to read; all layers when left out.' };
+
+/** Read-only queries of the current piece; Router reads before it answers or briefs. */
+const PIECE_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
+  {
+    type: 'function',
+    function: {
+      name: 'pieceOverview',
+      description: 'Read the current piece: tempo, seconds per bar, number of bars and length; each layer\'s sound, range and the bars where it sounds; the sections planned when it was composed, with their bars and times; the lead voice and motif.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pieceContour',
+      description: 'Read how the piece develops bar by bar (a few bars per row over long stretches): time, the layers sounding, onsets, range and loudness. Shows where the music builds, peaks, thins out, and where a layer enters or leaves.',
+      parameters: { type: 'object', properties: { from: BAR, to: BAR, layers: LAYERS }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pieceNotes',
+      description: 'Read the notes and hits of up to 16 bars, beat by beat, with their time.',
+      parameters: { type: 'object', properties: { from: BAR, to: BAR, layers: LAYERS }, required: ['from'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pieceTime',
+      description: 'Convert bars to times and times to bars.',
+      parameters: {
+        type: 'object',
+        properties: {
+          bars: { type: 'array', items: BAR },
+          times: { type: 'array', items: { type: 'string' }, description: 'Times as m:ss or seconds.' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+const PIECE_TOOL_NAMES = new Set(PIECE_TOOLS.map(tool => tool.function.name));
+
+/** One read of the piece Router made before deciding, with its result. */
+export interface PieceReading {
+  tool: string;
+  args: Record<string, unknown>;
+  result: string;
+}
+
+/** Reads one view of the current piece. */
+export type PieceReader = (tool: string, args: Record<string, unknown>) => Promise<string>;
+
+/** Reads Router may make in one turn before it must answer or delegate. */
+const MAX_READS = 6;
 
 const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
@@ -193,13 +257,44 @@ const SELECTED_OPTION_CHECK = 'The user picked this option from the ones offered
   + 'so asking them to confirm it again repeats the question. If it adds, extends or changes music, call executeSession now. '
   + 'If the option is itself a question or discussion, give your answer again.';
 
+type RouterStep = { kind: 'read'; response: RouterResponse } | { kind: 'decide'; decision: RouterDecision };
+
+function stepFrom(response: RouterResponse): RouterStep {
+  if (response.toolCalls.length && response.toolCalls.every(call => PIECE_TOOL_NAMES.has(call.name))) return { kind: 'read', response };
+  return { kind: 'decide', decision: decisionFrom(response) };
+}
+
+async function readAll(response: RouterResponse, readPiece: PieceReader): Promise<{ messages: ChatMsg[]; readings: PieceReading[] }> {
+  const readings: PieceReading[] = [];
+  const results: ChatMsg[] = [];
+  for (const call of response.toolCalls) {
+    let args: Record<string, unknown> = {};
+    let result: string;
+    try {
+      const parsed: unknown = call.arguments.trim() ? JSON.parse(call.arguments) : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+      result = await readPiece(call.name, args);
+    } catch (error) {
+      result = `Read failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    readings.push({ tool: call.name, args, result });
+    results.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: result });
+  }
+  return {
+    messages: [{ role: 'assistant', content: response.content ?? null, tool_calls: response.toolCalls.map(call => ({
+      id: call.id, type: 'function' as const, function: { name: call.name, arguments: call.arguments },
+    })) }, ...results],
+    readings,
+  };
+}
+
 export async function routeConversation(
   llm: LLMCaller,
   history: ChatMsg[],
   userContent: string,
   sessionContext: RouterContext,
-  options: { signal?: AbortSignal; onRetry?: () => void } = {},
-): Promise<RouterDecision> {
+  options: { signal?: AbortSignal; onRetry?: () => void; readPiece?: PieceReader } = {},
+): Promise<RouterDecision & { readings?: PieceReading[] }> {
   const messages: ChatMsg[] = [
     { role: 'system', content: ROUTER_PROMPT },
     ...history,
@@ -208,7 +303,22 @@ export async function routeConversation(
   // With no score there are no composition facts to inspect, so narrow
   // inspectSession to sound-candidate auditions instead of hiding it.
   const tools = sessionContext.hasCode ? ROUTER_TOOLS : EMPTY_SCORE_ROUTER_TOOLS;
-  const decision = await requestRouter(llm, messages, tools, decisionFrom, options.signal, options.onRetry);
+  const reading = sessionContext.hasCode && options.readPiece ? [...tools, ...PIECE_TOOLS] : tools;
+  const readings: PieceReading[] = [];
+  let decision: RouterDecision | undefined;
+  while (!decision) {
+    const canRead = reading !== tools && readings.length < MAX_READS;
+    const step = await requestRouter(llm, messages, canRead ? reading : tools, canRead ? stepFrom : response => ({
+      kind: 'decide' as const, decision: decisionFrom(response),
+    }), options.signal, options.onRetry);
+    if (step.kind === 'decide') {
+      decision = step.decision;
+      break;
+    }
+    const read = await readAll(step.response, options.readPiece!);
+    messages.push(...read.messages);
+    readings.push(...read.readings);
+  }
   const resolved = decision.kind === 'reply' && sessionContext.entryPoint === 'suggestion'
     ? await requestRouter(llm, [
       ...messages,
@@ -220,7 +330,7 @@ export async function routeConversation(
     // A reply cannot supply its own candidate IDs. Inspect using the user's request.
     return { kind: 'inspect', question: userContent.trim().slice(0, 500), includeSoundCandidates: true };
   }
-  return resolved;
+  return readings.length ? { ...resolved, readings } : resolved;
 }
 
 export async function answerWithSessionResult(
