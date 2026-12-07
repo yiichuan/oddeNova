@@ -9,7 +9,7 @@ vi.mock('../../services/strudel', () => ({
 }));
 
 import { MINI_LINE_WIDTH } from '../../lib/mini-string-format';
-import { CommitSignal, TOOLS, getOpenAIToolSchemas, type AgentState, type ToolContext } from '../tools';
+import { CommitSignal, validateCommittedCode, TOOLS, getOpenAIToolSchemas, type AgentState, type ToolContext } from '../tools';
 import { validateCodeRuntime, validateCodeTranspiler, inspectTracks } from '../../services/strudel';
 
 // Helper: find a tool handler by name
@@ -33,6 +33,19 @@ stack(
   /* @layer bass */
   note("c2 e2")
 )`;
+
+it('rejects the wrong selected variant at validate, commit and implicit finalization', async () => {
+  const { state } = makeCtx('s("hh")');
+  state.selectedSound = { sound: 'hh', variant: 1, playback: 's("hh:1")' };
+  const mismatch = { ok: false, error: expect.stringContaining('hh:1') };
+  expect(await getHandler('validate')({}, { state })).toMatchObject(mismatch);
+  expect(await getHandler('commit')({}, { state })).toMatchObject(mismatch);
+  expect(await validateCommittedCode(state.code, true, state)).toMatchObject(mismatch);
+  state.code = 's("hh:1")';
+  vi.mocked(inspectTracks).mockResolvedValueOnce([{ track: 'main', events: 1, pitchless: 0,
+    nanGain: 0, preview: 'hh', sounds: [{ sound: 'hh', variant: 1 }] }]);
+  await expect(getHandler('commit')({}, { state })).rejects.toBeInstanceOf(CommitSignal);
+});
 
 describe('searchSamples', () => {
   const search = getHandler('searchSamples');

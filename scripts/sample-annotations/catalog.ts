@@ -4,9 +4,12 @@ import { DIRT_SAMPLE_ALIASES, FEATURED_SAMPLE_BASE, FEATURED_SAMPLE_FILES } from
 import { repairPaths, SAMPLE_LIBRARIES } from '../../src/lib/sample-index-hosts';
 import { BUILTIN_SYNTHS, GM_NAME_ALIASES, SAMPLE_ALLOWLIST } from '../../src/lib/sample-allowlist';
 import { SAMPLE_CATALOG } from '../../src/lib/sample-catalog';
+import { BYTEBEAT_PRESET_COUNT } from '../../src/lib/sample-preview';
 import gm from '../../src/lib/gm-fonts.js';
 
 export const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+export const VARIANT_ID_LENGTH = 12;
+export const shortVariantId = (id: string) => id.slice(0, VARIANT_ID_LENGTH);
 const roles: Record<string, string> = {
   bd: '底鼓 kick bass drum', sd: '军鼓 snare', hh: '闭镲 closed hi-hat', oh: '开镲 open hi-hat',
   lt: '低音通鼓 low tom', mt: '中音通鼓 mid tom', ht: '高音通鼓 high tom', cp: '拍手 clap',
@@ -143,7 +146,7 @@ export function buildInventory(root: string): FileReference[] {
         : synthAliases[key as keyof typeof synthAliases] ?? [];
       const library = fonts ? 'gm' : 'synths';
       const defaultNote = key === 'sbd' || group.id === 'synth-noise' ? null : group.note ?? 'c4';
-      const presets = fonts ?? Array.from({ length: key === 'bytebeat' ? 16 : 1 }, () => undefined);
+      const presets = fonts ?? Array.from({ length: key === 'bytebeat' ? BYTEBEAT_PRESET_COUNT : 1 }, () => undefined);
       presets.forEach((font, index) => {
         const rootNote = (font && gmPreviewNotes[font]) || defaultNote;
         const variant = fonts || key === 'bytebeat' ? index : undefined;

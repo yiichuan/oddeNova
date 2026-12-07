@@ -9,11 +9,16 @@ import ConversationView, { type GuidedReply } from '../ConversationView';
 import { DRAFT_SEGMENT_ID } from '../../../lib/draft-diff';
 import { t } from '../../../lib/i18n';
 import { hummingAttachment } from '../../../lib/__tests__/fixtures/humming';
+import { findCandidateSound } from '../../../lib/conversation-sounds';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
 vi.mock('../../../lib/humming-storage', () => hummingMocks);
+vi.mock('../../../lib/conversation-sounds', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../lib/conversation-sounds')>(),
+  findCandidateSound: vi.fn(),
+}));
 
 function setMobileViewport(matches: boolean) {
   const listeners = new Set<(event: MediaQueryListEvent) => void>();
@@ -46,6 +51,7 @@ type PlaybackProps = {
   onSeekBar?: (segmentId: string, code: string, bar: number) => void;
   onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
   onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: React.ComponentProps<typeof ConversationView>['onPlayCandidateSound'];
   onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onStopCode?: () => void;
   draftCode?: string;
@@ -1132,6 +1138,34 @@ describe('ConversationView chat streaming', () => {
     expect(instrument?.textContent).toBe('钢琴');
     act(() => instrument?.click());
     expect(onPlaySound).toHaveBeenCalledWith(code, 'piano');
+  });
+
+  it.each([false, true])('auditions a candidate in the reply without a score (mobile: %s)', async mobile => {
+    setMobileViewport(mobile);
+    const id = 'ab'.repeat(32);
+    const sound = { sound: 'oh', variant: 2, playback: 's("oh:2")' };
+    vi.mocked(findCandidateSound).mockImplementation(async ref => ref === id ? sound : undefined);
+    const onPlayCandidateSound = vi.fn();
+    const onPlaySound = vi.fn();
+    const onSelectChoice = vi.fn();
+    const onSeekBar = vi.fn();
+    const { container, root } = renderConversationView([{
+      id: 'assistant-1', role: 'assistant', content: `试试 **{短尾开镲@sample:${id}}**，还有 {柔和沙锤@sample:missing}。`, timestamp: 1,
+    }], vi.fn(), false, undefined, { onPlayCandidateSound, onPlaySound, onSeekBar, onSelectChoice });
+    roots.push(root);
+    await act(async () => {});
+
+    const key = container.querySelector<HTMLButtonElement>(`button[data-music-candidate="${id}"]`);
+    expect(key?.textContent).toBe('短尾开镲');
+    expect(container.textContent).toContain('柔和沙锤');
+    expect(container.textContent).not.toContain('@sample:');
+    expect(container.querySelector('button[data-music-candidate="missing"]')).toBeNull();
+    act(() => key?.click());
+    expect(onPlayCandidateSound).toHaveBeenCalledOnce();
+    expect(onPlayCandidateSound).toHaveBeenCalledWith(sound);
+    expect(onPlaySound).not.toHaveBeenCalled();
+    expect(onSelectChoice).not.toHaveBeenCalled();
+    expect(onSeekBar).not.toHaveBeenCalled();
   });
 
   it('shows the time of a bar an option names, as text', () => {

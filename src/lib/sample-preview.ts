@@ -29,7 +29,7 @@ export interface RegisteredSoundData {
   fonts?: readonly string[];
 }
 
-const BYTEBEAT_PRESET_COUNT = 15;
+export const BYTEBEAT_PRESET_COUNT = 15;
 
 export function describeRegisteredSound(
   data: RegisteredSoundData | undefined,
@@ -76,6 +76,13 @@ export interface PreviewEvent {
   value: Record<string, unknown>;
   /** The event's length in seconds, which superdough takes as a separate argument. */
   duration: number;
+}
+
+export interface SoundPreviewOptions {
+  variant?: number;
+  note?: string;
+  exact?: boolean;
+  signal?: AbortSignal;
 }
 
 export function buildPreviewEvent(

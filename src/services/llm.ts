@@ -8,7 +8,7 @@ import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
 import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
-import { inspectSession } from '../agent/session-inspection';
+import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
 import { buildHummingTurnReport, formatHummingContext, hasHummingWaveformReport, HUMMING_GRID_GUIDANCE } from '../lib/humming-context';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
@@ -48,7 +48,15 @@ import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
 import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
-import { appendNextSteps, parseNextSteps } from './suggestions';
+import { appendNextSteps, parseNextSteps, visibleReplyText } from './suggestions';
+import {
+  type CandidateSound,
+  aliasHistoryCandidateSounds,
+  aliasSoundCandidates,
+  findCandidateSound,
+  formatScoreVoiceSound,
+  keepCandidateSoundMarkers,
+} from '../lib/conversation-sounds';
 
 // ===========================================================================
 // Dual-provider client management.
@@ -576,6 +584,7 @@ export async function runAgent(
 }
 
 interface MusicRequest {
+  selectedSound?: CandidateSound;
   /** Running a Router task: neutral execution prompt and structured progress. */
   delegated?: boolean;
   demoInstruction?: string;
@@ -596,7 +605,7 @@ interface MusicRequest {
 
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking, depth,
-  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction,
+  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
@@ -640,7 +649,7 @@ async function executeMusic({
     },
   );
   const result = await runAgentLoop({
-    sampleSearch,
+    sampleSearch, selectedSound,
     preparedUserContent,
     preparedHistory,
     instruction,
@@ -733,11 +742,22 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     activeStage = value;
     onProgress?.({ kind: 'router_stage', stage: value });
   };
-  const answerUser = async (history: ChatMsg[], message: string, result: unknown) => {
+  const answerUser = async (
+    history: ChatMsg[],
+    message: string,
+    result: unknown,
+    options?: { auditionSoundIds?: ReadonlySet<string> | ReadonlyMap<string, string> },
+  ) => {
     stage('reply');
     try {
-      const reply = await answerWithSessionResult(router, history, message, result, signal, voice,
-        onProgress && (delta => onProgress({ kind: 'router_reply_delta', delta })));
+      const auditionMode = options?.auditionSoundIds !== undefined;
+      const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
+      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta);
+      const body = auditionMode ? visibleReplyText(answer) : answer;
+      const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
+      const reply = stripped || (auditionMode
+        ? (isZh() ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
+        : answer);
       if (onProgress) {
         onProgress({ kind: 'router_reply_complete', text: reply });
         await waitForProgress(ROUTER_STREAM_BATCH_MS + ROUTER_STREAM_LINE_REVEAL_MS, signal);
@@ -769,6 +789,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       if (observation) progress?.add({ kind: 'tool', facts: { action: 'inspect images', observation: observation.slice(0, 1200) } });
     }
     const preparedHistory = await prepareConversationHistory(history, signal);
+    const { history: routerHistory, resolveId: resolveHistoryCandidateId } = aliasHistoryCandidateSounds(preparedHistory);
     signal.throwIfAborted();
     const preparationMs = Date.now() - startedAt;
     trace?.({ from: 'client', to: 'router', label: '传入本轮消息与上下文', durationMs: preparationMs,
@@ -779,21 +800,21 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision = isDemoMode()
       ? { kind: 'execute', task: { instruction: text, needsSynthesis: false, depth: 'full' } }
-      : await routeConversation(router, preparedHistory, preparedUserContent, {
+      : await routeConversation(router, routerHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
       }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }) });
     onProgress?.({ kind: 'route_decision', route: decision.kind, preparationMs });
 
-    trace?.({ from: 'router', to: decision.kind === 'reply' ? undefined : 'session',
+    trace?.({ from: 'router', to: decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
       label: decision.kind === 'reply' ? '形成对话草稿' : decision.kind === 'inspect' ? '委派 · 只读查询' : '委派 · 创作或改曲',
       data: { ref: request.ref, decision, demo: isDemoMode() } });
     if (decision.kind === 'reply') {
       await progress?.finish();
-      let reply = decision.text;
+      let reply = keepCandidateSoundMarkers(decision.text);
       try {
         // No Session ran: state it so the persona pass cannot echo a draft
         // that claims an edit, playback or save.
-        reply = await answerUser(preparedHistory, preparedUserContent, { conversationDraft: reply, scoreChanged: false });
+        reply = await answerUser(routerHistory, preparedUserContent, { conversationDraft: reply, scoreChanged: false });
       } catch {
         signal.throwIfAborted();
         trace?.({ from: 'router', label: '角色回复生成失败，使用对话草稿', failed: true });
@@ -802,9 +823,18 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       return { kind: 'reply', route: 'reply', text: reply };
     }
     if (decision.kind === 'inspect') {
-      stage('analysis');
+      stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
-      const facts = inspectSession(decision.question, current, previous);
+      const soundCandidates = decision.includeSoundCandidates
+        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal }), isZh())
+        : undefined;
+      signal.throwIfAborted();
+      const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
+      const facts = { ...inspectSession(decision.question, current, previous),
+        ...(soundCandidates && { soundCandidates, scoreChanged: false }) };
+      const modelFacts = aliasedCandidates
+        ? { ...facts, soundCandidates: aliasedCandidates.candidates }
+        : facts;
       progress?.add({ kind: 'tool', facts: {
         action: 'inspect score versions',
         question: decision.question,
@@ -814,12 +844,26 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       } });
       trace?.({ from: 'session', to: 'router', label: '返回作品证据', data: facts, durationMs: performance.now() - inspectionStarted });
       await progress?.finish();
-      const answer = await answerUser(preparedHistory, preparedUserContent, facts);
+      const answer = await answerUser(
+        routerHistory,
+        preparedUserContent,
+        modelFacts,
+        aliasedCandidates ? { auditionSoundIds: aliasedCandidates.resolveIds } : undefined,
+      );
       trace?.({ from: 'router', to: 'client', label: '根据作品证据回复', data: { answer } });
       return { kind: 'reply', route: 'inspect', text: answer };
     }
 
     const { task } = decision;
+    const candidateId = task.sampleCandidateId;
+    const resolvedCandidateId = candidateId ? resolveHistoryCandidateId(candidateId) : undefined;
+    const candidate = resolvedCandidateId ? await findCandidateSound(resolvedCandidateId).catch(() => undefined) : undefined;
+    signal.throwIfAborted();
+    if (candidateId && !candidate) {
+      return { kind: 'reply', route: 'reply', text: isZh()
+        ? '这个候选音色暂时无法确认。你想用刚才提到的哪一个音色？'
+        : 'I couldn’t verify that sound. Which of the earlier sounds did you want to use?' };
+    }
     let plannedSampleSearch = false;
     let repairingCode = false;
     let arrangingDetails = false;
@@ -830,6 +874,12 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const brief = JSON.stringify({
       task: task.instruction,
       depth: task.depth,
+      ...(candidate && { selectedSound: {
+        variantId: resolvedCandidateId,
+        playback: candidate.playback,
+        scoreVoiceSound: formatScoreVoiceSound(candidate),
+        instruction: 'The user explicitly chose this exact catalog variant. Set sound= in the requested ABC/drum voice to the complete scoreVoiceSound including its index. The preview note only demonstrates the sound; keep the part’s notes unless the user asks to change them. Reuse this catalog result and do not substitute another sound.',
+      } }),
       // Current IDs for editCode; the score itself comes with the task.
       ...(hasCode && {
         layers: editTargets.layers.map(({ id, label }) => ({ id, label })),
@@ -849,6 +899,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     const { explanation, ...result } = await executeMusic({
+      selectedSound: candidate,
       instruction: brief,
       currentCode: current.code,
       preparedUserContent: brief,
@@ -922,7 +973,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       result,
       // A new piece always gets a reply about the music; a bare "saved" receipt tells the user nothing.
       synthesize: task.needsSynthesis || !isDemoMode() && (Boolean(humming) || !hasCode)
-        ? receipt => answerUser(preparedHistory, preparedUserContent, {
+        ? receipt => answerUser(routerHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
           terminationReason: result.terminationReason,

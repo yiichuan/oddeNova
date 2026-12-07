@@ -16,7 +16,7 @@ import { readFile, writeFile, rename } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { extractSoundDescription, summarizeSample } from './listening-features.ts';
-import { buildInventory } from './catalog.ts';
+import { buildInventory, shortVariantId } from './catalog.ts';
 import { SYNTH_ANNOTATIONS } from './synth-annotations.ts';
 import { withoutEnvelopeClaims } from './envelope.ts';
 
@@ -44,7 +44,8 @@ const report = { gm: 0, gmKept: 0, gmUnavailable: [], synths: 0, genresMoved: 0,
 const touched = new Set();
 
 for (const file of buildInventory(root).filter(file => file.render)) {
-  const found = variants.get(file.id);
+  const variantId = shortVariantId(file.id);
+  const found = variants.get(variantId);
   if (!found) { report.missingFromCatalog.push(file.key + ':' + file.index); continue; }
   const { sample, variant } = found;
   delete variant.modelFeatures;
@@ -82,7 +83,7 @@ for (const file of buildInventory(root).filter(file => file.render)) {
     else { delete variant.soundDescription; delete variant.descriptionStatus; }
     report.gm++;
   }
-  const entry = genres[file.id];
+  const entry = genres[variantId];
   if (entry && previous && entry.sha256 === previous && previous !== variant.sha256) {
     entry.sha256 = variant.sha256;
     report.genresMoved++;

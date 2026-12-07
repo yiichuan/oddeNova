@@ -20,9 +20,10 @@ import { useStreamBatch } from './useStreamBatch';
 import { revealStreamBatch } from './reveal-stream-batch';
 import { streamMarkdownBlocks } from './stream-markdown';
 import { MusicText, rehypeMusicText } from './music-text';
-import { BarSeekContext, barTimingOf, ChordPlayContext, NotePlayContext, rehypeBarTimes, SoundPlayContext, type BarTiming } from './bar-time-keys';
+import { BarSeekContext, barTimingOf, CandidateSoundPlayContext, ChordPlayContext, NotePlayContext, rehypeBarTimes, SoundPlayContext, type BarTiming } from './bar-time-keys';
 import { BarTimeKey } from './BarTimeKey';
-import { ChordKey, NoteKey, SoundKey } from './NoteKey';
+import { CandidateSoundKey, ChordKey, NoteKey, SoundKey } from './NoteKey';
+import type { CandidateSound } from '../../lib/conversation-sounds';
 import StepwiseChoices from './StepwiseChoices';
 import AgentStageIndicator from './AgentStageIndicator';
 import SoftBlurText from './SoftBlurText';
@@ -174,6 +175,8 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
         layer={typeof node.properties.dataMusicLayer === 'string' ? node.properties.dataMusicLayer : undefined}>{children}</NoteKey>
       : typeof node?.properties.dataMusicSound === 'string'
         ? <SoundKey layer={node.properties.dataMusicSound}>{children}</SoundKey>
+      : typeof node?.properties.dataMusicCandidate === 'string'
+        ? <CandidateSoundKey id={node.properties.dataMusicCandidate}>{children}</CandidateSoundKey>
       : typeof node?.properties.dataMusicChord === 'string'
         ? <ChordKey chord={node.properties.dataMusicChord}>{children}</ChordKey>
         : <BarTimeKey bar={Number(node?.properties.dataBarTime)}>{children}</BarTimeKey>,
@@ -535,6 +538,7 @@ interface ConversationViewProps {
   onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
   /** An instrument key in a reply (`{钢琴@piano}`): play `layer`'s sound in `code`. */
   onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: (sound: CandidateSound) => void | Promise<unknown>;
   /** A chord key in a reply was pressed: sound the chord `name` as `code` would voice it. */
   onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
@@ -631,6 +635,7 @@ export default function ConversationView({
   onSeekBar,
   onPlayNote,
   onPlaySound,
+  onPlayCandidateSound,
   onPlayChord,
   onPlayCode,
   onPauseCode,
@@ -1941,6 +1946,7 @@ export default function ConversationView({
               <SoundPlayContext.Provider value={replyNoteCode !== undefined && onPlaySound
                 ? (layer) => onPlaySound(replyNoteCode, layer)
                 : null}>
+              <CandidateSoundPlayContext.Provider value={isLiveAssistant || isVideoMode ? null : onPlayCandidateSound ?? null}>
               <BarSeekContext.Provider value={replyVersion && onSeekBar
                 ? (bar) => onSeekBar(replyVersion.segmentId, replyVersion.code, bar)
                 : null}>
@@ -1949,6 +1955,7 @@ export default function ConversationView({
                   barTiming={onSeekBar ? replyVersion?.timing : null}
                   content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
               </BarSeekContext.Provider>
+              </CandidateSoundPlayContext.Provider>
               </SoundPlayContext.Provider>
               </NotePlayContext.Provider>
               </ChordPlayContext.Provider>

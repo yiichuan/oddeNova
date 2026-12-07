@@ -13,8 +13,8 @@ export interface SampleBatchQuery {
   queries: SampleRoleQuery[];
 }
 
-export type SampleSearchResult =
-  | { id: string; ok: true; candidates: unknown[] }
+export type SampleSearchResult<Candidate = unknown> =
+  | { id: string; ok: true; candidates: Candidate[] }
   | { id: string; ok: false; error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

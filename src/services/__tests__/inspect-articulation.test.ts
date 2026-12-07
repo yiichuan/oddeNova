@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { inspectTracks } from '../strudel';
 import { articulationRatio, swingIsFlat } from '../../agent/performance-warnings';
+import { matchesCandidateSound } from '../../lib/conversation-sounds';
 
 const CPS = 90 / 240;
 
@@ -29,6 +30,14 @@ describe('inspectTracks articulation with the real Strudel engine', () => {
   beforeAll(async () => {
     const { evalScope } = await import('@strudel/core');
     await evalScope(import('@strudel/core'), import('@strudel/mini'), import('@strudel/tonal'));
+  });
+
+  it('distinguishes the auditioned hi-hat variant from a bare hh in actual Strudel events', async () => {
+    const selected = { sound: 'hh', variant: 1, playback: 's("hh:1")' };
+    for (const [source, matches] of [['hh', false], ['hh:0', false], ['hh:1', true]] as const) {
+      const [hat] = await inspectTracks(`stack(/* @layer HAT */ s("<[${source} ~ ${source} ~]>"))`, 2);
+      expect(Boolean(hat.sounds?.some(played => matchesCandidateSound(played, selected)))).toBe(matches);
+    }
   });
 
   it('reads a dotted, off-beat lead as staccato with flat swing', async () => {

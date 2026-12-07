@@ -2,7 +2,7 @@ import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { applyExpertRelease, extractSoundDescription, summarizeSample, validRelease } from './listening-features.ts';
-import { buildInventory, categoryFromBrowseDirectory } from './catalog.ts';
+import { buildInventory, categoryFromBrowseDirectory, shortVariantId } from './catalog.ts';
 import { SYNTH_ANNOTATIONS } from './synth-annotations.ts';
 import { applyMeasuredEnvelope, withoutEnvelopeClaims } from './envelope.ts';
 
@@ -53,7 +53,7 @@ for(const file of inventory) {
   // Expert releases are separately supplied, keyed by immutable audio hash.
   const expert=download?.sha256 && approved[download.sha256];
   const variant={
-    id:file.id,sha256:download?.sha256 ?? null,index:file.index,rootNote:file.rootNote,
+    id:shortVariantId(file.id),sha256:download?.sha256 ?? null,index:file.index,rootNote:file.rootNote,
     articulation:file.articulation,
     features,
     ...(a && extractSoundDescription(a) && { soundDescription: gmDescription(file, extractSoundDescription(a)), descriptionStatus: 'model_initial' }),

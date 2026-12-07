@@ -1,7 +1,8 @@
-import { useContext, type ReactNode } from 'react';
-import { ChordPlayContext, NotePlayContext, SoundPlayContext } from './bar-time-keys';
+import { useContext, useEffect, useState, type ReactNode } from 'react';
+import { CandidateSoundPlayContext, ChordPlayContext, NotePlayContext, SoundPlayContext } from './bar-time-keys';
 import { ReplyKey, StaticReplyKey } from './ReplyKey';
 import { t } from '../../lib/i18n';
+import { findCandidateSound, type CandidateSound } from '../../lib/conversation-sounds';
 
 /**
  * A note named in a reply ("停在 F#4"), drawn as the same keycap as a time key.
@@ -34,12 +35,35 @@ export function SoundKey({ layer, children }: { layer: string; children: ReactNo
   if (!play) {
     return <StaticReplyKey className="reply-note-key" data={{ 'data-music-token': 'sound' }}>{children}</StaticReplyKey>;
   }
+  return <SoundReplyKey onPress={() => play(layer)} data={{ 'data-music-layer': layer }}>{children}</SoundReplyKey>;
+}
+
+export function CandidateSoundKey({ id, children }: { id: string; children: ReactNode }) {
+  const play = useContext(CandidateSoundPlayContext);
+  const [resolved, setResolved] = useState<{ id: string; sound: CandidateSound }>();
+  useEffect(() => {
+    if (!play) return;
+    let active = true;
+    void findCandidateSound(id).then(sound => {
+      if (active && sound) setResolved({ id, sound });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [id, play]);
+  if (!play || resolved?.id !== id) return <>{children}</>;
+  return <SoundReplyKey onPress={() => play(resolved.sound)} data={{ 'data-music-candidate': id }}>{children}</SoundReplyKey>;
+}
+
+function SoundReplyKey({ children, data, onPress }: {
+  children: ReactNode;
+  data: Record<`data-${string}`, string | number>;
+  onPress: () => void | Promise<unknown>;
+}) {
   return (
     <ReplyKey
       className="reply-note-key"
-      data={{ 'data-music-token': 'sound', 'data-music-layer': layer }}
+      data={{ 'data-music-token': 'sound', ...data }}
       label={t('playSound').replace('{sound}', textOf(children))}
-      onPress={() => play(layer)}
+      onPress={onPress}
     >
       {children}
     </ReplyKey>

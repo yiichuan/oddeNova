@@ -656,6 +656,52 @@ describe('StrudelService transport truth', () => {
   });
 });
 
+describe('StrudelService synthesizer audition', () => {
+  afterEach(() => {
+    vi.resetModules();
+    vi.doUnmock('../../lib/soundfont-loader');
+    vi.doUnmock('../../lib/analytics');
+    vi.doUnmock('superdough');
+  });
+
+  it('waits for the current context worklets and schedules one audible event per click', async () => {
+    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
+    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
+    let context = { currentTime: 0 };
+    let finishLoading!: () => void;
+    const loadWorklets = vi.fn(() => new Promise<void>(resolve => { finishLoading = resolve; }));
+    const superdough = vi.fn<(event: Record<string, unknown>) => Promise<void>>().mockResolvedValue(undefined);
+    vi.doMock('superdough', () => ({
+      loadWorklets, superdough,
+      getAudioContext: () => context,
+      getSound: () => ({ data: { type: 'synth' } }),
+    }));
+    const { StrudelService } = await import('../strudel');
+    const service = new StrudelService();
+    (service as unknown as { isAudioInitialized: boolean }).isAudioInitialized = true;
+    vi.spyOn(service, 'prepareAudioForPlayback').mockResolvedValue();
+
+    const pulse = service.previewSound('pulse', { note: 'c3', exact: true });
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(1));
+    expect(superdough).not.toHaveBeenCalled();
+    finishLoading();
+    await pulse;
+    await service.previewSound('supersaw', { note: 'c3', exact: true });
+    expect(loadWorklets).toHaveBeenCalledTimes(1);
+    expect(superdough).toHaveBeenCalledTimes(2);
+    expect(superdough).toHaveBeenNthCalledWith(1, expect.objectContaining({ s: 'pulse', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough).toHaveBeenNthCalledWith(2, expect.objectContaining({ s: 'supersaw', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough.mock.calls.every(([event]) => event.gain !== 0)).toBe(true);
+
+    context = { currentTime: 1 };
+    const afterReset = service.previewSound('pulse');
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(2));
+    finishLoading();
+    await afterReset;
+    expect(superdough).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('StrudelService opening load', () => {
   afterEach(() => {
     vi.resetModules();

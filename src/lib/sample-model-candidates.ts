@@ -65,7 +65,7 @@ export interface CandidateText {
 export function resolveModelSearchResults(
   value: unknown, rows: ReturnType<typeof serializeFullCatalog>['rows'], queries: SampleRoleQuery[],
   format: 'candidates' | 'variantIds' = 'candidates', text: CandidateText = {},
-): SampleSearchResult[] {
+): SampleSearchResult<ReturnType<typeof resolveCandidateFiles>[number]>[] {
   if (!Array.isArray(value)) throw Error('Missing results');
   const ids = new Set(queries.map(query => query.id));
   const groups = new Map<string, Record<string, unknown>[]>();
@@ -149,7 +149,7 @@ function resolveCandidateFiles(
     if (!row) throw Error(`Unknown variantId: ${variantId}`);
     const {sample,variant}=row;
     const description = descriptionEn(variant, english);
-    return {name:sample.key,category:categoryEn(sample, english),overview:overviewOf(sample, overviews),
+    return {variantId:variant.id,name:sample.key,category:categoryEn(sample, english),overview:overviewOf(sample, overviews),
       index:variant.index,rootNote:variant.rootNote,
       articulation:variant.articulation,features:variant.features,annotationStatus:variant.annotationStatus,
       ...(variant.measuredEnvelope && { envelope: measuredEnvelopeTextEn(variant.measuredEnvelope) }),

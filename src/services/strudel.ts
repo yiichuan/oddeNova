@@ -14,6 +14,7 @@ import {
   describeRegisteredSound,
   type RegisteredSoundData,
   type SoundInfo,
+  type SoundPreviewOptions,
 } from '../lib/sample-preview';
 import { trackWavExportCompleted } from '../lib/analytics';
 import { installOddenovaSyntaxHighlight } from '../lib/oddenova-syntax-highlight';
@@ -208,6 +209,7 @@ function isTouchDevice(): boolean {
 /* How far ahead of the audio clock an audition is scheduled. Superdough drops
    anything aimed at the past, and the call itself takes a moment to get there. */
 const PREVIEW_LEAD_SECONDS = 0.03;
+const WORKLET_PREVIEW_SYNTHS = new Set(['pulse', 'supersaw', 'bytebeat']);
 /*
  * How much of a piece is loaded before its transport starts, in seconds of
  * music from where it will start playing.
@@ -909,6 +911,7 @@ export class StrudelService {
 
   /* Sound, variant and pitch combinations whose audio has already been fetched. */
   private warmedPreviews = new Set<string>();
+  private auditionWorkletsReady = new WeakSet<BaseAudioContext>();
 
   /**
    * Sound one name once, now — the audition page's press. Straight to
@@ -923,19 +926,38 @@ export class StrudelService {
    */
   previewSound = async (
     name: string,
-    options: { variant?: number; note?: string } = {},
+    options: SoundPreviewOptions = {},
   ): Promise<void> => {
+    options.signal?.throwIfAborted();
     if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
     await this.prepareAudioForPlayback();
-    const { superdough, getAudioContext, getSound } = await import('superdough');
-    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const { superdough, getAudioContext, getSound, loadWorklets } = await import('superdough');
+    const data = getSound(name)?.data;
+    const info = describeRegisteredSound(data, name);
+    if (options.exact && (!info || (options.variant ?? 0) >= info.variants)) {
+      throw new Error(t('auditionUnavailable'));
+    }
     const play = buildPreviewEvent(name, info, options);
+
+    if (data?.type === 'synth' && WORKLET_PREVIEW_SYNTHS.has(name.toLowerCase())) {
+      const context = getAudioContext();
+      if (!this.auditionWorkletsReady.has(context)) {
+        await loadWorklets();
+        this.auditionWorkletsReady.add(context);
+      }
+      // Oscillators are generated on demand and have no sample to prefetch.
+      options.signal?.throwIfAborted();
+      await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+      return;
+    }
 
     const key = `${name}:${play.value.n ?? ''}:${play.value.note ?? ''}`;
     if (!this.warmedPreviews.has(key)) {
+      options.signal?.throwIfAborted();
       await superdough({ ...play.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
       this.warmedPreviews.add(key);
     }
+    options.signal?.throwIfAborted();
     await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
   };
 
@@ -2618,6 +2640,8 @@ export interface TrackInspection {
   preview: string;
   /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
   pitchless: number;
+  /** Distinct sound + variant index pairs played by this track (with bank prefix applied). */
+  sounds?: { sound: string; variant: number }[];
   /** Onsets whose gain is not a number. */
   nanGain: number;
   /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
@@ -2642,8 +2666,8 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
     ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
     : { name: 'main', code: cleanForQuery(code) };
   const names = instrumented ? instrumented.names : ['main'];
-  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[] }>(
-    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [] }]),
+  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[]; soundKeys: Set<string> }>(
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [], sounds: [], soundKeys: new Set() }]),
   );
   await forEachOnset([slot], cycles, (part, hap) => {
     const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
@@ -2653,6 +2677,15 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
     const begin = Number((hap.whole ?? hap.part).begin.valueOf());
     entry.events++;
     const sound = typeof value.s === 'string' ? value.s : undefined;
+    if (sound) {
+      const name = value.bank ? `${value.bank}_${sound}` : sound;
+      const variant = Number(value.n ?? 0);
+      const key = `${name.toLowerCase()}:${variant}`;
+      if (!entry.soundKeys.has(key)) {
+        entry.soundKeys.add(key);
+        entry.sounds!.push({ sound: name, variant });
+      }
+    }
     if (value.note === undefined && value.freq === undefined && value.n !== undefined
       && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
     if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;
@@ -2670,7 +2703,7 @@ export async function inspectTracks(code: string, cycles: number): Promise<Track
       entry.tokens.push({ begin, text: String(value.note ?? value.freq ?? value.n ?? sound ?? value.value ?? '?') });
     }
   });
-  return [...stats.values()].map(({ tokens, firstCycle, ...entry }) => ({
+  return [...stats.values()].map(({ tokens, firstCycle, soundKeys: _, ...entry }) => ({
     ...entry,
     preview: tokens.length
       ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`

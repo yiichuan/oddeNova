@@ -129,6 +129,7 @@ export interface RunAgentOptions {
   /** The writeScore plan shape the system prompt teaches; the schema offers only its fields (default 'sections'). */
   planShape?: PlanShape;
   llm: LLMCaller;
+  selectedSound?: AgentState['selectedSound'];
   sampleSearch?: ToolContext['sampleSearch'];
   maxIter?: number;
   timeoutMs?: number;
@@ -434,6 +435,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
   const state: AgentState = {
     code: initialCode || '',
+    selectedSound: opts.selectedSound,
     finalCode: null,
     // Score tracks and layers the run starts with: validate keeps score tracks
     // as written and leaves untouched layers of older pieces alone.

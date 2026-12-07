@@ -1,6 +1,7 @@
 import { createContext } from 'react';
 import type { Element, ElementContent, Root } from 'hast';
 import { findBarReferences } from '../../lib/bar-references';
+import type { CandidateSound } from '../../lib/conversation-sounds';
 import { formatPlaybackTime, getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../lib/strudel-timing';
 
 /**
@@ -96,6 +97,7 @@ export const NotePlayContext = createContext<KeyAction<NoteKeyPress> | null>(nul
 
 /** What a pressed instrument key (`{钢琴@piano}`) does: sounds that layer's instrument. */
 export const SoundPlayContext = createContext<KeyAction<string> | null>(null);
+export const CandidateSoundPlayContext = createContext<KeyAction<CandidateSound> | null>(null);
 
 /** What a pressed chord key does: sounds the chord `name` on the piece's chord instrument. */
 export const ChordPlayContext = createContext<KeyAction<string> | null>(null);

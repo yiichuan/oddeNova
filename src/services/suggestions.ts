@@ -1,4 +1,5 @@
 import { zh } from '../lib/i18n';
+import { CANDIDATE_MARKER_MAX_INNER_LENGTH } from '../lib/conversation-sounds';
 
 const STATIC_SUGGESTIONS_ZH = [
   '最近有点失眠，想做一段安静但舒缓的旋律',
@@ -70,8 +71,8 @@ function parseOptionsBlock(text: string): StepwiseChoice | null {
   return { content: text.slice(0, marker.index).trim(), options };
 }
 
-/** The start of a `{note@layer}` / `{钢琴@layer}` tag at the end of a streaming reply. */
-const PARTIAL_VOICE_MARKER = /\{[^{}\n]{0,72}$/;
+/** The start of a `{note@layer}`, `{钢琴@layer}`, or `{label@sample:id}` tag at the end of a streaming reply. */
+const PARTIAL_VOICE_MARKER = new RegExp(`\\{[^{}\\n]{0,${CANDIDATE_MARKER_MAX_INNER_LENGTH}}$`);
 
 /**
  * The part of a streaming reply to show while it arrives: everything before
