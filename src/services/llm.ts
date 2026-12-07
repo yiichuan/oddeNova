@@ -14,6 +14,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import type { HummingAttachment } from '../types/humming';
 import { buildSystemPrompt, resolvePersonaBlock } from '../prompts/build-system-prompt';
+import { PLAN_SHAPE } from '../prompts/active';
 import {
   runAgentLoop,
   type ChatMsg,
@@ -646,6 +647,7 @@ async function executeMusic({
     initialCode: currentCode,
     locale,
     systemPrompt: delegated ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
+    planShape: PLAN_SHAPE,
     delegated,
     llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
     trace,

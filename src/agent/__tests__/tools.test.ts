@@ -339,6 +339,38 @@ describe('writeScore readout and standing plan', () => {
   });
 });
 
+describe('writeScore with a form plan', () => {
+  const writeScore = getHandler('writeScore');
+  const plan = { form: [{ name: 'A', bars: 2, about: 'rises and settles' }], lead: { voice: 'RH', anchors: [{ bar: 2, note: 'D4' }] } };
+  const abc = 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:RH sound=piano\nC2 E2 G2 E2 | D8 |]\nV:LH sound=piano\nC,8 | G,,8 |]';
+
+  it('takes the plan without motif or harmony, and keeps checking a resent lead against its anchors', async () => {
+    const reportSession = vi.fn();
+    const ctx = { ...makeCtx(''), reportSession };
+    const result = await writeScore({ abc, plan, explanation: 'x' }, ctx);
+    expect(result).toMatchObject({ ok: true });
+    expect((result as { data: { warnings?: string[] } }).data.warnings).toBeUndefined();
+    expect(reportSession).toHaveBeenCalledWith({ kind: 'strategy', facts: { musicalDecisions: expect.stringContaining('Lead: RH, D4 in bar 2.') } });
+    const resent = await writeScore({ abc: 'M:4/4\nL:1/8\nQ:1/4=120\nK:C\nV:RH sound=piano\nc2 e2 g2 e2 | d8 |]', explanation: 'x' }, ctx);
+    expect(resent).toMatchObject({ ok: true, data: { warnings: [expect.stringContaining('2: D4 / D5')] } });
+  });
+
+  it('offers each prompt version only the fields of the plan shape it teaches', () => {
+    for (const zh of [true, false]) {
+      const plan = (shape?: 'sections' | 'form') => {
+        const schema = getOpenAIToolSchemas(zh, false, true, shape).find(tool => tool.function.name === 'writeScore')!;
+        return { schema, plan: (schema.function.parameters as { properties: { plan: { properties: Record<string, unknown>; required?: string[] } } }).properties.plan };
+      };
+      expect(plan().schema).toEqual(plan('sections').schema);
+      expect(Object.keys(plan().plan.properties)).toEqual(['motif', 'sections', 'harmony', 'melody']);
+      const form = plan('form');
+      expect(Object.keys(form.plan.properties)).toEqual(['form', 'harmony', 'lead']);
+      expect(form.plan.required).toEqual(['form']);
+      expect(JSON.stringify(form.schema)).not.toMatch(/motif|plan\.melody|outline/);
+    }
+  });
+});
+
 describe('writeScore plan reporting', () => {
   const plan = {
     motif: { contour: '1-1-5-5-6-6-5', rhythm: 'quarters, long end', character: 'innocent' },

@@ -28,7 +28,7 @@ const isWhole = (value: number) => Math.abs(value - Math.round(value)) < EPSILON
 
 /** The chord symbol sounding at a point in the piece, from the plan's grid; null where none is planned. */
 function chordLookup(plan: ScorePlan | undefined, input: TonalityInput) {
-  if (!plan) return () => undefined;
+  if (!plan?.harmony) return () => undefined;
   const cells = harmonyCells(plan.harmony);
   const offset = cells.length === input.bars ? 0 : input.pickup && cells.length === input.bars - 1 ? 1 : undefined;
   // A grid that does not match the score is reported by checkPlan; chords are not guessed then.

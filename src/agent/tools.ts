@@ -24,7 +24,7 @@ import { AbcError, layerName, scoreHeader, translateAbc, type ScoreHeader, type 
 import { DrumError, translateDrums, type Meter } from './drum-grid';
 import { checkTonality } from './score-tonality';
 import { describeIntegrityIssue, integrityIssues, normalizeTrack } from './score-integrity';
-import { DEVELOPMENTS, PlanError, checkMelody, checkPlan, describePlanDecisions, parsePlan, type ScorePlan } from './score-plan';
+import { DEVELOPMENTS, PlanError, checkMelody, checkPlan, describePlanDecisions, parsePlan, type PlanShape, type ScorePlan } from './score-plan';
 import { readScore, voiceBars } from './score-readout';
 
 export interface AgentState {
@@ -1130,8 +1130,61 @@ const TOOL_SCHEMAS_EN = {
   },
 };
 
+// ----- writeScore's plan in the form shape -----------------------------------
+// A prompt version that teaches the form shape (v35's A/B) is offered only its
+// fields, so neither shape's frame leaks into the other arm. parsePlan reads
+// either shape whatever the schema showed.
+
+const FORM_PLAN_PARAMETER = {
+  type: 'object',
+  description: 'The plan of the piece.',
+  properties: {
+    form: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          bars: { type: 'integer', minimum: 1 },
+          about: { type: 'string' },
+        },
+        required: ['name', 'bars'],
+      },
+    },
+    harmony: { type: 'string' },
+    lead: {
+      type: 'object',
+      properties: {
+        voice: { type: 'string' },
+        anchors: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { bar: { type: 'integer', minimum: 1 }, note: { type: 'string' } },
+            required: ['bar', 'note'],
+          },
+        },
+      },
+      required: ['voice'],
+    },
+  },
+  required: ['form'],
+};
+
+const WRITE_SCORE_FORM_ZH = {
+  description:
+    '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，并把鼓组和打击乐写成鼓谱（drums），程序把它们逐音、逐格翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子写出的速度即整首的速度；重交时未写的 M:、L:、Q:、K: 沿用本曲当前值。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音；翻译出的轨道不手改，要改就只重交要改的声部。从零创作或整首重写时同时交 plan（段落与小节数，可选的逐小节和声，可选的主旋律声部与要核对的音），程序会核对谱子与它是否一致；之后只重交个别声部时，仍按这份 plan 核对。返回各声部的音层、小节数、实际秒数和每小节秒数；readout 回读每个声部实际发出的音（带八度的音名、以拍计的时值、音域、结束音；plan.lead 所指声部另报最高音所在小节与出现次数，以及大跳），用于核对写下的音是否符合意图；以及小节长度对不上、谱子与 plan 不一致、主旋律没发出 plan.lead 指定的音、调外音、强拍上前后无级进的非和弦长音、鼓谱与谱子小节数不同之类的 warnings。之后 validate，通过后 commit。',
+  plan: '这首曲子的结构和要核对的音：form 段落或乐句（每项 name、bars 小节数，可加 about 用你的话写这段在做什么）；harmony（可选）逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"；lead（可选，有主旋律时）voice 承担主旋律的 V: 声部，anchors 要核对的音，每项 { bar, note }，小节从 1 数（弱起算第 1 小节），音带八度，如 { "bar": 6, "note": "A5" }。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对 form 总小节数，写了和声时核对和声格数与每小节强拍最低音，写了 anchors 时核对主旋律是否在该小节发出这些音',
+};
+
+const WRITE_SCORE_FORM_EN = {
+  description:
+    'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and a tempo written in the score becomes the piece\'s tempo; M:, L:, Q: or K: left out of a resend keep the piece\'s current values. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays; never hand-edit the translated tracks, resend just the voices that change. When composing from scratch or rewriting the whole piece, hand in the plan too (the form with its lengths, optionally the harmony bar by bar, optionally the lead voice and the notes to check); the runtime checks the score against it, and keeps checking later resends of single voices against it. Returns each voice\'s layer, the bar count, the actual seconds and seconds per bar; a readout of what each voice actually plays (pitch names with octave, lengths in beats, range, last note; for the plan.lead voice also the bars and number of times its highest note occurs, and its wide leaps) to check the written notes against the intent; and warnings such as bars whose length does not match the meter, a score that disagrees with its plan, a lead voice that misses a note plan.lead names, notes outside the key, long strong-beat notes outside the planned chord with no step to the notes around them, or a drum grid whose bar count differs from the score. Then validate, and commit once it passes.',
+  plan: 'The piece\'s structure and the notes to check: form, the sections or phrases (each with name, bars and an optional about saying in your words what it does); harmony (optional), the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |"; lead (optional, when there is a tune): voice, the V: voice that carries it, and anchors, the notes to check, each { bar, note } with bars counted from 1 (a pickup is bar 1) and the note with its octave, e.g. { "bar": 6, "note": "A5" }. Required when composing from scratch or rewriting the whole piece; may be left out when changing single voices. After translation the runtime checks the form total, the harmony cell count and each downbeat\'s lowest note when harmony is given, and whether the lead voice sounds the anchors in their bars',
+};
+
 // OpenAI ChatCompletion `tools` array.
-export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false): Array<{
+export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false, planShape: PlanShape = 'sections'): Array<{
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }> {
@@ -1144,8 +1197,13 @@ export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, de
     if (t.name === 'editCode') return { type: 'function', function: {
       name: t.name, description: isZh ? EDIT_CODE_DESCRIPTION_ZH : EDIT_CODE_DESCRIPTION_EN, parameters: editCodeParameters(isZh),
     } };
-    const s = schemas[t.name as keyof typeof schemas];
-    const baseParameters = t.name === 'searchSamples' ? sampleSearchParameters(isZh) : t.parameters;
+    const form = t.name === 'writeScore' && planShape === 'form';
+    const listed = schemas[t.name as keyof typeof schemas];
+    const formText = isZh ? WRITE_SCORE_FORM_ZH : WRITE_SCORE_FORM_EN;
+    const s = form ? { description: formText.description, params: { ...listed.params, plan: formText.plan } } : listed;
+    const baseParameters = t.name === 'searchSamples' ? sampleSearchParameters(isZh)
+      : form ? { ...t.parameters, properties: { ...(t.parameters as { properties: object }).properties, plan: FORM_PLAN_PARAMETER } }
+        : t.parameters;
     // Merge bilingual param descriptions into a copy of the original parameters schema.
     const properties = (baseParameters as { properties: Record<string, { type: string; description?: string }> }).properties;
     const parameters = {

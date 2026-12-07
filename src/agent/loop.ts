@@ -27,6 +27,7 @@ import {
   type ToolContext,
 } from './tools';
 import type { HummingAttachment } from '../types/humming';
+import type { PlanShape } from './score-plan';
 import { parseScore, summariseScore } from './parser';
 import {
   getErrorMessage,
@@ -125,6 +126,8 @@ export interface RunAgentOptions {
   preparedHistory?: ChatMsg[];
   locale: 'zh' | 'en';
   systemPrompt: string;
+  /** The writeScore plan shape the system prompt teaches; the schema offers only its fields (default 'sections'). */
+  planShape?: PlanShape;
   llm: LLMCaller;
   sampleSearch?: ToolContext['sampleSearch'];
   maxIter?: number;
@@ -482,7 +485,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
-  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated))
+  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated), opts.planShape)
     .filter(tool => ctx.sampleSearch || tool.function.name !== 'searchSamples');
   const start = Date.now();
   let iterations = 0;

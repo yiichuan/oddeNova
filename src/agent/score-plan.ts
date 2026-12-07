@@ -1,12 +1,18 @@
-// The composition plan that comes with a score (writeScore's `plan`): the motif,
-// the section table with what each section does with the motif, the harmony
-// bar by bar and, when the piece has a leading line, that line's outline — the
-// structural notes it moves through, bar by bar. The composer writes it before
-// the notes, top down.
+// The composition plan that comes with a score (writeScore's `plan`). Two
+// shapes are accepted while the prompt versions that teach them are compared
+// (after that A/B one of them goes):
 //
-// Checks here compare the score with its own plan — section lengths, the
-// harmony grid's length, the bass on each downbeat against the planned chord,
-// the melody against its outline. They never judge the music itself.
+// - sections: the motif, the section table with what each section does with
+//   the motif (energy, development), the harmony bar by bar and, when the piece
+//   has a leading line, that line's outline — its structural notes, bar by bar.
+// - form: the composer's decisions in their own words — the sections or
+//   phrases with their lengths, optionally the harmony bar by bar, and
+//   optionally the lead voice with the notes the composer wants checked.
+//
+// Both are read into one ScorePlan. Checks here compare the score with its own
+// plan — section lengths, the harmony grid's length, the bass on each downbeat
+// against the planned chord, the lead voice against the notes it names. They
+// never judge the music itself.
 
 import type { ScoreNote } from './abc-score';
 import { layerName } from './abc-score';
@@ -21,33 +27,54 @@ export type Development = typeof DEVELOPMENTS[number];
 export interface PlanSection {
   name: string;
   bars: number;
-  energy: number;
-  development: Development;
+  /** The form shape: what the section does, in the composer's words. */
+  about?: string;
+  /** The sections shape: energy 0–10, what the section does with the motif, and a note. */
+  energy?: number;
+  development?: Development;
   note?: string;
 }
 
+/** A note the composer wants checked: it sounds in this bar (a pickup counted as bar 1), at this octave. */
+export interface PlanAnchor {
+  bar: number;
+  note: string;
+}
+
+export interface PlanLead {
+  /** The V: voice that carries the tune. */
+  voice: string;
+  /** The sections shape: structural notes, one cell per bar with octave, e.g. "| E5 | D5 C5 | B4 | C5 |"; "-" holds none. */
+  outline?: string;
+  /** The form shape: the notes to check, wherever the composer chose to name them. */
+  anchors?: PlanAnchor[];
+}
+
+/** The two plan shapes: motif and sections (up to v34), or form (v35). */
+export type PlanShape = 'sections' | 'form';
+
 export interface ScorePlan {
-  motif: { contour: string; rhythm: string; character?: string };
+  /** Which shape the composer sent. */
+  shape: PlanShape;
+  motif?: { contour: string; rhythm: string; character?: string };
+  /** The sections shape's `sections`, or the form shape's `form`. */
   sections: PlanSection[];
-  /** One cell per bar, e.g. "| Am | F | C G | E7 |"; a cell may hold two chords, "-" or "N.C." holds none. */
-  harmony: string;
-  /**
-   * The leading line's outline: the voice that carries it and its structural
-   * notes, one cell per bar with octave, e.g. "| E5 | D5 C5 | B4 | C5 |";
-   * "-" holds none.
-   */
-  melody?: { voice: string; outline: string };
+  /** One cell per bar, e.g. "| Am | F | C G | E7 |"; a cell may hold two chords, "-" or "N.C." holds none. Optional in the form shape. */
+  harmony?: string;
+  /** The sections shape's `melody`, or the form shape's `lead`. */
+  melody?: PlanLead;
 }
 
 export class PlanError extends Error {}
 
 const text = (value: unknown): value is string => typeof value === 'string' && Boolean(value.trim());
+const absent = (value: unknown) => value === undefined || value === null;
 
 const PITCH = /^[A-G](#|b)?\d$/;
 const EMPTY_CELL = (cell: string) => cell === '-' || /^n\.?c\.?$/i.test(cell);
 
-function parseMelody(raw: unknown): ScorePlan['melody'] {
-  if (raw === undefined || raw === null) return undefined;
+function parseMelody(raw: unknown): PlanLead | undefined {
+  if (absent(raw)) return undefined;
   const m = raw as Record<string, unknown>;
   if (!text(m.voice) || !text(m.outline)) throw new PlanError('plan.melody needs voice (the V: id that carries the line) and outline.');
   const bad = harmonyCells(m.outline).flatMap(cell => cell.split(/\s+/)).filter(token => !EMPTY_CELL(token) && !PITCH.test(token));
@@ -57,10 +84,26 @@ function parseMelody(raw: unknown): ScorePlan['melody'] {
   return { voice: m.voice.trim(), outline: m.outline.trim() };
 }
 
-/** Reads the plan argument, or explains what is missing. */
-export function parsePlan(raw: unknown): ScorePlan {
-  if (!raw || typeof raw !== 'object') throw new PlanError('plan must be an object with motif, sections and harmony.');
-  const { motif, sections, harmony, melody } = raw as Record<string, unknown>;
+function parseLead(raw: unknown): PlanLead | undefined {
+  if (absent(raw)) return undefined;
+  const l = raw as Record<string, unknown>;
+  if (!text(l.voice)) throw new PlanError('plan.lead needs voice (the V: id that carries the tune).');
+  if (absent(l.anchors)) return { voice: l.voice.trim() };
+  if (!Array.isArray(l.anchors)) throw new PlanError('plan.lead.anchors is a list of { bar, note }, e.g. [{ "bar": 6, "note": "A5" }].');
+  const anchors = l.anchors.map((anchor, index): PlanAnchor => {
+    const a = (anchor ?? {}) as Record<string, unknown>;
+    const note = typeof a.note === 'string' ? a.note.trim() : '';
+    if (!Number.isInteger(a.bar) || (a.bar as number) < 1 || !PITCH.test(note)) {
+      throw new PlanError(`plan.lead.anchors[${index}]: write { bar, note } with a whole bar number (a pickup is bar 1) and the note with its octave (E5, Bb4, F#4).`);
+    }
+    return { bar: a.bar as number, note };
+  });
+  return { voice: l.voice.trim(), anchors };
+}
+
+/** The sections shape: motif, sections with energy and development, harmony, and an optional melody outline. */
+function parseSectionsPlan(raw: Record<string, unknown>): ScorePlan {
+  const { motif, sections, harmony, melody } = raw;
   const m = motif as Record<string, unknown> | undefined;
   if (!m || !text(m.contour) || !text(m.rhythm)) throw new PlanError('plan.motif needs contour and rhythm.');
   if (!Array.isArray(sections) || !sections.length) throw new PlanError('plan.sections needs at least one section.');
@@ -81,11 +124,40 @@ export function parsePlan(raw: unknown): ScorePlan {
   if (!text(harmony)) throw new PlanError('plan.harmony needs the chords bar by bar, e.g. "| Am | F | C G | E7 |".');
   const outline = parseMelody(melody);
   return {
+    shape: 'sections',
     motif: { contour: (m.contour as string).trim(), rhythm: (m.rhythm as string).trim(), ...(text(m.character) ? { character: m.character.trim() } : {}) },
     sections: parsed,
     harmony: harmony.trim(),
     ...(outline && { melody: outline }),
   };
+}
+
+/** The form shape: form with lengths and the composer's own words, optional harmony, optional lead with anchors. */
+function parseFormPlan(raw: Record<string, unknown>): ScorePlan {
+  const { form, harmony, lead } = raw;
+  if (!Array.isArray(form) || !form.length) throw new PlanError('plan.form needs at least one section or phrase.');
+  const parsed = form.map((section, index): PlanSection => {
+    const s = (section ?? {}) as Record<string, unknown>;
+    const where = `plan.form[${index}]`;
+    if (!text(s.name)) throw new PlanError(`${where} needs a name.`);
+    if (!Number.isInteger(s.bars) || (s.bars as number) < 1) throw new PlanError(`${where} (${s.name}): bars must be a whole number of bars.`);
+    return { name: (s.name as string).trim(), bars: s.bars as number, ...(text(s.about) ? { about: s.about.trim() } : {}) };
+  });
+  if (!absent(harmony) && typeof harmony !== 'string') throw new PlanError('plan.harmony is the chords bar by bar as text, e.g. "| Am | F | C G | E7 |".');
+  const parsedLead = parseLead(lead);
+  return {
+    shape: 'form',
+    sections: parsed,
+    ...(text(harmony) && { harmony: harmony.trim() }),
+    ...(parsedLead && { melody: parsedLead }),
+  };
+}
+
+/** Reads the plan argument in either shape, or explains what is missing. */
+export function parsePlan(raw: unknown): ScorePlan {
+  if (!raw || typeof raw !== 'object') throw new PlanError('plan must be an object.');
+  const fields = raw as Record<string, unknown>;
+  return absent(fields.form) ? parseSectionsPlan(fields) : parseFormPlan(fields);
 }
 
 /** The harmony grid's cells, one per bar. */
@@ -164,20 +236,14 @@ export interface PlanCheckInput {
   notes: ScoreNote[];
 }
 
-/**
- * Where the leading line misses its own outline: bars whose structural notes
- * the voice never sounds, at that octave. Notes sounding at any point of the
- * bar count, including one held over from the bar before.
- */
-export function checkMelody(melody: NonNullable<ScorePlan['melody']>, score: Omit<PlanCheckInput, 'bassAtDownbeats'>, zh: boolean): string[] {
-  const voice = layerName(melody.voice);
-  const notes = score.notes.filter(note => layerName(note.voice) === voice);
-  if (!notes.length) {
-    return [zh
-      ? `plan.melody 指向声部 ${melody.voice}，但这次的谱子里没有它：写明承担旋律的 V: 声部。`
-      : `plan.melody names voice ${melody.voice}, which this score does not have: name the V: voice that carries the line.`];
-  }
-  const cells = harmonyCells(melody.outline);
+/** The pitches sounding at any point of a bar (0-based), a note held over from the bar before included. */
+function soundingIn(notes: ScoreNote[], bar: number): ScoreNote[] {
+  return notes.filter(note => note.at < bar + 1 - 1e-6 && note.at + note.length > bar + 1e-6);
+}
+
+/** The outline, one cell per bar: bars whose structural notes the voice never sounds, at that octave. */
+function checkOutline(lead: PlanLead & { outline: string }, notes: ScoreNote[], score: Omit<PlanCheckInput, 'bassAtDownbeats'>, zh: boolean): string[] {
+  const cells = harmonyCells(lead.outline);
   const offset = cells.length === score.bars ? 0 : score.pickup && cells.length === score.bars - 1 ? 1 : undefined;
   if (offset === undefined) {
     return [zh
@@ -187,21 +253,66 @@ export function checkMelody(melody: NonNullable<ScorePlan['melody']>, score: Omi
   const missed: string[] = [];
   cells.forEach((cell, index) => {
     const bar = index + offset;
-    const sounding = notes.filter(note => note.at < bar + 1 - 1e-6 && note.at + note.length > bar + 1e-6);
+    const sounding = soundingIn(notes, bar);
     const heard = new Set(sounding.flatMap(note => note.pitches.map(midi)));
     const wanted = cell.split(/\s+/).filter(token => !EMPTY_CELL(token));
-    const absent = wanted.filter(pitch => !heard.has(midi(pitch)));
-    if (!absent.length) return;
+    const missing = wanted.filter(pitch => !heard.has(midi(pitch)));
+    if (!missing.length) return;
     const plays = sounding.flatMap(note => note.pitches).join(' ') || (zh ? '休止' : 'rest');
-    missed.push(`${bar + 1}: ${absent.join(' ')} / ${plays}`);
+    missed.push(`${bar + 1}: ${missing.join(' ')} / ${plays}`);
   });
   if (!missed.length) return [];
   return [zh
-    ? `${melody.voice} 未经过 plan.melody 的骨干音（小节: 骨干音 / 实际音）：${missed.join('；')}。原因可能是八度或音高写错，或旋律已改变走向；若是后者，同时更新骨干音。`
-    : `${melody.voice} does not pass through the outline in plan.melody (bar: outline / what plays): ${missed.join('; ')}. Either an octave or pitch is wrong, or the line has changed direction; in the latter case, update the outline too.`];
+    ? `${lead.voice} 未经过 plan.melody 的骨干音（小节: 骨干音 / 实际音）：${missed.join('；')}。原因可能是八度或音高写错，或旋律已改变走向；若是后者，同时更新骨干音。`
+    : `${lead.voice} does not pass through the outline in plan.melody (bar: outline / what plays): ${missed.join('; ')}. Either an octave or pitch is wrong, or the line has changed direction; in the latter case, update the outline too.`];
 }
 
-/** Where the score and its plan disagree: bar counts, the harmony grid, the bass on downbeats. */
+/** The anchors: each named note sounds in its bar, at that octave. */
+function checkAnchors(lead: PlanLead & { anchors: PlanAnchor[] }, notes: ScoreNote[], score: Omit<PlanCheckInput, 'bassAtDownbeats'>, zh: boolean): string[] {
+  const missed: string[] = [];
+  const beyond: string[] = [];
+  for (const { bar, note } of lead.anchors) {
+    if (bar > score.bars) {
+      beyond.push(`${bar}: ${note}`);
+      continue;
+    }
+    const sounding = soundingIn(notes, bar - 1);
+    if (sounding.some(played => played.pitches.some(pitch => midi(pitch) === midi(note)))) continue;
+    missed.push(`${bar}: ${note} / ${sounding.flatMap(played => played.pitches).join(' ') || (zh ? '休止' : 'rest')}`);
+  }
+  const warnings: string[] = [];
+  if (beyond.length) {
+    warnings.push(zh
+      ? `plan.lead.anchors 指向谱子之外的小节（谱子有 ${score.bars} 小节，弱起算第 1 小节）：${beyond.join('；')}。`
+      : `plan.lead.anchors names bars beyond the score (it has ${score.bars} bars, a pickup counted as bar 1): ${beyond.join('; ')}.`);
+  }
+  if (missed.length) {
+    warnings.push(zh
+      ? `${lead.voice} 没有在这些小节发出 plan.lead.anchors 指定的音（小节: 指定音 / 实际音）：${missed.join('；')}。原因可能是八度或音高写错，或你已改了主意；若是后者，同时更新 anchors。`
+      : `${lead.voice} does not sound the notes plan.lead.anchors names (bar: named note / what plays): ${missed.join('; ')}. Either an octave or pitch is wrong, or you changed your mind; in the latter case, update the anchors too.`);
+  }
+  return warnings;
+}
+
+/**
+ * Where the lead voice misses the notes its plan names: the sections shape's
+ * outline, bar by bar, or the form shape's anchors. A note counts when it
+ * sounds at any point of the bar, including one held over from the bar before.
+ */
+export function checkMelody(lead: PlanLead, score: Omit<PlanCheckInput, 'bassAtDownbeats'>, zh: boolean): string[] {
+  const field = lead.outline === undefined ? 'plan.lead' : 'plan.melody';
+  const voice = layerName(lead.voice);
+  const notes = score.notes.filter(note => layerName(note.voice) === voice);
+  if (!notes.length) {
+    return [zh
+      ? `${field} 指向声部 ${lead.voice}，但这次的谱子里没有它：写明承担旋律的 V: 声部。`
+      : `${field} names voice ${lead.voice}, which this score does not have: name the V: voice that carries the line.`];
+  }
+  if (lead.outline !== undefined) return checkOutline({ ...lead, outline: lead.outline }, notes, score, zh);
+  return lead.anchors?.length ? checkAnchors({ ...lead, anchors: lead.anchors }, notes, score, zh) : [];
+}
+
+/** Where the score and its plan disagree: bar counts, the harmony grid, the bass on downbeats, the lead voice. */
 export function checkPlan(plan: ScorePlan, score: PlanCheckInput, zh: boolean): string[] {
   const warnings: string[] = [];
   const matches = (count: number) => count === score.bars || (score.pickup && count === score.bars - 1);
@@ -209,15 +320,20 @@ export function checkPlan(plan: ScorePlan, score: PlanCheckInput, zh: boolean): 
   if (!matches(planned)) {
     warnings.push(zh
       ? `plan 的段落共 ${planned} 小节，谱子有 ${score.bars} 小节：改谱子或段落表，让两者一致。`
-      : `The plan's sections add up to ${planned} bars but the score has ${score.bars}: make them agree.`);
+      : `The plan's ${plan.shape === 'form' ? 'form' : 'sections'} add${plan.shape === 'form' ? 's' : ''} up to ${planned} bars but the score has ${score.bars}: make them agree.`);
   }
-  const cells = harmonyCells(plan.harmony);
+  if (plan.harmony !== undefined) warnings.push(...checkHarmony(plan.harmony, score, matches, zh));
+  if (plan.melody) warnings.push(...checkMelody(plan.melody, score, zh));
+  return warnings;
+}
+
+/** The harmony grid against the score: its length, and the lowest note on each downbeat. */
+function checkHarmony(harmony: string, score: PlanCheckInput, matches: (count: number) => boolean, zh: boolean): string[] {
+  const cells = harmonyCells(harmony);
   if (!matches(cells.length)) {
-    warnings.push(zh
+    return [zh
       ? `plan.harmony 有 ${cells.length} 格，谱子有 ${score.bars} 小节：每小节一格（一小节两个和弦写在同一格里）。`
-      : `plan.harmony has ${cells.length} cells but the score has ${score.bars} bars: one cell per bar (two chords in a bar share a cell).`);
-    if (plan.melody) warnings.push(...checkMelody(plan.melody, score, zh));
-    return warnings;
+      : `plan.harmony has ${cells.length} cells but the score has ${score.bars} bars: one cell per bar (two chords in a bar share a cell).`];
   }
   // With a pickup the grid may leave it out; then cell 0 is the first full bar.
   const offset = cells.length === score.bars ? 0 : 1;
@@ -230,19 +346,17 @@ export function checkPlan(plan: ScorePlan, score: PlanCheckInput, zh: boolean): 
     if (!tones || !bass) return;
     if (!tones.has(pitchClass(bass)!)) mismatches.push(`${index + offset + 1}: ${chord} / ${bass}`);
   });
-  if (plan.melody) warnings.push(...checkMelody(plan.melody, score, zh));
-  if (mismatches.length) {
-    warnings.push(zh
-      ? `这些小节强拍上的最低音不是计划和弦的音（小节: 和弦 / 低音）：${mismatches.join('；')}。是转位就在 plan 里写成分数和弦（如 C/E），否则改低音或改计划。`
-      : `The lowest note on these downbeats is not in the planned chord (bar: chord / bass): ${mismatches.join('; ')}. For an inversion write a slash chord in the plan (e.g. C/E); otherwise fix the bass or the plan.`);
-  }
-  return warnings;
+  if (!mismatches.length) return [];
+  return [zh
+    ? `这些小节强拍上的最低音不是计划和弦的音（小节: 和弦 / 低音）：${mismatches.join('；')}。是转位就在 plan 里写成分数和弦（如 C/E），否则改低音或改计划。`
+    : `The lowest note on these downbeats is not in the planned chord (bar: chord / bass): ${mismatches.join('; ')}. For an inversion write a slash chord in the plan (e.g. C/E); otherwise fix the bass or the plan.`];
 }
 
 /**
  * The musical decisions of a written score, for Router's progress messages:
- * key, meter and tempo from the ABC header, the motif, the section table, the
- * voices with their sounds, and the opening harmony. It stands in for a
+ * key, meter and tempo from the ABC header, the motif (sections shape), the
+ * section table, the voices with their sounds, the lead voice and the notes
+ * the plan names for it, and the opening harmony. It stands in for a
  * reasoning trace, so Router can describe what was decided without one.
  */
 export function describePlanDecisions(plan: ScorePlan, abc: string): string {
@@ -253,9 +367,13 @@ export function describePlanDecisions(plan: ScorePlan, abc: string): string {
     header('Q') && `tempo ${header('Q')}`,
     `${plan.sections.reduce((sum, section) => sum + section.bars, 0)} bars`,
   ].filter(Boolean).join(', ');
-  const motif = [plan.motif.contour, plan.motif.rhythm, plan.motif.character].filter(Boolean).join('; ');
+  const motif = plan.motif && [plan.motif.contour, plan.motif.rhythm, plan.motif.character].filter(Boolean).join('; ');
   const sections = plan.sections
-    .map(s => `${s.name} (${s.bars} bars, energy ${s.energy}, ${s.development}${s.note ? `: ${s.note}` : ''})`)
+    .map(s => {
+      const facts = [`${s.bars} bars`, s.energy !== undefined && `energy ${s.energy}`, s.development].filter(Boolean).join(', ');
+      const words = s.note ?? s.about;
+      return `${s.name} (${facts}${words ? `: ${words}` : ''})`;
+    })
     .join(' → ');
   const voices = [...abc.matchAll(/^V:\s*(\S+)([^\n]*)$/gm)]
     .map(([, id, rest]) => {
@@ -267,12 +385,16 @@ export function describePlanDecisions(plan: ScorePlan, abc: string): string {
     const cells = harmonyCells(value);
     return cells.slice(0, 16).join(' | ') + (cells.length > 16 ? ` | … (${cells.length} bars)` : '');
   };
+  const lead = plan.melody;
+  const leadLine = !lead ? undefined
+    : lead.outline !== undefined ? `Melody outline (${lead.voice}): | ${grid(lead.outline)} |`
+      : `Lead: ${lead.voice}${lead.anchors?.length ? `, ${lead.anchors.map(({ bar, note }) => `${note} in bar ${bar}`).join(', ')}` : ''}.`;
   return [
     `Score: ${basics}.`,
-    `Motif: ${motif}.`,
+    ...(motif ? [`Motif: ${motif}.`] : []),
     `Sections: ${sections}.`,
     ...(voices.length ? [`Voices: ${voices.join(', ')}.`] : []),
-    ...(plan.melody ? [`Melody outline (${plan.melody.voice}): | ${grid(plan.melody.outline)} |`] : []),
-    `Harmony: | ${grid(plan.harmony)} |`,
+    ...(leadLine ? [leadLine] : []),
+    ...(plan.harmony !== undefined ? [`Harmony: | ${grid(plan.harmony)} |`] : []),
   ].join('\n').slice(0, 1800);
 }

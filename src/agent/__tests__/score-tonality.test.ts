@@ -43,3 +43,11 @@ describe('checkTonality', () => {
     expect(checkTonality(score, undefined, false)).toEqual([expect.stringContaining('m 1: F4')]);
   });
 });
+
+describe('checkTonality with a form plan', () => {
+  it('checks only the key when the plan gives no harmony', () => {
+    const score = translateAbc('M:4/4\nL:1/8\nK:C\nV:m\nC2 A2 D4 | ^F8 |]');
+    const formOnly = parsePlan({ form: [{ name: 'A', bars: 2 }] });
+    expect(checkTonality(score, formOnly, false)).toEqual([expect.stringContaining('m 2: F#4')]);
+  });
+});

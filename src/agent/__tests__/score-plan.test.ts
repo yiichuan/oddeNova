@@ -120,3 +120,55 @@ describe('plan.melody', () => {
     expect(describePlanDecisions(withMelody('| E4 | A4 | G4 | C5 |'), SCORE)).toContain('Melody outline (RH): | E4 | A4 | G4 | C5 |');
   });
 });
+
+describe('the form shape', () => {
+  const FORM = {
+    form: [{ name: '问句', bars: 2, about: '轻轻提出' }, { name: '答句', bars: 2 }],
+    harmony: '| C | Am | F G | C |',
+  };
+
+  it('reads form, optional harmony and an optional lead with anchors', () => {
+    const plan = parsePlan({ ...FORM, lead: { voice: 'rh', anchors: [{ bar: 2, note: 'A4' }, { bar: 4, note: 'C5' }] } });
+    expect(plan.shape).toBe('form');
+    expect(plan.motif).toBeUndefined();
+    expect(plan.sections).toEqual([{ name: '问句', bars: 2, about: '轻轻提出' }, { name: '答句', bars: 2 }]);
+    expect(plan.melody).toEqual({ voice: 'rh', anchors: [{ bar: 2, note: 'A4' }, { bar: 4, note: 'C5' }] });
+    expect(parsePlan({ form: FORM.form }).harmony).toBeUndefined();
+    expect(parsePlan({ form: FORM.form, lead: { voice: 'rh' } }).melody).toEqual({ voice: 'rh' });
+  });
+
+  it('says what is missing or malformed', () => {
+    expect(() => parsePlan({ form: [] })).toThrow(/plan.form needs at least one/);
+    expect(() => parsePlan({ form: [{ name: 'A', bars: 0 }] })).toThrow(/whole number/);
+    expect(() => parsePlan({ form: FORM.form, harmony: 3 })).toThrow(/chords bar by bar as text/);
+    expect(() => parsePlan({ form: FORM.form, lead: {} })).toThrow(/plan.lead needs voice/);
+    expect(() => parsePlan({ form: FORM.form, lead: { voice: 'rh', anchors: [{ bar: 2, note: 'A' }] } })).toThrow(/anchors\[0\]/);
+  });
+
+  it('checks the form total and, when given, the harmony', () => {
+    expect(checkPlan(parsePlan(FORM), translateAbc(SCORE), true)).toEqual([]);
+    expect(checkPlan(parsePlan({ form: [{ name: 'A', bars: 3 }] }), translateAbc(SCORE), false)).toEqual([
+      "The plan's form adds up to 3 bars but the score has 4: make them agree.",
+    ]);
+    expect(checkPlan(parsePlan({ ...FORM, harmony: '| C | G | F G | C |' }), translateAbc(SCORE), false)[0]).toMatch(/2: G \/ A2/);
+  });
+
+  it('checks only the anchors it names, held notes included, and says where the lead misses one', () => {
+    const lead = (anchors: { bar: number; note: string }[]) => parsePlan({ form: FORM.form, lead: { voice: 'rh', anchors } });
+    expect(checkPlan(lead([{ bar: 2, note: 'A4' }, { bar: 4, note: 'C5' }]), translateAbc(SCORE), false)).toEqual([]);
+    const held = translateAbc('M:4/4\nL:1/8\nK:C\nV:rh\nc8- | c4 B4 |]');
+    expect(checkMelody({ voice: 'rh', anchors: [{ bar: 2, note: 'C5' }] }, { ...held }, false)).toEqual([]);
+    const [warning] = checkPlan(lead([{ bar: 1, note: 'E5' }]), translateAbc(SCORE), false);
+    expect(warning).toContain('plan.lead.anchors');
+    expect(warning).toContain('1: E5 / E4 G4 E4');
+    expect(checkPlan(lead([{ bar: 9, note: 'C5' }]), translateAbc(SCORE), false)).toEqual([expect.stringContaining('beyond the score')]);
+    expect(checkMelody({ voice: 'lead' }, translateAbc(SCORE), false)).toEqual([expect.stringContaining('plan.lead names voice lead')]);
+  });
+
+  it('reports the form, the lead and its anchors with the musical decisions, without a motif line', () => {
+    const decisions = describePlanDecisions(parsePlan({ form: FORM.form, lead: { voice: 'RH', anchors: [{ bar: 4, note: 'C5' }] } }), SCORE);
+    expect(decisions).toContain('Sections: 问句 (2 bars: 轻轻提出) → 答句 (2 bars).');
+    expect(decisions).toContain('Lead: RH, C5 in bar 4.');
+    expect(decisions).not.toMatch(/Motif|Harmony/);
+  });
+});
