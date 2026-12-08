@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SectionLabel } from '../services/arrange-view';
 import type { CodeView } from '../components/studio/CodeViewToggle';
 
@@ -66,10 +66,10 @@ export function useArrangeView(options: ArrangeViewOptions) {
   const { sessionId, trackCode, editorCode, engineReady, busy, zh, isPlaying, setEditorCode, update, chat } = options;
   const [active, setActive] = useState<ArrangeViewState | null>(null);
   const [available, setAvailable] = useState<{ code: string; ok: boolean } | null>(null);
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<{ sessionId?: string; trackCode: string } | null>(null);
   const activeRef = useRef<ArrangeViewState | null>(null);
+  const latestRef = useRef({ sessionId, trackCode, editorCode, busy });
   const playingRef = useRef(isPlaying);
-  useEffect(() => { playingRef.current = isPlaying; }, [isPlaying]);
   const request = useRef(0);
 
   const show = useCallback((state: Omit<ArrangeViewState, 'shown'>) => {
@@ -83,7 +83,7 @@ export function useArrangeView(options: ArrangeViewOptions) {
 
   const drop = useCallback(() => {
     request.current++;
-    setPending(false);
+    setPending(null);
     activeRef.current = null;
     setActive(null);
   }, []);
@@ -114,12 +114,40 @@ export function useArrangeView(options: ArrangeViewOptions) {
   // Cleared while rendering, from what is on screen.
   const stale = active !== null && (busy || active.sessionId !== sessionId
     || (editorCode !== active.trackCode && !active.shown.includes(editorCode)));
+  const pendingStale = pending !== null && (busy || pending.sessionId !== sessionId
+    || pending.trackCode !== trackCode || pending.trackCode !== editorCode);
   if (stale) {
     setActive(null);
-    setPending(false);
+    setPending(null);
+  } else if (pendingStale) {
+    setPending(null);
   }
-  useEffect(() => { activeRef.current = active; }, [active]);
-  const currentTrackCode = useCallback(() => activeRef.current?.trackCode, []);
+  // Sync ownership refs and invalidate any in-flight conversion at commit
+  // (before microtasks can resolve ahead of passive effects), and on unmount.
+  useLayoutEffect(() => {
+    latestRef.current = { sessionId, trackCode, editorCode, busy };
+    activeRef.current = active;
+    playingRef.current = isPlaying;
+    if (!active && !pending) request.current++;
+  }, [active, pending, sessionId, trackCode, editorCode, busy, isPlaying]);
+  useLayoutEffect(() => () => { request.current++; }, []);
+  const stillOwnsPending = useCallback((owner: string | undefined, source: string) => {
+    const latest = latestRef.current;
+    return !latest.busy
+      && latest.sessionId === owner
+      && latest.trackCode === source
+      && latest.editorCode === source;
+  }, []);
+  const stillOwnsActive = useCallback((owner: string | undefined, source: string) => {
+    const latest = latestRef.current;
+    const current = activeRef.current;
+    return !latest.busy
+      && latest.sessionId === owner
+      && current !== null
+      && current.sessionId === owner
+      && current.trackCode === source
+      && (latest.editorCode === source || current.shown.includes(latest.editorCode));
+  }, []);
   // A turn starting on top of the view gets the track view back in the editor.
   const showing = useRef<ArrangeViewState | null>(null);
   useEffect(() => {
@@ -131,35 +159,33 @@ export function useArrangeView(options: ArrangeViewOptions) {
 
   const select = useCallback(async (view: CodeView) => {
     if (view === 'tracks') { exit(); return; }
-    if (activeRef.current || pending) return;
+    if (busy || activeRef.current || pending) return;
     const ticket = ++request.current;
     const source = trackCode;
     const owner = sessionId;
     const cached = cache.get(source);
     if (cached) { show({ sessionId: owner, trackCode: source, code: cached }); return; }
-    setPending(true);
+    setPending({ sessionId: owner, trackCode: source });
     try {
       const { buildArrangeView, labelSections } = await loadRuntime();
       const plain = await buildArrangeView(source, { zh });
-      if (ticket !== request.current) return;
-      setPending(false);
+      if (ticket !== request.current || !stillOwnsPending(owner, source)) return;
+      setPending(null);
       if (!plain) { setAvailable({ code: source, ok: false }); return; }
       show({ sessionId: owner, trackCode: source, code: plain.code });
       remember(source, plain.code);
       // Names arrive later; the music is the same either way.
       const labels = chat ? await labelSections(source, plain.sections, zh, chat) : undefined;
-      if (!labels) return;
+      if (!labels || ticket !== request.current || !stillOwnsActive(owner, source)) return;
       const named = await buildArrangeView(source, { zh, labels });
-      // Still showing this piece's arrange view (read through a function: the
-      // ref changes across the awaits above).
-      if (!named || ticket !== request.current || currentTrackCode() !== source) return;
+      if (!named || ticket !== request.current || !stillOwnsActive(owner, source)) return;
       remember(source, named.code);
       show({ sessionId: owner, trackCode: source, code: named.code });
     } catch {
-      if (ticket === request.current) setPending(false);
+      if (ticket === request.current) setPending(null);
     }
-  }, [chat, currentTrackCode, exit, pending, sessionId, show, trackCode, zh]);
+  }, [busy, chat, exit, pending, sessionId, show, stillOwnsActive, stillOwnsPending, trackCode, zh]);
 
   const offered = active !== null || (available?.code === trackCode && available.ok);
-  return { active, available: offered, pending, select, exit };
+  return { active, available: offered, pending: pending !== null, select, exit };
 }

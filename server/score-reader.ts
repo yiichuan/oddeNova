@@ -1,5 +1,7 @@
+import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
+import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici';
 import type { ScoreImage, ScorePage } from '../shared/score-reader.js';
 
 // Reads score pages found on the web: the page's notation text and the images
@@ -39,8 +41,14 @@ export function isBlockedAddress(ip: string): boolean {
   if (family === 4) return ipv4Blocked(ip);
   if (family !== 6) return true;
   const lower = ip.toLowerCase();
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
-  if (mapped) return ipv4Blocked(mapped[1]);
+  const mappedDecimal = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+  if (mappedDecimal) return ipv4Blocked(mappedDecimal[1]);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return ipv4Blocked(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+  }
   return lower === '::' || lower === '::1'
     || /^f[cd]/.test(lower) // unique local
     || /^fe[89ab]/.test(lower) // link-local
@@ -48,7 +56,7 @@ export function isBlockedAddress(ip: string): boolean {
     || lower.startsWith('64:ff9b:') || lower.startsWith('2001:db8:');
 }
 
-export async function assertPublicUrl(raw: string): Promise<URL> {
+function parsePublicUrl(raw: string): URL {
   let url: URL;
   try {
     url = new URL(raw);
@@ -60,13 +68,58 @@ export async function assertPublicUrl(raw: string): Promise<URL> {
   }
   if (url.port && url.port !== '80' && url.port !== '443') throw new ScoreReaderError('invalid_url');
   const host = url.hostname.replace(/^\[|\]$/g, '');
-  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true }).catch(() => [])).map(entry => entry.address);
-  if (!addresses.length) throw new ScoreReaderError('host_not_found');
-  if (addresses.some(isBlockedAddress)) throw new ScoreReaderError('blocked_host');
+  if (isIP(host) && isBlockedAddress(host)) throw new ScoreReaderError('blocked_host');
   return url;
 }
 
-async function readLimited(response: Response, maxBytes: number): Promise<Uint8Array> {
+async function resolvePublicAddresses(host: string): Promise<LookupAddress[]> {
+  const family = isIP(host);
+  if (family) {
+    if (isBlockedAddress(host)) throw new ScoreReaderError('blocked_host');
+    return [{ address: host, family }];
+  }
+  const addresses = await lookup(host, { all: true }).catch(() => [] as LookupAddress[]);
+  if (!addresses.length) throw new ScoreReaderError('host_not_found');
+  if (addresses.some(entry => isBlockedAddress(entry.address))) throw new ScoreReaderError('blocked_host');
+  return addresses;
+}
+
+export async function assertPublicUrl(raw: string): Promise<URL> {
+  const url = parsePublicUrl(raw);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  await resolvePublicAddresses(host);
+  return url;
+}
+
+/** Resolves a hostname once and rejects private/reserved targets before a socket connects. */
+export const publicLookup: LookupFunction = (hostname, options, callback) => {
+  resolvePublicAddresses(hostname).then(
+    addresses => {
+      const family = typeof options === 'number' ? options : options?.family;
+      const filtered = family === 4 || family === 6
+        ? addresses.filter(entry => entry.family === family)
+        : addresses;
+      if (!filtered.length) {
+        callback(new ScoreReaderError('host_not_found'), '', 0);
+        return;
+      }
+      if (typeof options === 'object' && options?.all) {
+        (callback as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, filtered);
+      } else {
+        callback(null, filtered[0].address, filtered[0].family);
+      }
+    },
+    error => {
+      callback(error instanceof Error ? error : new ScoreReaderError('host_not_found'), '', 0);
+    },
+  );
+};
+
+const publicAgent = new Agent({
+  connect: { lookup: publicLookup },
+});
+
+async function readLimited(response: UndiciResponse, maxBytes: number): Promise<Uint8Array> {
   const declared = Number(response.headers.get('content-length'));
   if (declared > maxBytes) throw new ScoreReaderError('too_large');
   if (!response.body) return new Uint8Array();
@@ -76,12 +129,13 @@ async function readLimited(response: Response, maxBytes: number): Promise<Uint8A
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    size += value.length;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    size += chunk.length;
     if (size > maxBytes) {
       await reader.cancel().catch(() => undefined);
       throw new ScoreReaderError('too_large');
     }
-    chunks.push(value);
+    chunks.push(chunk);
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -92,29 +146,37 @@ async function readLimited(response: Response, maxBytes: number): Promise<Uint8A
   return bytes;
 }
 
-/** Fetches a public URL, checking every redirect hop the same way. */
+/** Fetches a public URL, validating DNS at connect time on every hop to prevent rebinding. */
 export async function fetchPublic(raw: string, options: {
   accept: string;
   referer?: string;
   maxBytes: number;
   signal: AbortSignal;
 }): Promise<{ url: URL; contentType: string; bytes: Uint8Array }> {
-  let url = await assertPublicUrl(raw);
+  let url = parsePublicUrl(raw);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const response = await fetch(url, {
-      redirect: 'manual',
-      signal: options.signal,
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: options.accept,
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...(options.referer ? { Referer: options.referer } : {}),
-      },
-    });
+    let response: UndiciResponse;
+    try {
+      response = await undiciFetch(url, {
+        dispatcher: publicAgent,
+        redirect: 'manual',
+        signal: options.signal,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: options.accept,
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          ...(options.referer ? { Referer: options.referer } : {}),
+        },
+      });
+    } catch (error) {
+      const cause = (error as { cause?: unknown } | undefined)?.cause;
+      if (cause instanceof ScoreReaderError) throw cause;
+      throw error;
+    }
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
       await response.body?.cancel().catch(() => undefined);
-      url = await assertPublicUrl(new URL(location, url).href);
+      url = parsePublicUrl(new URL(location, url).href);
       continue;
     }
     if (!response.ok) {

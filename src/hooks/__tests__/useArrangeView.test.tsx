@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,6 +15,8 @@ vi.mock('../../lib/arrange-labels', () => ({
   labelSections: vi.fn(async () => [{ name: 'intro' }, { name: 'body' }, { name: 'outro' }]),
 }));
 
+import { labelSections } from '../../lib/arrange-labels';
+import { buildArrangeView } from '../../services/arrange-view';
 import { useArrangeView, type ArrangeViewOptions } from '../useArrangeView';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -42,6 +45,7 @@ function setup(initial: Partial<ArrangeViewOptions>) {
     setEditorCode,
     update: props.update as ReturnType<typeof vi.fn>,
     set: (next: Partial<ArrangeViewOptions>) => { props = { ...props, ...next }; act(render); },
+    commit: (next: Partial<ArrangeViewOptions>) => { props = { ...props, ...next }; flushSync(render); },
     root,
   };
 }
@@ -89,6 +93,117 @@ describe('useArrangeView', () => {
     view.set({ busy: true });
     expect(view.hook.active).toBeNull();
     expect(view.setEditorCode).toHaveBeenLastCalledWith('complex 2');
+    act(() => view.root.unmount());
+  });
+
+  it('cancels an in-flight conversion when switching sessions', async () => {
+    let resolveBuild!: (value: { code: string; sections: { start: number; end: number; tracks: string[] }[] }) => void;
+    vi.mocked(buildArrangeView).mockImplementationOnce(() => new Promise(resolve => { resolveBuild = resolve; }));
+
+    const view = setup({ sessionId: 's1', trackCode: 'complex pending 1', editorCode: 'complex pending 1' });
+    let pendingCall!: Promise<void>;
+    await act(async () => {
+      pendingCall = view.hook.select('arrange');
+      await Promise.resolve();
+    });
+    expect(view.hook.pending).toBe(true);
+
+    // Switch to another session before buildArrangeView resolves.
+    view.set({ sessionId: 's2', trackCode: 'other session code', editorCode: 'other session code' });
+    expect(view.hook.pending).toBe(false);
+
+    await act(async () => {
+      resolveBuild({ code: 'arranged(complex pending 1)', sections: [] });
+      await pendingCall;
+    });
+
+    expect(view.setEditorCode).not.toHaveBeenCalled();
+    expect(view.update).not.toHaveBeenCalled();
+    expect(view.hook.active).toBeNull();
+    expect(view.hook.pending).toBe(false);
+    act(() => view.root.unmount());
+  });
+
+  it('cancels an in-flight conversion when the source code changes', async () => {
+    let resolveBuild!: (value: { code: string; sections: { start: number; end: number; tracks: string[] }[] }) => void;
+    vi.mocked(buildArrangeView).mockImplementationOnce(() => new Promise(resolve => { resolveBuild = resolve; }));
+
+    const view = setup({ sessionId: 's1', trackCode: 'complex pending 2', editorCode: 'complex pending 2' });
+    let pendingCall!: Promise<void>;
+    await act(async () => {
+      pendingCall = view.hook.select('arrange');
+      await Promise.resolve();
+    });
+    expect(view.hook.pending).toBe(true);
+
+    // User edits code while conversion is still in flight.
+    view.set({ trackCode: 'complex pending 2 edited', editorCode: 'complex pending 2 edited' });
+    expect(view.hook.pending).toBe(false);
+
+    await act(async () => {
+      resolveBuild({ code: 'arranged(complex pending 2)', sections: [] });
+      await pendingCall;
+    });
+
+    expect(view.setEditorCode).not.toHaveBeenCalled();
+    expect(view.update).not.toHaveBeenCalled();
+    expect(view.hook.active).toBeNull();
+    act(() => view.root.unmount());
+  });
+
+  it('ignores an in-flight conversion that resolves after a session switch commits but before passive effects run', async () => {
+    let resolveBuild!: (value: { code: string; sections: { start: number; end: number; tracks: string[] }[] }) => void;
+    vi.mocked(buildArrangeView).mockImplementationOnce(() => new Promise(resolve => { resolveBuild = resolve; }));
+
+    const view = setup({ sessionId: 's1', trackCode: 'complex commit race 1', editorCode: 'complex commit race 1' });
+    let pendingCall!: Promise<void>;
+    await act(async () => {
+      pendingCall = view.hook.select('arrange');
+      await Promise.resolve();
+    });
+    expect(view.hook.pending).toBe(true);
+
+    // Commit the session switch synchronously (runs layout effects, not passive
+    // useEffect) and resolve the stale request before act flushes passive effects.
+    await act(async () => {
+      view.commit({ sessionId: 's2', trackCode: 'session 2 code', editorCode: 'session 2 code' });
+      resolveBuild({ code: 'arranged(complex commit race 1)', sections: [] });
+      await pendingCall;
+    });
+
+    expect(view.setEditorCode).not.toHaveBeenCalled();
+    expect(view.update).not.toHaveBeenCalled();
+    expect(view.hook.active).toBeNull();
+    expect(view.hook.pending).toBe(false);
+    act(() => view.root.unmount());
+  });
+
+  it('ignores late section naming that resolves after a session switch commits but before passive effects run', async () => {
+    let resolveLabels!: (value: { name: string }[]) => void;
+    vi.mocked(labelSections).mockImplementationOnce(() => new Promise(resolve => { resolveLabels = resolve; }));
+
+    const view = setup({ sessionId: 's1', trackCode: 'complex commit race 2', editorCode: 'complex commit race 2' });
+    let pendingCall!: Promise<void>;
+    await act(async () => {
+      pendingCall = view.hook.select('arrange');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(view.hook.active?.code).toBe('arranged(complex commit race 2)');
+    view.setEditorCode.mockClear();
+    view.update.mockClear();
+
+    // Commit the session switch synchronously and resolve labels before act flushes passive effects.
+    await act(async () => {
+      view.commit({ sessionId: 's2', trackCode: 'session 2 code', editorCode: 'session 2 code' });
+      resolveLabels([{ name: 'intro' }, { name: 'body' }, { name: 'outro' }]);
+      await pendingCall;
+    });
+
+    expect(view.setEditorCode).not.toHaveBeenCalled();
+    expect(view.update).not.toHaveBeenCalled();
+    expect(view.hook.active).toBeNull();
     act(() => view.root.unmount());
   });
 });

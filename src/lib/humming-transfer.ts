@@ -56,6 +56,8 @@ const MESSAGE_KEYS = new Set([
   'role',
   'content',
   'code',
+  'manualEditCode',
+  'manualEdit',
   'revisionId',
   'inputMode',
   'agentAttemptId',
@@ -272,6 +274,8 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.webResearch !== undefined && (value.role !== 'user' || !isWebResearchList(value.webResearch))) return false;
   if (value.imageReadings !== undefined && (value.role !== 'user' || !isImageReadingList(value.imageReadings))) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
+  if (value.manualEditCode !== undefined && typeof value.manualEditCode !== 'string') return false;
+  if (value.manualEdit !== undefined && value.manualEdit !== true) return false;
   if (value.sectionCode !== undefined && typeof value.sectionCode !== 'string') return false;
   if (value.revisionId !== undefined && typeof value.revisionId !== 'string') return false;
   if (value.inputMode !== undefined && value.inputMode !== 'normal' && value.inputMode !== 'choice') return false;
@@ -323,6 +327,8 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.imageReadings !== undefined ? { imageReadings: value.imageReadings } : {}),
     ...(humming ? { humming } : {}),
     ...(value.code !== undefined ? { code: value.code } : {}),
+    ...(value.manualEditCode !== undefined ? { manualEditCode: value.manualEditCode } : {}),
+    ...(value.manualEdit ? { manualEdit: value.manualEdit } : {}),
     ...(value.revisionId !== undefined ? { revisionId: value.revisionId } : {}),
     ...(value.inputMode !== undefined ? { inputMode: value.inputMode } : {}),
     ...(value.agentAttemptId !== undefined ? { agentAttemptId: value.agentAttemptId } : {}),
