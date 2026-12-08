@@ -120,10 +120,15 @@ Key modules:
   API directly with that user key.
 
 - **`src/services/strudel.ts`** + **`src/hooks/useStrudel.ts`** — wraps the
-  `superdough`/Strudel audio engine as a singleton. Components must go
-  through `useStrudel()`, never import `strudelService` directly, and never
-  construct `new AudioContext()` — context lifecycle is owned by superdough's
-  `getAudioContext()`/`setAudioContext()`.
+  `superdough`/Strudel audio engine as a singleton. Go through `useStrudel()`
+  for reactive engine state (`isPlaying`, `code`, `error`, etc.) and stateful
+  lifecycle actions (`play`, `stop`, `pause`, `setCode`, `undo`, `exportAudio`,
+  `attach`), since `useStrudel()` owns React state sync, undo history,
+  telemetry, and export guards. Direct `strudelService` calls are acceptable
+  in components for stateless imperative controls and high-frequency callbacks
+  (e.g. `setMasterVolume`, `sampleAudioSpectrum`, `seekPlayback`/`onSeek`,
+  editor toggles). Never construct `new AudioContext()` — context lifecycle is
+  owned by superdough's `getAudioContext()`/`setAudioContext()`.
 
 - **`src/prompts/`** — every agent's system prompt (map in
   `src/prompts/README.md`). The Session prompt is a versioned base plus
