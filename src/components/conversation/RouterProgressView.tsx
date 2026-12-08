@@ -102,11 +102,11 @@ function Disclosure({ kind, label, live = false, children }: {
 const bodyClass = 'whitespace-pre-wrap break-words text-sm leading-relaxed [@media(max-width:460px)]:text-base';
 const quoteClass = 'border-l border-border/60 pl-3';
 const detailClass = `mt-1.5 py-1 text-text-secondary ${bodyClass} ${quoteClass}`;
-const primaryTextClass = 'whitespace-pre-wrap break-words px-2 text-sm leading-relaxed text-text-primary';
+const primaryTextClass = `${bodyClass} px-2 text-text-primary`;
 
 function ProgressSummary({ text }: { text: string }) {
   return text ? (
-    <p data-router-progress-summary className={`mt-1 ${primaryTextClass} [@media(max-width:460px)]:text-base`}>
+    <p data-router-progress-summary className={`mt-1 ${primaryTextClass}`}>
       <MusicText text={text} />
     </p>
   ) : null;
@@ -201,7 +201,7 @@ function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live
         <ToolThumbnailList images={images} selected={preview ? previewed : null} onSelect={select} onBroken={markBroken} />
       )}
       {toolText && (
-        <p data-router-tool-text className="mt-1 whitespace-pre-wrap break-words text-text-primary">
+        <p data-router-tool-text className={`mt-1 ${bodyClass} text-text-primary`}>
           <MusicText text={toolText} />
         </p>
       )}

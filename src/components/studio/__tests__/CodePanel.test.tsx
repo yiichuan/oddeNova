@@ -187,6 +187,21 @@ describe('CodePanel editor focus reporting', () => {
     expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
   });
 
+  it('closes code view help on an outside click without blocking view selection', () => {
+    const onSelect = vi.fn();
+    const { container, root } = renderCodePanel({ codeView: { available: true, view: 'tracks', pending: false, onSelect } });
+    roots.push(root);
+
+    const help = container.querySelector('details')!;
+    help.open = true;
+    act(() => help.querySelector('li')!.click());
+    expect(help.open).toBe(true);
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(help.open).toBe(false);
+    expect(onSelect).toHaveBeenCalledWith('arrange');
+  });
+
   it('enables autocompletion by default on desktop', () => {
     installMatchMedia(false);
 

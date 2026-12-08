@@ -1688,7 +1688,8 @@ export default function ConversationView({
   const loadingStatus = isLoading ? (
     <div ref={liveStatusRef} data-live-reply-heading
       className={`relative shrink-0 px-1.5${reasoningWindowExpanded || sampleSearchSummary?.length ? ' pt-3' : ''}`}>
-      <div ref={liveStatusContentRef} className="flex items-start gap-1.5">
+      <div ref={liveStatusContentRef}
+        className={`flex items-start gap-1.5 ${bodyText} [&>.agent-stage-indicator]:mt-[calc((1lh_-_var(--spacing)*5)/2)]`}>
         <AgentStageIndicator stage={stage} operation={batch.operation} status={liveStatus} />
         <div className="min-w-0">
           {reasoningWindowAvailable ? (
@@ -1696,7 +1697,7 @@ export default function ConversationView({
               data-live-reasoning-toggle
               onClick={() => setReasoningCollapsed((v) => !v)}
               aria-expanded={reasoningWindowExpanded}
-              className={`flex min-w-0 items-center gap-1.5 text-left ${bodyText} text-text-muted transition-colors hover:text-text-secondary`}
+              className="flex min-w-0 items-center gap-1.5 text-left text-text-muted transition-colors hover:text-text-secondary"
               title={reasoningWindowExpanded ? t('collapseReasoning') : t('expandReasoning')}
             >
               <span data-live-reasoning-label className="min-w-0"><SoftBlurText text={liveStatusLabel} /></span>
@@ -1706,7 +1707,7 @@ export default function ConversationView({
               />
             </button>
           ) : (
-            <div role="status" className={`min-w-0 ${bodyText} text-text-muted`}>
+            <div role="status" className="min-w-0 text-text-muted">
               <SoftBlurText text={liveStatusLabel} />
             </div>
           )}

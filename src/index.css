@@ -2701,6 +2701,10 @@ html[data-theme='light'] .history-search-field {
    by src/lib/editor-preferences.ts at runtime
    ============================================= */
 
+:root {
+  --code-editor-font-size: 13px;
+}
+
 .cm-editor {
   --code-editor-gutter-width: 72px;
   --code-editor-horizontal-scrollbar-height: 0px;
@@ -2727,9 +2731,13 @@ html[data-theme='light'] .history-search-field {
   min-width: var(--code-editor-gutter-width) !important;
 }
 
+.cm-editor .cm-content,
+.cm-editor .cm-lineNumbers .cm-gutterElement {
+  font-size: var(--code-editor-font-size) !important;
+}
+
 .cm-editor .cm-lineNumbers .cm-gutterElement {
   font-family: 'ABeeZee', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif !important;
-  font-size: 13px !important;
   line-height: 2.0 !important;
   padding-left: 24px !important;
   padding-right: 24px !important;
@@ -2742,7 +2750,6 @@ html[data-theme='light'] .history-search-field {
   padding-left: 0px !important;
   padding-top: var(--code-editor-bottom-gap) !important;
   padding-bottom: calc(var(--code-editor-bottom-gap) + var(--spacing-conversation-edge-fade)) !important;
-  font-size: 13px !important;
   font-family: 'ABeeZee', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif !important;
   line-height: 2.0 !important;
   letter-spacing: 0.1em !important;
@@ -3296,8 +3303,7 @@ html[data-theme='light'] .reasoning-jump-latest:hover {
 
 /* Mobile: prevent iOS Safari auto-zoom on editor focus (font-size < 16px triggers zoom) */
 @media (pointer: coarse) {
-  .cm-editor .cm-content { font-size: 16px !important; }
-  .cm-editor .cm-lineNumbers .cm-gutterElement { font-size: 16px !important; }
+  :root { --code-editor-font-size: 16px; }
 
   /* The caret at a finger's scale. CodeMirror draws it 1.2px wide, which is a
      hairline meant for a screen at arm's length; on a phone held close, in a
