@@ -1474,7 +1474,7 @@ export default function App() {
   });
   const {
     stopRecording: stopHummingRecording,
-    cancelTranscription: cancelHummingTranscription,
+    cancelSubmission: cancelHummingSubmission,
     restoreAttachment: restoreHummingAttachment,
     discard: discardHummingDraft,
   } = hummingInput;
@@ -1487,10 +1487,10 @@ export default function App() {
       || isDemoMode()
     ) {
       stopHummingRecording();
-      cancelHummingTranscription();
+      cancelHummingSubmission();
     }
   }, [
-    cancelHummingTranscription,
+    cancelHummingSubmission,
     stopHummingRecording,
     isReplaying,
     isVideoMode,
@@ -2752,7 +2752,6 @@ export default function App() {
               messages={messages}
               liveRouterProgress={sessions.liveRouterProgress}
               pendingHumming={hummingInput.pendingSubmission}
-              hummingWaveformToolCalled={hummingInput.waveformToolCalled}
               revisions={sessions.currentSession?.revisions}
               isLoading={isLoading}
               onSelectChoice={pendingStepwiseChoice ? text => handleChatInstruction(text, 'choice') : undefined}

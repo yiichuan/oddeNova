@@ -6,6 +6,8 @@ import type { ImageAttachment } from '../lib/image-types';
 // favour of useSessions(), which owns the persisted, multi-session message
 // store.
 import type { HummingAttachment } from '../types/humming';
+import type { WebResearch } from '../lib/web-research';
+import type { ImageReading } from '../lib/image-readings';
 
 export type ChatRole = 'user' | 'assistant' | 'progress';
 export type InputMode = 'normal' | 'choice';
@@ -57,6 +59,13 @@ export interface ChatMessage {
   // session is created. Excluded from LLM history (see conversation-history.ts)
   // and from the retry/branch actions in ConversationView.
   isGreeting?: boolean;
-  /** Derived local transcription; never contains the original recording. */
+  /** The hummed takes, with their melody once Router has read them; never the original recording. */
   humming?: HummingAttachment;
+  /** For a user message: what Router looked up on the web for it, kept for later turns. */
+  webResearch?: WebResearch[];
+  /** For a user message: what Router read from images for it, kept for later turns. */
+  imageReadings?: ImageReading[];
 }
+
+/** What Router found for a user message, kept on it for later turns: searches, image readings, the humming once read. */
+export type MessageFindings = Pick<ChatMessage, 'webResearch' | 'imageReadings' | 'humming'>;

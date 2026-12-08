@@ -10,9 +10,9 @@ import type { PieceIntent } from '../agent/piece-form';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
-import type { ConversationRequest, ConversationResult } from '../services/llm';
+import type { ConversationRequest, ConversationResult, EarlierHumming } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
-import type { InputMode } from './useChat';
+import type { ChatMessage, InputMode, MessageFindings } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
 import { commitPlayback } from '../lib/playback-commit';
 import { isStepwiseChoice, parseNextSteps, stepwiseOptionMessage, stripNextSteps } from '../services/suggestions';
@@ -28,7 +28,7 @@ import { t, zh } from '../lib/i18n';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
 import { isAbortError } from '../lib/errors';
-import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
+import { projectHummingAttachment } from '../lib/humming-transfer';
 import { formatHummingContext, hasHummingWaveformReport } from '../lib/humming-context';
 import type { HummingAttachment } from '../types/humming';
 
@@ -78,6 +78,8 @@ export interface AgentTurnDeps {
     run: typeof runConversationTurn;
     snapshot: () => Session | null;
     markPending?: (ref: TurnRef) => void;
+    /** Saves what the turn found (web research, image readings, a humming reading) on a user message. */
+    saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
     updateReceipt: (sessionId: string, revisionId: string, status: PlaybackStatus, text: string,
       metadata?: { inputMode: InputMode; suggestions: string[] }) => void;
@@ -155,6 +157,15 @@ function safelyTrackAnalytics(capture: () => void): void {
   } catch {
     // Analytics must never alter Agent, playback, or persistence behavior.
   }
+}
+
+/** The hummed recordings on user messages before this one, oldest first. */
+function earlierHummingOf(messages: ChatMessage[], messageId: string): EarlierHumming[] {
+  const end = messages.findIndex(message => message.id === messageId);
+  return (end < 0 ? messages : messages.slice(0, end)).flatMap(message => {
+    const humming = message.role === 'user' ? projectHummingAttachment(message.humming) : null;
+    return humming ? [{ messageId: message.id, humming }] : [];
+  });
 }
 
 function conversationContext(
@@ -430,15 +441,6 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     if (router && !ref) throw new Error('A routed turn requires a stored user message ID');
     const onProgress = deps.makeProgressHandler(sessionId, () => ownsTurn() && !signal.aborted);
     const humming = projectHummingAttachment(input.humming) ?? undefined;
-    const takes = hummingTakes(humming);
-    if (!input.skipAddMessage) {
-      const missingStyles = takes
-        .flatMap((take, index) => take.understanding ? [] : [String(index + 1).padStart(2, '0')]);
-      if (missingStyles.length) {
-        const suffix = takes.length > 1 ? ` (${missingStyles.join(', ')})` : '';
-        onProgress({ kind: 'warn', message: `${t('hummingStyleAnalysisFailed')}${suffix}` });
-      }
-    }
     const waveformAttachment = hasHummingWaveformReport(humming) ? humming : undefined;
     const reportProgress = (event: ProgressEvent) => {
       if (event.kind === 'router_request') {
@@ -477,7 +479,12 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       history,
       images: input.images,
       humming,
+      ...(history && snapshot && { earlierHumming: earlierHummingOf(snapshot.messages, ref.messageId) }),
+      ownerKey: deps.analyticsOwnerKey,
       signal,
+      onFindings: findings => router.saveFindings?.(ref, findings),
+      // A reading stays on the message whose takes it read, for later turns.
+      onHummingRead: (messageId, read) => router.saveFindings?.({ ...ref, messageId }, { humming: read }),
       onProgress: reportProgress,
       trace,
     }) : undefined;
@@ -713,6 +720,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
       run: runConversationTurn,
       snapshot: () => sessions.currentSession,
       markPending: sessions.markAgentTurnPending,
+      saveFindings: sessions.setMessageFindings,
       commit: sessions.commitAgentRevision,
       updateReceipt: sessions.updateAgentReceipt,
       flushLocalWrites: sessions.flushLocalWrites,

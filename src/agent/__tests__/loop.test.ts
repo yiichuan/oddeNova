@@ -1338,3 +1338,37 @@ it('shows the model what the existing layers play, bar by bar, next to the code'
   expect(userTurn).toContain('KICK (unpitched, 1 step per beat)\n  1| x x x x');
   expect(userTurn.indexOf('KICK (unpitched')).toBeLessThan(userTurn.indexOf('User instruction: Add a lead'));
 });
+
+it('reads the score images one response asks for at the same time, and offers the tool only with a reader', async () => {
+  const started: string[] = [];
+  const finish: Record<string, (text: string) => void> = {};
+  const readScoreImage = vi.fn((input: { url: string }) => new Promise<string>(resolve => {
+    started.push(input.url);
+    finish[input.url] = resolve;
+  }));
+  const read = (id: string, url: string) => ({ id, name: 'readScoreImage', arguments: JSON.stringify({ url, page: 'https://a.example.com/p.html' }) });
+  const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+    .mockImplementationOnce(async (_messages, tools) => {
+      expect(tools.map(tool => tool.function.name)).toContain('readScoreImage');
+      return { content: null, toolCalls: [read('a', 'https://a.example.com/1.jpg'), read('b', 'https://a.example.com/2.jpg')] };
+    })
+    .mockImplementationOnce(async messages => {
+      expect(messages.filter(message => message.role === 'tool').map(message => JSON.parse(String(message.content)).transcription))
+        .toEqual(['page 1', 'page 2']);
+      return { content: 'Read both pages.', toolCalls: [] };
+    });
+  const run = runAgentLoop({
+    llm: { chatWithTools }, initialCode: '', instruction: 'Play the tune', locale: 'en', systemPrompt: '', readScoreImage,
+  });
+  await vi.waitFor(() => expect(started).toEqual(['https://a.example.com/1.jpg', 'https://a.example.com/2.jpg']));
+  finish['https://a.example.com/2.jpg']('page 2');
+  finish['https://a.example.com/1.jpg']('page 1');
+  await run;
+  expect(readScoreImage).toHaveBeenCalledTimes(2);
+
+  const without = vi.fn<LLMCaller['chatWithTools']>(async (_messages, tools) => {
+    expect(tools.map(tool => tool.function.name)).not.toContain('readScoreImage');
+    return { content: 'Nothing to read.', toolCalls: [] };
+  });
+  await runAgentLoop({ llm: { chatWithTools: without }, initialCode: '', instruction: 'Play', locale: 'en', systemPrompt: '' });
+});

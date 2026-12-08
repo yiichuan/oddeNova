@@ -4,6 +4,7 @@ import type { LiveRouterProgress } from '../../agent/progress';
 import MessageImages from './MessageImages';
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
+import { handleExternalLinkClick } from '../../lib/open-external';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { ChatMessage } from '../../hooks/useChat';
@@ -32,7 +33,7 @@ import { getHummingAsset } from '../../lib/humming-storage';
 import { hummingTakes } from '../../lib/humming-transfer';
 import { buildHummingWaveformReport } from '../../lib/humming-context';
 import type { PendingHummingSubmission } from '../../hooks/useHummingInput';
-import type { HummingAttachment } from '../../types/humming';
+import { isTranscribedHumming, type HummingAttachment } from '../../types/humming';
 
 type MobileNoSelectStyle = CSSProperties & {
   WebkitTouchCallout?: 'none';
@@ -152,7 +153,7 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
           id={id}
           aria-describedby={describedBy === 'footnote-label' ? footnoteLabelId : describedBy}
           aria-label={label}
-          {...(isFragment ? {} : { target: '_blank', rel: 'noreferrer' })}
+          {...(isFragment ? {} : { target: '_blank', rel: 'noreferrer', onClick: handleExternalLinkClick })}
           className="text-diff-accent underline decoration-diff-accent/40 underline-offset-2 hover:decoration-diff-accent"
         >
           {children}
@@ -392,6 +393,8 @@ export function MessageHummingCards({ humming, pending, ownerKey }: {
 }
 
 function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
+  // Only the takes Router read have a melody to summarize.
+  if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
   return (
     <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary" aria-label={t('hummingAnalysisSummary')}>
       <p className="font-medium text-text-primary">{t('hummingAnalysisSummary')}</p>
@@ -399,6 +402,7 @@ function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
         {t('hummingWaveformReadComplete')}
       </p>
       {hummingTakes(humming).map((take, index) => {
+        if (!isTranscribedHumming(take)) return null;
         const { tempo, meter, notes } = buildHummingWaveformReport(take);
         const byPitch = [...notes].sort((a, b) => a.midi - b.midi);
         const low = byPitch[0]?.pitch;
@@ -506,7 +510,6 @@ interface ConversationViewProps {
   messages: ChatMessage[];
   liveRouterProgress?: LiveRouterProgress;
   pendingHumming?: PendingHummingSubmission | null;
-  hummingWaveformToolCalled?: boolean;
   ownerKey?: string;
   revisions?: CodeRevision[];
   initialExpandedActions?: readonly string[];
@@ -620,7 +623,6 @@ export default function ConversationView({
   messages: sessionMessages,
   liveRouterProgress,
   pendingHumming,
-  hummingWaveformToolCalled = false,
   ownerKey,
   revisions,
   initialExpandedActions,
@@ -1856,16 +1858,6 @@ export default function ConversationView({
                   </div>
                 </div>
               </div>
-              {pending && (
-                <div data-assistant-humming-progress role="status" className="flex min-w-0 items-start gap-1.5 px-2 text-sm text-text-muted">
-                  <AgentStageIndicator stage="humming" />
-                  <div className="min-w-0">
-                    <SoftBlurText text={hummingWaveformToolCalled
-                      ? `${t('hummingReadingWaveform')}${pending.takes.length > 1 ? ` (${pending.takeNumber}/${pending.takes.length})` : ''}`
-                      : t('hummingTranscribing')} />
-                  </div>
-                </div>
-              )}
             </Fragment>
           );
         }

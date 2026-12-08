@@ -81,7 +81,7 @@ it('renders the mock scenes through the preview page', { timeout: 20_000 }, asyn
     expect(arrangement.nextElementSibling?.textContent).toContain('缩短贝斯尾音，给底鼓留出空间');
     expect(container.querySelector('[data-router-progress="completion"] + [data-router-progress-summary]')).toBeNull();
     const imageTool = container.querySelector('[data-router-tool-action="inspect images"]')!;
-    expect(imageTool.querySelector('[data-router-tool-title] .lucide-eye')).not.toBeNull();
+    expect(imageTool.querySelector('[data-router-tool-title] .lucide-glasses')).not.toBeNull();
     expect(imageTool.matches('details')).toBe(false);
     expect(action.classList.contains('text-text-secondary/60')).toBe(true);
     expect(imageTool.querySelector('[data-router-tool-title]')?.classList.contains('text-text-secondary/60')).toBe(true);
@@ -94,7 +94,7 @@ it('renders the mock scenes through the preview page', { timeout: 20_000 }, asyn
     expect(toolText?.textContent).toContain('由浅蓝到深蓝的渐变');
     expect(toolText?.textContent).toContain('一条舒缓的铺底旋律');
     expect(container.querySelector('[data-router-tool-action="inspect score versions"] .lucide-file-music')).not.toBeNull();
-    expect(container.querySelector('[data-router-tool-action="analyzeHummingWaveform"] .lucide-ear')).not.toBeNull();
+    expect(container.querySelector('[data-router-tool-action="transcribe humming"] .lucide-ear')).not.toBeNull();
     expect(container.querySelector('[data-router-tool-action="searchSamples"] .lucide-search')).not.toBeNull();
     expect(container.querySelector('[data-router-progress="completion"] li:first-child .lucide-file-pen-line')).not.toBeNull();
     act(() => action.click());
@@ -155,16 +155,7 @@ it('renders the mock scenes through the preview page', { timeout: 20_000 }, asyn
           expect(container.querySelector('[data-router-tool-action="validate"]')).toBeNull();
         }
         if (variant.name === '等待选择') expect(container.querySelectorAll('[data-chat-choice-options] button')).toHaveLength(2);
-        if (variant.props?.hummingWaveformToolCalled) {
-          const progressText = container.querySelector('[data-assistant-humming-progress]')?.textContent;
-          expect(progressText).toContain(t('hummingReadingWaveform'));
-          expect(progressText).not.toContain('analyzeHummingWaveform');
-          expect(container.querySelector('[data-assistant-humming-progress] [data-agent-stage-animation="humming"] .agent-stage-morph')).not.toBeNull();
-          expect(container.querySelector('[data-assistant-humming-progress] .agent-stage-waves')).not.toBeNull();
-        }
-        if (variant.props?.pendingHumming && !variant.props.hummingWaveformToolCalled) {
-          expect(container.querySelector('[data-assistant-humming-progress]')?.textContent).toContain(t('hummingTranscribing'));
-        }
+        if (variant.props?.pendingHumming) expect(container.querySelector('[data-assistant-humming-progress]')).toBeNull();
       }
       const moduleButtons = container.querySelectorAll<HTMLButtonElement>('button[aria-controls="preview-conversation-panel"]');
       expect(moduleButtons).toHaveLength(scene.modules.length);

@@ -34,17 +34,30 @@ export interface HummingNote {
   levelDb?: number;
 }
 
+/**
+ * A hummed recording attached to a user message. It is sent as a recording
+ * only; the melody fields are filled in once Router has it read (readHumming),
+ * and stay on the message for later turns.
+ */
 export interface HummingAttachment {
   kind: 'humming';
   schemaVersion: typeof HUMMING_SCHEMA_VERSION;
   /** A random local asset identifier, never a URL. */
   id: string;
   recordingDurationSeconds: number;
-  trimStartSeconds: number;
-  melodyDurationSeconds: number;
+  trimStartSeconds?: number;
+  melodyDurationSeconds?: number;
   understanding?: MusicUnderstanding;
-  transcription: HummingTranscription;
+  transcription?: HummingTranscription;
   additionalTakes?: HummingAttachment[];
+}
+
+/** A take whose melody has been read. */
+export type TranscribedHumming = HummingAttachment
+  & Required<Pick<HummingAttachment, 'trimStartSeconds' | 'melodyDurationSeconds' | 'transcription'>>;
+
+export function isTranscribedHumming(take: HummingAttachment | undefined): take is TranscribedHumming {
+  return Boolean(take?.transcription && take.trimStartSeconds !== undefined && take.melodyDurationSeconds !== undefined);
 }
 
 type HummingTranscription = {

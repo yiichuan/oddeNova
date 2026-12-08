@@ -264,8 +264,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
               messages={messages} revisions={session?.revisions} ownerKey={ownerKey}
               liveRouterProgress={sessions.liveRouterProgress}
               isLoading={loading} pendingHumming={humming.pendingSubmission}
-              hummingWaveformToolCalled={humming.waveformToolCalled}
-              onSelectChoice={choice && !busy && !humming.isTranscribing ? text => send(text, 'choice') : undefined}
+              onSelectChoice={choice && !busy && !humming.isSubmitting ? text => send(text, 'choice') : undefined}
               onRollback={rollback} onRetry={retry} onBranch={id => { if (!busy) sessions.branchFromMessage(id); }}
               draftCode={code} engineReady={strudel.engineReady}
               isPlaying={strudel.isPlaying} playingCode={strudel.activeCode} isStarting={strudel.isStarting}

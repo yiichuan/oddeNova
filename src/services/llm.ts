@@ -1,20 +1,22 @@
 import type { ImageAttachment } from '../lib/image-attachments';
 import { PIECE_READ_TOOLS, pieceFacts, readPiece, type PieceFacts, type PieceReadTool } from '../agent/piece-query';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
-import { prepareUserText } from './image-understanding';
+import { describeImages, prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
-import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type SessionVersion, type TurnRef } from '../agent/router';
+import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type RouterHummingTake, type RouterImage, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
 import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
-import { buildHummingTurnReport, formatHummingContext, hasHummingWaveformReport, HUMMING_GRID_GUIDANCE } from '../lib/humming-context';
+import { buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
+import { hummingTakes } from '../lib/humming-transfer';
+import { readHummingTake } from './humming-reader';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import type { HummingAttachment } from '../types/humming';
+import { isTranscribedHumming, type HummingAttachment, type TranscribedHumming } from '../types/humming';
 import { buildSystemPrompt, resolvePersonaBlock } from '../prompts/build-system-prompt';
 import { PLAN_SHAPE } from '../prompts/active';
 import {
@@ -31,6 +33,11 @@ import {
   getOpenAIToolSchemas,
 } from '../agent/tools';
 import { getActiveModelConfig, getSelectedThinkingLevel } from './llm-config';
+import { readScoreImage, readScorePage, readScorePages } from './score-reader';
+import type { ScorePage } from '../../shared/score-reader';
+import { earlierWebResearch } from '../lib/web-research';
+import { earlierImageReadings, type ImageReading } from '../lib/image-readings';
+import { createDeepSeekWebSearcher, supportsWebSearch, type WebSearchResult } from './web-search';
 import {
   isAnthropicAdaptiveModel,
   resolveAnthropicThinkingParam,
@@ -491,18 +498,93 @@ async function prepareConversationHistory(
   signal?: AbortSignal,
 ): Promise<ChatMsg[]> {
   return Promise.all((turns ?? []).map(async turn => {
+    const content = [turn.content, summarizeHumming(turn.humming)].filter(Boolean).join('\n\n');
     if (turn.role !== 'user' || !turn.images?.length) {
-      return { role: turn.role, content: turn.content };
+      return { role: turn.role, content };
     }
     try {
-      return { role: turn.role, content: await prepareUserText(turn.content, turn.images, signal) };
+      return { role: turn.role, content: await prepareUserText(content, turn.images, signal) };
     } catch {
       signal?.throwIfAborted();
       const notice = isZh() ? '此前附带的图片暂时无法读取。' : 'The earlier image attachments are temporarily unavailable.';
-      return { role: turn.role, content: [turn.content, notice].filter(Boolean).join('\n\n') };
+      return { role: turn.role, content: [content, notice].filter(Boolean).join('\n\n') };
     }
   }));
 }
+
+/** Most images Router can be offered for one turn, the latest kept. */
+const MAX_ROUTER_IMAGES = 10;
+
+interface NumberedImage extends RouterImage { attachment: ImageAttachment }
+
+/**
+ * The images of this conversation Router may have read, numbered oldest first.
+ * The current message's images are always offered; earlier ones fill what is left.
+ */
+function numberConversationImages(turns: ConversationTurn[] | undefined, current: ImageAttachment[] | undefined) {
+  const own = (current ?? []).slice(-MAX_ROUTER_IMAGES).map(attachment => ({ attachment, from: 'this message' as const }));
+  const earlier = (turns ?? []).flatMap(turn => turn.role === 'user'
+    ? (turn.images ?? []).map(attachment => ({ attachment, from: 'an earlier message' as const })) : []);
+  const kept = [...earlier.slice(Math.max(0, earlier.length - (MAX_ROUTER_IMAGES - own.length))), ...own];
+  return kept.map((image, index): NumberedImage => ({ number: index + 1, from: image.from, name: image.attachment.name, attachment: image.attachment }));
+}
+
+/**
+ * History for Router: each image message names its image numbers instead of
+ * being looked at again, and each humming message summarizes its takes by
+ * their numbers for readHumming.
+ */
+function routerConversationHistory(turns: ConversationTurn[] | undefined, numbered: NumberedImage[], takes: NumberedTake[]): ChatMsg[] {
+  return (turns ?? []).map(turn => {
+    if (turn.role !== 'user') return { role: turn.role, content: turn.content };
+    const numbers = (turn.images ?? []).flatMap(image => numbered.filter(item => item.attachment.id === image.id).map(item => `#${item.number}`));
+    const images = turn.images?.length
+      && (numbers.length ? `[attached images ${numbers.join(', ')}]` : '[attached images, no longer offered]');
+    const humming = summarizeHumming(turn.humming, hummingTakes(turn.humming).map(take => takes.find(item => item.id === take.id)?.number));
+    return { role: turn.role, content: [turn.content, images, humming].filter(Boolean).join('\n\n') };
+  });
+}
+
+/** A hummed recording on an earlier user message, by that message's ID. */
+export interface EarlierHumming {
+  messageId: string;
+  humming: HummingAttachment;
+}
+
+const MAX_ROUTER_HUMMING_TAKES = 16;
+
+interface NumberedTake extends Omit<RouterHummingTake, 'read'> {
+  /** The take's own ID. */
+  id: string;
+  messageId: string;
+  /** Position among its message's takes. */
+  index: number;
+}
+
+/**
+ * The hummed takes of this conversation Router may read, numbered oldest first.
+ * The current message's takes are always offered; earlier ones fill what is left.
+ */
+function numberHummingTakes(earlier: EarlierHumming[] | undefined, messageId: string, current: HummingAttachment | undefined) {
+  const takesOf = (id: string, humming: HummingAttachment | undefined, from: NumberedTake['from']) =>
+    hummingTakes(humming).map((take, index) => ({ id: take.id, messageId: id, index, from, durationSeconds: take.recordingDurationSeconds }));
+  const own = takesOf(messageId, current, 'this message');
+  const before = (earlier ?? []).flatMap(item => takesOf(item.messageId, item.humming, 'an earlier message'));
+  const kept = [...before.slice(Math.max(0, before.length - (MAX_ROUTER_HUMMING_TAKES - own.length))), ...own];
+  return kept.map((take, position): NumberedTake => ({ ...take, number: position + 1 }));
+}
+
+/** A message's takes with one take replaced by its reading. */
+function withTake(humming: HummingAttachment, index: number, read: TranscribedHumming): HummingAttachment {
+  const [first, ...rest] = hummingTakes(humming).map((take, position) => position === index ? read : take);
+  return rest.length ? { ...first, additionalTakes: rest } : first;
+}
+
+/** Opening pitches Router sees of a take it has just read. */
+const ROUTER_OPENING_NOTES = 64;
+
+/** The most of an image reading Router sees; the full reading goes to Session with the brief. */
+const ROUTER_IMAGE_READING_CHARS = 4000;
 
 type Intent = 'compose' | 'chat';
 
@@ -589,6 +671,8 @@ export async function runAgent(
 
 interface MusicRequest {
   selectedSound?: CandidateSound;
+  /** Reads score images Router found on the web. */
+  readScoreImage?: (input: { url: string; page?: string; focus?: string }) => Promise<string>;
   /** Running a Router task: neutral execution prompt and structured progress. */
   delegated?: boolean;
   demoInstruction?: string;
@@ -607,7 +691,7 @@ interface MusicRequest {
 
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
-  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound,
+  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound, readScoreImage,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
@@ -651,7 +735,7 @@ async function executeMusic({
     },
   );
   const result = await runAgentLoop({
-    sampleSearch, selectedSound,
+    sampleSearch, selectedSound, readScoreImage,
     // Loaded on use: the audio service is heavy and only the query is needed here.
     sounding: async (code, cycles) => (await import('./strudel')).soundingEvents(code, cycles),
     preparedUserContent,
@@ -689,8 +773,16 @@ export interface ConversationRequest {
   history?: ConversationTurn[];
   images?: ImageAttachment[];
   humming?: HummingAttachment;
+  /** Hummed recordings on earlier user messages, oldest first, which Router may read. */
+  earlierHumming?: EarlierHumming[];
+  /** Whose device holds the recordings; without it, hummed takes cannot be read. */
+  ownerKey?: string;
   signal: AbortSignal;
   onProgress?: (event: ProgressEvent) => void;
+  /** Receives what this turn found after each search or image reading, to keep with the user message. */
+  onFindings?: (findings: { webResearch?: WebSearchResult[]; imageReadings?: ImageReading[] }) => void;
+  /** Receives a message's hummed takes after Router has read some of them, to keep on that message. */
+  onHummingRead?: (messageId: string, humming: HummingAttachment) => void;
 }
 
 export type ExecutionStatus = 'saved' | 'no_change' | 'failed';
@@ -711,6 +803,38 @@ export type ConversationResult =
       result: Omit<RunAgentResult, 'explanation'>;
       synthesize?: (receipt: ExecutionReceipt) => Promise<string>;
     };
+
+/** A score page as Router sees it: what it offers toward the score, with what each score image was found to be. */
+function routerScorePage(page: ScorePage) {
+  return { url: page.url, title: page.title, ...(page.notation && { notation: page.notation.slice(0, 1500) }),
+    scoreImages: page.images.map(image => image.about ?? image.alt ?? 'score image'),
+    ...(page.imageNote && { imageNote: page.imageNote }) };
+}
+
+/** The score images a look at the page confirmed, as the progress row shows them. */
+function scoreImageFacts(page: ScorePage) {
+  return page.images.map(image => ({ url: image.url, ...((image.about ?? image.alt) && { title: image.about ?? image.alt }) }));
+}
+
+function scorePageObservation(page: ScorePage): string {
+  return [page.notation && `notation text: ${page.notation.slice(0, 600)}`,
+    `score images: ${page.images.length}`, ...page.images.map(image => image.about).filter(Boolean),
+    page.imageNote].filter(Boolean).join('\n');
+}
+
+/** An earlier image reading as Router sees it: the images by their number, the observation shortened. */
+function routerImageReading({ focus, images, observation }: ImageReading, numbered: NumberedImage[]) {
+  const numbers = images.flatMap(id => numbered.filter(image => image.attachment.id === id).map(image => image.number));
+  return { focus, ...(numbers.length && { images: numbers }),
+    observation: observation.length > 4000 ? `${observation.slice(0, 4000)}…` : observation };
+}
+
+/** Earlier research as Router sees it: the answer and what each score page offers, without the full notation. */
+function summarizeResearch({ query, answer, sources, scorePages }: WebSearchResult) {
+  return { query, answer, sources, ...(scorePages?.length && { scorePages: scorePages.map(page => ({
+    url: page.url, title: page.title, hasNotationText: Boolean(page.notation), scoreImages: page.images.length,
+  })) }) };
+}
 
 export async function runConversationTurn(request: ConversationRequest): Promise<ConversationResult> {
   const { text, history, images, humming, current, previous, lastReceipt, signal, onProgress, trace } = request;
@@ -773,25 +897,25 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     }
   };
   try {
-    if (images?.length) progress?.add({ kind: 'plan', facts: { nextStep: 'inspect attached images', imageCount: images.length } });
-    if (humming) progress?.add({ kind: 'plan', facts: { nextStep: 'review the available humming analysis', takes: 1 + (humming.additionalTakes?.length ?? 0) } });
     return await run();
   } finally {
     progress?.close();
   }
 
   async function run(): Promise<ConversationResult> {
-    const waveform = hasHummingWaveformReport(humming) ? humming : undefined;
-    // Router and its final-answer call do not have Session's waveform tool.
-    const instruction = formatHummingContext(text, humming, 'inline');
-    stage(images?.length ? 'image' : humming ? 'humming' : 'routing');
-    const preparedUserContent = await prepareUserText(instruction, images, signal);
-    if (humming) stage('humming');
-    if (images?.length && preparedUserContent.startsWith(instruction)) {
-      const observation = preparedUserContent.slice(instruction.length).trim();
-      if (observation) progress?.add({ kind: 'tool', facts: { action: 'inspect images', observation: observation.slice(0, 1200) } });
-    }
-    const preparedHistory = await prepareConversationHistory(history, signal);
+    // Router looks at images itself, with readImage, and reads hummed takes
+    // with readHumming, for what the request needs from them.
+    const conversationImages = numberConversationImages(history, images);
+    const conversationTakes = request.ownerKey ? numberHummingTakes(request.earlierHumming, request.ref.messageId, humming) : [];
+    const instruction = text;
+    const preparedUserContent = [
+      instruction,
+      images?.length && `[attached images ${conversationImages.filter(image => image.from === 'this message').map(image => `#${image.number}`).join(', ')}]`,
+      humming && (conversationTakes.length
+        ? `[attached humming takes ${conversationTakes.filter(take => take.from === 'this message').map(take => `#${take.number}`).join(', ')}]`
+        : '[attached humming, which cannot be read on this device]'),
+    ].filter(Boolean).join('\n\n');
+    const preparedHistory = routerConversationHistory(history, conversationImages, conversationTakes);
     const { history: routerHistory, resolveId: resolveHistoryCandidateId } = aliasHistoryCandidateSounds(preparedHistory);
     signal.throwIfAborted();
     const preparationMs = Date.now() - startedAt;
@@ -814,14 +938,198 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       progress?.add({ kind: 'tool', facts: { action: 'read the piece', view: tool, args, observation: result.slice(0, 1200) } });
       return result;
     };
+    // The provider's own web search, offered to Router as a read.
+    // Searches made for earlier messages, so a later turn can still write from what they found.
+    const earlierResearch = earlierWebResearch(history);
+    const searcher = supportsWebSearch(getActiveModelConfig()) ? createDeepSeekWebSearcher(getOpenAIClient()) : undefined;
+    const webSearches: WebSearchResult[] = [];
+    const searchWeb = searcher && (async (query: string) => {
+      stage('web');
+      const started = performance.now();
+      try {
+        const searched = await searcher(query, signal);
+        progress?.add({ kind: 'tool', facts: { action: 'search the web', query,
+          observation: searched.answer.slice(0, 1200), sources: searched.sources } });
+        // A summary is not the score: the score pages among the sources are read for their notation and images.
+        const scorePages = await readScorePages(searched.sources, signal, read => trace?.({
+          from: 'router',
+          label: read.error ? '读取谱子网页失败' : read.page?.notation || read.page?.images.length ? '读取谱子网页' : '谱子网页里没有找到谱子',
+          ...(read.error && { failed: true }),
+          data: { url: read.source.url, title: read.source.title, ...(read.error ? { error: read.error } : { page: read.page }) },
+          durationMs: read.durationMs,
+        }));
+        const found = scorePages.length ? { ...searched, scorePages } : searched;
+        webSearches.push(found);
+        request.onFindings?.({ webResearch: [...webSearches] });
+        trace?.({ from: 'router', label: '联网搜索', data: found, durationMs: performance.now() - started });
+        for (const page of scorePages) {
+          progress?.add({ kind: 'tool', facts: { action: 'read a score page', page: page.title,
+            observation: scorePageObservation(page), sources: [{ title: page.title, url: page.url }], images: scoreImageFacts(page) } });
+        }
+        return JSON.stringify({ answer: found.answer, sources: found.sources,
+          ...(scorePages.length && { scorePages: scorePages.map(routerScorePage) }) });
+      } catch (error) {
+        signal.throwIfAborted();
+        trace?.({ from: 'router', label: '联网搜索失败', failed: true, data: { query, error: String(error) } });
+        throw error;
+      } finally {
+        stage('routing');
+      }
+    });
+    // A page Router opens itself, such as one the user linked. A score found on it
+    // is kept as research, so it reaches the Session Agent like a searched one.
+    const readWebPage = isDemoMode() ? undefined : async (url: string) => {
+      stage('webpage');
+      const started = performance.now();
+      try {
+        const { text: pageText, ...page } = await readScorePage(url, signal);
+        trace?.({ from: 'router', label: '读取网页', data: { url, page, text: pageText },
+          durationMs: performance.now() - started });
+        if (page.notation || page.images.length) {
+          webSearches.push({ query: page.url, answer: `The page "${page.title}", opened directly.`,
+            sources: [{ title: page.title, url: page.url }], scorePages: [page] });
+          request.onFindings?.({ webResearch: [...webSearches] });
+        }
+        progress?.add({ kind: 'tool', facts: { action: 'read a web page', page: page.title,
+          observation: page.notation || page.images.length ? scorePageObservation(page) : (pageText ?? '').slice(0, 600),
+          sources: [{ title: page.title, url: page.url }], images: scoreImageFacts(page) } });
+        return JSON.stringify({ ...routerScorePage(page), text: (pageText ?? '').slice(0, 6000) });
+      } catch (error) {
+        signal.throwIfAborted();
+        trace?.({ from: 'router', label: '读取网页失败', failed: true, data: { url, error: String(error) },
+          durationMs: performance.now() - started });
+        throw error;
+      } finally {
+        stage('routing');
+      }
+    };
+    // What a vision model saw in the images, read by Router for a focus.
+    const earlierReadings = earlierImageReadings(history);
+    const imageReadings: ImageReading[] = [];
+    const lookAtImages = async (focus: string, chosen: NumberedImage[], by: 'router' | 'client') => {
+      stage('image');
+      const started = performance.now();
+      try {
+        const { observation, missing } = await describeImages(chosen.map(image => image.attachment), focus, signal);
+        if (!observation) throw new Error(isZh() ? '图片已过期或无法找到。' : 'The images have expired or could not be found.');
+        const reading = { focus, images: chosen.map(image => image.attachment.id), observation };
+        imageReadings.push(reading);
+        request.onFindings?.({ imageReadings: [...imageReadings] });
+        trace?.({ from: by, label: by === 'router' ? '识别图片' : '自动识别图片', data: { ...reading, missing },
+          durationMs: performance.now() - started });
+        progress?.add({ kind: 'tool', facts: { action: 'inspect images', focus, imageCount: chosen.length,
+          observation: observation.slice(0, 1200) } });
+        return missing
+          ? `${observation}\n\n(${missing} of the images have expired or could not be found.)`
+          : observation;
+      } catch (error) {
+        signal.throwIfAborted();
+        trace?.({ from: by, label: '识别图片失败', failed: true, data: { focus, error: String(error) } });
+        throw error;
+      } finally {
+        stage('routing');
+      }
+    };
+    const readImage = conversationImages.length ? async (focus: string, numbers?: number[]) => {
+      const chosen = numbers
+        ? conversationImages.filter(image => numbers.includes(image.number))
+        : conversationImages.filter(image => image.from === 'this message');
+      const unknown = numbers?.filter(n => !conversationImages.some(image => image.number === n)) ?? [];
+      if (unknown.length) throw new Error(`No image ${unknown.map(n => `#${n}`).join(', ')}; the images are ${conversationImages.map(image => `#${image.number}`).join(', ')}`);
+      if (!chosen.length) throw new Error('This message has no images; pass numbers from session.images');
+      const reading = await lookAtImages(focus, chosen, 'router');
+      return reading.length > ROUTER_IMAGE_READING_CHARS
+        ? `${reading.slice(0, ROUTER_IMAGE_READING_CHARS)}…\n\n(The reading continues; the full reading goes to the Session Agent with the brief.)`
+        : reading;
+    } : undefined;
+    // Each message's takes as they stand, with what this turn has read of them.
+    const hummingByMessage = new Map<string, HummingAttachment>([
+      ...(request.earlierHumming ?? []).map(item => [item.messageId, item.humming] as const),
+      ...(humming ? [[request.ref.messageId, humming] as const] : []),
+    ]);
+    const takeOf = (take: NumberedTake) => hummingTakes(hummingByMessage.get(take.messageId))[take.index];
+    // Takes read this turn, by number: the readings the brief carries.
+    const hummingReadings = new Map<number, TranscribedHumming>();
+    const readTakes = async (chosen: NumberedTake[], by: 'router' | 'client') => {
+      stage('humming');
+      const started = performance.now();
+      try {
+        const read = await Promise.all(chosen.map(take => readHummingTake(takeOf(take), request.ownerKey!, signal)));
+        signal.throwIfAborted();
+        chosen.forEach((take, position) => {
+          hummingReadings.set(take.number, read[position]);
+          const updated = withTake(hummingByMessage.get(take.messageId)!, take.index, read[position]);
+          hummingByMessage.set(take.messageId, updated);
+          request.onHummingRead?.(take.messageId, updated);
+        });
+        const reports = chosen.map((take, position) => ({ take: take.number, ...buildHummingTakeReport(read[position]) }));
+        trace?.({ from: by, label: by === 'router' ? '识别哼唱' : '自动识别哼唱', data: reports, durationMs: performance.now() - started });
+        progress?.add({ kind: 'tool', facts: { action: 'transcribe humming', takeCount: chosen.length,
+          observation: read.map(take => summarizeHummingTake(take, 16)).join('\n\n').slice(0, 1200) } });
+        // Router decides from a summary; the full transcriptions go to Session with the brief.
+        return [
+          ...chosen.map((take, position) => `take #${take.number}: ${summarizeHummingTake(read[position], ROUTER_OPENING_NOTES)}`),
+          '(The full transcriptions, with note timing, rests and pitch contours, go to the Session Agent with the brief.)',
+        ].join('\n');
+      } catch (error) {
+        signal.throwIfAborted();
+        trace?.({ from: by, label: '识别哼唱失败', failed: true, data: { takes: chosen.map(take => take.number), error: String(error) } });
+        throw error;
+      } finally {
+        stage('routing');
+      }
+    };
+    const readHumming = conversationTakes.length ? async (numbers?: number[]) => {
+      const chosen = numbers
+        ? conversationTakes.filter(take => numbers.includes(take.number))
+        : conversationTakes.filter(take => take.from === 'this message');
+      const unknown = numbers?.filter(n => !conversationTakes.some(take => take.number === n)) ?? [];
+      if (unknown.length) throw new Error(`No take ${unknown.map(n => `#${n}`).join(', ')}; the takes are ${conversationTakes.map(take => `#${take.number}`).join(', ')}`);
+      if (!chosen.length) throw new Error('This message has no hummed takes; pass numbers from session.hummingTakes');
+      return readTakes(chosen, 'router');
+    } : undefined;
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision & { readings?: PieceReading[] } = isDemoMode()
       ? { kind: 'execute', task: { instruction: text, needsSynthesis: false, depth: 'full' } }
       : await routeConversation(router, routerHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
-      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), readPiece: readCurrentPiece });
+        ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
+        ...(conversationImages.length && { images: conversationImages.map(({ number, from, name }) => ({ number, from, name })) }),
+        ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
+        ...(conversationTakes.length && { hummingTakes: conversationTakes.map(take => ({
+          number: take.number, from: take.from, durationSeconds: take.durationSeconds, read: isTranscribedHumming(takeOf(take)) })) }),
+      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), readPiece: readCurrentPiece,
+        ...(searchWeb && { searchWeb }), ...(readWebPage && { readWebPage }), ...(readImage && { readImage }),
+        ...(readHumming && { readHumming }) });
+    // Work on this message's images rests on what they show: if Router never looked, look for the request.
+    const ownImages = conversationImages.filter(image => image.from === 'this message');
+    if (decision.kind !== 'reply' && ownImages.length
+      && !imageReadings.some(reading => ownImages.some(image => reading.images.includes(image.attachment.id)))) {
+      await lookAtImages(instruction, ownImages, 'client');
+    }
+    // Work on this message's humming rests on its melody: if Router never read it, read it.
+    const ownTakes = conversationTakes.filter(take => take.from === 'this message');
+    if (decision.kind !== 'reply' && ownTakes.some(take => !hummingReadings.has(take.number))) {
+      await readTakes(ownTakes.filter(take => !hummingReadings.has(take.number)), 'client');
+    }
     // What Router read of the piece: the evidence behind its answer.
-    const pieceReadings = decision.readings;
+    const pieceReadingList = decision.readings?.filter(reading => !['webSearch', 'readWebPage', 'readImage', 'readHumming'].includes(reading.tool)) ?? [];
+    const pieceReadings = pieceReadingList.length ? pieceReadingList : undefined;
+    // What Router found on the web, with the pages it came from.
+    const webResearch = webSearches.length ? webSearches : undefined;
+    // What the images showed, for this message and the earlier ones the work may rest on.
+    const briefImageReadings = [...earlierReadings, ...imageReadings].map(({ focus, observation }) => ({ focus, observation }));
+    // The melody of every take read this turn, in take order.
+    const readTakesInOrder = [...hummingReadings].sort(([a], [b]) => a - b);
+    const briefHummingReadings = readTakesInOrder.map(([number, take]) => ({ take: number, ...buildHummingTakeReport(take) }));
+    const imageFacts = {
+      ...(imageReadings.length && { imageReadings: imageReadings.map(({ focus, observation }) => ({ focus, observation })) }),
+      ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
+      ...(readTakesInOrder.length && { hummingReadings: readTakesInOrder.map(([number, take]) => ({
+        take: number, summary: summarizeHummingTake(take, ROUTER_OPENING_NOTES) })) }),
+    };
+    // The brief carries every search the work may rest on: earlier turns' and this one's.
+    const briefResearch = [...earlierResearch.filter(item => !webSearches.some(found => found.query === item.query)), ...webSearches];
     onProgress?.({ kind: 'route_decision', route: decision.kind, preparationMs });
 
     trace?.({ from: 'router', to: decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
@@ -835,6 +1143,9 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         // that claims an edit, playback or save.
         reply = await answerUser(routerHistory, preparedUserContent, {
           conversationDraft: reply, scoreChanged: false, ...(pieceReadings && { pieceReadings }),
+          ...(webResearch && { webResearch }),
+          ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
+          ...imageFacts,
         });
       } catch {
         signal.throwIfAborted();
@@ -853,7 +1164,10 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
       const facts = { ...inspectSession(decision.question, current, previous),
         ...(soundCandidates && { soundCandidates, scoreChanged: false }),
-        ...(pieceReadings && { pieceReadings }) };
+        ...(pieceReadings && { pieceReadings }),
+        ...(webResearch && { webResearch }),
+        ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
+        ...imageFacts };
       const modelFacts = aliasedCandidates
         ? { ...facts, soundCandidates: aliasedCandidates.candidates }
         : facts;
@@ -889,10 +1203,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     let plannedSampleSearch = false;
     let repairingCode = false;
     let arrangingDetails = false;
-    stage(waveform ? 'humming' : 'structure');
+    stage('structure');
 
-    const imageReference = images?.length && preparedUserContent.startsWith(instruction)
-      ? preparedUserContent.slice(instruction.length).trim() : undefined;
     const brief = JSON.stringify({
       task: task.instruction,
       depth: task.depth,
@@ -909,20 +1221,32 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           sections: editTargets.sections.map(({ id, label, duration }) => ({ id, label, duration })),
         }),
       }),
-      imageReference,
-      hummingReference: humming && !waveform ? buildHummingTurnReport(humming) : undefined,
-      waveformAvailable: Boolean(waveform),
-      hummingInstruction: humming
-        ? [
-          waveform && 'Read the attached transcription with analyzeHummingWaveform before composing. Use the notes, timing and rests as the melody reference.',
-          HUMMING_GRID_GUIDANCE,
-        ].filter(Boolean).join(' ')
-        : undefined,
+      // What the user's images show, as Router had them read.
+      ...(briefImageReadings.length && { imageReadings: briefImageReadings }),
+      // Facts Router looked up on the web for this request, as reference.
+      ...(briefResearch.length && {
+        webResearch: briefResearch.map(({ query, answer, scorePages }) => ({ query, answer, ...(scorePages && { scorePages }) })),
+      }),
+      // The melody of the hummed takes read for this request.
+      ...(briefHummingReadings.length && { hummingReadings: { takes: briefHummingReadings, guidance: HUMMING_BRIEF_GUIDANCE } }),
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
+    const scoreImagesFound = briefResearch.some(found => found.scorePages?.some(page => page.images.length));
     const { explanation, ...result } = await executeMusic({
       selectedSound: candidate,
+      ...(scoreImagesFound && { readScoreImage: async (input: { url: string; page?: string; focus?: string }) => {
+        const started = performance.now();
+        try {
+          const transcription = await readScoreImage(input, signal);
+          trace?.({ from: 'session', label: '读谱图片', data: { ...input, transcription }, durationMs: performance.now() - started });
+          return transcription;
+        } catch (error) {
+          signal.throwIfAborted();
+          trace?.({ from: 'session', label: '读谱图片失败', failed: true, data: { ...input, error: String(error) } });
+          throw error;
+        }
+      } }),
       instruction: brief,
       currentCode: current.code,
       preparedUserContent: brief,
@@ -930,7 +1254,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       demoInstruction: text,
       moodContext: request.moodContext,
       signal,
-      humming: waveform,
       enableThinking: true,
       delegated: true,
       onProgress: event => {
@@ -947,7 +1270,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         }
         if (event.kind === 'tool_call') {
           switch (event.name) {
-            case 'analyzeHummingWaveform': stage('humming'); break;
             case 'searchSamples':
               if (!plannedSampleSearch) {
                 plannedSampleSearch = true;
@@ -1004,6 +1326,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           ...(receipt.status === 'saved' && result.suggestions?.length && { suggestions: result.suggestions }),
           // Session's account of where the result departs from the brief or its initial plan.
           ...(result.deviation && { deviation: result.deviation }),
+          ...(imageReadings.length && { imageReadings: imageFacts.imageReadings }),
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })
         : undefined,

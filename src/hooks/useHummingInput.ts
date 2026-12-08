@@ -1,5 +1,3 @@
-import { parseMusicUnderstanding } from '../../shared/music-understanding';
-import { useHummingUnderstanding } from './useHummingUnderstanding';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentEntryPoint } from '../lib/analytics';
 import {
@@ -13,14 +11,10 @@ import {
 } from '../lib/humming-storage';
 import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
 import { isSessionStoragePersistent } from '../lib/session-storage';
-import { transcribeHumming } from '../services/humming-transcriber';
-import { understandHumming } from '../services/music-understanding';
 import { startHummingRecording, type HummingRecorderSession } from '../services/humming-recorder';
 import {
   HUMMING_RECORDING_LIMIT_SECONDS,
-  HUMMING_MAX_ATTACHMENT_BYTES,
   HUMMING_MAX_TAKES,
-  HUMMING_AGENT_PREPROCESSING_VERSION,
   HUMMING_SCHEMA_VERSION,
   type HummingAttachment,
   type LocalHummingDraft,
@@ -37,7 +31,6 @@ export interface PendingHummingSubmission {
   text: string;
   timestamp: number;
   takes: { id: string; durationSeconds: number; audioUrl: string | null }[];
-  takeNumber: number;
 }
 
 export interface HummingInputController {
@@ -51,8 +44,7 @@ export interface HummingInputController {
   recordingElapsedSeconds: number;
   isFinalizingRecording: boolean;
   isRerecording: boolean;
-  isTranscribing: boolean;
-  waveformToolCalled: boolean;
+  isSubmitting: boolean;
   pendingSubmission?: PendingHummingSubmission | null;
   isSavingDraft: boolean;
   isSavingReplacement: boolean;
@@ -60,9 +52,6 @@ export interface HummingInputController {
   replacementCandidate: LocalHummingDraft | null;
   replacementAudioUrl: string | null;
   canRecord: boolean;
-  analysis: HummingAttachment | null;
-  understanding: ReturnType<typeof useHummingUnderstanding>;
-  analyze(): Promise<boolean>;
   startRecording(): void;
   cancelRecording(): void;
   stopRecording(): void;
@@ -72,7 +61,7 @@ export interface HummingInputController {
   useOriginalRecording(): void;
   retrySave(): Promise<boolean>;
   discard(id?: string): void;
-  cancelTranscription(): void;
+  cancelSubmission(): void;
   restoreAttachment(attachment: HummingAttachment): Promise<boolean>;
   submit(
     text: string,
@@ -98,15 +87,13 @@ interface HummingInputState {
   recordingElapsedSeconds: number;
   isFinalizingRecording: boolean;
   isRerecording: boolean;
-  isTranscribing: boolean;
-  waveformToolCalled: boolean;
+  isSubmitting: boolean;
   pendingSubmission: PendingHummingSubmission | null;
   isSavingDraft: boolean;
   isSavingReplacement: boolean;
   error: string | null;
   replacementCandidate: LocalHummingDraft | null;
   replacementAudioUrl: string | null;
-  analysis: HummingAttachment | null;
 }
 
 function emptyState(scopeKey: string, loaded = false): HummingInputState {
@@ -122,15 +109,13 @@ function emptyState(scopeKey: string, loaded = false): HummingInputState {
     recordingElapsedSeconds: 0,
     isFinalizingRecording: false,
     isRerecording: false,
-    isTranscribing: false,
-    waveformToolCalled: false,
+    isSubmitting: false,
     pendingSubmission: null,
     isSavingDraft: false,
     isSavingReplacement: false,
     error: null,
     replacementCandidate: null,
     replacementAudioUrl: null,
-    analysis: null,
   };
 }
 
@@ -168,9 +153,9 @@ export function useHummingInput({
     mode: 'new' | 'replace';
     generation: number;
   } | null>(null);
-  const transcriptionRef = useRef<{ scopeKey: string; controller: AbortController } | null>(null);
+  const submissionRef = useRef<{ scopeKey: string; controller: AbortController } | null>(null);
   const replacementSaveControllerRef = useRef<{ scopeKey: string; controller: AbortController } | null>(null);
-  const transcriptionGenerationRef = useRef(0);
+  const submissionGenerationRef = useRef(0);
   const recordingGenerationRef = useRef(0);
   const cancelledRecordingGenerationsRef = useRef(new Set<number>());
   const recordingTimerRef = useRef<{ scopeKey: string; id: number } | null>(null);
@@ -178,8 +163,6 @@ export function useHummingInput({
 
   scopeRef.current = scopeKey;
   const visibleState = state.scopeKey === scopeKey ? state : emptyState(scopeKey, !sessionId);
-  const understanding = useHummingUnderstanding(visibleState.draft);
-  const understandingResult = understanding.result;
   const setForScope = useCallback((targetScope: string, update: (current: HummingInputState) => HummingInputState) => {
     setState((current) => current.scopeKey === targetScope ? update(current) : current);
   }, []);
@@ -207,7 +190,7 @@ export function useHummingInput({
         setState((current) => {
           if (
             current.scopeKey === scopeKey
-            && (current.draft || current.replacementCandidate || current.isStarting || current.isRecording || current.isTranscribing)
+            && (current.draft || current.replacementCandidate || current.isStarting || current.isRecording || current.isSubmitting)
           ) {
             if (audioUrl) URL.revokeObjectURL(audioUrl);
             return { ...current, loaded: true };
@@ -251,10 +234,10 @@ export function useHummingInput({
         }
         recorderRef.current = null;
       }
-      if (transcriptionRef.current?.scopeKey === scopeKey) {
-        transcriptionRef.current.controller.abort();
-        transcriptionRef.current = null;
-        transcriptionGenerationRef.current += 1;
+      if (submissionRef.current?.scopeKey === scopeKey) {
+        submissionRef.current.controller.abort();
+        submissionRef.current = null;
+        submissionGenerationRef.current += 1;
       }
       if (replacementSaveControllerRef.current?.scopeKey === scopeKey) {
         replacementSaveControllerRef.current.controller.abort();
@@ -282,7 +265,7 @@ export function useHummingInput({
       || visibleState.isStarting
       || visibleState.isRecording
       || visibleState.isFinalizingRecording
-      || visibleState.isTranscribing
+      || visibleState.isSubmitting
       || visibleState.isSavingDraft
       || visibleState.isSavingReplacement
     ) return;
@@ -485,7 +468,7 @@ export function useHummingInput({
     visibleState.isFinalizingRecording,
     visibleState.isRecording,
     visibleState.isStarting,
-    visibleState.isTranscribing,
+    visibleState.isSubmitting,
     visibleState.isSavingDraft,
     visibleState.isSavingReplacement,
     visibleState.loaded,
@@ -574,8 +557,7 @@ export function useHummingInput({
         return {
           ...current,
           draft: candidate,
-          analysis: null,
-          audioUrl,
+                audioUrl,
           isPersistent: true,
           isSavingReplacement: false,
           replacementCandidate: null,
@@ -614,7 +596,7 @@ export function useHummingInput({
 
   const discard = useCallback((id?: string) => {
     if (visibleState.isSavingDraft || visibleState.isSavingReplacement) return;
-    if (id && (visibleState.isStarting || visibleState.isRecording || visibleState.isFinalizingRecording || visibleState.isTranscribing)) return;
+    if (id && (visibleState.isStarting || visibleState.isRecording || visibleState.isFinalizingRecording || visibleState.isSubmitting)) return;
     if (id && visibleState.earlierTakes.length > 0) {
       if (sessionId) void discardHummingDraft(ownerKey, sessionId, id).catch(() => {});
       setForScope(scopeKey, current => {
@@ -624,7 +606,7 @@ export function useHummingInput({
           if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
           if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
           return { ...current, ...previous, earlierTakes: current.earlierTakes.slice(0, -1),
-            analysis: null, replacementCandidate: null, replacementAudioUrl: null, error: null };
+            replacementCandidate: null, replacementAudioUrl: null, error: null };
         }
         const take = current.earlierTakes.find(item => item.draft.id === id);
         if (take) URL.revokeObjectURL(take.audioUrl);
@@ -643,9 +625,9 @@ export function useHummingInput({
     }
     recordingGenerationRef.current += 1;
     clearRecordingTimer(scopeKey);
-    transcriptionRef.current?.controller.abort();
-    transcriptionRef.current = null;
-    transcriptionGenerationRef.current += 1;
+    submissionRef.current?.controller.abort();
+    submissionRef.current = null;
+    submissionGenerationRef.current += 1;
     if (sessionId) void discardHummingDraft(ownerKey, sessionId).catch(() => {});
     setForScope(scopeKey, (current) => {
       if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
@@ -655,14 +637,14 @@ export function useHummingInput({
     });
   }, [clearRecordingTimer, ownerKey, scopeKey, sessionId, setForScope, visibleState]);
 
-  const cancelTranscription = useCallback(() => {
-    if (transcriptionRef.current?.scopeKey !== scopeKey) return;
-    transcriptionRef.current.controller.abort();
-    transcriptionRef.current = null;
-    transcriptionGenerationRef.current += 1;
+  const cancelSubmission = useCallback(() => {
+    if (submissionRef.current?.scopeKey !== scopeKey) return;
+    submissionRef.current.controller.abort();
+    submissionRef.current = null;
+    submissionGenerationRef.current += 1;
     setForScope(scopeKey, (current) => ({
       ...current,
-      isTranscribing: false,
+      isSubmitting: false,
       pendingSubmission: null,
       error: null,
     }));
@@ -704,8 +686,7 @@ export function useHummingInput({
           loaded: true,
           ...latest,
           earlierTakes: restored,
-          analysis: null,
-          replacementCandidate: null,
+                replacementCandidate: null,
           replacementAudioUrl: null,
           error: null,
         };
@@ -720,15 +701,14 @@ export function useHummingInput({
   const submit = useCallback(async (
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
-    preview = false,
   ): Promise<boolean> => {
     const primaryDraft = visibleState.draft;
     if (
       !primaryDraft
       || !sessionId
       || busy
-      || visibleState.isTranscribing
-      || transcriptionRef.current?.scopeKey === scopeKey
+      || visibleState.isSubmitting
+      || submissionRef.current?.scopeKey === scopeKey
       || visibleState.isStarting
       || visibleState.isRecording
       || visibleState.isFinalizingRecording
@@ -737,15 +717,14 @@ export function useHummingInput({
       || visibleState.isSavingReplacement
       || visibleState.replacementCandidate
     ) return false;
-    const generation = transcriptionGenerationRef.current + 1;
-    transcriptionGenerationRef.current = generation;
+    const generation = submissionGenerationRef.current + 1;
+    submissionGenerationRef.current = generation;
     const controller = new AbortController();
-    transcriptionRef.current = { scopeKey, controller };
+    submissionRef.current = { scopeKey, controller };
     setForScope(scopeKey, (current) => ({
       ...current,
-      isTranscribing: true,
-      waveformToolCalled: false,
-      pendingSubmission: preview ? null : {
+      isSubmitting: true,
+      pendingSubmission: {
         id: `pending-humming-${primaryDraft.id}-${generation}`,
         text,
         timestamp: Date.now(),
@@ -753,28 +732,23 @@ export function useHummingInput({
           ...current.earlierTakes.map(({ draft, audioUrl }) => ({ id: draft.id, durationSeconds: draft.durationSeconds, audioUrl })),
           { id: primaryDraft.id, durationSeconds: primaryDraft.durationSeconds, audioUrl: current.audioUrl },
         ],
-        takeNumber: 1,
       },
-      analysis: preview ? null : current.analysis,
       error: null,
     }));
 
     const drafts = [...visibleState.earlierTakes.map(take => take.draft), primaryDraft];
-    const styleResults = new Map<string, NonNullable<ReturnType<typeof parseMusicUnderstanding>>>();
-    const styleRequests = new Map<string, AbortController>();
-    const abortStyleRequests = () => {
-      for (const request of styleRequests.values()) request.abort();
-    };
-    controller.signal.addEventListener('abort', abortStyleRequests, { once: true });
-
     try {
       if (!visibleState.isPersistent || visibleState.earlierTakes.some(take => !take.isPersistent)) {
         // Sending is also the retry path when the attachment has no separate save control.
         for (const draft of drafts) {
-          const saved = await saveHummingDraft(draft, true).catch(() => ({ persistent: false }));
+          // Cancelling stops waiting for a slow save; the take stays a draft either way.
+          const saved = await Promise.race([
+            saveHummingDraft(draft, true).catch(() => ({ persistent: false })),
+            new Promise<null>(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true })),
+          ]);
           if (controller.signal.aborted || scopeRef.current !== scopeKey
-            || transcriptionGenerationRef.current !== generation) return false;
-          if (!saved.persistent) {
+            || submissionGenerationRef.current !== generation) return false;
+          if (!saved?.persistent) {
             setForScope(scopeKey, (current) => ({ ...current, error: 'storage_unavailable' }));
             return false;
           }
@@ -782,77 +756,15 @@ export function useHummingInput({
         setForScope(scopeKey, (current) => ({ ...current, isPersistent: true,
           earlierTakes: current.earlierTakes.map(take => ({ ...take, isPersistent: true })) }));
       }
-      if (!preview) {
-        for (const draft of drafts) {
-          const cachedStyle = draft === primaryDraft ? parseMusicUnderstanding(understandingResult) : null;
-          if (cachedStyle) {
-            styleResults.set(draft.id, cachedStyle);
-            continue;
-          }
-          const request = new AbortController();
-          styleRequests.set(draft.id, request);
-          void understandHumming(draft.blob, draft.ownerKey, request.signal).then((result) => {
-            const style = parseMusicUnderstanding(result);
-            if (style && !request.signal.aborted) styleResults.set(draft.id, style);
-          }).catch(() => {
-            // Style is optional. The waveform result decides when to continue.
-          });
-        }
-      }
-      const attachments: HummingAttachment[] = [];
-      for (const [index, draft] of (preview ? [primaryDraft] : drafts).entries()) {
-        const cached = !preview && visibleState.analysis?.id === draft.id ? visibleState.analysis : null;
-        const transcription = cached ? null : await transcribeHumming(draft.blob, controller.signal, () => {
-          if (!controller.signal.aborted && transcriptionGenerationRef.current === generation) {
-            setForScope(scopeKey, current => ({
-              ...current,
-              waveformToolCalled: true,
-              pendingSubmission: current.pendingSubmission
-                ? { ...current.pendingSubmission, takeNumber: index + 1 } : null,
-            }));
-          }
-        });
-        if (controller.signal.aborted || scopeRef.current !== scopeKey
-          || transcriptionGenerationRef.current !== generation) return false;
-
-        const attachment: HummingAttachment = cached ?? {
-          kind: 'humming',
-          schemaVersion: HUMMING_SCHEMA_VERSION,
-          id: draft.id,
-          recordingDurationSeconds: draft.durationSeconds,
-          trimStartSeconds: transcription!.result.trimStartSeconds,
-          melodyDurationSeconds: transcription!.result.melodyDurationSeconds,
-          transcription: {
-            engine: 'audio-llm',
-            modelRhythm: transcription!.modelRhythm,
-            modelVersion: transcription!.modelVersion,
-            preprocessingVersion: HUMMING_AGENT_PREPROCESSING_VERSION,
-            notes: transcription!.result.notes,
-            warnings: transcription!.result.warnings,
-          },
-        };
-        if (new Blob([JSON.stringify(attachment)]).size > HUMMING_MAX_ATTACHMENT_BYTES) {
-          throw new Error('attachment_too_large');
-        }
-
-        const safeAttachment = projectHummingAttachment(attachment);
-        if (!safeAttachment) throw new Error('invalid_transcription');
-        if (preview) {
-          setForScope(scopeKey, current => current.draft === draft ? {
-            ...current,
-            analysis: safeAttachment,
-          } : current);
-          return true;
-        }
-        const reference = styleResults.get(draft.id);
-        // Use only what is ready now. A slow style request cannot hold up composition.
-        styleRequests.get(draft.id)?.abort();
-        const take = reference ? projectHummingAttachment({ ...safeAttachment, understanding: reference }) : safeAttachment;
-        if (!take) throw new Error('invalid_transcription');
-        attachments.push(take);
-      }
-      const [first, ...additionalTakes] = attachments;
-      const outgoing = additionalTakes.length ? { ...first, additionalTakes } : first;
+      // The takes go as recordings; Router has their melody read when the request needs it.
+      const [first, ...additionalTakes] = drafts.map((draft): HummingAttachment => ({
+        kind: 'humming',
+        schemaVersion: HUMMING_SCHEMA_VERSION,
+        id: draft.id,
+        recordingDurationSeconds: draft.durationSeconds,
+      }));
+      const outgoing = projectHummingAttachment(additionalTakes.length ? { ...first, additionalTakes } : first);
+      if (!outgoing) throw new Error('invalid_attachment');
       setForScope(scopeKey, current => ({ ...current, pendingSubmission: null }));
       const accepted = await onSend(text, entryPoint, outgoing);
       if (accepted === false) return false;
@@ -874,7 +786,7 @@ export function useHummingInput({
       return true;
     } catch (error) {
       if (!controller.signal.aborted) console.error('[humming] submission failed', error);
-      if (scopeRef.current === scopeKey && transcriptionGenerationRef.current === generation) {
+      if (scopeRef.current === scopeKey && submissionGenerationRef.current === generation) {
         setForScope(scopeKey, (current) => ({
           ...current,
           error: errorCode(error),
@@ -882,13 +794,11 @@ export function useHummingInput({
       }
       return false;
     } finally {
-      controller.signal.removeEventListener('abort', abortStyleRequests);
-      abortStyleRequests();
-      if (transcriptionRef.current?.controller === controller) transcriptionRef.current = null;
-      if (scopeRef.current === scopeKey && transcriptionGenerationRef.current === generation) {
+      if (submissionRef.current?.controller === controller) submissionRef.current = null;
+      if (scopeRef.current === scopeKey && submissionGenerationRef.current === generation) {
         setForScope(scopeKey, (current) => ({
           ...current,
-          isTranscribing: false,
+          isSubmitting: false,
           pendingSubmission: null,
         }));
       }
@@ -902,8 +812,6 @@ export function useHummingInput({
     setForScope,
     visibleState.draft,
     visibleState.earlierTakes,
-    visibleState.analysis,
-    understandingResult,
     visibleState.isFinalizingRecording,
     visibleState.isRecording,
     visibleState.isRerecording,
@@ -911,23 +819,18 @@ export function useHummingInput({
     visibleState.isSavingReplacement,
     visibleState.isStarting,
     visibleState.isPersistent,
-    visibleState.isTranscribing,
+    visibleState.isSubmitting,
     visibleState.replacementCandidate,
   ]);
-
-  const analyze = useCallback(() => submit('', 'text', true), [submit]);
 
   return {
     ...visibleState,
     recordingStream: visibleState.isRecording ? recorderRef.current?.session.stream ?? null : null,
-    analysis: visibleState.analysis?.id === visibleState.draft?.id ? visibleState.analysis : null,
-    analyze,
-    understanding,
     canRecord: Boolean(sessionId) && visibleState.loaded && !busy
       && visibleState.earlierTakes.length + Number(Boolean(visibleState.draft)) < HUMMING_MAX_TAKES
       && !visibleState.replacementCandidate && !visibleState.isSavingDraft && !visibleState.isSavingReplacement
       && !visibleState.isStarting && !visibleState.isRecording && !visibleState.isFinalizingRecording
-      && !visibleState.isTranscribing,
+      && !visibleState.isSubmitting,
     startRecording,
     cancelRecording,
     stopRecording,
@@ -937,8 +840,8 @@ export function useHummingInput({
     useOriginalRecording,
     retrySave,
     discard,
-    cancelTranscription,
+    cancelSubmission,
     restoreAttachment,
-    submit: (text, entryPoint) => submit(text, entryPoint),
+    submit,
   };
 }

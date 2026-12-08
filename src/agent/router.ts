@@ -40,6 +40,30 @@ interface RouterContext {
   lastReceipt?: string;
   editTargets?: ReturnType<typeof describeEditTargets>;
   entryPoint?: string;
+  /** Searches made for earlier messages in this conversation. */
+  earlierWebResearch?: unknown[];
+  /** Images in this conversation that readImage can look at, numbered. */
+  images?: RouterImage[];
+  /** What readImage saw in images for earlier messages. */
+  earlierImageReadings?: unknown[];
+  /** Hummed takes in this conversation that readHumming can read, numbered. */
+  hummingTakes?: RouterHummingTake[];
+}
+
+/** A hummed take Router can have read, by the number readHumming takes. */
+export interface RouterHummingTake {
+  number: number;
+  from: 'this message' | 'an earlier message';
+  durationSeconds: number;
+  /** Whether its melody was read before; a read take returns its reading again. */
+  read: boolean;
+}
+
+/** An image Router can have read, by the number readImage takes. */
+export interface RouterImage {
+  number: number;
+  from: 'this message' | 'an earlier message';
+  name?: string;
 }
 
 type RouterResponse = Awaited<ReturnType<LLMCaller['chatWithTools']>>;
@@ -131,7 +155,81 @@ const PIECE_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
   },
 ];
 
-const PIECE_TOOL_NAMES = new Set(PIECE_TOOLS.map(tool => tool.function.name));
+/** Looks things up on the web; offered only when the provider can search. */
+const WEB_SEARCH_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
+  type: 'function',
+  function: {
+    name: 'webSearch',
+    description: 'Search the web and get a sourced answer: facts about songs, artists, albums, genres, instruments, music history, events, or anything else outside this session.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The question to look up, self-contained, in the language most likely to find good sources.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+};
+
+/** Opens one web page; offered whenever pages can be read. */
+const WEB_PAGE_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
+  type: 'function',
+  function: {
+    name: 'readWebPage',
+    description: 'Open a web page and read it: its text, any notation written as text, and the images on it that are pages of a score, picked by looking at them.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'The page address, http(s), exactly as given or found.' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+};
+
+/** Looks at images the user attached; offered only when the conversation has some. */
+const IMAGE_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
+  type: 'function',
+  function: {
+    name: 'readImage',
+    description: 'Have a vision model look at images the user attached (listed in session.images) and report what it sees for a focus.',
+    parameters: {
+      type: 'object',
+      properties: {
+        focus: { type: 'string', description: 'What to look for or read out, self-contained: e.g. "transcribe the score exactly, bar by bar" or "describe the mood, colours and setting".' },
+        images: { type: 'array', items: { type: 'integer' }, description: 'Numbers from session.images; omit to read the images attached to this message.' },
+      },
+      required: ['focus'],
+      additionalProperties: false,
+    },
+  },
+};
+
+/** Reads attached images for a focus; `images` are numbers from the Router context. */
+export type ImageReader = (focus: string, images?: number[]) => Promise<string>;
+
+/** Reads hummed takes the user recorded; offered only when the conversation has some. */
+const HUMMING_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
+  type: 'function',
+  function: {
+    name: 'readHumming',
+    description: 'Transcribe hummed takes the user recorded (listed in session.hummingTakes): the notes with their timing and rests, estimated tempo and meter, and a description of the melody style.',
+    parameters: {
+      type: 'object',
+      properties: {
+        takes: { type: 'array', items: { type: 'integer' }, description: 'Numbers from session.hummingTakes; omit to read the takes attached to this message.' },
+      },
+      additionalProperties: false,
+    },
+  },
+};
+
+/** Reads hummed takes; `takes` are numbers from the Router context. */
+export type HummingReader = (takes?: number[]) => Promise<string>;
+
+const READ_TOOL_NAMES = new Set([...PIECE_TOOLS, WEB_SEARCH_TOOL, WEB_PAGE_TOOL, IMAGE_TOOL, HUMMING_TOOL].map(tool => tool.function.name));
 
 /** One read of the piece Router made before deciding, with its result. */
 export interface PieceReading {
@@ -260,11 +358,11 @@ const SELECTED_OPTION_CHECK = 'The user picked this option from the ones offered
 type RouterStep = { kind: 'read'; response: RouterResponse } | { kind: 'decide'; decision: RouterDecision };
 
 function stepFrom(response: RouterResponse): RouterStep {
-  if (response.toolCalls.length && response.toolCalls.every(call => PIECE_TOOL_NAMES.has(call.name))) return { kind: 'read', response };
+  if (response.toolCalls.length && response.toolCalls.every(call => READ_TOOL_NAMES.has(call.name))) return { kind: 'read', response };
   return { kind: 'decide', decision: decisionFrom(response) };
 }
 
-async function readAll(response: RouterResponse, readPiece: PieceReader): Promise<{ messages: ChatMsg[]; readings: PieceReading[] }> {
+async function readAll(response: RouterResponse, read: PieceReader): Promise<{ messages: ChatMsg[]; readings: PieceReading[] }> {
   const readings: PieceReading[] = [];
   const results: ChatMsg[] = [];
   for (const call of response.toolCalls) {
@@ -273,7 +371,7 @@ async function readAll(response: RouterResponse, readPiece: PieceReader): Promis
     try {
       const parsed: unknown = call.arguments.trim() ? JSON.parse(call.arguments) : {};
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
-      result = await readPiece(call.name, args);
+      result = await read(call.name, args);
     } catch (error) {
       result = `Read failed: ${error instanceof Error ? error.message : String(error)}`;
     }
@@ -293,7 +391,19 @@ export async function routeConversation(
   history: ChatMsg[],
   userContent: string,
   sessionContext: RouterContext,
-  options: { signal?: AbortSignal; onRetry?: () => void; readPiece?: PieceReader } = {},
+  options: {
+    signal?: AbortSignal;
+    onRetry?: () => void;
+    readPiece?: PieceReader;
+    /** Web search; its tool is offered only when this is given. Returns the tool result text. */
+    searchWeb?: (query: string) => Promise<string>;
+    /** Reads one web page; its tool is offered only when this is given. Returns the tool result text. */
+    readWebPage?: (url: string) => Promise<string>;
+    /** Looks at attached images; its tool is offered only when this is given and the context lists images. */
+    readImage?: ImageReader;
+    /** Reads hummed takes; its tool is offered only when this is given and the context lists takes. */
+    readHumming?: HummingReader;
+  } = {},
 ): Promise<RouterDecision & { readings?: PieceReading[] }> {
   const messages: ChatMsg[] = [
     { role: 'system', content: ROUTER_PROMPT },
@@ -303,11 +413,50 @@ export async function routeConversation(
   // With no score there are no composition facts to inspect, so narrow
   // inspectSession to sound-candidate auditions instead of hiding it.
   const tools = sessionContext.hasCode ? ROUTER_TOOLS : EMPTY_SCORE_ROUTER_TOOLS;
-  const reading = sessionContext.hasCode && options.readPiece ? [...tools, ...PIECE_TOOLS] : tools;
+  const canReadPiece = sessionContext.hasCode && Boolean(options.readPiece);
+  const canReadImage = Boolean(options.readImage && sessionContext.images?.length);
+  const canReadHumming = Boolean(options.readHumming && sessionContext.hummingTakes?.length);
+  const reading = [
+    ...tools,
+    ...(canReadPiece ? PIECE_TOOLS : []),
+    ...(options.searchWeb ? [WEB_SEARCH_TOOL] : []),
+    ...(options.readWebPage ? [WEB_PAGE_TOOL] : []),
+    ...(canReadImage ? [IMAGE_TOOL] : []),
+    ...(canReadHumming ? [HUMMING_TOOL] : []),
+  ];
+  const read: PieceReader = async (tool, args) => {
+    if (tool === WEB_PAGE_TOOL.function.name) {
+      const url = typeof args.url === 'string' ? args.url.trim() : '';
+      if (!/^https?:\/\//i.test(url) || !options.readWebPage) throw new Error('readWebPage needs an http(s) url');
+      return options.readWebPage(url);
+    }
+    if (tool === IMAGE_TOOL.function.name) {
+      const focus = typeof args.focus === 'string' ? args.focus.trim() : '';
+      if (!focus || !canReadImage) throw new Error('readImage needs a focus');
+      const numbers = Array.isArray(args.images)
+        ? args.images.filter((n): n is number => Number.isInteger(n))
+        : undefined;
+      return options.readImage!(focus, numbers?.length ? numbers : undefined);
+    }
+    if (tool === HUMMING_TOOL.function.name) {
+      if (!canReadHumming) throw new Error('This conversation has no hummed takes');
+      const numbers = Array.isArray(args.takes)
+        ? args.takes.filter((n): n is number => Number.isInteger(n))
+        : undefined;
+      return options.readHumming!(numbers?.length ? numbers : undefined);
+    }
+    if (tool === WEB_SEARCH_TOOL.function.name) {
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      if (!query || !options.searchWeb) throw new Error('webSearch needs a query');
+      return options.searchWeb(query);
+    }
+    if (!canReadPiece) throw new Error(`Unknown read ${tool}`);
+    return options.readPiece!(tool, args);
+  };
   const readings: PieceReading[] = [];
   let decision: RouterDecision | undefined;
   while (!decision) {
-    const canRead = reading !== tools && readings.length < MAX_READS;
+    const canRead = reading.length > tools.length && readings.length < MAX_READS;
     const step = await requestRouter(llm, messages, canRead ? reading : tools, canRead ? stepFrom : response => ({
       kind: 'decide' as const, decision: decisionFrom(response),
     }), options.signal, options.onRetry);
@@ -315,9 +464,9 @@ export async function routeConversation(
       decision = step.decision;
       break;
     }
-    const read = await readAll(step.response, options.readPiece!);
-    messages.push(...read.messages);
-    readings.push(...read.readings);
+    const done = await readAll(step.response, read);
+    messages.push(...done.messages);
+    readings.push(...done.readings);
   }
   const resolved = decision.kind === 'reply' && sessionContext.entryPoint === 'suggestion'
     ? await requestRouter(llm, [

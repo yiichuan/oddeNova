@@ -1,4 +1,4 @@
-import { Disc3, Ghost, Glasses, Headphones, Microscope, Pen, Search, WandSparkles, type IconNode } from 'lucide';
+import { Disc3, Ghost, Glasses, Globe, Headphones, Microscope, Pen, Search, WandSparkles, type IconNode } from 'lucide';
 import type { ReactNode } from 'react';
 import { MorphIcon } from 'morphicons/react';
 import type { RouterStage } from '../../agent/progress';
@@ -24,6 +24,41 @@ const wandSparks = ['M5 6v4M7 8H3', 'M10 2v2M11 3H9', 'M19 14v4M21 16h-4'];
 const ghostEyes = 'M9 10h.01M15 10h.01';
 const microscopeSlide = 'M6 18h8';
 const botTick = 'm16 19 2 2 4-4';
+// The globe's outline and equator hold still; meridians sweep across its face.
+const globeMeridian = 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20';
+// The front half of a meridian: pole to pole through (12 + rx, 12), as two
+// cubic quarter-ellipses. rx runs from 10 (right limb) through 0 to -10.
+const meridian = (rx: number) => {
+  const k = 0.5523;
+  const x = (v: number) => +(12 + v).toFixed(3);
+  return `M12 2C${x(k * rx)} 2 ${x(rx)} ${12 - k * 10} ${x(rx)} 12`
+    + `C${x(rx)} ${12 + k * 10} ${x(k * rx)} 22 12 22`;
+};
+// The geometry itself moves, not a transform: the stroke keeps its width and
+// the curve never degenerates. rx = 10·cos θ, so a meridian slows at the limbs
+// as a turning sphere's does, and fades out before it reaches the outline.
+const MERIDIAN_STEPS = 24;
+const meridianTurn = Array.from({ length: MERIDIAN_STEPS + 1 }, (_, i) => i / MERIDIAN_STEPS);
+const meridianPaths = meridianTurn.map(t => meridian(10 * Math.cos(Math.PI * t))).join(';');
+const meridianOpacity = meridianTurn.map(t => Math.min(1, Math.max(0, Math.min(t, 1 - t) * 5 - .6)).toFixed(2)).join(';');
+const MERIDIAN_SECONDS = 4.5;
+const MERIDIANS = 3;
+
+function Meridians() {
+  const still = typeof window !== 'undefined'
+    && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (still) return <path d={meridian(5)} />;
+  return Array.from({ length: MERIDIANS }, (_, i) => {
+    // A negative begin starts each meridian part-way round, a third of a turn apart.
+    const begin = `${-(i * MERIDIAN_SECONDS) / MERIDIANS}s`;
+    return (
+      <path key={i} d={meridian(10)} opacity="0" strokeLinecap="butt">
+        <animate attributeName="d" values={meridianPaths} dur={`${MERIDIAN_SECONDS}s`} begin={begin} repeatCount="indefinite" />
+        <animate attributeName="opacity" values={meridianOpacity} dur={`${MERIDIAN_SECONDS}s`} begin={begin} repeatCount="indefinite" />
+      </path>
+    );
+  });
+}
 
 const icons = {
   thinking: nodeOf(WandSparkles, d => !wandSparks.some(spark => spark.includes(d))),
@@ -31,6 +66,7 @@ const icons = {
   planning: nodeOf(Ghost, d => !ghostEyes.includes(d)),
   analysis: nodeOf(Microscope, d => d !== microscopeSlide),
   checking: BotFrame,
+  globe: nodeOf(Globe, d => d !== globeMeridian),
   search: Search, humming: Headphones, image: Glasses, writing: Pen, drawing: Pen, playback: Disc3,
 };
 type StageAnimation = keyof typeof icons;
@@ -49,6 +85,8 @@ const drawingPath = 'M3.8 12 C5.2 9.9 8 7.1 8.7 8.5 C10.1 9.9 7.3 14.8 8.7 15.5 
 
 const stageAnimation = {
   routing: 'understanding',
+  web: 'globe',
+  webpage: 'globe',
   search: 'search',
   humming: 'humming',
   image: 'image',
@@ -65,6 +103,7 @@ const toolAnimation: Partial<Record<string, StageAnimation>> = {
   searchSamples: 'search',
   validate: 'checking',
   analyzeHummingWaveform: 'humming',
+  readScoreImage: 'image',
   setCode: 'drawing',
   editCode: 'drawing',
   writeScore: 'drawing',
@@ -98,6 +137,9 @@ export default function AgentStageIndicator({ stage, operation, status }: {
       )}
       {animation === 'analysis' && (
         <Overlay><path className="agent-stage-microscope-slide" d={microscopeSlide} /></Overlay>
+      )}
+      {animation === 'globe' && (
+        <Overlay><Meridians /></Overlay>
       )}
       {animation === 'checking' && (
         <Overlay><path className="agent-stage-tick" d={botTick} pathLength="1" /></Overlay>

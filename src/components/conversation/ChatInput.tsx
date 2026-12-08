@@ -510,7 +510,7 @@ export default function ChatInput({
       || humming?.isStarting
       || humming?.isFinalizingRecording
       || humming?.isRerecording
-      || humming?.isTranscribing
+      || humming?.isSubmitting
       || humming?.isSavingDraft
       || humming?.isSavingReplacement
       || humming?.replacementCandidate
@@ -615,7 +615,7 @@ export default function ChatInput({
     textareaRef.current?.focus();
   };
 
-  const inputDisabled = (isLoading || moodPending || Boolean(humming?.isTranscribing))
+  const inputDisabled = (isLoading || moodPending || Boolean(humming?.isSubmitting))
     && replayValue === undefined;
   const recordingAvailable = !isVideoMode && !presetLock && replayValue === undefined;
   const voiceEnabled = recordingAvailable && voiceSpeech.supported;
@@ -776,9 +776,9 @@ export default function ChatInput({
                   src={audioUrl}
                   durationSeconds={draft.durationSeconds}
                   disabled={captureActive}
-                  loading={humming.isTranscribing}
-                  onRemove={humming.isTranscribing ? humming.cancelTranscription : () => humming.discard(draft.id)}
-                  removeLabel={t(humming.isTranscribing ? 'hummingCancelRecognition' : 'hummingDelete')}
+                  loading={humming.isSubmitting}
+                  onRemove={humming.isSubmitting ? humming.cancelSubmission : () => humming.discard(draft.id)}
+                  removeLabel={t(humming.isSubmitting ? 'hummingCancelRecognition' : 'hummingDelete')}
                   removeDisabled={captureActive || humming.isSavingDraft || humming.isSavingReplacement}
                 />
               ))}
@@ -1039,7 +1039,7 @@ export default function ChatInput({
                       ? t('hummingStop') : (zh ? '选择录音方式' : 'Choose recording mode')}
                     aria-expanded={captureActive ? undefined : recordingMenuOpen}
                     aria-haspopup={captureActive ? undefined : 'menu'}
-                    disabled={captureActive ? !micRecording : isLoading || moodPending || humming?.isTranscribing}
+                    disabled={captureActive ? !micRecording : isLoading || moodPending || humming?.isSubmitting}
                     onClick={captureActive
                       ? (activeHumming ? activeHumming.stopRecording : voiceSpeech.stop)
                       : () => setRecordingMenuOpen(open => !open)}
@@ -1104,7 +1104,7 @@ export default function ChatInput({
                     || Boolean(humming?.isRecording)
                     || Boolean(humming?.isFinalizingRecording)
                     || Boolean(humming?.isRerecording)
-                    || Boolean(humming?.isTranscribing)
+                    || Boolean(humming?.isSubmitting)
                     || Boolean(humming?.isSavingDraft)
                     || Boolean(humming?.isSavingReplacement)
                     || Boolean(humming?.replacementCandidate)

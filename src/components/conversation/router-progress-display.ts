@@ -5,6 +5,8 @@ export const routerStageLabels: Record<RouterStage, string> = {
   routing: 'routerStageRouting',
   image: 'routerStageImage',
   humming: 'routerStageHumming',
+  web: 'routerStageWeb',
+  webpage: 'routerStageWebPage',
   search: 'searchingSamples',
   analysis: 'routerStageAnalysis',
   composition: 'routerStageComposition',

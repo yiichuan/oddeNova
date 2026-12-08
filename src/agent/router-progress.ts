@@ -133,12 +133,17 @@ export function createRouterProgress(
       if (!text || (source.kind !== 'plan' && !detail)) return;
       const action = source.kind === 'tool' && source.facts && typeof source.facts === 'object' && 'action' in source.facts
         ? source.facts.action : undefined;
+      // Links come from the search itself, never from the narration.
+      const sources = source.kind === 'tool' ? webSourcesOf(source.facts) : [];
+      const images = source.kind === 'tool' ? webImagesOf(source.facts) : [];
       return [index, {
         kind: source.kind, title: text.slice(0, 180),
         ...(source.kind !== 'plan' && { detail }),
         ...(application && { application }),
         ...(summary && { summary }),
         ...(typeof action === 'string' && { toolAction: action }),
+        ...(sources.length && { sources }),
+        ...(images.length && { images }),
         ...(source.durationMs !== undefined && { durationMs: source.durationMs }),
       }];
     };
@@ -217,6 +222,28 @@ export function createRouterProgress(
   }
 }
 
+/** http(s) pages listed in a tool event's facts.sources. */
+export function webSourcesOf(facts: unknown): { title: string; url: string }[] {
+  const raw = facts && typeof facts === 'object' ? (facts as { sources?: unknown }).sources : undefined;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(item => {
+    const { title, url } = (item ?? {}) as { title?: unknown; url?: unknown };
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return [];
+    return [{ url, title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : url }];
+  }).slice(0, 8);
+}
+
+/** Score images listed in a tool event's facts.images: the ones a look confirmed, or the one that was read. */
+export function webImagesOf(facts: unknown): { url: string; title?: string }[] {
+  const raw = facts && typeof facts === 'object' ? (facts as { images?: unknown }).images : undefined;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(item => {
+    const { title, url } = (item ?? {}) as { title?: unknown; url?: unknown };
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || url.length > 2000) return [];
+    return [{ url, ...(typeof title === 'string' && title.trim() && { title: title.trim().slice(0, 300) }) }];
+  }).slice(0, 12);
+}
+
 type ToolResult = { ok: boolean; data?: unknown; error?: unknown };
 const evidence = (value: unknown, max: number) => JSON.stringify(value ?? {}).slice(0, max);
 
@@ -227,7 +254,11 @@ const evidence = (value: unknown, max: number) => JSON.stringify(value ?? {}).sl
 export function toolProgressFacts(name: string, args: Record<string, unknown>,
   result?: ToolResult): Record<string, unknown> | null {
   if (name === 'reportArrangement' || name === 'commit') return null;
-  if (!result) return name === 'searchSamples' ? { action: name, phase: 'started', queries: args.queries } : null;
+  if (!result) {
+    if (name === 'searchSamples') return { action: name, phase: 'started', queries: args.queries };
+    if (name === 'readScoreImage') return { action: name, phase: 'started', image: args.url, focus: args.focus };
+    return null;
+  }
   const base = { action: name, phase: 'finished', ok: result.ok };
   if (!result.ok) return { ...base, error: String(result.error ?? 'failed').slice(0, 400) };
   const warnings = (result.data as { warnings?: unknown[] } | undefined)?.warnings;
@@ -237,6 +268,9 @@ export function toolProgressFacts(name: string, args: Record<string, unknown>,
         evidenceSource: 'text annotations of the sample library; the sounds were not played or listened to' };
     case 'analyzeHummingWaveform':
       return { ...base, analysisEvidence: evidence(result.data, 1600) };
+    case 'readScoreImage':
+      return { ...base, ...(typeof args.url === 'string' && { images: [{ url: args.url }] }), transcriptionEvidence: evidence((result.data as { transcription?: unknown } | undefined)?.transcription, 1600),
+        evidenceSource: 'a vision model\'s reading of a score image found on the web' };
     case 'validate':
     case 'validate final draft':
       return { ...base, result: 'the draft code passed the syntax check and a silent dry run',

@@ -8,6 +8,10 @@ export interface RouterProgress {
   application?: string;
   durationMs?: number;
   toolAction?: string;
+  /** Pages a web search drew on, shown as links under the row. */
+  sources?: { title: string; url: string }[];
+  /** Score images the step found or read, shown as thumbnails beside it. */
+  images?: { url: string; title?: string }[];
 }
 
 export interface SessionProgress {
@@ -16,7 +20,7 @@ export interface SessionProgress {
   durationMs?: number;
 }
 
-export type RouterStage = 'routing' | 'image' | 'humming' | 'search' | 'analysis'
+export type RouterStage = 'routing' | 'image' | 'humming' | 'web' | 'webpage' | 'search' | 'analysis'
   | 'composition' | 'structure' | 'validation' | 'repair' | 'playback' | 'reply';
 
 export interface LiveCodeDraft {

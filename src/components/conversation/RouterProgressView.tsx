@@ -1,16 +1,19 @@
-import { CircleCheck, Cog, Ear, Eye, FileCheck, FileMusic, FilePenLine, Search } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { CircleCheck, Cog, Ear, FileCheck, FileMusic, FilePenLine, Glasses, Globe, Search } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { ToolImagePreview, ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
 import { t, zh } from '../../lib/i18n';
 import { ChevronRightIcon } from '../icons';
+import { handleExternalLinkClick } from '../../lib/open-external';
 import { MusicText } from './music-text';
 import { isCompletionTool, routerStrategySeconds, type RouterProcess } from './router-progress-display';
 
 const icons = {
-  image: Eye,
+  image: Glasses,
   score: FileMusic,
   humming: Ear,
   search: Search,
+  web: Globe,
   write: FilePenLine,
   validate: FileCheck,
   commit: CircleCheck,
@@ -22,7 +25,12 @@ type ToolIconName = keyof typeof icons;
 const knownToolIcons = new Map<string, ToolIconName>([
   ['inspect images', 'image'],
   ['inspect score versions', 'score'],
+  ['transcribe humming', 'humming'],
   ['analyzeHummingWaveform', 'humming'],
+  ['search the web', 'web'],
+  ['read a score page', 'web'],
+  ['read a web page', 'web'],
+  ['readScoreImage', 'image'],
   ['searchSamples', 'search'],
   ['strudelDocs', 'search'],
   ['styleGuide', 'search'],
@@ -38,6 +46,7 @@ const knownToolIcons = new Map<string, ToolIconName>([
 const legacyToolIcons: [RegExp, ToolIconName][] = [
   [/图片|参考图|图像|\bimages?\b/i, 'image'],
   [/哼唱|波形|读谱|\b(?:humming|waveform)\b/i, 'humming'],
+  [/联网|\bweb\b/i, 'web'],
   [/(?:查找|搜索|检索).*(?:音色|采样)|\bsearch\b.*\b(?:samples?|sounds?)\b/i, 'search'],
   [/(?:读取|查看).*(?:作品|乐谱|编曲)|\bread(?:ing)?\b.*\b(?:score|arrangement)\b/i, 'score'],
   [/校验|验证|\bvalidat\w*\b|\b(?:check|test\w*)\b.*\b(?:syntax|code|draft)\b/i, 'validate'],
@@ -51,6 +60,22 @@ function ToolIcon({ entry }: { entry: RouterProgress }) {
     : legacyToolIcons.find(([pattern]) => pattern.test(entry.title))?.[1];
   const Icon = icons[name ?? 'generic'];
   return <Icon aria-hidden size={14} className="shrink-0" />;
+}
+
+/** The pages a web search drew on; each opens in a new tab. */
+function SourceLinks({ sources }: { sources: NonNullable<RouterProgress['sources']> }) {
+  return (
+    <ul data-router-tool-sources className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-text-secondary/70">
+      {sources.map(({ title, url }) => (
+        <li key={url} className="min-w-0 max-w-full">
+          <a href={url} target="_blank" rel="noopener noreferrer" title={url} onClick={handleExternalLinkClick}
+            className="block truncate underline decoration-border underline-offset-2 hover:text-text-primary">
+            {title}
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function Disclosure({ kind, label, live = false, children }: {
@@ -144,17 +169,46 @@ export default function RouterProgressView({ entry, live = false, durationLabel 
     const summary = entry.summary || (excerpt.length > 100 ? `${excerpt.slice(0, 100)}…` : excerpt);
     return <div>{disclosure}<ProgressSummary text={summary} /></div>;
   }
+  return <ToolRow entry={entry} live={live} label={label} toolText={toolText} />;
+}
+
+/** A tool step: its title, what it found, the pages it drew on and the score images it found or read. */
+function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live: boolean; label: string; toolText: string }) {
+  const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
+  const [previewed, setPreviewed] = useState<number | null>(null);
+  const [stackOpen, setStackOpen] = useState(false);
+  const [viewing, setViewing] = useState<number | null>(null);
+  const images = (entry.images ?? []).filter(image => !broken.has(image.url));
+  const preview = previewed === null ? undefined : images[previewed];
+  const listed = stackOpen && images.length > 1;
+  // A thumbnail shows its image at the text's width; a second click puts it away.
+  const select = (index: number) => setPreviewed(current => current === index ? null : index);
+  const markBroken = (url: string) => setBroken(current => new Set(current).add(url));
   return (
     <div data-router-progress={entry.kind} data-live-router-progress={live || undefined}
       data-router-tool-action={entry.toolAction} className="min-w-0 px-2 text-sm leading-relaxed">
-      <p data-router-tool-title className="flex items-start gap-1.5 text-text-secondary/60 [&>svg]:mt-[calc((1lh_-_14px)/2)]">
+      <div data-router-tool-title className="flex items-start gap-1.5 text-text-secondary/60 [&>svg]:mt-[calc((1lh_-_14px)/2)]">
         <ToolIcon entry={entry} />
-        <span><MusicText text={label} /></span>
-      </p>
+        <span className="min-w-0"><MusicText text={label} /></span>
+        {images.length > 0 && (
+          <ToolThumbnails images={images} expanded={listed} selected={preview ? previewed : null}
+            // Closing the stack also puts away the image opened from it.
+            onToggle={() => { if (listed) setPreviewed(null); setStackOpen(!listed); }}
+            onSelect={select} onBroken={markBroken} />
+        )}
+      </div>
+      {listed && (
+        <ToolThumbnailList images={images} selected={preview ? previewed : null} onSelect={select} onBroken={markBroken} />
+      )}
       {toolText && (
         <p data-router-tool-text className="mt-1 whitespace-pre-wrap break-words text-text-primary">
           <MusicText text={toolText} />
         </p>
+      )}
+      {preview && <ToolImagePreview image={preview} onOpen={() => setViewing(previewed)} />}
+      {entry.sources?.length ? <SourceLinks sources={entry.sources} /> : null}
+      {viewing !== null && images[viewing] && (
+        <ToolImageViewer images={images} initialIndex={viewing} onClose={() => setViewing(null)} />
       )}
     </div>
   );

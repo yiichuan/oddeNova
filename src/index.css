@@ -2532,6 +2532,12 @@ html[data-theme='light'] .history-search-field {
   animation: fadeIn 0.2s ease-out;
 }
 
+/* A tool row's score thumbnails unfolding out of their stack. */
+@keyframes toolThumbIn {
+  from { opacity: 0; transform: translateY(-6px) scale(0.92); }
+  to { opacity: 1; transform: none; }
+}
+
 /* Its opposite, for the few things that have to be seen leaving rather than
    simply being gone. `forwards` because what follows the animation is an
    unmount: without it the element would flash back to full opacity for the

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createRouterProgress, toolProgressFacts } from '../router-progress';
+import { createRouterProgress, toolProgressFacts, webImagesOf, webSourcesOf } from '../router-progress';
 import type { LLMCaller } from '../loop';
 
 it('presents all four kinds in source order and rejects ungrounded indexes', async () => {
@@ -135,4 +135,27 @@ describe('toolProgressFacts', () => {
     const facts = toolProgressFacts('searchSamples', { queries: ['soft kick'] }, { ok: true, data: { candidates: [] } });
     expect(facts).toMatchObject({ queries: ['soft kick'], evidenceSource: expect.stringContaining('not played') });
   });
+});
+
+it('keeps only http(s) web sources from a tool event', () => {
+  expect(webSourcesOf({ action: 'search the web', sources: [
+    { title: ' Daft Punk ', url: 'https://a.example' },
+    { title: 'bad', url: 'javascript:alert(1)' },
+    { url: 'http://b.example' },
+  ] })).toEqual([
+    { title: 'Daft Punk', url: 'https://a.example' },
+    { title: 'http://b.example', url: 'http://b.example' },
+  ]);
+  expect(webSourcesOf({ action: 'validate' })).toEqual([]);
+});
+
+it('keeps the score images a step found or read, http(s) only', () => {
+  expect(webImagesOf({ images: [
+    { url: 'https://a.example.com/1.png', title: ' 江南 第 1 页 ' }, { url: 'javascript:alert(1)' }, { url: 'https://a.example.com/2.png' },
+  ] })).toEqual([{ url: 'https://a.example.com/1.png', title: '江南 第 1 页' }, { url: 'https://a.example.com/2.png' }]);
+  expect(webImagesOf({})).toEqual([]);
+  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png' }, { ok: true, data: { transcription: 'Bar 1' } }))
+    .toMatchObject({ images: [{ url: 'https://a.example.com/1.png' }] });
+  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png' }, { ok: false, error: 'not_image' }))
+    .not.toHaveProperty('images');
 });

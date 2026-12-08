@@ -8,7 +8,7 @@ import type { CodeRevision } from '../../../hooks/useSessions';
 import ConversationView, { type GuidedReply } from '../ConversationView';
 import { DRAFT_SEGMENT_ID } from '../../../lib/draft-diff';
 import { t } from '../../../lib/i18n';
-import { hummingAttachment } from '../../../lib/__tests__/fixtures/humming';
+import { hummingAttachment, hummingRecording } from '../../../lib/__tests__/fixtures/humming';
 import { findCandidateSound } from '../../../lib/conversation-sounds';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -105,7 +105,7 @@ function renderConversationView(
   onRollback = vi.fn(),
   isLoading = false,
   revisions?: CodeRevision[],
-  playback: PlaybackProps & Pick<React.ComponentProps<typeof ConversationView>, 'pendingHumming' | 'hummingWaveformToolCalled'> = {},
+  playback: PlaybackProps & Pick<React.ComponentProps<typeof ConversationView>, 'pendingHumming'> = {},
   ownerKey?: string,
 ) {
   const container = document.createElement('div');
@@ -1940,7 +1940,7 @@ describe('ConversationView chat streaming', () => {
     expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
 
     render({}, [user, { ...search, sampleSearchSummary: undefined }]);
-    expect(container.textContent).toContain('Searching samples…');
+    expect(container.textContent).toContain('Searching sounds…');
     expect(container.textContent).not.toContain(search.content);
     render({ isLoading: false }, [user, search]);
     expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
@@ -2746,32 +2746,33 @@ describe('ConversationView humming attachments', () => {
     expect(card.compareDocumentPosition(textBubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('renders pending humming in the user turn and the tool status and results on the assistant side', async () => {
+  it('renders pending humming in the user turn and the read melody on the assistant side', async () => {
     setMobileViewport(false);
     hummingMocks.getHummingAsset.mockResolvedValue(null);
     const { container, root, render } = renderConversationView([], vi.fn(), false, undefined, {
       pendingHumming: {
-        id: 'pending', text: 'Arrange this', timestamp: 1, takeNumber: 1,
+        id: 'pending', text: 'Arrange this', timestamp: 1,
         takes: [{ id: 'take', audioUrl: 'blob:take', durationSeconds: 2 }],
       },
-      hummingWaveformToolCalled: true,
     });
     roots.push(root);
     const pending = container.querySelector('[data-rollback-bubble="pending"]')!;
     expect(pending.querySelector('.bg-message-user')?.textContent).toBe('Arrange this');
     expect(pending.querySelector('audio')?.getAttribute('src')).toBe('blob:take');
-    expect(pending.textContent).not.toContain('analyzeHummingWaveform');
-    const progress = container.querySelector('[data-assistant-humming-progress]');
-    expect(progress?.textContent).toContain(t('hummingReadingWaveform'));
-    expect(progress?.textContent).not.toContain('analyzeHummingWaveform');
-    expect(progress?.querySelector('button')).toBeNull();
+
+    // A take Router has not read has no melody to summarize.
+    render({}, [
+      { id: 'sent', role: 'user', content: 'Arrange this', timestamp: 1, humming: hummingRecording() },
+      { id: 'reply', role: 'assistant', content: 'Start with a soft piano.', timestamp: 2 },
+    ]);
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('[data-message-id="reply"] [aria-label="Humming analysis"]')).toBeNull();
 
     render({}, [
       { id: 'sent', role: 'user', content: 'Arrange this', timestamp: 1, humming: hummingAttachment() },
       { id: 'reply', role: 'assistant', content: 'Start with a soft piano.', timestamp: 2 },
     ]);
     await act(async () => { await Promise.resolve(); });
-    expect(container.querySelector('[data-assistant-humming-progress]')).toBeNull();
     expect(container.querySelector('[data-message-id="reply"] [aria-label="Humming analysis"]')?.textContent).toContain('C4');
     expect(container.querySelector('[data-rollback-bubble="sent"] [aria-label="Humming analysis"]')).toBeNull();
   });

@@ -1,4 +1,6 @@
 import type { ImageAttachment, UserContent } from '../lib/image-types';
+import type { WebResearch } from '../lib/web-research';
+import type { ImageReading } from '../lib/image-readings';
 import { layersByName, scoreTracksIn, sharedCode } from './score-integrity';
 import { hasHummingWaveformReport } from '../lib/humming-context';
 import type { LiveCodeDraft, RouterProgress, RouterStage, SessionProgress } from './progress';
@@ -22,6 +24,7 @@ import {
   getOpenAIToolSchemas,
   parseLayerNotes,
   parseSuggestions,
+  scoreImageInput,
   validateCommittedCode,
   type AgentState,
   type ToolContext,
@@ -117,7 +120,17 @@ export type ProgressEvent =
   | { kind: 'request_attempt_succeeded'; attemptId: string }
   | { kind: 'warn'; message: string };
 
-export type ConversationTurn = { role: 'user' | 'assistant'; content: string; images?: ImageAttachment[] };
+export type ConversationTurn = {
+  role: 'user' | 'assistant';
+  content: string;
+  images?: ImageAttachment[];
+  /** The hummed takes of this user message, with their melody once read. */
+  humming?: HummingAttachment;
+  /** What Router looked up on the web for this user message. */
+  webResearch?: WebResearch[];
+  /** What Router had read from images for this user message. */
+  imageReadings?: ImageReading[];
+};
 
 export interface RunAgentOptions {
   initialCode: string;
@@ -134,6 +147,8 @@ export interface RunAgentOptions {
   llm: LLMCaller;
   selectedSound?: AgentState['selectedSound'];
   sampleSearch?: ToolContext['sampleSearch'];
+  /** Reads score images found by Router's web research; readScoreImage is offered only with it. */
+  readScoreImage?: ToolContext['readScoreImage'];
   /** Queries what the code's layers play; the existing groove is shown to the model and writeScore checks against it. */
   sounding?: ToolContext['sounding'];
   maxIter?: number;
@@ -434,7 +449,7 @@ const UNSENT_TOOL_CALL = [
   /```[a-z]*\s*\n[\s\S]*?(?:setcp[sm]\s*\(|stack\s*\(|^\s*_?\$\s*:|\b(?:note|n|s|sound)\s*\(\s*["'`])/m,
   /```[a-z]*\s*\n(?:[A-Z]:.*\n)*K:.*\n[\s\S]*?\|/,
   /"(?:code|abc)"\s*:\s*"/,
-  /"name"\s*:\s*"(?:setCode|editCode|writeScore|validate|commit|strudelDocs|searchSamples|styleGuide)"/,
+  /"name"\s*:\s*"(?:setCode|editCode|writeScore|validate|commit|strudelDocs|searchSamples|styleGuide|readScoreImage)"/,
   /\b(?:setCode|editCode|writeScore|commit)\s*\(\s*\{/,
 ];
 const PLANNING_DUMP_LENGTH = 600;
@@ -523,7 +538,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       entry: entry.kind === 'strategy' ? { ...entry, durationMs: performance.now() - iterationStarted } : entry,
     }) : undefined;
   const ctx: ToolContext = {
-    state, isZh, humming, sampleSearch: opts.sampleSearch, sounding: opts.sounding, reportSession,
+    state, isZh, humming, sampleSearch: opts.sampleSearch, sounding: opts.sounding, readScoreImage: opts.readScoreImage, reportSession,
   };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
   let userTurn: string;
@@ -549,12 +564,13 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
 
   const messages: ChatMsg[] = [
     { role: 'system', content: systemPrompt },
-    ...(opts.preparedHistory ?? conversationHistory ?? []),
+    ...(opts.preparedHistory ?? conversationHistory?.map(({ role, content }) => ({ role, content })) ?? []),
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
   const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated), opts.planShape)
-    .filter(tool => ctx.sampleSearch || tool.function.name !== 'searchSamples');
+    .filter(tool => (ctx.sampleSearch || tool.function.name !== 'searchSamples')
+      && (ctx.readScoreImage || tool.function.name !== 'readScoreImage'));
   const start = Date.now();
   let iterations = 0;
   let explanation = '';
@@ -662,6 +678,24 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     // being executed twice — a known LLM parallel tool-call duplication bug.
     // Uses \0 as separator to avoid any ambiguity with tool names or argument strings.
     const iterResultCache = new Map<string, string>();
+
+    // Score images asked for in one response are read at the same time: each read
+    // takes tens of seconds, and none depends on another.
+    if (opts.readScoreImage) {
+      const reader = opts.readScoreImage;
+      const reads = new Map<string, Promise<string>>();
+      for (const call of resp.toolCalls) {
+        if (call.name !== 'readScoreImage') continue;
+        const parsedCall = parseToolArguments(call.arguments);
+        const input = parsedCall.ok ? scoreImageInput(parsedCall.args) : undefined;
+        const key = input && JSON.stringify(input);
+        if (!input || !key || reads.has(key)) continue;
+        const read = reader(input);
+        read.catch(() => undefined); // awaited by its tool call
+        reads.set(key, read);
+      }
+      ctx.readScoreImage = input => reads.get(JSON.stringify(input)) ?? reader(input);
+    }
 
     const outcomes: ToolCallOutcome[] = [];
     for (const call of resp.toolCalls) {

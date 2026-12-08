@@ -743,17 +743,13 @@ describe('ChatInput humming recording controls', () => {
       recordingElapsedSeconds: 0,
       isFinalizingRecording: false,
       isRerecording: false,
-      isTranscribing: false,
-      waveformToolCalled: false,
+      isSubmitting: false,
       isSavingDraft: false,
       isSavingReplacement: false,
       error: null,
       replacementCandidate: null,
       replacementAudioUrl: null,
       canRecord: true,
-      analysis: null,
-      understanding: { analyze: vi.fn(async () => null), cancel: vi.fn(), pending: false, result: null, error: null },
-      analyze: vi.fn(async () => false),
       startRecording: vi.fn(),
       cancelRecording: vi.fn(),
       stopRecording: vi.fn(),
@@ -763,7 +759,7 @@ describe('ChatInput humming recording controls', () => {
       useOriginalRecording: vi.fn(),
       retrySave: vi.fn(async () => false),
       discard: vi.fn(),
-      cancelTranscription: vi.fn(),
+      cancelSubmission: vi.fn(),
       restoreAttachment: vi.fn(async () => false),
       submit: vi.fn(async () => false),
       ...patch,
@@ -923,7 +919,7 @@ describe('ChatInput humming recording controls', () => {
 
   it('keeps recognition progress and cancellation on the recording card', () => {
     const humming = controller({
-      draft: hummingDraft(), audioUrl: 'blob:draft', isTranscribing: true, canRecord: false,
+      draft: hummingDraft(), audioUrl: 'blob:draft', isSubmitting: true, canRecord: false,
     });
     const { container, root } = renderChatInput({ humming });
     roots.push(root);
@@ -932,7 +928,7 @@ describe('ChatInput humming recording controls', () => {
     expect(card.querySelector('.lucide-loader-circle')).not.toBeNull();
     expect(container.textContent).not.toContain('Requesting analysis from the agent');
     act(() => card.querySelector<HTMLButtonElement>('[aria-label="Cancel recognition"]')!.click());
-    expect(humming.cancelTranscription).toHaveBeenCalledOnce();
+    expect(humming.cancelSubmission).toHaveBeenCalledOnce();
     expect(getSubmitButton(container).disabled).toBe(true);
   });
 

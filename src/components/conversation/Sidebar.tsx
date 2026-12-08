@@ -282,12 +282,11 @@ export default function Sidebar({
             messages={messages}
             liveRouterProgress={liveRouterProgress}
             pendingHumming={humming?.pendingSubmission}
-            hummingWaveformToolCalled={humming?.waveformToolCalled}
             revisions={revisions}
             isLoading={isLoading && !isReplaying}
             isVideoMode={isVideoMode}
             scrollBottom={scrollBottom}
-            onSelectChoice={inputMode === 'choice' && !humming?.isTranscribing ? text => onSendText(text, 'choice') : undefined}
+            onSelectChoice={inputMode === 'choice' && !humming?.isSubmitting ? text => onSendText(text, 'choice') : undefined}
             onRollback={onRollback}
             onBranch={onBranch}
             onRetry={onRetry}

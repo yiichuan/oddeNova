@@ -3,7 +3,7 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useHummingInput, type HummingInstructionSender } from '../useHummingInput';
-import { hummingAttachment, hummingDraft } from '../../lib/__tests__/fixtures/humming';
+import { hummingDraft } from '../../lib/__tests__/fixtures/humming';
 
 const mocks = vi.hoisted(() => ({
   getHummingDraft: vi.fn(), saveHummingDraft: vi.fn(), clearHummingDraft: vi.fn(),
@@ -80,17 +80,10 @@ function configureRecorderSession() {
 describe('useHummingInput resets', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.understandHumming.mockReset().mockRejectedValue(new Error('sign_in_required'));
     mocks.getHummingDraft.mockResolvedValue(hummingDraft());
     mocks.clearHummingDraft.mockResolvedValue(undefined);
     mocks.discardHummingDraft.mockResolvedValue(undefined);
     mocks.replaceHummingDraftIfPersistent.mockResolvedValue({ persistent: true });
-    const attachment = hummingAttachment();
-    mocks.transcribeHumming.mockResolvedValue({ modelVersion: 'deepseek-flash', modelRhythm: { bpm: null, timeSignature: null }, result: {
-      trimStartSeconds: attachment.trimStartSeconds,
-      melodyDurationSeconds: attachment.melodyDurationSeconds,
-      notes: attachment.transcription.notes, warnings: [],
-    } });
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   });
@@ -110,14 +103,16 @@ describe('useHummingInput resets', () => {
     expect(mocks.getHummingDraft).toHaveBeenCalledTimes(1);
   });
 
-  it('exposes the sent text and recording before analysis resolves and restores the draft on cancel', async () => {
-    mocks.transcribeHumming.mockImplementationOnce((_blob, signal: AbortSignal, onTool) => {
-      onTool();
-      return new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      });
-    });
+  it('exposes the sent text and recording while an unsaved take is saved, and restores the draft on cancel', async () => {
+    const recorder = configureRecorderSession();
+    mocks.saveHummingDraft
+      .mockResolvedValueOnce({ persistent: false })
+      .mockImplementationOnce(() => new Promise(() => {}));
     const { getHook, onSend } = await renderHook();
+    act(() => getHook().discard());
+    await act(async () => { getHook().startRecording(); });
+    act(() => getHook().stopRecording());
+    await act(async () => { recorder.finish(); });
     let submission!: Promise<boolean>;
     act(() => { submission = getHook().submit('add a bass line', 'text'); });
 
@@ -125,23 +120,19 @@ describe('useHummingInput resets', () => {
       text: 'add a bass line',
       takes: [{ audioUrl: 'blob:preview' }],
     });
-    expect(getHook().waveformToolCalled).toBe(true);
     expect(onSend).not.toHaveBeenCalled();
 
     await act(async () => {
-      getHook().cancelTranscription();
+      getHook().cancelSubmission();
       expect(await submission).toBe(false);
     });
     expect(getHook().pendingSubmission).toBeNull();
     expect(getHook().draft).not.toBeNull();
   });
 
-  it('keeps earlier recordings and submits the takes in recording order', async () => {
+  it('sends the takes in recording order as recordings, leaving their melody for Router to read', async () => {
     const recorder = configureRecorderSession();
     mocks.saveHummingDraft.mockResolvedValue({ persistent: true });
-    mocks.understandHumming
-      .mockResolvedValueOnce({ melodyStyle: 'Folk' })
-      .mockImplementationOnce(() => new Promise(() => {}));
     const { getHook, onSend } = await renderHook();
     const first = getHook().draft!;
     expect(getHook().canRecord).toBe(true);
@@ -154,16 +145,12 @@ describe('useHummingInput resets', () => {
     expect(mocks.saveHummingDraft).toHaveBeenCalledWith(second, true);
 
     await act(async () => { expect(await getHook().submit('', 'text')).toBe(true); });
-    expect(mocks.understandHumming).toHaveBeenCalledTimes(2);
-    expect(mocks.understandHumming.mock.invocationCallOrder[1])
-      .toBeLessThan(mocks.transcribeHumming.mock.invocationCallOrder[0]);
-    expect(mocks.understandHumming.mock.calls[1][2].aborted).toBe(true);
-    expect(onSend).toHaveBeenCalledWith('', 'text', expect.objectContaining({
-      id: first.id,
-      understanding: { melodyStyle: 'Folk' },
-      additionalTakes: [expect.objectContaining({ id: second.id })],
-    }));
-    expect(onSend.mock.calls[0][2].additionalTakes?.[0].understanding).toBeUndefined();
+    expect(mocks.transcribeHumming).not.toHaveBeenCalled();
+    expect(mocks.understandHumming).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith('', 'text', {
+      kind: 'humming', schemaVersion: 1, id: first.id, recordingDurationSeconds: first.durationSeconds,
+      additionalTakes: [{ kind: 'humming', schemaVersion: 1, id: second.id, recordingDurationSeconds: 4.5 }],
+    });
     expect(getHook().earlierTakes).toEqual([]);
   });
 
@@ -184,68 +171,13 @@ describe('useHummingInput resets', () => {
     expect(onSend).toHaveBeenCalledOnce();
   });
 
-  it('keeps note transcription independent from understanding and reuses notes when sending', async () => {
-    const reference = { melodyStyle: 'Folk with plucked strings' };
-    mocks.understandHumming.mockResolvedValueOnce(reference);
-    const { getHook, onSend } = await renderHook();
-    await act(async () => { expect(await getHook().analyze()).toBe(true); });
-    expect(mocks.understandHumming).not.toHaveBeenCalled();
-    const analysis = getHook().analysis;
-    expect(analysis?.transcription.engine).toBe('audio-llm');
-
-    await act(async () => { await getHook().understanding.analyze(); });
-    expect(getHook().analysis).toBe(analysis);
-    expect(mocks.transcribeHumming).toHaveBeenCalledOnce();
-
-    await act(async () => { expect(await getHook().submit('', 'text')).toBe(true); });
-    expect(mocks.understandHumming).toHaveBeenCalledOnce();
-    expect(mocks.transcribeHumming).toHaveBeenCalledOnce();
-    expect(onSend).toHaveBeenCalledWith('', 'text', { ...analysis, understanding: reference });
-  });
-
-  it('allows understanding and local analysis to run and cancel independently', async () => {
-    let complete!: (result: { melodyStyle: string }) => void;
-    mocks.understandHumming.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
-    const { getHook, onSend } = await renderHook();
-    let understanding!: Promise<unknown>;
-    act(() => { understanding = getHook().understanding.analyze(); });
-    expect(getHook().understanding.pending).toBe(true);
-    expect(mocks.transcribeHumming).not.toHaveBeenCalled();
-
-    await act(async () => { expect(await getHook().analyze()).toBe(true); });
-    expect(getHook().understanding.pending).toBe(true);
-    const analysis = getHook().analysis;
-    act(() => getHook().understanding.cancel());
-    expect(mocks.understandHumming.mock.calls[0][2].aborted).toBe(true);
-    await act(async () => { complete({ melodyStyle: 'Folk' }); await understanding; });
-    expect(getHook().analysis).toBe(analysis);
-    expect(getHook().understanding.result).toBeNull();
-    expect(onSend).not.toHaveBeenCalled();
-  });
-
   it('can record again after sending a draft in the same session', async () => {
     const { getHook, onSend } = await renderHook();
     await act(async () => { expect(await getHook().submit('', 'text')).toBe(true); });
-    expect(mocks.understandHumming).toHaveBeenCalledOnce();
     expect(onSend).toHaveBeenCalledOnce();
     expect(mocks.clearHummingDraft).toHaveBeenCalledWith('guest', 'source');
     expect(getHook().draft).toBeNull();
     expect(getHook().canRecord).toBe(true);
-  });
-
-  it('retains the draft and does not send when transcription fails schema validation', async () => {
-    mocks.transcribeHumming.mockResolvedValue({ modelVersion: 'deepseek-flash', modelRhythm: { bpm: null, timeSignature: null }, result: {
-      trimStartSeconds: 0, melodyDurationSeconds: 1,
-      notes: [{ pitchMidi: 60, startSeconds: 0, durationSeconds: 0.5, pitchBendsCents: Array(25).fill(1) }],
-      warnings: [],
-    } });
-    const { getHook, onSend } = await renderHook();
-    await act(async () => { expect(await getHook().submit('', 'text')).toBe(false); });
-    expect(onSend).not.toHaveBeenCalled();
-    expect(mocks.clearHummingDraft).not.toHaveBeenCalled();
-    expect(getHook().draft).not.toBeNull();
-    expect(getHook().isTranscribing).toBe(false);
-    expect(getHook().error).toBe('invalid_transcription');
   });
 
   it('shows one finalizing state and replaces the original only after a durable re-record save', async () => {

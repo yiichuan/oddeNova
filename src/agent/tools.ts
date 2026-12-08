@@ -74,6 +74,15 @@ export interface ToolContext {
   sampleSearch?: (input: SampleBatchQuery) => Promise<SampleSearchResult[]>;
   /** Queries what each layer of the code plays over [0, cycles); one cycle is one bar. */
   sounding?: (code: string, cycles: number) => Promise<SoundingLayers>;
+  /** Transcribes a score image found on the web, through a vision model. */
+  readScoreImage?: (input: { url: string; page?: string; focus?: string }) => Promise<string>;
+}
+
+/** readScoreImage's arguments as the reader takes them, or nothing when the url is not an http(s) address. */
+export function scoreImageInput(args: ToolArgs): { url: string; page?: string; focus?: string } | undefined {
+  const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  const url = text(args.url);
+  return url && /^https?:\/\//i.test(url) ? { url, page: text(args.page), focus: text(args.focus) } : undefined;
 }
 
 export interface ToolResult {
@@ -994,6 +1003,36 @@ export const TOOLS: ToolDef[] = [
   },
 
   {
+    name: 'readScoreImage',
+    description: 'Transcribe a score image from the brief\'s web research bar by bar.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' },
+        page: { type: 'string' },
+        focus: { type: 'string' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+    handler: async (args, ctx) => {
+      const zh = ctx.isZh ?? true;
+      if (!ctx.readScoreImage) return { ok: false, error: zh ? '本轮无法读取谱子图片' : 'Score images cannot be read this turn' };
+      const input = scoreImageInput(args);
+      if (!input) return { ok: false, error: zh ? 'url 必须是图片的 http(s) 地址' : 'url must be the image\'s http(s) address' };
+      const { url } = input;
+      try {
+        const transcription = await ctx.readScoreImage(input);
+        return { ok: true, data: { url, transcription } };
+      } catch (error) {
+        return { ok: false, error: zh
+          ? `读谱失败：${error instanceof Error ? error.message : String(error)}`
+          : `Could not read the score: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    },
+  },
+
+  {
     name: 'commit',
     description:
       '终止本次 agent 循环，把最终代码交给播放器 hot-reload 播放。必须在所有编辑完成且 validate 通过后调用。一次会话内只能调用一次。',
@@ -1089,6 +1128,14 @@ const TOOL_SCHEMAS_ZH = {
     description: '按录制顺序读取当前消息每段哼唱的时间轴、音高、时长、休止、音量、音高轮廓与可用的风格参考。速度与拍号仅在线索充足时提供估计。',
     params: {},
   },
+  readScoreImage: {
+    description: '用视觉模型把一张谱子图片逐小节转写成文字：调（简谱的 1= ）、拍号、速度，每小节每个音写成 音高:拍数（简谱高八度点写 \'、低八度点写 ,），读不清的音标 ?。图片来自简报 webResearch.scorePages 的 images。多页谱子逐页读，按页序拼接；只需要某段时用 focus 说明。转写是视觉模型读出来的，可能有错：与页面上的文字谱或你确知的旋律对不上时，以可核实的为准。',
+    params: {
+      url: '谱子图片地址，照抄 scorePages 中 images 的 url',
+      page: '图片所在网页的地址（scorePages 的 url），用于取图',
+      focus: '可选：要重点读的部分，如“只读主旋律”“第 9–24 小节”',
+    },
+  },
   commit: {
     description:
       '终止本次 agent 循环，把最终代码交给播放器 hot-reload 播放。必须在所有编辑完成且 validate 通过后调用。一次会话内只能调用一次。',
@@ -1146,6 +1193,14 @@ const TOOL_SCHEMAS_EN = {
   analyzeHummingWaveform: {
     description: 'Read estimated pitches, recording-relative timing, rests, dynamics, pitch contours, and available style references for the attached takes in recording order. Tempo and meter estimates are supplied when supported.',
     params: {},
+  },
+  readScoreImage: {
+    description: 'Transcribe one score image into text with a vision model: the key (jianpu\'s 1= line), meter and tempo, then every bar with each note as pitch:beats (in jianpu, \' for each dot above, , for each dot below), unreadable notes marked ?. The images come from the brief\'s webResearch.scorePages. Read a multi-page score page by page and join the pages in order; use focus when you need only part of it. The transcription is a vision model\'s reading and can be wrong: where it disagrees with notation text on the page or a melody you know for certain, go by what can be checked.',
+    params: {
+      url: 'The score image\'s address, copied from an images entry in scorePages',
+      page: 'The address of the page the image is on (the scorePages url), used to fetch the image',
+      focus: 'Optional: the part to read closely, e.g. "the melody only" or "bars 9–24"',
+    },
   },
   commit: {
     description:

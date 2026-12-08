@@ -12,7 +12,7 @@ interface PreviewVariant {
   name: string;
   messages: ChatMessage[];
   props?: Partial<Pick<ConversationProps, 'isLoading' | 'liveRouterProgress' | 'pendingHumming'
-    | 'hummingWaveformToolCalled' | 'revisions' | 'draftCode' | 'startingSegmentId' | 'initialExpandedActions'>>;
+    | 'revisions' | 'draftCode' | 'startingSegmentId' | 'initialExpandedActions'>>;
   allowChoice?: boolean;
   suggestions?: string[];
   guidedReplyId?: string;
@@ -150,7 +150,7 @@ const humming: HummingAttachment = {
 
 const pendingHumming = {
   id: 'pending-humming', text: '按我哼的两句做一个和声背景。',
-  timestamp, takeNumber: 2,
+  timestamp,
   takes: [
     { id: 'mock-take-a', durationSeconds: 4, audioUrl: null },
     { id: 'mock-take-b', durationSeconds: 3, audioUrl: null },
@@ -159,7 +159,7 @@ const pendingHumming = {
 
 const stages: [RouterStage, string][] = [
   ['routing', '判断任务'], ['image', '读取图片'], ['humming', '分析哼唱'],
-  ['search', '搜索音色'],
+  ['web', '联网搜索'], ['search', '搜索音色'],
   ['analysis', '分析音乐'], ['structure', '正在构思'], ['composition', '正在编排'],
   ['validation', '校验'], ['repair', '修复代码'], ['playback', '准备播放（Router）'], ['reply', '回复'],
 ];
@@ -214,7 +214,7 @@ const fullPlan = router('full-plan', 15, {
   kind: 'plan', title: '我会先读出哼唱旋律，查找适合它的键盘音色，再让鼓和贝斯给旋律让出空间。',
 });
 const waveformAnalysis = router('waveform-analysis', 18, {
-  kind: 'tool', toolAction: 'analyzeHummingWaveform', title: '识别哼唱旋律',
+  kind: 'tool', toolAction: 'transcribe humming', title: '识别哼唱旋律',
   detail: '识别到 6 个音符，音域 C4–G4。旋律从 C4 上行到 G4，再回到 C4，尾音较长。',
   application: '我会保留这句旋律的起伏，并在回到 C4 后留出一小段空白。',
 });
@@ -259,7 +259,7 @@ const fullProgress = [
 ];
 const fullPendingHumming = {
   ...pendingHumming, text: hummingRequest.content, timestamp: hummingRequest.timestamp,
-  takes: pendingHumming.takes.slice(0, 1), takeNumber: 1,
+  takes: pendingHumming.takes.slice(0, 1),
 };
 const fullCompleted: PreviewVariant = {
   name: '创作完成',
@@ -283,9 +283,7 @@ export const conversationPreviewScenes: PreviewScene[] = [
       ['读取作品 · inspectSession', routerView, 'inspect score versions', ['[data-router-tool-action="inspect score versions"]', '创作完成', '[data-action-process-toggle="reference-analysis"]']],
       ['音色选择 · 待选按钮', 'StepwiseChoices', 'data-chat-choice-options', ['[data-chat-choice-options]', '等待选择音色']],
       ['执行创作 · executeSession', routerView, 'data-router-progress="plan"', ['[data-router-progress="plan"]', '创作完成', '[data-action-process-toggle="full-plan"]']],
-      ['正在收听并分析', view, 'hummingTranscribing', ['[data-assistant-humming-progress]', '哼唱转录中']],
-      ['正在识别音高和节奏', view, 'hummingReadingWaveform', ['[data-assistant-humming-progress]', '识别哼唱的音高和节奏']],
-      ['识别哼唱旋律', routerView, 'data-router-progress="tool"', ['[data-router-tool-action="analyzeHummingWaveform"]', '创作完成', '[data-action-process-toggle="full-plan"]']],
+      ['识别哼唱旋律', routerView, 'data-router-progress="tool"', ['[data-router-tool-action="transcribe humming"]', '创作完成', '[data-action-process-toggle="full-plan"]']],
       ['哼唱分析摘要 · 速度、拍号、音域、音符、听感', view, 'HummingAnalysisSummary', ['[data-humming-analysis]', '创作完成']],
       ['查找采样与音色 · searchSamples', routerView, 'data-router-progress="tool"', ['[data-router-tool-action="searchSamples"]', '创作完成', '[data-action-process-toggle="full-plan"]']],
       ['采样候选 · 查询、标签与展开', 'SampleSearchSummary', 'data-sample-search-summary', ['[data-sample-search-summary]', '实时查找音色']],
@@ -310,8 +308,7 @@ export const conversationPreviewScenes: PreviewScene[] = [
         allowChoice: true,
         props: { initialExpandedActions: [imageAnalysis.id] },
       },
-      { name: '哼唱转录中', messages: timbreHistory, props: { pendingHumming: fullPendingHumming } },
-      { name: '识别哼唱的音高和节奏', messages: timbreHistory, props: { pendingHumming: fullPendingHumming, hummingWaveformToolCalled: true } },
+      { name: '哼唱发送中', messages: timbreHistory, props: { pendingHumming: fullPendingHumming } },
       live('实时查找音色', [...timbreHistory, hummingRequest, fullPlan, waveformAnalysis,
         { ...sampleSearch, timestamp: timestamp + 20_000 }], { stage: 'search' }),
       live('实时编排', [...timbreHistory, hummingRequest, fullPlan, waveformAnalysis, timbreSearch, soundSelection, keys],
@@ -421,14 +418,11 @@ export const conversationPreviewScenes: PreviewScene[] = [
   {
     id: 'humming', title: '哼唱输入反馈',
     modules: [
-      ['正在收听并分析', view, 'hummingTranscribing', ['[data-assistant-humming-progress]', '转录中']],
-      ['正在识别音高和节奏', view, 'hummingReadingWaveform', ['[data-assistant-humming-progress]', '识别音高和节奏中']],
       ['旋律识别记录', view, 'hummingReadingWaveform', ['[data-progress-message="humming-tool"]', '分析完成']],
       ['哼唱分析摘要 · 速度、拍号、音域、音符与听感', view, 'HummingAnalysisSummary', ['[data-humming-analysis]', '分析完成']],
     ],
     variants: [
-      { name: '转录中', messages: [], props: { pendingHumming } },
-      { name: '识别音高和节奏中', messages: [], props: { pendingHumming, hummingWaveformToolCalled: true } },
+      { name: '发送中', messages: [], props: { pendingHumming } },
       ...[true, false].map(withStyle => ({
         name: withStyle ? '分析完成' : '听感分析缺失',
         messages: [

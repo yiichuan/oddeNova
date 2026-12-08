@@ -3,7 +3,7 @@ import { createAgentTurnDeps, runAgentTurn } from '../useAgentRunner';
 import type { AgentTurnDeps, AgentTurnInput, UseAgentRunnerConfig } from '../useAgentRunner';
 import type { RunAgentResult, ConversationTurn } from '../../services/llm';
 import { t } from '../../lib/i18n';
-import { hummingAttachment } from '../../lib/__tests__/fixtures/humming';
+import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
 
 // services/strudel pulls in the audio/soundfont chain (@kabelsalat/web) at module
 // eval; cut it the same way tools.test.ts does. runAgent is injected per test anyway.
@@ -86,19 +86,14 @@ describe('runAgentTurn', () => {
     expect(deps.addUserMessage).toHaveBeenCalledWith(text, undefined, true);
   });
 
-  it('warns about the missing take style and still hands the humming batch to the composer', async () => {
-    const onProgress = vi.fn();
+  it('hands a humming batch to the composer with the user text', async () => {
     const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent, makeProgressHandler: () => onProgress });
+    const deps = makeDeps({ runAgent });
     const first = hummingAttachment();
     const second = { ...first, id: '22222222-2222-4222-8222-222222222222' };
-    const humming = { ...first, understanding: { melodyStyle: 'Folk' }, additionalTakes: [second] };
 
-    await runAgentTurn(makeInput({ text: 'arrange both takes', humming }), deps);
+    await runAgentTurn(makeInput({ text: 'arrange both takes', humming: { ...first, additionalTakes: [second] } }), deps);
 
-    expect(onProgress).toHaveBeenCalledWith({
-      kind: 'warn', message: `${t('hummingStyleAnalysisFailed')} (02)`,
-    });
     expect(runAgent.mock.calls[0][0]).toContain('arrange both takes');
     expect(runAgent).toHaveBeenCalledOnce();
   });
@@ -720,6 +715,31 @@ describe('routed turns', () => {
     expect(router.commit).toHaveBeenCalledWith(
       expect.objectContaining({ expectedRevisionId: 'rev-edit', beforeCode: edited }), expect.any(Function),
     );
+  });
+
+  it('lets Router read earlier hummed takes and keeps each reading on the message it came from', async () => {
+    const earlier = hummingRecording();
+    const read = hummingAttachment();
+    const saveFindings = vi.fn();
+    const router = makeRouter({
+      run: vi.fn(async request => {
+        request.onHummingRead?.('user-0', read);
+        request.onHummingRead?.('message-1', read);
+        return { kind: 'reply', route: 'reply', text: 'Heard it' } as const;
+      }),
+      saveFindings,
+      snapshot: () => ({ id: 'S1', title: 'Song', code: 'CURRENT', createdAt: 0, updatedAt: 0,
+        messages: [{ id: 'user-0', role: 'user', content: 'hum', humming: earlier, timestamp: 1 }] }),
+    });
+    const deps = makeRoutedDeps(router, { analyticsOwnerKey: 'user:me' });
+
+    await runAgentTurn(makeInput({ text: 'Use the tune I hummed' }), deps);
+
+    expect(router.run).toHaveBeenCalledWith(expect.objectContaining({
+      ownerKey: 'user:me', earlierHumming: [{ messageId: 'user-0', humming: earlier }],
+    }));
+    expect(saveFindings).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'user-0' }), { humming: read });
+    expect(saveFindings).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'message-1' }), { humming: read });
   });
 
   it('stores the plan beside the code and hands the newest one to the next turn', async () => {

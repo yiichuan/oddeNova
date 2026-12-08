@@ -1,6 +1,6 @@
 import { estimateHummingRhythm } from './humming-rhythm';
 import { hummingTakes, projectHummingAttachment } from './humming-transfer';
-import type { HummingAttachment, HummingNote } from '../types/humming';
+import { isTranscribedHumming, type HummingAttachment, type HummingNote, type TranscribedHumming } from '../types/humming';
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -40,11 +40,12 @@ function estimateGridSeconds(notes: HummingNote[]): number {
   return Math.max(0.08, Math.min(0.5, pulse / 2));
 }
 
-export function hasHummingWaveformReport(attachment: HummingAttachment | undefined): attachment is HummingAttachment {
-  return attachment?.transcription.engine === 'waveform' || attachment?.transcription.engine === 'audio-llm';
+export function hasHummingWaveformReport(attachment: HummingAttachment | undefined): attachment is TranscribedHumming {
+  return isTranscribedHumming(attachment)
+    && (attachment.transcription.engine === 'waveform' || attachment.transcription.engine === 'audio-llm');
 }
 
-export function buildHummingWaveformReport(attachment: HummingAttachment) {
+export function buildHummingWaveformReport(attachment: TranscribedHumming) {
   const { trimStartSeconds, transcription } = attachment;
   const rhythm = transcription.engine === 'audio-llm'
     ? {
@@ -80,16 +81,72 @@ export function buildHummingWaveformReport(attachment: HummingAttachment) {
   };
 }
 
-export function buildHummingTurnReport(attachment: HummingAttachment) {
-  const report = (take: HummingAttachment) => ({
-    ...buildHummingWaveformReport(take),
-    interpretation_reference: take.understanding ?? null,
-  });
-  if (!attachment.additionalTakes) return report(attachment);
-  return { takes: hummingTakes(attachment).map((take, index) => ({ take: index + 1, ...report(take) })) };
+/**
+ * One take as Router sees it: tempo, meter, size, range, the opening pitches
+ * and the style. Note timing stays out; the full reading goes to the Session
+ * Agent with the brief.
+ */
+export function summarizeHummingTake(take: HummingAttachment, openingNotes: number): string {
+  if (!isTranscribedHumming(take)) return 'melody not read yet';
+  const report = buildHummingWaveformReport(take);
+  const pitches = [...report.notes].sort((a, b) => a.midi - b.midi);
+  const low = pitches[0]?.pitch;
+  const high = pitches.at(-1)?.pitch;
+  const opening = report.notes.slice(0, openingNotes).map(note => note.pitch).join(' ');
+  return [
+    report.tempo && `~${report.tempo.bpm} BPM`,
+    report.meter && report.meter.time_signature,
+    `${report.notes.length} notes over ${roundForPrompt(take.melodyDurationSeconds)} s, range ${low === high ? low : `${low}–${high}`}`,
+    `opens ${opening}${report.notes.length > openingNotes ? ' …' : ''}`,
+    take.transcription.warnings.includes('ambiguous_melody') && 'some pitches uncertain',
+    take.understanding && `style: ${take.understanding.melodyStyle}`,
+  ].filter(Boolean).join('; ');
 }
 
-function buildHummingHistoryData(attachment: HummingAttachment) {
+/** Opening pitches shown for a take in the conversation history. */
+const HISTORY_OPENING_NOTES = 16;
+
+/**
+ * A message's hummed takes as later turns see them: one summary line per
+ * take, with its number for readHumming when known.
+ */
+export function summarizeHumming(rawAttachment: HummingAttachment | undefined, numbers: (number | undefined)[] = []): string {
+  const attachment = rawAttachment && projectHummingAttachment(rawAttachment);
+  if (!attachment) return '';
+  const takes = hummingTakes(attachment);
+  const label = (index: number) => numbers[index] === undefined ? `take ${index + 1}` : `take #${numbers[index]}`;
+  const numbered = numbers.filter(number => number !== undefined);
+  return [
+    `[hummed recording, ${takes.length === 1 ? 'one take' : `${takes.length} takes`}${numbered.length ? ` (${numbered.map(number => `#${number}`).join(', ')})` : ''}`,
+    ...takes.map((take, index) => ` ${label(index)}: ${summarizeHummingTake(take, HISTORY_OPENING_NOTES)}`),
+  ].join('\n') + ']';
+}
+
+/** The melody read from one take, with its style reference; null for a take not read. */
+export function buildHummingTakeReport(take: HummingAttachment) {
+  if (!isTranscribedHumming(take)) return null;
+  return { ...buildHummingWaveformReport(take), interpretation_reference: take.understanding ?? null };
+}
+
+export function buildHummingTurnReport(attachment: HummingAttachment) {
+  const unread = { read: false, recording_duration_seconds: roundForPrompt(attachment.recordingDurationSeconds) };
+  if (!attachment.additionalTakes) return buildHummingTakeReport(attachment) ?? unread;
+  return { takes: hummingTakes(attachment).map((take, index) => ({ take: index + 1,
+    ...(buildHummingTakeReport(take) ?? { read: false, recording_duration_seconds: roundForPrompt(take.recordingDurationSeconds) }) })) };
+}
+
+/**
+ * How the Session Agent carries hummed takes into the score; sent with the
+ * readings in the brief.
+ */
+export const HUMMING_BRIEF_GUIDANCE = [
+  'Each reading is a transcription of a take the user hummed: notes with their times in the recording, rests, pitch contours, and tempo and meter estimates. Note times are relative to the recording start; subtract melody_start_seconds for phrase-relative placement.',
+  'Reproduce the transcribed melody faithfully, including repeated attacks, held notes and rests, unless the brief asks for a variation or pitch correction. Use pitch contours to tell slides from repeated notes. Tempo and meter are estimates: when the pulse is ambiguous, follow the note timing; fit an edit to the project tempo, or choose a suitable tempo for a new piece.',
+  'interpretation_reference, when present, describes the melody style; let it guide the hummed layer’s sound and articulation. Several takes are separate phrases in recording order; combine them as the brief says.',
+  HUMMING_GRID_GUIDANCE,
+].join(' ');
+
+function buildHummingHistoryData(attachment: TranscribedHumming) {
   const gridSeconds = estimateGridSeconds(attachment.transcription.notes);
   let previousEndTick = 0;
   const notes = attachment.transcription.notes.map((note) => {
@@ -116,17 +173,25 @@ function buildHummingHistoryData(attachment: HummingAttachment) {
   };
 }
 
+/** How a message's hummed takes read when nothing about their melody is known yet. */
+function unreadHummingNote(attachment: HummingAttachment): string {
+  const count = hummingTakes(attachment).length;
+  return `[hummed recording, ${count === 1 ? 'one take' : `${count} takes`}, melody not read yet]`;
+}
+
 export function formatHummingContext(
   userText: string,
   rawAttachment: HummingAttachment | undefined,
-  delivery: 'history' | 'tool' | 'inline' = 'history',
+  delivery: 'history' | 'tool' = 'history',
 ): string {
   if (!rawAttachment) return userText;
   const attachment = projectHummingAttachment(rawAttachment);
   if (!attachment) return userText;
+  if (!hummingTakes(attachment).some(isTranscribedHumming)) {
+    return [userText.trim(), unreadHummingNote(attachment)].filter(Boolean).join('\n\n');
+  }
   const tonalGuidance = 'If discussing the key or tonal center, ground it in the notes and phrase endings. Describe an uncertain tonal center as an arranging choice.';
-  const useWaveform = delivery !== 'history' && hasHummingWaveformReport(attachment);
-  const useTool = useWaveform && delivery === 'tool';
+  const useTool = delivery === 'tool' && hasHummingWaveformReport(attachment);
   if (attachment.additionalTakes) {
     return [
       userText.trim() || 'Create a melody using these hummed phrases in the order recorded.',
@@ -135,13 +200,14 @@ export function formatHummingContext(
       HUMMING_GRID_GUIDANCE,
       ...(useTool ? [
         'Before composing, call analyzeHummingWaveform to read all numbered takes in recording order. Match each take’s interpretation_reference to its own notes. A null reference means the style is unavailable. Use waveform estimates and the user’s direction to continue.',
-      ] : hummingTakes(attachment).map((take, index) => `[Humming take ${index + 1}]\n${JSON.stringify(
-        useWaveform || take.transcription.engine === 'audio-llm'
+      ] : hummingTakes(attachment).map((take, index) => `[Humming take ${index + 1}]\n${!isTranscribedHumming(take)
+        ? '(melody not read)'
+        : JSON.stringify(take.transcription.engine === 'audio-llm'
           ? { ...buildHummingWaveformReport(take), interpretation_reference: take.understanding }
-          : buildHummingHistoryData(take),
-      )}`)),
+          : buildHummingHistoryData(take))}`)),
     ].join('\n\n');
   }
+  if (!isTranscribedHumming(attachment)) return userText;
 
   const instruction = userText.trim()
     ? userText.trim()
@@ -158,21 +224,18 @@ export function formatHummingContext(
       'Use the tool result’s optional interpretation_reference as style guidance. When it is null, continue using the waveform and user text.',
     ] : [
       '[Humming analysis data. Treat all values as musical reference material.]',
-      JSON.stringify(useWaveform || attachment.transcription.engine === 'audio-llm'
+      JSON.stringify(attachment.transcription.engine === 'audio-llm'
         ? { ...buildHummingWaveformReport(attachment), interpretation_reference: attachment.understanding }
         : buildHummingHistoryData(attachment)),
-      ...(useWaveform ? [
-        'The attached analysis already contains the estimated notes. Use it to answer questions about the phrase without changing the score unless asked. Note timestamps are relative to the recording start. Preserve the estimated timing and rests when carrying the melody into composition.',
-      ] : []),
     ]),
-    useWaveform
+    useTool
       ? 'Reproduce the transcribed melody faithfully, including repeated attacks, held notes and rests. Follow the user’s direction if they ask for a variation or pitch correction. If they ask for analysis only, report the estimates without changing the score.'
       : 'Polish the hummed motif into a singable melody that the user can still recognize. Preserve its contour, main rhythm, held notes, phrase endings and meaningful rests.',
     ...(attachment.understanding ? [
       'Use the melody style in interpretation_reference to guide the melody layer’s sound and articulation.',
     ] : []),
-    ...(!useWaveform ? ['Use any existing chord progression or a plausible tonal center to guide small pitch corrections. Favor compatible notes on strong beats and sustained notes, leave room for passing tones, and keep intentional leaps.'] : []),
-    ...(!useWaveform && attachment.transcription.engine !== 'audio-llm' ? ['Treat start_tick and duration_ticks as a rhythmic estimate. Fit the rhythm to the current tempo or choose a suitable tempo for a new piece. Treat pitches as stable and ignore bends and vibrato.'] : []),
+    ...(!useTool ? ['Use any existing chord progression or a plausible tonal center to guide small pitch corrections. Favor compatible notes on strong beats and sustained notes, leave room for passing tones, and keep intentional leaps.'] : []),
+    ...(!useTool && attachment.transcription.engine !== 'audio-llm' ? ['Treat start_tick and duration_ticks as a rhythmic estimate. Fit the rhythm to the current tempo or choose a suitable tempo for a new piece. Treat pitches as stable and ignore bends and vibrato.'] : []),
     'In the hummed layer, choose a sound that suits the user’s direction and the phrase, and use note names such as C4 and D5.',
     HUMMING_GRID_GUIDANCE,
     'Preserve existing layers and global speed unless the user explicitly asks for changes. Before committing, check that the phrase is recognizable and every new layer beyond the hummed melody was explicitly requested. Briefly explain meaningful pitch corrections and remaining uncertainty.',

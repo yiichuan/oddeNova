@@ -1,6 +1,7 @@
-import type { HummingAttachment, LocalHummingDraft } from '../../../types/humming';
+import type { HummingAttachment, LocalHummingDraft, TranscribedHumming } from '../../../types/humming';
 
-export function hummingAttachment(): HummingAttachment {
+/** A take Router has read: the recording with its melody. */
+export function hummingAttachment(): TranscribedHumming {
   return {
     kind: 'humming', schemaVersion: 1,
     id: '11111111-1111-4111-8111-111111111111',
@@ -12,6 +13,12 @@ export function hummingAttachment(): HummingAttachment {
       warnings: [],
     },
   };
+}
+
+/** A take as it is sent: the recording alone, melody not read yet. */
+export function hummingRecording(): HummingAttachment {
+  const { id, kind, schemaVersion, recordingDurationSeconds } = hummingAttachment();
+  return { kind, schemaVersion, id, recordingDurationSeconds };
 }
 
 export function hummingDraft(sessionId = 'source', ownerKey = 'guest'): LocalHummingDraft {

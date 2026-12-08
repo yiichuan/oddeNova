@@ -4,7 +4,7 @@ import type { TurnRef } from '../agent/router';
 import type { PieceIntent } from '../agent/piece-form';
 import type { LiveRouterProgress } from '../agent/progress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChatMessage, InputMode, ProgressKind } from './useChat';
+import type { ChatMessage, InputMode, MessageFindings, ProgressKind } from './useChat';
 import {
   openDB,
   getAllSessions,
@@ -1426,6 +1426,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
     });
   }, [ownerKey, updateSession]);
 
+  /** Keeps what Router found (on the web, in images) with the user message it was for. */
+  const setMessageFindings = useCallback((ref: TurnRef, findings: MessageFindings): void => {
+    updateSession(ref.sessionId, session => session.messages.some(message => message.id === ref.messageId && message.role === 'user')
+      ? { ...session, messages: session.messages.map(message => message.id === ref.messageId ? { ...message, ...findings } : message) }
+      : session);
+  }, [updateSession]);
+
   const hasSession = useCallback((id: string): boolean =>
     ownerKeyRef.current === ownerKey && sessionsRef.current.some(session => session.id === id), [ownerKey]);
 
@@ -2343,6 +2350,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     recordManualEdit,
     updateAgentReceipt,
     markAgentTurnPending,
+    setMessageFindings,
     hasSession,
     addProgress,
     appendToLastThinking,

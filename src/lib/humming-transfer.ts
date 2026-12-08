@@ -3,6 +3,8 @@ import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
 import type { ChatMessage } from '../hooks/useChat';
 import { isPieceIntent } from '../agent/piece-form.js';
+import { isWebImages, isWebResearchList, isWebSources } from './web-research.js';
+import { isImageReadingList } from './image-readings.js';
 import {
   BASIC_PITCH_MODEL_VERSION,
   HUMMING_AGENT_PREPROCESSING_VERSION,
@@ -69,6 +71,8 @@ const MESSAGE_KEYS = new Set([
   'selectedChoice',
   'layerNotes',
   'intent',
+  'webResearch',
+  'imageReadings',
   // Briefly stored on committing messages (an agent-written section view);
   // still accepted from older sessions, but no longer carried along.
   'sectionCode',
@@ -132,9 +136,6 @@ export function projectHummingAttachment(value: unknown): HummingAttachment | nu
     schemaVersion,
     id,
     recordingDurationSeconds,
-    trimStartSeconds,
-    melodyDurationSeconds,
-    transcription,
     understanding: rawUnderstanding,
   } = value;
   if (
@@ -145,7 +146,55 @@ export function projectHummingAttachment(value: unknown): HummingAttachment | nu
     || !finite(recordingDurationSeconds)
     || recordingDurationSeconds <= 0
     || recordingDurationSeconds > HUMMING_RECORDING_LIMIT_SECONDS
-    || !finite(trimStartSeconds)
+  ) return null;
+
+  const understanding = parseMusicUnderstanding(rawUnderstanding);
+  if (rawUnderstanding !== undefined && (
+    !isRecord(rawUnderstanding)
+    || !hasOnlyKeys(rawUnderstanding, UNDERSTANDING_KEYS)
+    || !understanding
+    || Object.values(rawUnderstanding).some(value => typeof value !== 'string' || !value.trim() || value.length > 1200)
+  )) return null;
+
+  // A take not read yet carries the recording alone.
+  const melody = value.transcription === undefined
+    && value.trimStartSeconds === undefined && value.melodyDurationSeconds === undefined
+    ? {}
+    : projectMelody(value, recordingDurationSeconds);
+  if (!melody) return null;
+
+  const attachment: HummingAttachment = {
+    kind: 'humming',
+    schemaVersion: HUMMING_SCHEMA_VERSION,
+    id,
+    recordingDurationSeconds,
+    ...melody,
+    ...(understanding ? { understanding } : {}),
+  };
+  if (new Blob([JSON.stringify(attachment)]).size > HUMMING_MAX_ATTACHMENT_BYTES) return null;
+  if (value.additionalTakes !== undefined) {
+    if (!Array.isArray(value.additionalTakes) || value.additionalTakes.length === 0
+      || value.additionalTakes.length >= HUMMING_MAX_TAKES) return null;
+    const ids = new Set([attachment.id]);
+    const takes: HummingAttachment[] = [];
+    for (const raw of value.additionalTakes) {
+      if (!isRecord(raw) || 'additionalTakes' in raw) return null;
+      const take = projectHummingAttachment(raw);
+      if (!take || ids.has(take.id)) return null;
+      ids.add(take.id);
+      takes.push(take);
+    }
+    attachment.additionalTakes = takes;
+  }
+  return attachment;
+}
+
+/** The melody read from a take: where it sits in the recording and its notes. */
+function projectMelody(value: Record<string, unknown>, recordingDurationSeconds: number)
+  : Pick<HummingAttachment, 'trimStartSeconds' | 'melodyDurationSeconds' | 'transcription'> | null {
+  const { trimStartSeconds, melodyDurationSeconds, transcription } = value;
+  if (
+    !finite(trimStartSeconds)
     || trimStartSeconds < 0
     || !finite(melodyDurationSeconds)
     || melodyDurationSeconds <= 0
@@ -186,45 +235,15 @@ export function projectHummingAttachment(value: unknown): HummingAttachment | nu
   for (let index = 1; index < notes.length; index += 1) {
     if (notes[index]!.startSeconds < notes[index - 1]!.startSeconds) return null;
   }
-
-  const understanding = parseMusicUnderstanding(rawUnderstanding);
-  if (rawUnderstanding !== undefined && (
-    !isRecord(rawUnderstanding)
-    || !hasOnlyKeys(rawUnderstanding, UNDERSTANDING_KEYS)
-    || !understanding
-    || Object.values(rawUnderstanding).some(value => typeof value !== 'string' || !value.trim() || value.length > 1200)
-  )) return null;
-
-  const attachment: HummingAttachment = {
-    kind: 'humming',
-    schemaVersion: HUMMING_SCHEMA_VERSION,
-    id,
-    recordingDurationSeconds,
+  return {
     trimStartSeconds,
     melodyDurationSeconds,
-    ...(understanding ? { understanding } : {}),
     transcription: {
       ...engineMetadata,
       notes: notes as HummingNote[],
       warnings: [...new Set(transcription.warnings as HummingWarning[])],
     },
   };
-  if (new Blob([JSON.stringify(attachment)]).size > HUMMING_MAX_ATTACHMENT_BYTES) return null;
-  if (value.additionalTakes !== undefined) {
-    if (!Array.isArray(value.additionalTakes) || value.additionalTakes.length === 0
-      || value.additionalTakes.length >= HUMMING_MAX_TAKES) return null;
-    const ids = new Set([attachment.id]);
-    const takes: HummingAttachment[] = [];
-    for (const raw of value.additionalTakes) {
-      if (!isRecord(raw) || 'additionalTakes' in raw) return null;
-      const take = projectHummingAttachment(raw);
-      if (!take || ids.has(take.id)) return null;
-      ids.add(take.id);
-      takes.push(take);
-    }
-    attachment.additionalTakes = takes;
-  }
-  return attachment;
 }
 
 export function hummingTakes(attachment?: HummingAttachment): HummingAttachment[] {
@@ -250,6 +269,8 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
   if (value.intent !== undefined && !isPieceIntent(value.intent)) return false;
+  if (value.webResearch !== undefined && (value.role !== 'user' || !isWebResearchList(value.webResearch))) return false;
+  if (value.imageReadings !== undefined && (value.role !== 'user' || !isImageReadingList(value.imageReadings))) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
   if (value.sectionCode !== undefined && typeof value.sectionCode !== 'string') return false;
   if (value.revisionId !== undefined && typeof value.revisionId !== 'string') return false;
@@ -258,13 +279,15 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.progressKind !== undefined && typeof value.progressKind !== 'string') return false;
   const routerProgress = value.routerProgress;
   if (routerProgress !== undefined && (!isRecord(routerProgress)
-    || !Object.keys(routerProgress).every(key => ['kind', 'title', 'detail', 'summary', 'application', 'durationMs', 'toolAction'].includes(key))
+    || !Object.keys(routerProgress).every(key => ['kind', 'title', 'detail', 'summary', 'application', 'durationMs', 'toolAction', 'sources', 'images'].includes(key))
     || !['plan', 'tool', 'strategy', 'operation'].some(kind => kind === routerProgress.kind)
     || typeof routerProgress.title !== 'string'
     || (routerProgress.detail !== undefined && typeof routerProgress.detail !== 'string')
     || (routerProgress.summary !== undefined && typeof routerProgress.summary !== 'string')
     || (routerProgress.application !== undefined && typeof routerProgress.application !== 'string')
     || (routerProgress.toolAction !== undefined && typeof routerProgress.toolAction !== 'string')
+    || (routerProgress.sources !== undefined && !isWebSources(routerProgress.sources))
+    || (routerProgress.images !== undefined && !isWebImages(routerProgress.images))
     || (routerProgress.durationMs !== undefined
       && (!finite(routerProgress.durationMs) || Number(routerProgress.durationMs) < 0)))) return false;
   if (value.toolName !== undefined && typeof value.toolName !== 'string') return false;
@@ -296,6 +319,8 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),
+    ...(value.webResearch !== undefined ? { webResearch: value.webResearch } : {}),
+    ...(value.imageReadings !== undefined ? { imageReadings: value.imageReadings } : {}),
     ...(humming ? { humming } : {}),
     ...(value.code !== undefined ? { code: value.code } : {}),
     ...(value.revisionId !== undefined ? { revisionId: value.revisionId } : {}),

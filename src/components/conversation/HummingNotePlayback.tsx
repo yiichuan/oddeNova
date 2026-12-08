@@ -3,11 +3,11 @@ import { Download, Play, Square } from 'lucide-react';
 import { buildHummingWaveformReport } from '../../lib/humming-context';
 import { encodeHummingMidi } from '../../lib/humming-midi';
 import { t, zh } from '../../lib/i18n';
-import type { HummingAttachment, LocalHummingDraft } from '../../types/humming';
+import type { LocalHummingDraft, TranscribedHumming } from '../../types/humming';
 
 export default function HummingNotePlayback({ draft, analysis, disabled }: {
   draft: LocalHummingDraft;
-  analysis: HummingAttachment;
+  analysis: TranscribedHumming;
   disabled: boolean;
 }) {
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);

@@ -1,7 +1,7 @@
 import { Midi } from '@tonejs/midi';
-import type { HummingAttachment } from '../types/humming';
+import type { TranscribedHumming } from '../types/humming';
 
-export function encodeHummingMidi(analysis: HummingAttachment): Uint8Array<ArrayBuffer> {
+export function encodeHummingMidi(analysis: TranscribedHumming): Uint8Array<ArrayBuffer> {
   const midi = new Midi();
   // A fixed tempo gives DAWs a grid while keeping the detected times in seconds.
   midi.header.setTempo(120);

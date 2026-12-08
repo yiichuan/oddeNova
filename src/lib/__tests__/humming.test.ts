@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { decodeHummingMelody } from '../humming-decoder';
 import { noteFramesToTime, outputToNotesPoly } from '@spotify/basic-pitch';
-import { buildHummingTurnReport, formatHummingContext } from '../humming-context';
+import { buildHummingTurnReport, formatHummingContext, summarizeHumming } from '../humming-context';
 import { isSafeChatMessageTransfer, projectChatMessageForTransfer } from '../humming-transfer';
 import { conversationHistoryFromMessages } from '../conversation-history';
-import { hummingAttachment } from './fixtures/humming';
+import { hummingAttachment, hummingRecording } from './fixtures/humming';
 
 describe('humming melody and transfer', () => {
   it('preserves ordered takes across transfer and includes each phrase in the agent context', () => {
@@ -28,6 +28,17 @@ describe('humming melody and transfer', () => {
     expect(isSafeChatMessageTransfer({
       ...message, humming: { ...first, additionalTakes: [{ ...second, blob: new Blob() }] },
     })).toBe(false);
+  });
+
+  it('carries a take not read yet as the recording alone, and only with all of its melody once read', () => {
+    const recording = hummingRecording();
+    const message = { id: 'user-1', role: 'user' as const, content: 'play it', timestamp: 1, humming: recording };
+    expect(projectChatMessageForTransfer(message).humming).toEqual(recording);
+    expect(isSafeChatMessageTransfer({ ...message, humming: { ...recording, trimStartSeconds: 0 } })).toBe(false);
+    expect(formatHummingContext('play it', recording)).toBe('play it\n\n[hummed recording, one take, melody not read yet]');
+    expect(buildHummingTurnReport(recording)).toEqual({ read: false, recording_duration_seconds: 5 });
+    expect(formatHummingContext('', { ...hummingAttachment(), additionalTakes: [{ ...recording, id: '22222222-2222-4222-8222-222222222222' }] }))
+      .toMatch(/\[Humming take 1\]\n\{[\s\S]+\[Humming take 2\]\n\(melody not read\)/);
   });
 
   it('keeps every SDK note, including simultaneous pitches and repeated attacks', () => {
@@ -98,12 +109,13 @@ describe('humming melody and transfer', () => {
     expect(isSafeChatMessageTransfer(restored)).toBe(true);
     const style = { melodyStyle: reference.melodyStyle };
     expect(restored.humming).toEqual({ ...message.humming, understanding: style });
-    const context = conversationHistoryFromMessages([restored])[0].content;
-    expect(context).toContain('"pitch":"C4"');
-    expect(context).toContain('Use the melody style in interpretation_reference');
-    expect(context).toContain('only when the user explicitly requests it in this turn');
-    const data = JSON.parse(context.split('\n').find(line => line.startsWith('{'))!);
-    expect(data.interpretation_reference).toEqual(style);
+    // Later turns get the takes themselves and summarize them; the note data stays out of the text.
+    const [turn] = conversationHistoryFromMessages([restored]);
+    expect(turn.content).toBe('');
+    expect(turn.humming).toEqual(restored.humming);
+    expect(summarizeHumming(turn.humming, [3])).toBe(
+      '[hummed recording, one take (#3)\n take #3: 1 notes over 4.1 s, range C4; opens C4; style: Mellow folk with a fingerpicked guitar lead]',
+    );
     expect(isSafeChatMessageTransfer({
       ...message, humming: { ...message.humming, understanding: { ...reference, notes: 'G8' } },
     })).toBe(false);
