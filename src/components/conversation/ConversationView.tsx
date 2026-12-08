@@ -396,7 +396,7 @@ function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
   // Only the takes Router read have a melody to summarize.
   if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
   return (
-    <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary" aria-label={t('hummingAnalysisSummary')}>
+    <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary [@media(max-width:460px)]:text-base" aria-label={t('hummingAnalysisSummary')}>
       <p className="font-medium text-text-primary">{t('hummingAnalysisSummary')}</p>
       <p className="mb-1 text-xs text-text-muted">
         {t('hummingWaveformReadComplete')}
@@ -1654,7 +1654,7 @@ export default function ConversationView({
     // status — don't keep them in the conversation stream once the tool
     // call is done.
     if (msg.progressKind === 'tool_call' && msg.toolName === 'analyzeHummingWaveform') {
-      return <div key={msg.id} data-progress-message={msg.id} className="px-2 text-sm text-text-muted">{t('hummingReadingWaveform')}</div>;
+      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{t('hummingReadingWaveform')}</div>;
     }
     if (msg.progressKind === 'tool_call' || msg.progressKind === 'commit') {
       return null;

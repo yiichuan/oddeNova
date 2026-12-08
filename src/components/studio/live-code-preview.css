@@ -13,7 +13,7 @@
 
 .live-code-row {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
+  grid-template-columns: var(--code-editor-gutter-width, 72px) minmax(0, 1fr);
 }
 
 .live-code-gutter {

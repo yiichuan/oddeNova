@@ -212,7 +212,7 @@ export default function HummingAudioPlayer({
             }}
             aria-label={`${t(isPlaying ? 'stop' : playbackError ? 'hummingRetryPlayback' : 'play')} ${attachmentLabel}`}
             data-playing={isPlaying}
-            className="chat-input-outline humming-attachment-card flex h-7 max-w-full items-center gap-1.5 overflow-hidden rounded-md bg-conversation-surface pl-2 pr-4 text-base text-text-primary md:text-sm disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-brand-accent"
+            className="chat-input-outline humming-attachment-card flex h-7 max-w-full items-center gap-1.5 overflow-hidden rounded-md bg-conversation-surface pl-2 pr-4 text-sm text-text-primary [@media(max-width:460px)]:h-8 [@media(max-width:460px)]:text-base disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-brand-accent"
           >
             <span
               aria-hidden="true"

@@ -52,7 +52,7 @@ export function CodeViewToggle({ view, pending, onChange }: {
                 ? <LoaderCircle aria-hidden="true" data-testid="code-view-loading" className="h-3.5 w-3.5 animate-spin" />
                 : <Icon aria-hidden="true" className="h-3.5 w-3.5" />}
               <span aria-hidden="true"
-                className="pointer-events-none absolute right-0 top-full mt-1.5 hidden w-max max-w-[220px] rounded-md border border-border bg-conversation-surface px-2 py-1 text-left text-[11px] leading-snug text-text-primary shadow-sm group-hover:block">
+                className="pointer-events-none absolute right-0 top-full mt-1.5 hidden w-max max-w-[220px] rounded-md border border-border bg-conversation-surface px-2 py-1 text-left text-[11px] leading-snug text-text-primary shadow-sm [@media(hover:hover)]:group-hover:block">
                 {description}
               </span>
             </button>

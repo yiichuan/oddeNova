@@ -2703,10 +2703,10 @@ html[data-theme='light'] .history-search-field {
 
 :root {
   --code-editor-font-size: 13px;
+  --code-editor-gutter-width: 72px;
 }
 
 .cm-editor {
-  --code-editor-gutter-width: 72px;
   --code-editor-horizontal-scrollbar-height: 0px;
 
   height: 100%;
@@ -3323,7 +3323,7 @@ html[data-theme='light'] .reasoning-jump-latest:hover {
    same threshold stated twice, once where JS can read it and once where CSS
    can. */
 @media (max-width: 460px) {
-  .cm-editor {
+  :root {
     --code-editor-gutter-width: 44px;
   }
 

@@ -8,7 +8,7 @@ export function SampleSearchSummary({ items }: { items: SampleSearchSummaryItem[
   const remaining = items.length - 2;
 
   return (
-    <div className="mt-1.5 text-sm text-text-secondary" data-sample-search-summary>
+    <div className="mt-1.5 text-sm text-text-secondary [@media(max-width:460px)]:text-base" data-sample-search-summary>
       <ul className="space-y-2">
         {(expanded ? items : items.slice(0, 2)).map(({ query, labels }, index) => (
           <li key={index} className="[overflow-wrap:anywhere]">

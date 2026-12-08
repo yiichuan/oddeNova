@@ -85,7 +85,7 @@ function Disclosure({ kind, label, live = false, children }: {
   children: ReactNode;
 }) {
   return (
-    <details open={live} className="group/router min-w-0 px-2 text-sm text-text-secondary"
+    <details open={live} className="group/router min-w-0 px-2 text-sm text-text-secondary [@media(max-width:460px)]:text-base"
       data-router-progress={kind} data-live-router-progress={live || undefined}>
       <summary
         className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded py-0.5 hover:text-text-primary [&::-webkit-details-marker]:hidden"
@@ -186,7 +186,7 @@ function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live
   const markBroken = (url: string) => setBroken(current => new Set(current).add(url));
   return (
     <div data-router-progress={entry.kind} data-live-router-progress={live || undefined}
-      data-router-tool-action={entry.toolAction} className="min-w-0 px-2 text-sm leading-relaxed">
+      data-router-tool-action={entry.toolAction} className="min-w-0 px-2 text-sm leading-relaxed [@media(max-width:460px)]:text-base">
       <div data-router-tool-title className="flex items-start gap-1.5 text-text-secondary/60 [&>svg]:mt-[calc((1lh_-_14px)/2)]">
         <ToolIcon entry={entry} />
         <span className="min-w-0"><MusicText text={label} /></span>
@@ -224,7 +224,7 @@ export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize
   return (
     <div className="px-2">
       <button type="button" data-action-process-toggle={id} aria-expanded={expanded} onClick={onToggle}
-        className="flex items-center gap-1.5 text-sm text-text-secondary/60 hover:text-text-secondary transition-colors">
+        className="flex items-center gap-1.5 text-sm text-text-secondary/60 hover:text-text-secondary transition-colors [@media(max-width:460px)]:text-base">
         <span>{t('actionsTitle')}</span>
         {duration && <span>· {duration}</span>}
         <ChevronRightIcon size={markSize}
