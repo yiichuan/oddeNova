@@ -53,6 +53,7 @@ docs/superpowers/
 docs/research/
 docs/design/*
 !docs/design/router-session-architecture.zh.md
+!docs/design/score-code-sync.zh.md
 docs/draft/
 .superpowers/
 .agents/
