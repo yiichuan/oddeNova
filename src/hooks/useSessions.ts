@@ -4,7 +4,7 @@ import type { TurnRef } from '../agent/router';
 import type { PieceIntent } from '../agent/piece-form';
 import type { LiveRouterProgress } from '../agent/progress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChatMessage, InputMode, MessageFindings, ProgressKind } from './useChat';
+import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings, ProgressKind } from './useChat';
 import {
   openDB,
   getAllSessions,
@@ -48,8 +48,8 @@ import {
   type PendingSessionOperations,
 } from '../lib/session-sync-storage';
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
-import type { HummingAttachment } from '../types/humming';
 import { deleteHummingDataForSession } from '../lib/humming-storage';
+import { draftBaseCode } from '../lib/draft-diff';
 
 async function deleteLocalSessionAndHummingData(
   id: string,
@@ -509,7 +509,10 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
 export function applyTruncate(s: Session, targetMessageId: string): Session {
   const index = s.messages.findIndex((m) => m.id === targetMessageId);
   if (index === -1) return s;
-  const messages = s.messages.slice(0, index);
+  // The edit version immediately before its user message belongs to that send.
+  // Rolling back the send returns the edit to the working draft.
+  const submittedEdit = s.messages[index].role === 'user' && s.messages[index - 1]?.manualEdit;
+  const messages = s.messages.slice(0, submittedEdit ? index - 1 : index);
   return {
     ...s,
     messages,
@@ -1234,7 +1237,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [getApply]);
 
   const addUserMessage = useCallback(
-    (content: string, sessionId?: string, images?: ImageAttachment[], selectedChoice?: true, humming?: HummingAttachment): {
+    (content: string, { sessionId, images, selectedChoice, codeAtSend, humming }: AddUserMessageOptions = {}): {
       id: string;
       isFirstUserMessage: boolean;
     } => {
@@ -1252,6 +1255,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
       }
       const apply = getApply(sessionId);
       apply((s) => {
+        const baseCode = draftBaseCode(s.messages);
+        const manualEditCode = baseCode !== null && codeAtSend !== baseCode ? codeAtSend : undefined;
         const messages = [
           ...s.messages,
           {
@@ -1260,6 +1265,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
             images,
             content,
             ...(selectedChoice ? { selectedChoice } : {}),
+            ...(manualEditCode !== undefined ? { manualEditCode } : {}),
             timestamp: Date.now(),
             ...(humming ? { humming } : {}),
           },

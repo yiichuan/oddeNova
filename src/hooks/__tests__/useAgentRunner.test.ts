@@ -76,14 +76,14 @@ describe('runAgentTurn', () => {
   it('adds the user message by default', async () => {
     const deps = makeDeps();
     await runAgentTurn(makeInput({ text: 'hello' }), deps);
-    expect(deps.addUserMessage).toHaveBeenCalledWith('hello');
+    expect(deps.addUserMessage).toHaveBeenCalledWith('hello', { codeAtSend: 'CURRENT' });
   });
 
   it('marks messages sent from a stepwise choice', async () => {
     const deps = makeDeps();
     const text = 'Add a bass line';
     await runAgentTurn(makeInput({ text, selectedChoice: true, entryPoint: 'suggestion' }), deps);
-    expect(deps.addUserMessage).toHaveBeenCalledWith(text, undefined, true);
+    expect(deps.addUserMessage).toHaveBeenCalledWith(text, { selectedChoice: true, codeAtSend: 'CURRENT' });
   });
 
   it('hands a humming batch to the composer with the user text', async () => {
@@ -567,7 +567,7 @@ describe('routed turns', () => {
     const deps = makeRoutedDeps(router);
     await runAgentTurn(makeInput({ text: 'Hello' }), deps);
     expect(deps.addUserMessage).toHaveBeenCalledOnce();
-    expect(deps.addUserMessage).toHaveBeenCalledWith('Hello');
+    expect(deps.addUserMessage).toHaveBeenCalledWith('Hello', { codeAtSend: 'CURRENT' });
     expect(router.run).toHaveBeenCalledWith(expect.objectContaining({
       text: 'Hello', ref: expect.objectContaining({ sessionId: 'S1', messageId: 'message-1' }),
     }));

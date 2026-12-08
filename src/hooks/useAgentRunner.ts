@@ -12,7 +12,7 @@ import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
 import type { ConversationRequest, ConversationResult, EarlierHumming } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
-import type { ChatMessage, InputMode, MessageFindings } from './useChat';
+import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
 import { commitPlayback } from '../lib/playback-commit';
 import { isStepwiseChoice, parseNextSteps, stepwiseOptionMessage, stripNextSteps } from '../services/suggestions';
@@ -104,7 +104,7 @@ export interface AgentTurnDeps {
   isCurrentSession: (sessionId: string) => boolean;
   getCurrentCode: () => string;
   snapshotHistory: () => ConversationTurn[];
-  addUserMessage: (text: string, images?: ImageAttachment[], selectedChoice?: true, humming?: HummingAttachment) => {
+  addUserMessage: (text: string, options?: AddUserMessageOptions) => {
     id: string;
     isFirstUserMessage: boolean;
   } | undefined;
@@ -377,13 +377,12 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     : undefined;
 
   if (!input.skipAddMessage) {
-    const insertion = input.selectedChoice
-      ? deps.addUserMessage(input.text, undefined, true)
-      : input.humming
-        ? deps.addUserMessage(input.text, input.images, undefined, input.humming)
-        : input.images?.length
-          ? deps.addUserMessage(input.text, input.images)
-          : deps.addUserMessage(input.text);
+    const insertion = deps.addUserMessage(input.text, {
+      codeAtSend: beforeCode,
+      ...(input.selectedChoice ? { selectedChoice: input.selectedChoice } : {}),
+      ...(!input.selectedChoice && input.images?.length ? { images: input.images } : {}),
+      ...(!input.selectedChoice && input.humming ? { humming: input.humming } : {}),
+    });
     messageId = insertion?.id;
     if (insertion?.isFirstUserMessage) input.onFirstUserMessage?.(insertion.id);
   }
@@ -737,7 +736,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     isCurrentSession: (id) => id === currentIdRef.current,
     getCurrentCode: () => currentCode,
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
-    addUserMessage: (text, images, selectedChoice, humming) => sessions.addUserMessage(text, undefined, images, selectedChoice, humming),
+    addUserMessage: sessions.addUserMessage,
     recordManualEdit: (id, before, after) => sessions.recordManualEdit(id, before, after, t('manualEditReceipt')),
     addAssistantMessage: (text, code, id, revision, inputMode, layerNotes, turnId, ...intent) =>
       sessions.addAssistantMessage(text, code, id, revision, inputMode, layerNotes, turnId, ...intent),
