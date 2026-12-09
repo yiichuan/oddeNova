@@ -40,8 +40,10 @@ export function useVisualViewport(enabled: boolean) {
 }
 
 const DISCRETE_KEYBOARD_JUMP_PX = 100;
+const LARGE_VIEWPORT_PAN_PX = DISCRETE_KEYBOARD_JUMP_PX / 2;
 const KEYBOARD_HEIGHT_TRANSITION = 'height 250ms cubic-bezier(0.32, 0.72, 0, 1)';
 const DISMISS_RECONCILE_MS = 1000;
+const UNZOOMED_SCALE_EPSILON = 1.01;
 
 function prefersReducedMotion(): boolean {
   return typeof window.matchMedia === 'function'
@@ -100,6 +102,7 @@ export function useVisualViewportSync(
     let restHeight = visual.height;
     let predictingDismiss = false;
     let reconcileTimer: number | null = null;
+    let scrollResetRaf: number | null = null;
 
     const clearTransition = () => {
       if (el.style.transition) el.style.transition = '';
@@ -112,9 +115,36 @@ export function useVisualViewportSync(
       }
     };
 
+    const clearScrollResetRaf = () => {
+      if (scrollResetRaf !== null) {
+        window.cancelAnimationFrame(scrollResetRaf);
+        scrollResetRaf = null;
+      }
+    };
+
+    const isUnzoomed = () => (visual.scale ?? 1) <= UNZOOMED_SCALE_EPSILON;
+
+    // Even with `body { position: fixed }`, iOS Safari can pan the visual
+    // viewport (`offsetTop > 0`) whenever the keyboard shrinks `visual.height`
+    // below the layout viewport. Because this container is already sized to
+    // `visual.height`, keeping `offsetTop` at 0 avoids UIKit's native scroll-back
+    // animation fighting `el.style.top` / `height` when the keyboard dismisses.
+    const scheduleViewportScrollReset = () => {
+      if (!iOS || scrollResetRaf !== null || !isUnzoomed()) return;
+      if (visual.offsetTop <= 0 && window.scrollY <= 0) return;
+      scrollResetRaf = window.requestAnimationFrame(() => {
+        scrollResetRaf = null;
+        if (!isUnzoomed()) return;
+        if (visual.offsetTop > 0 || window.scrollY > 0) {
+          window.scrollTo(0, 0);
+        }
+      });
+    };
+
     const onTransitionEnd = (event: TransitionEvent) => {
       if (event.target === el && event.propertyName === 'height') {
         clearTransition();
+        scheduleViewportScrollReset();
       }
     };
 
@@ -162,6 +192,10 @@ export function useVisualViewportSync(
         el.style.height = `${height}px`;
       }
       lastWidth = width;
+
+      if (top > 0) {
+        scheduleViewportScrollReset();
+      }
     };
 
     const onFocusIn = (event: FocusEvent) => {
@@ -171,12 +205,25 @@ export function useVisualViewportSync(
         clearReconcileTimer();
         sync();
       }
+      scheduleViewportScrollReset();
     };
 
     const onFocusOut = (event: FocusEvent) => {
       if (!iOS) return;
       if (!isEditableTarget(event.target) || isEditableTarget(event.relatedTarget)) return;
       if (Number.isNaN(lastHeight) || restHeight - lastHeight < DISCRETE_KEYBOARD_JUMP_PX) return;
+
+      const pannedOffset = Math.max(visual.offsetTop, Number.isNaN(lastTop) ? 0 : lastTop);
+      if (isUnzoomed() && (visual.offsetTop > 0 || window.scrollY > 0)) {
+        clearScrollResetRaf();
+        window.scrollTo(0, 0);
+      }
+
+      // If the visual viewport is still heavily panned at blur time, UIKit is
+      // about to run a native scroll-back animation. Expanding `height` to
+      // `restHeight` immediately while `top` snaps to 0 pushes the header above
+      // the screen until that animation ends; wait for `visualViewport.resize`.
+      if (pannedOffset >= LARGE_VIEWPORT_PAN_PX) return;
 
       predictingDismiss = true;
       if (!prefersReducedMotion()) {
@@ -208,6 +255,7 @@ export function useVisualViewportSync(
     visual.addEventListener('scroll', sync, { passive: true });
     return () => {
       clearReconcileTimer();
+      clearScrollResetRaf();
       el.removeEventListener('transitionend', onTransitionEnd);
       el.removeEventListener('focusin', onFocusIn);
       el.removeEventListener('focusout', onFocusOut);

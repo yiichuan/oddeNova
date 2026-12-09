@@ -223,4 +223,86 @@ describe('useVisualViewportSync', () => {
     });
     expect(studio.style.height).toBe('455px');
   });
+
+  it('resets unzoomed iOS visual viewport pan back to 0 and skips predictive expand when heavily panned at blur', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const viewport = Object.assign(new EventTarget(), {
+      offsetTop: 0,
+      offsetLeft: 0,
+      width: 390,
+      height: 780,
+      scale: 1,
+    });
+    vi.stubGlobal('visualViewport', viewport);
+
+    function Studio() {
+      const ref = useRef<HTMLDivElement>(null);
+      useVisualViewportSync(ref, true);
+      return (
+        <div ref={ref} data-testid="studio">
+          <textarea data-testid="input" />
+        </div>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    act(() => root.render(<Studio />));
+    const studio = container.querySelector<HTMLElement>('[data-testid="studio"]')!;
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="input"]')!;
+
+    // Safari pans the visual viewport down while opening the keyboard.
+    act(() => {
+      viewport.height = 455;
+      viewport.offsetTop = 220;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(studio.style.top).toBe('220px');
+    expect(studio.style.height).toBe('455px');
+    expect(frames).toHaveLength(1);
+
+    // Next rAF resets the visual viewport pan to (0, 0).
+    act(() => frames.shift()!(0));
+    expect(scrollTo).toHaveBeenCalledWith(0, 0);
+
+    // While pinch-zoomed, do not fight user pan.
+    scrollTo.mockClear();
+    act(() => {
+      viewport.scale = 1.5;
+      viewport.offsetTop = 180;
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(frames).toHaveLength(0);
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    // If focusout still happens while heavily panned (e.g. before scrollTo settles),
+    // reset scroll immediately and wait for Safari's resize instead of expanding to 780px.
+    viewport.scale = 1;
+    viewport.offsetTop = 220;
+    act(() => {
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    });
+    expect(scrollTo).toHaveBeenCalledWith(0, 0);
+    expect(studio.style.height).toBe('455px');
+
+    // Once Safari settles resize with offsetTop=0, height restores smoothly.
+    act(() => {
+      viewport.offsetTop = 0;
+      viewport.height = 780;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(studio.style.top).toBe('0px');
+    expect(studio.style.height).toBe('780px');
+  });
 });

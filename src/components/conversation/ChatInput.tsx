@@ -517,8 +517,10 @@ export default function ChatInput({
   }, [prefill, prefillImages, focusTrigger]);
 
   useEffect(() => {
-    if (focusTrigger) textareaRef.current?.focus();
-  }, [focusTrigger]);
+    if (focusTrigger && textareaRef.current) {
+      focusComposer(textareaRef.current, preventKeyboardPan);
+    }
+  }, [focusTrigger, preventKeyboardPan]);
 
   const prevReplayRef = useRef<string | undefined>(undefined);
   useEffect(() => {
