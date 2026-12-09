@@ -307,6 +307,17 @@ describe('runAgent conversationHistory pass-through', () => {
     );
   });
 
+  it('names the model that answered, which the official proxy may have chosen', async () => {
+    openAIChatCreateMock.mockImplementation(async () => (async function* () {
+      yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: { content: 'compose' } }] };
+      yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: {} }] };
+    })());
+    await runAgent('写一段热血冒险风格的 BGM', '', undefined);
+    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    expect(await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []))
+      .toMatchObject({ servedBy: { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic' } });
+  });
+
   it('reads usage from an OpenAI stream tail chunk with no choices', async () => {
     openAIChatCreateMock.mockResolvedValueOnce((async function* () {
       yield { choices: [{ delta: { content: 'compose' } }] };

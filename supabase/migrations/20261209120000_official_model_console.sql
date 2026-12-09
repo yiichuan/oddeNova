@@ -27,6 +27,11 @@ alter table public.openrouter_usage enable row level security;
 revoke all on public.console_settings from anon, authenticated;
 revoke all on public.openrouter_usage from anon, authenticated;
 
+-- Granted outright: newer projects give service_role nothing on new tables
+-- by default, and the console's save then fails with 42501.
+grant select, insert, update, delete on public.console_settings to service_role;
+grant select, insert, update on public.openrouter_usage to service_role;
+
 -- Count one OpenRouter call for a user today, unless the day's limit is reached.
 -- Returns whether the call may go ahead. One statement, so concurrent calls
 -- cannot both take the last place.

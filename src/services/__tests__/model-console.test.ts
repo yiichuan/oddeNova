@@ -160,11 +160,11 @@ describe('console API', () => {
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: { message: 'This model is not available in your region.' } }, { status: 403 })));
     const res = makeRes();
-    await handleConsoleRequest(req('POST', { action: 'test', model: 'openrouter:anthropic/claude-fable-5.2' }), res as unknown as VercelResponse);
+    await handleConsoleRequest(req('POST', { action: 'test', model: 'openrouter:anthropic/claude-opus-5.5' }), res as unknown as VercelResponse);
     expect(res.statusCode).toBe(200);
     expect(res.body).toMatchObject({ ok: false, error: '403: This model is not available in your region.' });
     const sent = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
-    expect(sent).toMatchObject({ model: 'anthropic/claude-fable-5.2', reasoning: { effort: 'low' }, max_tokens: 8000 });
+    expect(sent).toMatchObject({ model: 'anthropic/claude-opus-5.5', reasoning: { effort: 'low' }, max_tokens: 8000 });
   });
 
   it('is reached through the official chat function', async () => {
