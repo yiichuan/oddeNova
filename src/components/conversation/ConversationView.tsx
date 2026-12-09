@@ -396,7 +396,7 @@ function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
   // Only the takes Router read have a melody to summarize.
   if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
   return (
-    <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary" aria-label={t('hummingAnalysisSummary')}>
+    <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary [@media(max-width:460px)]:text-base" aria-label={t('hummingAnalysisSummary')}>
       <p className="font-medium text-text-primary">{t('hummingAnalysisSummary')}</p>
       <p className="mb-1 text-xs text-text-muted">
         {t('hummingWaveformReadComplete')}
@@ -1654,7 +1654,7 @@ export default function ConversationView({
     // status — don't keep them in the conversation stream once the tool
     // call is done.
     if (msg.progressKind === 'tool_call' && msg.toolName === 'analyzeHummingWaveform') {
-      return <div key={msg.id} data-progress-message={msg.id} className="px-2 text-sm text-text-muted">{t('hummingReadingWaveform')}</div>;
+      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{t('hummingReadingWaveform')}</div>;
     }
     if (msg.progressKind === 'tool_call' || msg.progressKind === 'commit') {
       return null;
@@ -1688,7 +1688,8 @@ export default function ConversationView({
   const loadingStatus = isLoading ? (
     <div ref={liveStatusRef} data-live-reply-heading
       className={`relative shrink-0 px-1.5${reasoningWindowExpanded || sampleSearchSummary?.length ? ' pt-3' : ''}`}>
-      <div ref={liveStatusContentRef} className="flex items-start gap-1.5">
+      <div ref={liveStatusContentRef}
+        className={`flex items-start gap-1.5 ${bodyText} [&>.agent-stage-indicator]:mt-[calc((1lh_-_var(--spacing)*5)/2)]`}>
         <AgentStageIndicator stage={stage} operation={batch.operation} status={liveStatus} />
         <div className="min-w-0">
           {reasoningWindowAvailable ? (
@@ -1696,7 +1697,7 @@ export default function ConversationView({
               data-live-reasoning-toggle
               onClick={() => setReasoningCollapsed((v) => !v)}
               aria-expanded={reasoningWindowExpanded}
-              className={`flex min-w-0 items-center gap-1.5 text-left ${bodyText} text-text-muted transition-colors hover:text-text-secondary`}
+              className="flex min-w-0 items-center gap-1.5 text-left text-text-muted transition-colors hover:text-text-secondary"
               title={reasoningWindowExpanded ? t('collapseReasoning') : t('expandReasoning')}
             >
               <span data-live-reasoning-label className="min-w-0"><SoftBlurText text={liveStatusLabel} /></span>
@@ -1706,7 +1707,7 @@ export default function ConversationView({
               />
             </button>
           ) : (
-            <div role="status" className={`min-w-0 ${bodyText} text-text-muted`}>
+            <div role="status" className="min-w-0 text-text-muted">
               <SoftBlurText text={liveStatusLabel} />
             </div>
           )}

@@ -168,3 +168,25 @@ it('retains tool findings and their creative application when transferring a con
     ...message, routerProgress: { ...message.routerProgress, application: { text: 'Invalid' } },
   })).toBe(false);
 });
+
+it('preserves manual edit markers and legacy manualEditCode snapshots (including empty string) in transfers', () => {
+  const manualEditMsg = {
+    id: 'edit-1', role: 'assistant' as const, content: 'Edited by hand.', timestamp: 1,
+    code: 's("bd sd")', revisionId: 'rev-edit', manualEdit: true as const,
+  };
+  expect(isSafeChatMessageTransfer(manualEditMsg)).toBe(true);
+  expect(projectChatMessageForTransfer(manualEditMsg)).toEqual(manualEditMsg);
+  expect(isSafeChatMessageTransfer({ ...manualEditMsg, manualEdit: false })).toBe(false);
+
+  for (const manualEditCode of ['s("bd sd")', '']) {
+    const legacyUserMsg = {
+      id: 'user-edit', role: 'user' as const, content: 'add bass', timestamp: 2,
+      manualEditCode,
+    };
+    expect(isSafeChatMessageTransfer(legacyUserMsg)).toBe(true);
+    expect(projectChatMessageForTransfer(legacyUserMsg)).toEqual(legacyUserMsg);
+  }
+  expect(isSafeChatMessageTransfer({
+    id: 'user-bad', role: 'user', content: 'add bass', timestamp: 2, manualEditCode: 123,
+  })).toBe(false);
+});

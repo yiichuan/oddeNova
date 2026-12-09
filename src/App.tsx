@@ -2777,7 +2777,7 @@ export default function App() {
               pendingHumming={hummingInput.pendingSubmission}
               revisions={sessions.currentSession?.revisions}
               isLoading={isLoading}
-              onSelectChoice={pendingStepwiseChoice ? text => handleChatInstruction(text, 'choice') : undefined}
+              onSelectChoice={pendingStepwiseChoice && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
               onRollback={handleRollback}
               onBranch={sessions.branchFromMessage}
               onRetry={handleRetry}

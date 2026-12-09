@@ -541,6 +541,7 @@ const S: Record<string, readonly [string, string]> = {
   viewingVersion:['正在查看这一轮的版本 · 只读', 'Viewing this take · read-only'],
   backToMyEdits: ['返回我的修改', 'Back to my edits'],
   codeViewToggle: ['代码写法', 'Code view'],
+  codeViewHelp: ['代码视图说明', 'About code views'],
   readingStrudelDocs: ['查阅 Strudel 语法', 'Checking the Strudel reference'],
   readingStyleGuide: ['查阅风格知识', 'Reading the style guide'],
   codeViewTracks: ['按乐器分层：每个声部一条循环，同时叠加播放', 'By instrument: one looping layer per part, all playing together'],

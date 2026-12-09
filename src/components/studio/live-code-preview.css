@@ -1,7 +1,7 @@
 .live-code-preview {
   overflow-anchor: none;
   padding: var(--code-editor-bottom-gap) 16px 16px 0;
-  font: 13px / 2 'ABeeZee', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  font: var(--code-editor-font-size) / 2 'ABeeZee', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
   letter-spacing: .1em;
 }
 
@@ -13,7 +13,7 @@
 
 .live-code-row {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
+  grid-template-columns: var(--code-editor-gutter-width, 72px) minmax(0, 1fr);
 }
 
 .live-code-gutter {
@@ -74,10 +74,6 @@
 @keyframes live-code-blur-fade {
   from { filter: blur(3px); opacity: 0; }
   to { filter: blur(0); opacity: 1; }
-}
-
-@media (max-width: 640px) {
-  .live-code-preview { font-size: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
