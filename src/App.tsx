@@ -385,7 +385,6 @@ export default function App() {
 
   const {
     isMobile,
-    keyboardHeight,
     sidebarWidth,
     sidebarCollapsed,
     vizHeight,
@@ -399,9 +398,6 @@ export default function App() {
     setCodeSheetOpen,
     navDrawerOpen,
     setNavDrawerOpen,
-    shouldLiftBottomBar,
-    handleChatFocusChange,
-    handleCodeFocusChange,
   } = useLayout();
   useEffect(() => {
     currentIdRef.current = sessions.currentId;
@@ -792,7 +788,7 @@ export default function App() {
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
-  const syncViewport = useVisualViewport(isMobile && Boolean(guestImportSessions));
+  const mobileViewport = useVisualViewport(isMobile);
 
   const accountOverlays = (
     <>
@@ -821,7 +817,7 @@ export default function App() {
         // The editor's bottom fade uses z-index 240/250, so this app-level
         // progress dialog must sit above those masks.
         <div className="fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px]"
-          style={isMobile ? { top: syncViewport?.top ?? 0, height: syncViewport?.height ?? '100dvh', bottom: 'auto' } : undefined}
+          style={isMobile ? { top: mobileViewport?.top ?? 0, height: mobileViewport?.height ?? '100dvh', bottom: 'auto' } : undefined}
         >
           <div className={`bg-bg-secondary border border-border rounded-dialog w-[420px] max-w-[90vw] shadow-dialog-overlay ${isMobile ? 'p-4' : 'p-6'}`}>
             <h2 className="text-lg font-semibold text-text-primary mb-2">
@@ -2488,13 +2484,13 @@ export default function App() {
         )}
 
         {/* ── Studio ── */}
-        {/* Hidden rather than unmounted when another page is up. The window
-            below holds the editor the audio engine is bound to, so a shell
-            that swapped its pages out would stop the music every time you
-            went to look at something. `display: contents` while it is up, so
-            wrapping the three parts of the studio does not change how the
-            column lays them out. */}
-        <div className={onStudioPage ? 'contents' : 'hidden'}>
+        {/* The keyboard can pan and shrink the visible viewport independently.
+            Size the whole column to it so only the conversation loses space. */}
+        <div
+          data-mobile-studio-viewport={onStudioPage ? 'active' : undefined}
+          className={onStudioPage ? 'fixed inset-x-0 flex flex-col overflow-hidden' : 'hidden'}
+          style={{ top: mobileViewport?.top ?? 0, height: mobileViewport?.height ?? '100dvh' }}
+        >
           {/* ── Top Nav ── */}
           {/* Two doors and the mark between them: the navigation drawer on the
               left, the code window on the right. Everything either of them used
@@ -2602,11 +2598,7 @@ export default function App() {
           <div
             data-mobile-bottom-bar
             className="relative shrink-0 px-3 pt-3"
-            style={{
-              paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
-              transform: shouldLiftBottomBar ? `translateY(-${keyboardHeight}px)` : undefined,
-              transition: 'transform 0.3s ease-out',
-            }}
+            style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
           >
             {/* No rule between the reading and the field. It was drawn for the
                 row of controls that used to straddle it; with those gone the
@@ -2628,7 +2620,6 @@ export default function App() {
               prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
               prefillImages={rollbackImageDraft?.scope === imageScopeRef.current ? rollbackImageDraft.images : undefined}
               focusTrigger={inputFocusTrigger}
-              onFocusChange={handleChatFocusChange}
               inputMode={composerInputMode}
               choiceOptions={pendingStepwiseChoice?.options}
               suggestions={isVideoMode ? [] : visibleSuggestions}
@@ -2801,7 +2792,6 @@ export default function App() {
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
                 onUpdate={() => { void handleUpdate(); }}
-                onEditorFocusChange={handleCodeFocusChange}
                 vizEnabled={studioAnimationVisible}
                 vizCollapsed={vizCollapsed}
                 onToggleViz={toggleVizCollapsed}
