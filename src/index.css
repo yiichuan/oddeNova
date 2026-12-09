@@ -584,8 +584,6 @@ body {
       rgba(78, 78, 78, 0.6) 120%
     ),
     #0D0D0D;
-  backdrop-filter: blur(20px) saturate(120%);
-  -webkit-backdrop-filter: blur(20px) saturate(120%);
 }
 
 /* Preserve input focus/keyboard while the thinking popover is visible. */

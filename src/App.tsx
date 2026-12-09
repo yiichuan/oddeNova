@@ -72,7 +72,7 @@ import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
 import { withSessionTurnLock } from './lib/session-turn-lock';
-import { useVisualViewport } from './hooks/useVisualViewport';
+import { useVisualViewportSync } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
 import { useFeaturedPreview } from './hooks/useFeaturedPreview';
 import { featuredPlayer } from './services/featured-player';
@@ -843,7 +843,9 @@ export default function App() {
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
-  const mobileViewport = useVisualViewport(isMobile);
+  const mobileStudioRef = useRef<HTMLDivElement>(null);
+  const guestImportOverlayRef = useRef<HTMLDivElement>(null);
+  useVisualViewportSync(guestImportOverlayRef, isMobile && Boolean(guestImportSessions));
 
   const accountOverlays = (
     <>
@@ -871,8 +873,9 @@ export default function App() {
       {guestImportSessions && (
         // The editor's bottom fade uses z-index 240/250, so this app-level
         // progress dialog must sit above those masks.
-        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px]"
-          style={isMobile ? { top: mobileViewport?.top ?? 0, height: mobileViewport?.height ?? '100dvh', bottom: 'auto' } : undefined}
+        <div
+          ref={guestImportOverlayRef}
+          className={`fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px] ${isMobile ? 'top-0 h-[100dvh] bottom-auto' : ''}`}
         >
           <div className={`bg-bg-secondary border border-border rounded-dialog w-[420px] max-w-[90vw] shadow-dialog-overlay ${isMobile ? 'p-4' : 'p-6'}`}>
             <h2 className="text-lg font-semibold text-text-primary mb-2">
@@ -2500,6 +2503,7 @@ export default function App() {
      than in place of any of them: it holds the editor the audio engine is
      bound to. */
   const onStudioPage = !onFavoritesPage && !onFeaturedPage && !onAuditionPage;
+  useVisualViewportSync(mobileStudioRef, isMobile && onStudioPage);
   /* Which conversation the history list draws as open — a question about the
      page in front of the reader, not about which session is loaded.
      `sessions.currentId` is the second of those and stays set while a gallery is
@@ -2695,9 +2699,9 @@ export default function App() {
         {/* The keyboard can pan and shrink the visible viewport independently.
             Size the whole column to it so only the conversation loses space. */}
         <div
+          ref={mobileStudioRef}
           data-mobile-studio-viewport={onStudioPage ? 'active' : undefined}
-          className={onStudioPage ? 'fixed inset-x-0 flex flex-col overflow-hidden' : 'hidden'}
-          style={{ top: mobileViewport?.top ?? 0, height: mobileViewport?.height ?? '100dvh' }}
+          className={onStudioPage ? 'fixed inset-x-0 top-0 h-[100dvh] flex flex-col overflow-hidden' : 'hidden'}
         >
           {/* ── Top Nav ── */}
           {/* Two doors and the mark between them: the navigation drawer on the
