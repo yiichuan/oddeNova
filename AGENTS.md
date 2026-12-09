@@ -34,9 +34,11 @@ npm run printer:bridge                  # macOS: local Bluetooth Classic bridge 
 ```
 
 Pre-commit (husky + lint-staged) automatically runs `tsc --noEmit`, ESLint on
-staged `*.ts/*.tsx` (`--max-warnings=0`), and the full test suite. A commit
-that fails any of these did not happen — fix and re-commit, don't bypass with
-`--no-verify`.
+staged `*.ts/*.tsx` (`--max-warnings=0`), and the tests related to those files
+(`vitest related`, on half the cores). The full suite runs in CI on pull
+requests; run `npm test` yourself before a push when a change is broad. A
+commit that fails any of these did not happen — fix and re-commit, don't
+bypass with `--no-verify`.
 
 Eval harness (LLM-in-the-loop scoring of the agent prompts, requires API keys
 in `scripts/eval/.env`):
@@ -111,26 +113,40 @@ Key modules:
   `official`, `glm`) each map to a base URL, protocol (`anthropic` or
   `openai`), and model. `official` proxies through
   `api/official/v1/chat/completions.ts` (Vercel serverless / Vite dev
-  middleware) using a server-side key. Kimi's `/api/kimi/v1/chat/completions`
+  middleware) using a server-side key; a request naming its role
+  (`?role=session`) goes to the model `OFFICIAL_<ROLE>_MODEL` sets
+  (`server/official-model-route.ts`), on DeepSeek or OpenRouter; the
+  administrators' console at `/console` (`server/model-console.ts`, settings in
+  Supabase) sets the same and the OpenRouter limits, and wins over the
+  variables. Kimi's `/api/kimi/v1/chat/completions`
   route rewrites to that shared Vercel function with the Moonshot provider
   selected; Vite dev middleware handles it locally and forwards the user's
   `localStorage` key entered via `ApiKeyModal`. The other providers call their
   API directly with that user key.
 
 - **`src/services/strudel.ts`** + **`src/hooks/useStrudel.ts`** — wraps the
-  `superdough`/Strudel audio engine as a singleton. Components must go
-  through `useStrudel()`, never import `strudelService` directly, and never
-  construct `new AudioContext()` — context lifecycle is owned by superdough's
-  `getAudioContext()`/`setAudioContext()`.
+  `superdough`/Strudel audio engine as a singleton. Go through `useStrudel()`
+  for reactive engine state (`isPlaying`, `code`, `error`, etc.) and stateful
+  lifecycle actions (`play`, `stop`, `pause`, `setCode`, `undo`, `exportAudio`,
+  `attach`), since `useStrudel()` owns React state sync, undo history,
+  telemetry, and export guards. Direct `strudelService` calls are acceptable
+  in components for stateless imperative controls and high-frequency callbacks
+  (e.g. `setMasterVolume`, `sampleAudioSpectrum`, `seekPlayback`/`onSeek`,
+  editor toggles). Never construct `new AudioContext()` — context lifecycle is
+  owned by superdough's `getAudioContext()`/`setAudioContext()`.
 
-- **`src/prompts/`** — versioned system prompts. A completed prompt version is
-  immutable history; the current in-progress prompt version for one product
-  requirement may be edited repeatedly until that requirement is finished.
-  `active.ts` is the pointer to the current version; `system-prompt.ts` is a
-  forwarding shim and must never be edited directly. To change the prompt,
-  follow `docs/ai/edit-system-prompt.md` (create or reuse the
-  requirement's working `v{N+1}`, update its header comment, point `active.ts`
-  at it).
+- **`src/prompts/`** — every agent's system prompt (map in
+  `src/prompts/README.md`). The Session prompt is a versioned base plus
+  modules: `versions/v{N}.ts` (v32 on) holds only the generic part (identity,
+  Router contract, language, workflow, budget, commit rules) and the order in
+  which it assembles `modules/` (sample selection, composition and
+  arrangement, Strudel cheatsheet, code conventions; each `{ zh, en }`).
+  v31 and earlier are complete, frozen prompts. Edit a module in place for a
+  knowledge change; create or reuse the requirement's working `v{N+1}` only
+  for the generic part or the module set. `active.ts` is the pointer;
+  `system-prompt.ts` is a forwarding shim and must never be edited directly.
+  Follow `docs/ai/edit-system-prompt.md`. Router, session-execution, intent
+  classifier, sample-search and persona prompts sit beside it.
 
 - **`src/hooks/useSessions.ts`** + **`src/lib/session-storage.ts`** — multi-
   session state, persisted to IndexedDB (falls back to in-memory if
@@ -212,6 +228,12 @@ an upstream export rather than reaching in.
 ## Worktrees
 
 When creating a worktree, run `bash scripts/create-worktree.sh <path> <branch>` from the source checkout. It fetches `origin`, creates the branch from the latest `origin/main`, and copies the source checkout's `.env.local` into the new worktree. If a different base is explicitly requested, pass it as the third argument.
+
+## Prompt version comments
+
+`src/prompts/versions/v*.ts` 的文件头注释只保留该版本自身的变更说明，简要概括最终改动（模块的内容改动不写进版本注释，靠 Git 追溯）。
+创建新版本时替换复制来的说明，不保留或累加旧版本的注释；同一版本迭代时更新现有摘要，不追加过程日志。
+历史变更通过对应版本文件和 Git 历史追溯。
 
 ## Local Superpowers artifacts
 

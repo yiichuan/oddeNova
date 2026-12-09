@@ -36,14 +36,15 @@ Create a fresh daily batch of entry suggestions that users can send directly to 
 
 # Principles
 - Sound like a real person describing music they want, not a command menu.
+- Write for people with no music training: everyday words, no jargon they would have to look up.
 - Make the batch varied, vivid, and musically actionable.
 - Keep each Chinese and English value aligned to the same creative intent.
 
 # Knowledge
-Useful directions include mood, imagined scene, rhythm or onomatopoeia, genre, instrumentation, arrangement, tempo, and production texture. Cover several different directions instead of repeating one template.
+Useful directions include mood, imagined scene, a moment in daily life, rhythm or onomatopoeia, a familiar instrument, and how fast or calm it feels. Cover several different directions instead of repeating one template.
 
 # Guidance
-Return 10 objects. Mix accessible ideas with a few specific electronic-music or arrangement ideas. Prefer concrete sensory language over generic requests such as "make good music".
+Return 10 objects. Describe what the music feels or sounds like rather than naming techniques: "鼓点碎碎的、停不下来的跳舞音乐" rather than "来一段 Footwork，鼓点切碎". Leave out BPM numbers, niche genre names (Drum'n'Bass, Footwork, UK Garage), and production terms (sidechain, reverb, filter, chord names). Widely known words such as 钢琴, 吉他, 爵士 or 摇滚 are fine. Prefer concrete sensory language over generic requests such as "make good music".
 
 # Constraints
 - Output strict JSON only in this shape: {"items":[{"zh":"...","en":"..."}]}.

@@ -24,6 +24,18 @@ describe('parseScore — 基础结构', () => {
     expect(r.bpm).toBe(100);
   });
 
+  it('顶部注释写了 BPM 时按它读速度，不按每小节 4 拍反推（5/4、3/4）', () => {
+    expect(parseScore('// Five Notes | BPM: 84\nsetcpm(16.8)\nstack(note("a3"))').bpm).toBe(84);
+    expect(parseScore('// 生日快乐 | BPM: 100\nsetcpm(33.333)\nstack(note("e4"))').bpm).toBe(100);
+    expect(parseScore('// Five Notes | BPM: 84\nstack(note("a3"))').bpm).toBeNull();
+  });
+
+  it('顶部注释写了拍号时按拍号和实际速度算 BPM，手改 setcpm 后注释过时也读对', () => {
+    expect(parseScore('// Five Notes | BPM: 84 | 5/4\nsetcpm(16.8)\nstack(note("a3"))').bpm).toBe(84);
+    expect(parseScore('// Five Notes | BPM: 84 | 5/4\nsetcpm(20)\nstack(note("a3"))').bpm).toBe(100);
+    expect(parseScore('// Jig | BPM: 60 | 6/8\nsetcpm(30)\nstack(note("d4"))').bpm).toBe(60);
+  });
+
   it('setcpm(N) 按每分钟循环数识别，换算为 N/60 cps', () => {
     const code = '// 140 BPM in 4/4\nsetcpm(140/4)\nstack(s("bd*4"))';
     const r = parseScore(code);

@@ -9,7 +9,7 @@ vi.mock('../system-prompt', () => ({
   ),
 }));
 
-vi.mock('../../persona/oddenova', () => ({
+vi.mock('../persona/oddenova', () => ({
   buildPersonaBlock: vi.fn((lang: 'zh' | 'en') => `BUILTIN_${lang}`),
 }));
 
@@ -22,7 +22,7 @@ vi.mock('../../lib/persona-storage', () => ({
   getPersonaPrompt: vi.fn((id: string) => (id === 'custom-1' ? 'CUSTOM_PROMPT' : undefined)),
 }));
 
-import { buildPersonaBlock } from '../../persona/oddenova';
+import { buildPersonaBlock } from '../persona/oddenova';
 import { getPersonaPrompt } from '../../lib/persona-storage';
 import { isZh } from '../../lib/i18n';
 import { AGENT_SYSTEM_PROMPT_EN, AGENT_SYSTEM_PROMPT_OPENAI } from '../system-prompt';
@@ -94,32 +94,24 @@ describe('active system prompt export contract', () => {
     expect(actual.AGENT_SYSTEM_PROMPT_EN).toEqual(expect.any(Function));
 
     expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('ZH_PERSONA_BLOCK');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('你是 Nocturne');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('必须先得到用户的明确确认');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('补充感受');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('分步创作');
+    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('你是 Nocturne，用工具创作和修改 Strudel 音乐');
+    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('意图判断、澄清、确认和后续选项都由 Router 负责');
+    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).not.toContain('补充感受');
     const zhPrompt = actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne');
-    expect(zhPrompt).toContain('通常提供 2–4 个');
-    expect(zhPrompt).toContain('连续的数字序号');
-    expect(zhPrompt).toContain('不要在连续检查点重复同一句或相同句式');
-    expect(zhPrompt).toContain('自然语言回复');
-    expect(zhPrompt).not.toContain('你想怎么继续？可以回复 1、2、3，或直接说你的想法');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('根据我的心情生成音乐');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('检查点格式');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('收尾格式');
+    expect(zhPrompt).not.toContain('## 分步创作');
+    expect(zhPrompt).not.toContain('检查点格式');
+    expect(zhPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
+    expect(zhPrompt).toContain('末尾加上“（推荐）”');
+    expect(zhPrompt).not.toContain('接下来可以：');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('EN_PERSONA_BLOCK');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('You are Nocturne');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('must first receive explicit confirmation');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('adding feelings');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Stepwise composition');
+    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('You are Nocturne, and you create and edit Strudel music with tools');
+    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Router owns the conversation with the user');
+    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).not.toContain('adding feelings');
     const enPrompt = actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne');
-    expect(enPrompt).toContain('usually 2–4');
-    expect(enPrompt).toContain('consecutive numeric labels');
-    expect(enPrompt).toContain('Do not repeat the same sentence or sentence structure');
-    expect(enPrompt).toContain('Natural language replies');
-    expect(enPrompt).not.toContain('How do you want to continue? You can reply 1, 2, or 3');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('根据我的心情生成音乐');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Checkpoint format');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Final format');
+    expect(enPrompt).not.toContain('## Stepwise composition');
+    expect(enPrompt).not.toContain('Checkpoint format');
+    expect(enPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
+    expect(enPrompt).toContain('Append " (recommended)"');
+    expect(enPrompt).not.toContain('Next steps:');
   });
 });

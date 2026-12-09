@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { isStepwiseChoice, parseNextSteps, parseStepwiseChoice, stripNextSteps } from '../suggestions';
+import {
+  appendNextSteps, isStepwiseChoice, parseNextSteps, parseStepwiseChoice, stepwiseOptionMessage, stripNextSteps,
+  visibleReplyText,
+} from '../suggestions';
 
 describe('next-step helpers', () => {
   it('recognizes Chinese stepwise choice mode from consecutive numbered options', () => {
@@ -72,6 +75,32 @@ describe('next-step helpers', () => {
     ].join('\n'))).toBe(false);
   });
 
+  it('recognizes an explicit invitation to choose even when the reply has no question mark', () => {
+    const explanation = [
+      '现在鼓是两层。你说“换一种鼓”，我想知道换的是哪一层、换成什么气质：',
+      '',
+      '1. 两层都换成 808 音色',
+      '2. 保持 909，把节奏切得更碎',
+      '3. 只换踩镲',
+      '4. 整体换成更轻的 breakbeat 采样',
+      '',
+      '你选一个，我再往下走。',
+    ].join('\n');
+    expect(parseStepwiseChoice(explanation)).toEqual({
+      content: '现在鼓是两层。你说“换一种鼓”，我想知道换的是哪一层、换成什么气质：\n\n你选一个，我再往下走。',
+      options: ['两层都换成 808 音色', '保持 909，把节奏切得更碎', '只换踩镲', '整体换成更轻的 breakbeat 采样'],
+    });
+  });
+
+  it('supports a direct selection question before options separated by blank lines', () => {
+    expect(parseStepwiseChoice('你想先听哪一种？\n\n1、暖电钢琴\n\n2、原声钢琴')?.options).toEqual(['暖电钢琴', '原声钢琴']);
+  });
+
+  it('does not turn a change summary followed by a feedback question into choices', () => {
+    expect(parseStepwiseChoice('我改了两处：\n\n1. 收紧底鼓\n2. 降低贝斯\n\n你觉得这版怎么样？')).toBeNull();
+    expect(parseStepwiseChoice('Changes made:\n\n1. Shortened the kick\n2. Lowered the bass\n\nHow does it sound?')).toBeNull();
+  });
+
   it('does not mistake a question-led numbered change summary for choice mode', () => {
     expect(isStepwiseChoice([
       '我调整了哪些地方？',
@@ -114,5 +143,48 @@ describe('next-step helpers', () => {
 
   it('returns an empty array when there is no next-steps section', () => {
     expect(parseNextSteps('我铺了一层鼓。')).toEqual([]);
+  });
+});
+
+describe('options block', () => {
+  const reply = '现在你可以听它了。这个方向对吗？\n\n[[options]]\n- 萨克斯再野一点，多些半音和蓝调推挤（推荐）\n- 鼓的开场再拖长两小节，让独奏先悬着';
+
+  it('turns the block into options whatever the question says, and keeps it out of the text', () => {
+    expect(parseStepwiseChoice(reply)).toEqual({
+      content: '现在你可以听它了。这个方向对吗？',
+      options: ['萨克斯再野一点，多些半音和蓝调推挤（推荐）', '鼓的开场再拖长两小节，让独奏先悬着'],
+    });
+    expect(isStepwiseChoice(reply)).toBe(true);
+  });
+
+  it('sends a clicked option without the recommended mark', () => {
+    expect(stepwiseOptionMessage('萨克斯再野一点（推荐）')).toBe('萨克斯再野一点');
+    expect(stepwiseOptionMessage('Add a bass line (recommended)')).toBe('Add a bass line');
+    expect(stepwiseOptionMessage('**Add** a bass line')).toBe('Add a bass line');
+  });
+
+  it('hides the block, and a half-written marker, while a reply streams', () => {
+    expect(visibleReplyText(reply)).toBe('现在你可以听它了。这个方向对吗？');
+    expect(visibleReplyText('这个方向对吗？\n\n[[opt')).toBe('这个方向对吗？');
+    expect(visibleReplyText('这个方向对吗？')).toBe('这个方向对吗？');
+  });
+
+  it('holds back a layer tag until it closes', () => {
+    expect(visibleReplyText('铺底停在 {B4@pa')).toBe('铺底停在 ');
+    expect(visibleReplyText('铺底停在 {B4@pad}。')).toBe('铺底停在 {B4@pad}。');
+  });
+
+  it('ignores a marker with no options under it', () => {
+    expect(parseStepwiseChoice('已保存音乐修改\n\n[[options]]')).toBeNull();
+  });
+
+  it('shows at most three options', () => {
+    const many = '这个方向对吗？\n\n[[options]]\n- 甲\n- 乙\n- 丙\n- 丁';
+    expect(parseStepwiseChoice(many)?.options).toEqual(['甲', '乙', '丙']);
+  });
+
+  it('writes commit suggestions as next steps for the direct path', () => {
+    const text = appendNextSteps('给鼓组换成了刷子音色。', ['补一条低音线（推荐）', '让中段突然安静']);
+    expect(parseNextSteps(text)).toEqual(['补一条低音线', '让中段突然安静']);
   });
 });

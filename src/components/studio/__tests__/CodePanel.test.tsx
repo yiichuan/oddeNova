@@ -4,6 +4,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const seekListeners = vi.hoisted(() => new Set<(cycle: number) => void>());
+
 vi.mock('../../../services/strudel', () => ({
   strudelService: {
     code: '',
@@ -14,6 +16,7 @@ vi.mock('../../../services/strudel', () => ({
     setAutocompletionEnabled: vi.fn(),
     setLineWrappingEnabled: vi.fn(),
     seekPlayback: vi.fn(),
+    onSeek: vi.fn((listener: (cycle: number) => void) => { seekListeners.add(listener); return () => { seekListeners.delete(listener); }; }),
     sampleAudioSpectrum: vi.fn(() => null),
   },
 }));
@@ -158,6 +161,47 @@ describe('CodePanel editor focus reporting', () => {
     expect(errorPopover?.style.maxWidth).toBe('min(420px, calc(100% - 24px))');
   });
 
+  it('offers the track / arrange switch only when the arrangement qualifies, and reports the choice', () => {
+    const onSelect = vi.fn();
+    const control = { available: true, view: 'tracks' as const, pending: false, onSelect };
+    const { container, root, rerender } = renderCodePanel({ codeView: control, error: 'boom' });
+    roots.push(root);
+
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).not.toBeNull();
+    // The error banner steps below the toggle that now holds the corner.
+    expect(container.querySelector('[data-testid="code-panel-runtime-error"]')?.classList.contains('top-[40px]')).toBe(true);
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(onSelect).toHaveBeenCalledWith('arrange');
+
+    // While it is being generated the switch says so and takes no more clicks.
+    rerender({ codeView: { ...control, pending: true }, error: 'boom' });
+    const arrange = container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!;
+    expect(arrange.disabled).toBe(true);
+    expect(arrange.getAttribute('aria-label')).toBe(t('codeViewGenerating'));
+    expect(arrange.querySelector('[data-testid="code-view-loading"]')).not.toBeNull();
+
+    // Not offered below the threshold, nor over an older take.
+    rerender({ codeView: { ...control, available: false }, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
+    rerender({ codeView: control, previewing: true, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
+  });
+
+  it('closes code view help on an outside click without blocking view selection', () => {
+    const onSelect = vi.fn();
+    const { container, root } = renderCodePanel({ codeView: { available: true, view: 'tracks', pending: false, onSelect } });
+    roots.push(root);
+
+    const help = container.querySelector('details')!;
+    help.open = true;
+    act(() => help.querySelector('li')!.click());
+    expect(help.open).toBe(true);
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(help.open).toBe(false);
+    expect(onSelect).toHaveBeenCalledWith('arrange');
+  });
+
   it('enables autocompletion by default on desktop', () => {
     installMatchMedia(false);
 
@@ -287,6 +331,125 @@ describe('CodePanel editor focus reporting', () => {
     expect(controlsLayer?.textContent).not.toContain('BPM');
     expect(controlsLayer?.textContent).not.toContain('LPF');
     expect(controlsLayer?.querySelector<HTMLElement>(':scope > div')?.style.borderRight).toBe('');
+  });
+
+  it('previews live code without replacing the editor and repairs only changed rows in place', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const onMount = vi.fn();
+    const { container, root, rerender } = renderCodePanel({ onMount });
+    roots.push(root);
+    const editor = container.querySelector('[data-testid="code-panel-editor-root"]');
+    const getRect = HTMLElement.prototype.getBoundingClientRect;
+    const geometry = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.matches('[data-live-code-preview]')) return new DOMRect(0, 0, 200, 100);
+      if (this.matches('[data-live-code-row]')) return new DOMRect(0, 140, 200, 20);
+      return getRect.call(this);
+    });
+    try {
+      const tempo = 'setcps(0.5)';
+      rerender({ codeDraft: { code: tempo, phase: 'writing' } });
+      const pane = container.querySelector<HTMLElement>('[data-live-code-preview]')!;
+      const tempoRow = pane.querySelector('[data-live-code-row]');
+      expect(tempoRow?.textContent).toContain(tempo);
+      expect(tempoRow?.querySelector('.live-code-clear [style*="--syntax-number"]')?.textContent).toBe('0.5');
+      expect(tempoRow?.querySelector('.live-code-blur [style*="--syntax-number"]')?.textContent).toBe('0.5');
+      expect(editor?.hasAttribute('inert')).toBe(true);
+      Object.defineProperty(pane, 'clientHeight', { value: 100 });
+
+      const draft = `${tempo}\nstack(\n  s("bd"),\n  note("c4")\n)`;
+      rerender({ codeDraft: { code: draft, phase: 'writing' } });
+      expect(pane.querySelector('[data-live-code-row]')).toBe(tempoRow);
+      expect(pane.textContent).toContain('note("c4")');
+      expect(pane.scrollTop).toBeGreaterThan(0);
+      const scroll = pane.scrollTop;
+
+      rerender({ codeDraft: { code: draft.replace('note("c4")', 'note("d4")'), phase: 'repair' } });
+      expect(pane.querySelectorAll('[data-live-code-row="removing"]')).toHaveLength(1);
+      expect(pane.querySelector('[data-live-code-row="removing"]')?.textContent).toContain('note("c4")');
+      expect(pane.querySelector('[data-live-code-row="removing"] .live-code-clear [style*="--syntax-string"]')?.textContent).toBe('"c4"');
+      act(() => vi.advanceTimersByTime(550));
+      expect(pane.querySelector('[data-live-code-row="repair"]')?.textContent).toContain('note("d4")');
+      expect(pane.querySelector('[data-live-code-row="repair"] .live-code-clear [style*="--syntax-string"]')?.textContent).toBe('"d4"');
+      expect(pane.querySelector('[data-live-code-row]')).toBe(tempoRow);
+      expect(pane.scrollTop).toBe(scroll);
+
+      rerender({});
+      expect(container.querySelector('[data-live-code-preview]')).toBeNull();
+      expect(container.querySelector('[data-testid="code-panel-editor-root"]')).toBe(editor);
+      expect(editor?.hasAttribute('inert')).toBe(false);
+      expect(onMount).toHaveBeenCalledTimes(1);
+    } finally {
+      geometry.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps existing layers steady while inserting, replacing and deleting just the affected blocks', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const drums = '  /* @layer drums */\n  s("bd")\n    .gain(0.5)';
+    const keys = '  /* @layer keys */\n  note("c4")\n    .s("piano")';
+    const bass = '  /* @layer bass */\n  note("c2")\n    .s("sine")';
+    const score = (...layers: string[]) => `setcps(0.5)\nstack(\n${layers.join(',\n')}\n)`;
+    const baseline = score(drums, keys);
+    const { container, root, rerender } = renderCodePanel({ code: baseline });
+    roots.push(root);
+    const rows = (phase: string) => [...container.querySelectorAll<HTMLElement>(`[data-live-code-row="${phase}"]`)];
+    const rowText = (row: HTMLElement) => row.querySelector('.live-code-clear')?.textContent;
+    const findRow = (text: string) => [...container.querySelectorAll<HTMLElement>('[data-live-code-row]')]
+      .find(row => rowText(row)?.includes(text));
+    const update = (code: string) => rerender({ codeDraft: { code, baseline, phase: 'writing' } });
+
+    update(score(drums, keys, bass));
+    expect(rows('writing').map(rowText)).toEqual(bass.split('\n'));
+    expect(rowText(findRow('.s("piano")')!)).toBe('    .s("piano"),');
+    expect(rows('removing')).toHaveLength(0);
+    const keysRow = findRow('@layer keys');
+    const pane = container.querySelector<HTMLElement>('[data-live-code-preview]')!;
+    Object.defineProperties(pane, {
+      clientHeight: { value: 100 },
+      getBoundingClientRect: { value: () => new DOMRect(0, 0, 200, 100) },
+    });
+    Object.defineProperty(findRow('@layer drums'), 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 140, 200, 20),
+    });
+    Object.defineProperty(findRow('.gain(0.5)'), 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 180, 200, 20),
+    });
+
+    const newDrums = drums.replace('0.5', '0.7');
+    update(score(newDrums, keys, bass));
+    expect(rows('removing').map(rowText)).toEqual((drums + ',').split('\n'));
+    expect(pane.scrollTop).toBe(116);
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    expect(rows('replace').map(row => row.style.getPropertyValue('--live-code-delay'))).toEqual(['0ms', '0ms', '0ms']);
+    expect(findRow('@layer keys')).toBe(keysRow);
+
+    update(score(newDrums, keys));
+    expect(rows('removing').map(rowText)).toEqual(bass.split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(findRow('@layer bass')).toBeUndefined();
+    expect(findRow('@layer keys')).toBe(keysRow);
+    expect(rowText(findRow('.s("piano")')!)).toBe('    .s("piano")');
+
+    const finalCode = score(drums, keys);
+    update(finalCode);
+    rerender({ code: finalCode });
+    expect(rows('removing').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((drums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(container.querySelector('[data-live-code-preview]')).toBeNull();
+
+    update(score(newDrums, keys, bass));
+    expect(rows('removing').map(rowText)).toEqual((drums + ',').split('\n'));
+    expect(findRow('@layer bass')).toBeUndefined();
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('writing').map(rowText)).toEqual(bass.split('\n'));
   });
 
   it("sets the playback accent from .color(), and drops back to the studio's orange without one", () => {
@@ -461,6 +624,16 @@ describe('CodePanel editor focus reporting', () => {
     // The edit stops being pending the moment it is swapped in.
     rerender({ isPlaying: true, isDirty: false });
     expect(container.querySelector(updateSelector)).toBeNull();
+  });
+
+  it('follows a seek made elsewhere, such as a time key in a reply', () => {
+    installMatchMedia(false);
+    const { container, root } = renderCodePanel();
+    roots.push(root);
+
+    act(() => seekListeners.forEach((listener) => listener(16)));
+
+    expect(container.querySelector('[data-testid="code-panel-playback-time"]')?.textContent).toBe('00:32/01:04');
   });
 
   it('seeks continuously and keeps the selected time while stopped', () => {

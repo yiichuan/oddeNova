@@ -3,16 +3,19 @@ import { analyticsContext, analyticsError, analyticsId } from '../lib/analytics-
 import { emitTelemetry, markTelemetryError } from '../lib/telemetry';
 import { renderOfflineAudio } from '../lib/offline-render';
 import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors';
+import { encodeWav16 } from '../lib/wav';
 import { t } from '../lib/i18n';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { findUnknownSamples } from '../lib/sample-allowlist';
+import { findUnknownChords, type VoicingRegistry } from '../lib/chord-symbols';
 import { registerSoundfonts } from '../lib/soundfont-loader';
-import { loadSampleIndex } from '../lib/sample-index-hosts';
+import { FEATURED_SAMPLE_INDEX, loadSampleIndex } from '../lib/sample-index-hosts';
 import {
   buildPreviewEvent,
   describeRegisteredSound,
   type RegisteredSoundData,
   type SoundInfo,
+  type SoundPreviewOptions,
 } from '../lib/sample-preview';
 import { trackWavExportCompleted } from '../lib/analytics';
 import { installOddenovaSyntaxHighlight } from '../lib/oddenova-syntax-highlight';
@@ -24,11 +27,14 @@ import { createCodePanelAccent, type CodePanelAccent } from '../lib/codepanel-ac
 import { clearPunchcardBlurLayers, registerPunchcardBlur } from '../lib/punchcard-blur';
 import { installCodeEditorScrollMargins } from '../lib/code-editor-scroll-margins';
 import { installCodeEditorReadOnly, setCodeEditorReadOnly } from '../lib/code-editor-read-only';
+import { installCodeEditorDataFolding } from '../lib/code-editor-data-folding';
 import { installCodeEditorTooltipBounds } from '../lib/code-editor-tooltip-bounds';
 import type { AudioSpectrum } from '../lib/audio-intensity';
 import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
 import { parseScore } from '../agent/parser';
+import { analyzeScore, trackExpressions } from '../agent/score-model';
 import { TRACK_MARK } from './printing/receipt-tracks';
+import type { SoundingLayers } from '../agent/groove';
 import { claimTransport } from './transport';
 
 type SafariAudioContextState = AudioContextState | 'interrupted';
@@ -217,6 +223,7 @@ function isTouchDevice(): boolean {
 /* How far ahead of the audio clock an audition is scheduled. Superdough drops
    anything aimed at the past, and the call itself takes a moment to get there. */
 const PREVIEW_LEAD_SECONDS = 0.03;
+const WORKLET_PREVIEW_SYNTHS = new Set(['pulse', 'supersaw', 'bytebeat']);
 /*
  * How much of a piece is loaded before its transport starts, in seconds of
  * music from where it will start playing.
@@ -392,6 +399,10 @@ export class StrudelService {
   private currentMasterVolume = 1;
   private currentMasterLpfHz = 20000;
   private pendingSeekCycle: number | null = null;
+  /* Set when the pending seek was asked for by name (`seekToCycle`), so the
+     progress bar hears about it once it lands; a rewind or a resume does not. */
+  private announcePendingSeek = false;
+  private seekListeners = new Set<(cycle: number) => void>();
   private singlePlaybackEnd: number | null = null;
   private singlePlaybackTimer: ReturnType<typeof setInterval> | undefined;
   private isOnboardingPlayback = false;
@@ -535,6 +546,7 @@ export class StrudelService {
           loadModules,
           registerSynthSounds(),
           loadSampleIndex(samples, '/sample-index/dirt-samples.json'),
+          samples(FEATURED_SAMPLE_INDEX),
           loadSampleIndex(samples, '/sample-index/tidal-drum-machines.json'),
           loadSampleIndex(samples, '/sample-index/piano.json'),
           loadSampleIndex(samples, '/sample-index/vcsl.json'),
@@ -806,6 +818,9 @@ export class StrudelService {
         });
         installCodeEditorScrollMargins(editor.editor);
         installCodeEditorReadOnly(editor.editor);
+        // Long note / velocity / release runs fold into one-line summaries;
+        // the text itself is untouched — see code-editor-data-folding.ts.
+        installCodeEditorDataFolding(editor.editor);
         // Keeps the completion popup inside the editor instead of under the
         // control bar — see code-editor-tooltip-bounds.ts.
         installCodeEditorTooltipBounds(editor.editor);
@@ -927,6 +942,7 @@ export class StrudelService {
 
   /* Sound, variant and pitch combinations whose audio has already been fetched. */
   private warmedPreviews = new Set<string>();
+  private auditionWorkletsReady = new WeakSet<BaseAudioContext>();
 
   /**
    * Sound one name once, now — the audition page's press. Straight to
@@ -941,20 +957,68 @@ export class StrudelService {
    */
   previewSound = async (
     name: string,
-    options: { variant?: number; note?: string } = {},
+    options: SoundPreviewOptions = {},
   ): Promise<void> => {
+    options.signal?.throwIfAborted();
     if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
     await this.prepareAudioForPlayback();
-    const { superdough, getAudioContext, getSound } = await import('superdough');
-    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const { superdough, getAudioContext, getSound, loadWorklets } = await import('superdough');
+    const data = getSound(name)?.data;
+    const info = describeRegisteredSound(data, name);
+    if (options.exact && (!info || (options.variant ?? 0) >= info.variants)) {
+      throw new Error(t('auditionUnavailable'));
+    }
     const play = buildPreviewEvent(name, info, options);
+
+    if (data?.type === 'synth' && WORKLET_PREVIEW_SYNTHS.has(name.toLowerCase())) {
+      const context = getAudioContext();
+      if (!this.auditionWorkletsReady.has(context)) {
+        await loadWorklets();
+        this.auditionWorkletsReady.add(context);
+      }
+      // Oscillators are generated on demand and have no sample to prefetch.
+      options.signal?.throwIfAborted();
+      await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+      return;
+    }
 
     const key = `${name}:${play.value.n ?? ''}:${play.value.note ?? ''}`;
     if (!this.warmedPreviews.has(key)) {
+      options.signal?.throwIfAborted();
       await superdough({ ...play.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
       this.warmedPreviews.add(key);
     }
+    options.signal?.throwIfAborted();
     await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+  };
+
+  /**
+   * A chord, as `previewSound` plays a note: every note at once on `name`.
+   * Only the first note joins the audition cut group, so it still silences
+   * the last audition without the chord's own notes cutting one another.
+   */
+  previewChord = async (
+    name: string,
+    options: { variant?: number; notes: readonly string[] },
+  ): Promise<void> => {
+    if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
+    if (!options.notes.length) return;
+    await this.prepareAudioForPlayback();
+    const { superdough, getAudioContext, getSound } = await import('superdough');
+    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const events = options.notes.map((note, index) => {
+      const event = buildPreviewEvent(name, info, { variant: options.variant, note });
+      if (index > 0) delete (event.value as { cut?: number }).cut;
+      return event;
+    });
+    const key = `${name}:${events[0].value.n ?? ''}:chord`;
+    if (!this.warmedPreviews.has(key)) {
+      await Promise.all(events.map(event =>
+        superdough({ ...event.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, event.duration)));
+      this.warmedPreviews.add(key);
+    }
+    const at = getAudioContext().currentTime + PREVIEW_LEAD_SECONDS;
+    await Promise.all(events.map(event => superdough(event.value, at, event.duration)));
   };
 
   private ensurePlayableAudioGraph = async (): Promise<void> => {
@@ -1172,7 +1236,7 @@ export class StrudelService {
     this.notify({ playbackMode });
   };
 
-  private syncSinglePlayback(): void {
+  private syncSinglePlayback(cycle = this.pendingSeekCycle ?? this.getPlaybackCycle() ?? 0): void {
     const code = this._state.activeCode || this._state.code;
     if (!this._state.isPlaying || this._state.playbackMode === 'loop' || this.isOnboardingPlayback || !code.trim()) {
       this.singlePlaybackEnd = null;
@@ -1182,7 +1246,6 @@ export class StrudelService {
     }
 
     const loopCycles = getStrudelLoopCycles(code) || 1;
-    const cycle = this.pendingSeekCycle ?? this.getPlaybackCycle() ?? 0;
     this.singlePlaybackEnd = (Math.floor(cycle / loopCycles) + 1) * loopCycles;
     this.singlePlaybackTimer ??= setInterval(() => {
       const playhead = this.getPlaybackCycle();
@@ -1198,6 +1261,7 @@ export class StrudelService {
 
     if (!this._state.isPlaying) {
       this.pendingSeekCycle = targetCycle;
+      this.announcePendingSeek = false;
       return true;
     }
 
@@ -1222,12 +1286,49 @@ export class StrudelService {
    */
   private rewindOnCodeChange(isStarted: boolean): void {
     this.pendingSeekCycle = isStarted ? null : 0;
+    this.announcePendingSeek = false;
+  }
+
+  /**
+   * Move the playhead to `cycle` from outside the progress bar — a time key in
+   * a reply. Playing: jumps now. Not playing: the next `play()` starts there
+   * (call it after `setCode`, which would otherwise rewind it to 0). Either
+   * way `onSeek` listeners hear the cycle once the scheduler has taken it, so
+   * the bar, which keeps its own clock, can follow.
+   */
+  seekToCycle = (cycle: number): boolean => {
+    if (!Number.isFinite(cycle) || cycle < 0) return false;
+    if (!this._state.isPlaying) {
+      this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
+      return true;
+    }
+    const applied = applySeekCycle(this.editorInstance?.repl.scheduler, cycle);
+    if (applied) {
+      this.syncSinglePlayback(cycle);
+      this.announceSeek(cycle);
+    }
+    return applied;
+  };
+
+  onSeek = (listener: (cycle: number) => void): (() => void) => {
+    this.seekListeners.add(listener);
+    return () => { this.seekListeners.delete(listener); };
+  };
+
+  private announceSeek(cycle: number): void {
+    for (const listener of this.seekListeners) listener(cycle);
   }
 
   private applyPendingSeek(): void {
     if (this.pendingSeekCycle === null) return;
-    if (applySeekCycle(this.editorInstance?.repl.scheduler, this.pendingSeekCycle)) {
+    const cycle = this.pendingSeekCycle;
+    if (applySeekCycle(this.editorInstance?.repl.scheduler, cycle)) {
       this.pendingSeekCycle = null;
+      this.syncSinglePlayback(cycle);
+      const announce = this.announcePendingSeek;
+      this.announcePendingSeek = false;
+      if (announce) queueMicrotask(() => this.announceSeek(cycle));
     }
   }
 
@@ -1250,6 +1351,7 @@ export class StrudelService {
 
     const currentCycle = scheduler.now?.();
     if (Number.isFinite(currentCycle)) this.pendingSeekCycle = currentCycle as number;
+    this.announcePendingSeek = false;
 
     // The scheduler reports a stop synchronously. Publish the pause intent
     // first so observers never rewind between playing and paused.
@@ -1301,7 +1403,12 @@ export class StrudelService {
     });
   }
 
-  play = async (source: PlaybackSource = 'manual', context = analyticsContext(undefined, undefined, this.code)): Promise<void> => {
+  play = async (
+    source: PlaybackSource = 'manual',
+    context = analyticsContext(undefined, undefined, this.code),
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    if (signal?.aborted) return false;
     const playback = this.playbackTelemetry.request(source, context);
     if (!this.editorInstance) {
       this.playbackTelemetry.finish('startup_failed', playback, undefined, 'engine_unavailable');
@@ -1326,33 +1433,44 @@ export class StrudelService {
     // frame this evaluate() produces, rather than carrying over a colour a
     // piece that changed since the last play() may no longer set.
     this.panelAccent?.reset();
+    const isCurrent = () => token === this.playToken && !signal?.aborted;
+    const abort = () => {
+      if (token === this.playToken) this.stop();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     this.notify({ error: null, isStarting: !this._state.isPlaying });
     try {
       await this.ensurePlayableAudioGraph();
-      if (token !== this.playToken) return;
+      if (!isCurrent()) return false;
       await this.loadOpening();
       // Stopped, or pressed again, while the opening loaded.
-      if (token !== this.playToken || !this.editorInstance) return;
+      if (!isCurrent() || !this.editorInstance) return false;
       await this.editorInstance.evaluate();
+      if (!isCurrent()) return false;
       this.applyPendingSeek();
       this.syncTransportState();
       if (this._state.isPlaying) this.playbackTelemetry.start(playback);
       else this.playbackTelemetry.finish('startup_failed', playback);
       this.pageAudioRecovery?.clearResumeIntent();
       void this.setupMasterChain();
+      return this._state.isPlaying;
     } catch (error) {
+      if (!isCurrent()) return false;
       if (this.isLikelyAudioGraphError(error)) {
         try {
           await this.resetLiveAudioGraph();
+          if (!isCurrent()) return false;
           await this.editorInstance.evaluate();
+          if (!isCurrent()) return false;
           this.applyPendingSeek();
           this.syncTransportState();
           if (this._state.isPlaying) this.playbackTelemetry.start(playback);
           else this.playbackTelemetry.finish('startup_failed', playback);
           this.pageAudioRecovery?.clearResumeIntent();
           void this.setupMasterChain();
-          return;
+          return this._state.isPlaying;
         } catch (retryError) {
+          if (!isCurrent()) return false;
           const message = getErrorMessage(retryError);
           this.notify({ error: message });
           this.playbackTelemetry.finish('startup_failed', playback, retryError);
@@ -1364,6 +1482,7 @@ export class StrudelService {
       this.playbackTelemetry.finish('startup_failed', playback, error);
       throw error;
     } finally {
+      signal?.removeEventListener('abort', abort);
       if (token === this.playToken && this._state.isStarting) this.notify({ isStarting: false });
     }
   };
@@ -2012,57 +2131,6 @@ export class StrudelService {
 export const strudelService = StrudelService.instance();
 
 
-// --- WAV encoder (16-bit PCM, interleaved stereo / mono) ---
-// Inlined here because @strudel/webaudio doesn't export its internal helper.
-function encodeWav16(channels: Float32Array[], sampleRate: number): ArrayBuffer {
-  const numChannels = channels.length;
-  const bitDepth = 16;
-  const bytesPerSample = bitDepth / 8;
-  const blockAlign = numChannels * bytesPerSample;
-
-  let samples: Float32Array;
-  if (numChannels === 2) {
-    const l = channels[0];
-    const r = channels[1];
-    samples = new Float32Array(l.length * 2);
-    for (let i = 0; i < l.length; i++) {
-      samples[i * 2] = l[i];
-      samples[i * 2 + 1] = r[i];
-    }
-  } else {
-    samples = channels[0];
-  }
-
-  const dataLength = samples.length * bytesPerSample;
-  const ab = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(ab);
-
-  const writeString = (offset: number, s: string): void => {
-    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
-  };
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataLength, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);             // fmt chunk size
-  view.setUint16(20, 1, true);              // PCM format
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitDepth, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataLength, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return ab;
-}
-
 function audioBufferToWav16(buffer: AudioBuffer): ArrayBuffer {
   const channels: Float32Array[] = [];
   for (let i = 0; i < buffer.numberOfChannels; i++) {
@@ -2434,7 +2502,7 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
       return {
         ok: false,
         kind: 'runtime',
-        error: `Unknown sample name(s): ${quoted}. Only use approved sample names (piano, arpy, bass, bd, sd, hh ...). See the quality gate in your system prompt.`,
+        error: `Unknown sample name(s): ${quoted}. Use names and playback returned by searchSamples, sounds already in the code, or the built-in synths and drum names in the cheat sheet.`,
       };
     }
     // Catch Strudel API misuse that is syntactically valid but crashes during
@@ -2446,6 +2514,19 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
         ok: false,
         kind: 'runtime',
         error: `Invalid .arp() argument(s): ${quoted}. Strudel .arp() selects chord tones by numeric indices only, e.g. .arp("0 1 2 3") or .arp("3 2 1 0"); named modes such as "pinkyup" are not supported.`,
+      };
+    }
+    // A chord name the dictionary lacks only logs `unknown chord` and goes silent.
+    const { voicingRegistry } = await import('@strudel/tonal');
+    const unknownChords = findUnknownChords(code, voicingRegistry as VoicingRegistry);
+    if (unknownChords.length > 0) {
+      const listed = unknownChords
+        .map(({ chord, dictionary, suggestion }) => `"${chord}" (${dictionary}${suggestion ? `, write "${suggestion}"` : ''})`)
+        .join(', ');
+      return {
+        ok: false,
+        kind: 'runtime',
+        error: `Unknown chord name(s) for .voicing(): ${listed}. These events would be silent. Use only chord names Strudel's dictionaries define: roots are uppercase (C, Db, F#); iReal symbols include ^7 or M7 (major 7, not maj7), -7 or m7 (minor 7), 7, h7 or m7b5 (half-diminished), o7 (diminished 7, not dim7), sus and 7sus (not sus4), add9, 69 (strudelDocs: voicing).`,
       };
     }
     // note(...).voicing() has no chord field, so Strudel later reports unknown chord "undefined".
@@ -2477,6 +2558,11 @@ export interface LayerEvent { begin: number; end: number }
 export async function queryLayerEvents(code: string, cycles: number): Promise<Map<string, LayerEvent[]>> {
   const clean = cleanForQuery(code);
   const score = parseScore(clean);
+  // `$:` tracks register through `.p()`; one evaluation yields them in order.
+  if (score.shape === 'tracks' && !score.hasStack) {
+    const tracks = analyzeScore(clean).tracks.map(({ name, muted }) => ({ name, muted }));
+    return queryEvents([{ name: '', code: clean, tracks }], cycles, noKey);
+  }
   const slots = score.hasStack && score.layers.length > 0
     ? score.layers.map(layer => ({
       name: layer.name,
@@ -2505,6 +2591,239 @@ export async function queryTrackEvents(instrumented: string, cycles: number): Pr
 const cleanForQuery = (code: string) =>
   normalizeCode(stripUIDecorations(code)).replace(/^\s*setcp[sm]\([^)]*\)\s*;?\s*$/gm, '');
 
+export type TrackViewComparison =
+  | { ok: true }
+  | { ok: false; kind: 'names'; missing: string[]; extra: string[] }
+  | { ok: false; kind: 'events'; track: string; cycle: number };
+
+const SIGNATURE_FIELDS = ['s', 'bank', 'n', 'note', 'freq', 'gain', 'velocity'] as const;
+
+/** Wraps each track expression in `__track(name, …)` so its events carry the name. */
+function instrumentTracks(code: string): { code: string; names: string[]; tracks?: { name: string; muted: boolean }[] } | null {
+  const model = analyzeScore(code);
+  if (model.shape !== 'tracks' && model.shape !== 'sections') return null;
+  let instrumented = code;
+  for (const { name, expression } of [...trackExpressions(model)].sort((a, b) => b.expression.start - a.expression.start)) {
+    instrumented = instrumented.slice(0, expression.start)
+      // Single quotes: the transpiler turns double-quoted strings into mini-notation.
+      + `${TRACK_MARK}('${name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', ` + instrumented.slice(expression.start, expression.end) + ')'
+      + instrumented.slice(expression.end);
+  }
+  return {
+    code: cleanForQuery(instrumented),
+    names: model.tracks.filter(track => !track.muted).map(track => track.name),
+    tracks: model.trackForm === 'dollar' ? model.tracks.map(({ name, muted }) => ({ name, muted })) : undefined,
+  };
+}
+
+/** Each track's onsets as comparable keys (time span, sound, pitch, gain), by @layer name. */
+export type TrackSignatures = Map<string, { begin: number; key: string }[]>;
+
+/**
+ * Queries a track or section view's per-track onsets over [0, cycles); null
+ * when it has no tracks. `cuts` are where the views being compared regroup the
+ * music (section starts), and `spans` limits the query (see QueryWindows).
+ */
+export async function queryTrackSignatures(code: string, cycles: number, windows: QueryWindows = {}): Promise<TrackSignatures | null> {
+  const instrumented = instrumentTracks(code);
+  if (!instrumented) return null;
+  const byTrack: TrackSignatures = new Map(instrumented.names.map(name => [name, []]));
+  await forEachOnset([{ name: '', code: instrumented.code, tracks: instrumented.tracks }], cycles, (_part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : {};
+    const track = value[TRACK_MARK];
+    if (typeof track !== 'string') return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const fields = SIGNATURE_FIELDS.map(field => String(value[field] ?? ''));
+    const key = [begin.toFixed(6), Number(span.end.valueOf()).toFixed(6), ...fields].join('|');
+    if (!byTrack.has(track)) byTrack.set(track, []);
+    byTrack.get(track)!.push({ begin, key });
+  }, windows);
+  return byTrack;
+}
+
+/**
+ * Regrouping a track on whole cycles (arrange, ribbon) cuts any event that
+ * crosses a cut: one shifted past a cycle line by `.late()`/`.nudge()` keeps
+ * its onset but ends at the cut, and leaves a stub under CUT_STUB cycles at
+ * the start of the next stretch. Neither is a musical change, so the
+ * comparison allows exactly these two differences.
+ */
+const CUT_STUB = 1 / 64;
+const onCycleLine = (time: number) => Math.abs(time - Math.round(time)) < 1e-6;
+
+/**
+ * Compares two views' signatures track by track. A track that is silent may be
+ * left out of one view; any track that sounds must sound the same in both,
+ * apart from the cuts at cycle lines described above.
+ */
+export function compareTrackSignatures(tracks: TrackSignatures, sections: TrackSignatures): TrackViewComparison {
+  const sounding = (map: TrackSignatures) => [...map].filter(([, events]) => events.length).map(([name]) => name);
+  const missing = sounding(tracks).filter(name => !sections.has(name));
+  const extra = sounding(sections).filter(name => !tracks.has(name));
+  if (missing.length || extra.length) return { ok: false, kind: 'names', missing, extra };
+  // An onset and its fields, without the end; the end is matched separately.
+  const parse = ({ begin, key }: { begin: number; key: string }) => {
+    const [, endText, ...fields] = key.split('|');
+    return { begin, end: Number(endText), onset: [begin.toFixed(6), ...fields].join('|') };
+  };
+  const stub = (event: { begin: number; end: number }) => onCycleLine(event.begin) && event.end - event.begin < CUT_STUB;
+  const sameEnd = (a: number, b: number) => Math.abs(a - b) < 1e-6
+    || ((onCycleLine(a) || onCycleLine(b)) && Math.abs(a - b) < CUT_STUB);
+  let first: { track: string; cycle: number } | undefined;
+  for (const name of new Set([...tracks.keys(), ...sections.keys()])) {
+    const events = (tracks.get(name) ?? []).map(parse);
+    const other = (sections.get(name) ?? []).map(parse).filter(event => !stub(event));
+    const left = new Map<string, number[]>();
+    for (const event of events) left.set(event.onset, [...(left.get(event.onset) ?? []), event.end]);
+    const unmatched: number[] = [];
+    for (const event of other) {
+      const ends = left.get(event.onset) ?? [];
+      const index = ends.findIndex(end => sameEnd(end, event.end));
+      if (index >= 0) ends.splice(index, 1);
+      else unmatched.push(event.begin);
+    }
+    for (const event of events) {
+      const ends = left.get(event.onset);
+      if (!ends?.length) continue;
+      // An original stub at a cycle line may be cut away in the other view.
+      if (!stub(event)) unmatched.push(event.begin);
+      ends.splice(0, 1);
+    }
+    if (!unmatched.length) continue;
+    const cycle = Math.floor(Math.min(...unmatched));
+    if (!first || cycle < first.cycle) first = { track: name, cycle };
+  }
+  return first ? { ok: false, kind: 'events', ...first } : { ok: true };
+}
+
+/**
+ * Checks that the section view plays the same music as the track view: both
+ * are queried over [0, cycles) and each sounding `@layer` track's onsets (time
+ * span, sound, pitch, gain) must match. Reports the first differing track and
+ * cycle. Needs the engine's evalScope to have run.
+ */
+export async function compareTrackViews(trackCode: string, sectionCode: string, cycles: number, windows: QueryWindows = {}): Promise<TrackViewComparison> {
+  const tracks = await queryTrackSignatures(trackCode, cycles, windows);
+  const sections = await queryTrackSignatures(sectionCode, cycles, windows);
+  if (!tracks || !sections) return { ok: false, kind: 'names', missing: [], extra: [] };
+  return compareTrackSignatures(tracks, sections);
+}
+
+export interface TrackInspection {
+  track: string;
+  /** Onsets over the inspected cycles. */
+  events: number;
+  /** The first cycle that sounds, as note / n / sound per onset, e.g. `c4 e4 g4`. */
+  preview: string;
+  /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
+  pitchless: number;
+  /** Distinct sound + variant index pairs played by this track (with bank prefix applied). */
+  sounds?: { sound: string; variant: number }[];
+  /** Onsets whose gain is not a number. */
+  nanGain: number;
+  /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
+  onsets?: number[];
+  /** Pitched events (note or freq): onset, sounding length in cycles after clip/legato, release in seconds. */
+  notes?: { begin: number; length: number; release: number }[];
+}
+
+const INSPECT_EVENT_CAP = 512;
+
+const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr', 'triangle', 'tri', 'supersaw', 'pulse']);
+
+/**
+ * Per-track facts the dry run cannot see as errors: tracks that never sound,
+ * synth/GM events with no pitch (superdough then plays a fixed default note),
+ * NaN gain, and a one-line preview of the first sounding cycle. Needs the
+ * engine's evalScope to have run.
+ */
+export async function inspectTracks(code: string, cycles: number): Promise<TrackInspection[]> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const names = instrumented ? instrumented.names : ['main'];
+  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[]; soundKeys: Set<string> }>(
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [], sounds: [], soundKeys: new Set() }]),
+  );
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !stats.has(track)) return;
+    const entry = stats.get(track)!;
+    const begin = Number((hap.whole ?? hap.part).begin.valueOf());
+    entry.events++;
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    if (sound) {
+      const name = value.bank ? `${value.bank}_${sound}` : sound;
+      const variant = Number(value.n ?? 0);
+      const key = `${name.toLowerCase()}:${variant}`;
+      if (!entry.soundKeys.has(key)) {
+        entry.soundKeys.add(key);
+        entry.sounds!.push({ sound: name, variant });
+      }
+    }
+    if (value.note === undefined && value.freq === undefined && value.n !== undefined
+      && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
+    if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;
+    if (entry.onsets!.length < INSPECT_EVENT_CAP) entry.onsets!.push(begin);
+    if ((value.note !== undefined || value.freq !== undefined) && hap.whole && entry.notes!.length < INSPECT_EVENT_CAP) {
+      // Strudel's own rule: an explicit duration, else the whole span, times clip (legato is the same control).
+      const span = typeof value.duration === 'number' ? value.duration : Number(hap.whole.end.valueOf()) - begin;
+      const clip = typeof value.clip === 'number' ? value.clip : typeof value.legato === 'number' ? value.legato : 1;
+      const release = typeof value.release === 'number' ? value.release : 0;
+      entry.notes!.push({ begin, length: span * clip, release });
+    }
+    const cycle = Math.floor(begin);
+    entry.firstCycle ??= cycle;
+    if (cycle === entry.firstCycle && entry.tokens.length < 16) {
+      entry.tokens.push({ begin, text: String(value.note ?? value.freq ?? value.n ?? sound ?? value.value ?? '?') });
+    }
+  });
+  return [...stats.values()].map(({ tokens, firstCycle, soundKeys: _, ...entry }) => ({
+    ...entry,
+    preview: tokens.length
+      ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`
+      : '',
+  }));
+}
+
+/**
+ * Every audible onset of each track over [0, cycles), in cycles: the pitch of
+ * a pitched event as a MIDI number, the sound of the rest. The agent reads the
+ * piece's groove from this when it writes a voice against layers it did not
+ * write in this run.
+ */
+export async function soundingEvents(code: string, cycles: number): Promise<SoundingLayers> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const { noteToMidi, freqToMidi } = await import('@strudel/core');
+  const layers: SoundingLayers = Object.fromEntries((instrumented ? instrumented.names : ['main']).map(name => [name, []]));
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !layers[track]) return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const end = Number(span.end.valueOf());
+    let midi: number | undefined;
+    try {
+      if (typeof value.note === 'number') midi = value.note;
+      else if (typeof value.note === 'string') midi = noteToMidi(value.note);
+      else if (typeof value.freq === 'number') midi = Math.round(freqToMidi(value.freq));
+    } catch { midi = undefined; }
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    const factor = (key: string) => (typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] as number : 1);
+    const level = factor('gain') * factor('velocity') * factor('postgain');
+    layers[track].push({ begin, end, level, ...(midi !== undefined && Number.isFinite(midi) && { midi }), ...(sound && { sound }) });
+  });
+  for (const events of Object.values(layers)) events.sort((a, b) => a.begin - b.begin);
+  return layers;
+}
+
 /** Marks every event of `pattern` with `name`, unless an inner mark already did. */
 function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => unknown) => unknown }) {
   if (!pattern || typeof pattern.withValue !== 'function') return pattern;
@@ -2514,56 +2833,148 @@ function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => 
 }
 
 /**
- * Evaluates each slot and collects its onsets over [0, cycles). `keyOf` files an
- * event under another name than its slot's (`null` drops it; `undefined` keeps the
- * slot's name).
+ * Where to query: `spans` limits the query to those stretches (default
+ * [0, cycles)); `cuts` breaks it at those times (see forEachOnset).
  */
-async function queryEvents(
-  slots: { name: string; code: string }[],
+export interface QueryWindows {
+  cuts?: number[];
+  spans?: [number, number][];
+  /**
+   * Continuous signals (`sine`, `perlin`, `rand`, …) hold one value. For
+   * comparing two groupings of the same music where a signal may restart with
+   * a section: what must match is the notes, sounds and levels, not where a
+   * slow modulation happens to be.
+   */
+  steady?: boolean;
+}
+
+const STEADY_SIGNALS = ['sine', 'cosine', 'saw', 'isaw', 'tri', 'square', 'perlin', 'rand'];
+const STEADY_BIPOLAR = ['sine2', 'cosine2', 'saw2', 'isaw2', 'tri2', 'square2', 'rand2'];
+
+function queryWindows(cycles: number, { cuts = [], spans = [[0, cycles]] }: Pick<QueryWindows, 'cuts' | 'spans'>): [number, number][] {
+  const windows: [number, number][] = [];
+  for (const [from, to] of spans) {
+    const start = Math.max(0, from);
+    const end = Math.min(cycles, to);
+    if (!(end > start)) continue;
+    const edges = [...new Set([start, ...cuts.filter(cut => cut > start && cut < end), end])].sort((a, b) => a - b);
+    edges.slice(1).forEach((edge, index) => windows.push([edges[index], edge]));
+  }
+  return windows;
+}
+
+type QuerySlot = { name: string; code: string; tracks?: { name: string; muted: boolean }[] };
+type QueryablePattern = { queryArc?: (begin: number, end: number) => StrudelHap[] };
+
+/**
+ * Evaluates each slot with tempo calls, `samples` and `.p()` made inert, and
+ * hands every audible onset over [0, cycles) to `visit` with its part's name.
+ * A slot with `tracks` is a `$:` script: each `$:` registers one pattern
+ * through `.p()`, in source order, and muted tracks are left out.
+ */
+// forEachOnset swaps Pattern.prototype.p for the duration of a query; two
+// overlapping queries would restore each other's stand-in as the live method.
+let onsetQueue: Promise<unknown> = Promise.resolve();
+
+function forEachOnset(
+  slots: QuerySlot[],
   cycles: number,
-  keyOf: (value: unknown) => string | null | undefined,
-): Promise<Map<string, LayerEvent[]>> {
+  visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows = {},
+): Promise<void> {
+  const run = onsetQueue.then(() => queryOnsets(slots, cycles, visit, options));
+  onsetQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function queryOnsets(
+  slots: QuerySlot[],
+  cycles: number,
+  visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows,
+): Promise<void> {
+  const windows = queryWindows(cycles, options);
   const inert = new Set(['samples', 'setcps', 'setcpm', 'hush']);
+  const { Pattern, signal } = await import('@strudel/core');
+  const steady = new Map<string, unknown>(options.steady
+    ? [...STEADY_SIGNALS.map(name => [name, signal(() => 0.5)] as const), ...STEADY_BIPOLAR.map(name => [name, signal(() => 0)] as const)]
+    : []);
   const scope = new Proxy({}, {
     has() { return true; },
     get(_t, key) {
       if (typeof key === 'symbol') return (globalThis as Record<symbol, unknown>)[key as unknown as symbol];
       if (inert.has(key)) return async () => {};
       if (key === TRACK_MARK) return markTrack;
+      if (steady.has(key)) return steady.get(key);
       return (globalThis as Record<string, unknown>)[key];
     },
   });
   const transpiler = cachedTranspiler ?? (await import('@strudel/transpiler')).transpiler;
   cachedTranspiler = transpiler;
-  const { Pattern } = await import('@strudel/core');
   const livePatternMethod = Object.getOwnPropertyDescriptor(Pattern.prototype, 'p');
-  Object.defineProperty(Pattern.prototype, 'p', { configurable: true, writable: true, value(this: unknown) { return this; } });
-  const result = new Map<string, LayerEvent[]>();
+  let registered: unknown[] = [];
+  Object.defineProperty(Pattern.prototype, 'p', {
+    configurable: true,
+    writable: true,
+    value(this: unknown) { registered.push(this); return this; },
+  });
   try {
     for (const slot of slots) {
       const { output } = transpiler(slot.code, { id: undefined, emitMiniLocations: false });
-      const pattern = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
-      if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${slot.name || 'main'} is not a pattern`);
-      for (const hap of pattern.queryArc(0, cycles) as StrudelHap[]) {
-        if (hap.hasOnset && !hap.hasOnset()) continue;
-        const value = hap.value;
-        if (value && typeof value === 'object') {
-          const { gain, velocity, postgain } = value as Record<string, unknown>;
-          if (gain === 0 || velocity === 0 || postgain === 0) continue;
+      registered = [];
+      const returned = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
+      const parts = slot.tracks
+        ? slot.tracks.flatMap((track, index) => {
+          if (index >= registered.length) throw new Error(`Track ${track.name} did not register a pattern`);
+          return track.muted ? [] : [{ name: track.name, pattern: registered[index] as QueryablePattern }];
+        })
+        : [{ name: slot.name, pattern: returned as QueryablePattern }];
+      for (const { name, pattern } of parts) {
+        if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${name || 'main'} is not a pattern`);
+        // A continuous signal (`sine`, `perlin`) used as a patterned argument is
+        // sampled at the start of each query, so where queries begin changes
+        // the events. Callers comparing two groupings of the same music pass
+        // the cuts between them; both are then queried in the same pieces.
+        for (const [from, to] of windows) for (const hap of pattern.queryArc(from, to)) {
+          if (hap.hasOnset && !hap.hasOnset()) continue;
+          const value = hap.value;
+          if (value && typeof value === 'object') {
+            const { gain, velocity, postgain } = value as Record<string, unknown>;
+            if (gain === 0 || velocity === 0 || postgain === 0) continue;
+          }
+          visit(name, hap);
         }
-        const key = keyOf(value);
-        if (key === null) continue;
-        const name = key ?? slot.name;
-        const span = hap.whole ?? hap.part;
-        if (!result.has(name)) result.set(name, []);
-        result.get(name)!.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
       }
-      if (!result.has(slot.name) && keyOf === noKey) result.set(slot.name, []);
     }
   } finally {
     if (livePatternMethod) Object.defineProperty(Pattern.prototype, 'p', livePatternMethod);
     else delete Pattern.prototype.p;
   }
+}
+
+/**
+ * Collects each slot's onsets over [0, cycles). `keyOf` files an event under
+ * another name than its part's (`null` drops it; `undefined` keeps the part's name).
+ */
+async function queryEvents(
+  slots: QuerySlot[],
+  cycles: number,
+  keyOf: (value: unknown) => string | null | undefined,
+): Promise<Map<string, LayerEvent[]>> {
+  const result = new Map<string, LayerEvent[]>();
+  if (keyOf === noKey) {
+    for (const slot of slots) {
+      for (const name of slot.tracks ? slot.tracks.map(track => track.name) : [slot.name]) result.set(name, []);
+    }
+  }
+  await forEachOnset(slots, cycles, (part, hap) => {
+    const key = keyOf(hap.value);
+    if (key === null) return;
+    const name = key ?? part;
+    const span = hap.whole ?? hap.part;
+    if (!result.has(name)) result.set(name, []);
+    result.get(name)!.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
+  });
   return result;
 }
 

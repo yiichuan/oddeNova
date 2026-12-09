@@ -554,13 +554,15 @@ body {
   overflow-y: auto;
 }
 
-[data-sidebar-message-region]:has(+ [data-sidebar-composer] [data-chat-choice-options]) {
-  border-bottom-color: transparent;
+@media (prefers-reduced-motion: no-preference) {
+  .conversation-selected-choice {
+    animation: conversation-selected-choice-in 200ms ease-in-out both;
+  }
 }
 
-[data-sidebar-composer] [data-chat-choice-options] {
-  border-inline: 1px solid var(--color-border);
-  padding-inline: 15px;
+@keyframes conversation-selected-choice-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .chat-input-surface {
@@ -590,6 +592,315 @@ body {
 .chat-input-surface:has([data-thinking-level-popover])
   [data-chat-input-textarea] {
   caret-color: transparent;
+}
+
+.chat-suggestion-key {
+  --tab-key-inactive: color-mix(in srgb, var(--color-brand-accent) 50%, transparent);
+  --tab-key-hover-cycle: 2000ms;
+  position: relative;
+  top: -2px;
+  display: inline-block;
+  margin-inline-end: 15px;
+  vertical-align: baseline;
+  line-height: 1;
+  pointer-events: auto;
+  cursor: pointer;
+  color: var(--color-text-muted);
+}
+
+.chat-suggestion-key[data-motion='intro'] {
+  animation: chat-suggestion-key-appear 140ms ease-out both, chat-suggestion-key-color 420ms both;
+}
+
+.chat-suggestion-key[data-motion='hover'] {
+  --tab-key-outline: var(--color-brand-accent);
+}
+
+.chat-suggestion-key-cap {
+  display: block;
+  padding: 2px 5px;
+  border: 1px solid var(--tab-key-outline, currentColor);
+  border-radius: 5px;
+  background: var(--color-conversation-surface);
+  box-shadow: 0 2px 0 var(--tab-key-outline, currentColor);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Time keys in replies (bar-time-keys.tsx): the composer's Tab keycap,
+   standing inline after the bar it times. */
+.reply-time-key {
+  position: relative;
+  top: -2px;
+  display: inline-block;
+  margin-inline: 4px 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  vertical-align: baseline;
+  line-height: 1;
+  color: color-mix(in srgb, var(--color-text-muted) 70%, transparent);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+/* Text, border and shadow all follow currentColor: a quiet gray at rest,
+   the theme colour together on hover or focus. */
+.reply-time-key .chat-suggestion-key-cap {
+  transition: transform 80ms ease-out, box-shadow 80ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+}
+
+/* While a key's sound loads: three dots pulse over the label, which keeps
+   its width so the line does not shift. */
+.reply-time-key .chat-suggestion-key-cap {
+  position: relative;
+}
+
+.reply-time-key[data-pending] .reply-key-label {
+  visibility: hidden;
+}
+
+.reply-key-dots {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.reply-key-dots > span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: reply-key-dot 900ms ease-in-out infinite both;
+}
+
+.reply-key-dots > span:nth-child(2) { animation-delay: 150ms; }
+.reply-key-dots > span:nth-child(3) { animation-delay: 300ms; }
+
+@keyframes reply-key-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-1px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reply-key-dots > span { animation: none; opacity: 0.7; }
+}
+
+.reply-time-key.reply-note-key {
+  margin-inline: 2px;
+}
+
+.reply-time-key[data-static] {
+  cursor: default;
+}
+
+.reply-time-key:not([data-static]):hover,
+.reply-time-key:focus-visible {
+  color: var(--color-brand-accent);
+  outline: none;
+}
+
+.reply-time-key:not([data-static]):active .chat-suggestion-key-cap {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 var(--tab-key-outline, currentColor);
+}
+
+.chat-suggestion-key[data-motion='intro'] .chat-suggestion-key-cap {
+  animation: chat-suggestion-key-press 290ms 130ms both;
+}
+
+.chat-suggestion-key[data-motion='hover'] .chat-suggestion-key-cap {
+  animation: chat-suggestion-key-hover-press var(--tab-key-hover-cycle) infinite;
+}
+
+.chat-suggestion-key-tooltip {
+  position: absolute;
+  z-index: 1;
+  top: calc(100% + 7px);
+  width: max-content;
+  padding: 5px 7px;
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  background: var(--color-conversation-surface);
+  color: var(--color-text-primary);
+  font-size: 11px;
+  line-height: 1.2;
+  pointer-events: none;
+}
+
+.chat-suggestion-key-impact {
+  position: absolute;
+  top: 50%;
+  left: 100%;
+  width: 10px;
+  height: 0;
+  opacity: 0;
+}
+
+.chat-suggestion-key[data-motion='intro'] .chat-suggestion-key-impact {
+  animation: chat-suggestion-key-impact 240ms 215ms ease-out both;
+}
+
+.chat-suggestion-key[data-motion='hover'] .chat-suggestion-key-impact {
+  color: var(--color-brand-accent);
+  animation: chat-suggestion-key-hover-impact var(--tab-key-hover-cycle) ease-out infinite;
+}
+
+.chat-suggestion-key-impact::before,
+.chat-suggestion-key-impact::after {
+  position: absolute;
+  left: 1px;
+  width: 9px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  content: '';
+}
+
+.chat-suggestion-key-impact::before { top: -5px; rotate: -24deg; }
+.chat-suggestion-key-impact::after { top: 3px; rotate: 24deg; }
+
+@keyframes chat-suggestion-key-appear {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes chat-suggestion-key-color {
+  0%, 55% { color: var(--tab-key-inactive); }
+  85%, 100% { color: var(--color-text-muted); }
+}
+
+@keyframes chat-suggestion-key-press {
+  0%, 100% { transform: translateY(0) scale(1); }
+  36% { transform: translateY(2px) scale(0.95, 0.9); }
+  60% { transform: translateY(0) scale(1.025, 0.99); }
+}
+
+@keyframes chat-suggestion-key-impact {
+  0% { opacity: 0; translate: 0; transform: scale(0.55); }
+  24%, 42% { opacity: 1; }
+  100% { opacity: 0; translate: 4px; transform: scale(1); }
+}
+
+@keyframes chat-suggestion-key-hover-press {
+  0%, 5%, 19%, 100% { transform: translateY(0) scale(1); }
+  10% { transform: translateY(2px) scale(0.95, 0.9); }
+  13% { transform: translateY(0) scale(1.025, 0.99); }
+}
+
+@keyframes chat-suggestion-key-hover-impact {
+  0%, 9% { opacity: 0; translate: 0; transform: scale(0.55); }
+  12%, 15% { opacity: 1; }
+  21%, 100% { opacity: 0; translate: 4px; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-suggestion-key[data-motion],
+  .chat-suggestion-key[data-motion] :is(.chat-suggestion-key-cap, .chat-suggestion-key-impact) { animation: none; }
+}
+
+.chat-recording-pill {
+  width: 2rem;
+  transition: width 240ms cubic-bezier(0.55, 0, 0.8, 0.2);
+}
+
+.chat-recording-pill[data-expanded='true'] {
+  width: 100%;
+  transition: width 240ms 65ms cubic-bezier(0.2, 0.8, 0.45, 1);
+}
+
+.chat-recording-pill-surface {
+  left: 1px;
+  opacity: 0;
+  transition: opacity 100ms 205ms ease-out;
+}
+
+.chat-recording-pill[data-expanded='true'] .chat-recording-pill-surface {
+  left: 0;
+  opacity: 1;
+  transition-delay: 0ms;
+}
+
+.chat-recording-pill-action {
+  color: var(--color-text-secondary);
+}
+
+.chat-recording-pill[data-expanded='false'] .chat-recording-pill-action:disabled {
+  opacity: 0.4;
+}
+
+.chat-recording-pill-mic,
+.chat-recording-pill-chevron,
+.chat-recording-pill-stop,
+.chat-recording-pill-progress {
+  transition: opacity 130ms ease, transform 180ms cubic-bezier(0.2, 0.8, 0.25, 1);
+}
+
+.chat-recording-pill-mic {
+  transform: translate(calc(-50% - 7px), -50%);
+}
+
+.chat-recording-pill[data-expanded='true'] .chat-recording-pill-mic {
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.6);
+}
+
+.chat-recording-pill-chevron {
+  transform: translateY(-50%);
+  transition: opacity 85ms 190ms ease, transform 120ms 190ms ease;
+}
+
+.chat-recording-pill[data-expanded='true'] .chat-recording-pill-chevron {
+  opacity: 0;
+  transform: translate(-4px, -50%) scale(0.65);
+  transition-delay: 0ms;
+}
+
+.chat-recording-pill-stop,
+.chat-recording-pill-progress {
+  color: var(--color-text-primary);
+  opacity: 0;
+  transform: scale(0.65);
+}
+
+.chat-recording-pill:is([data-capture-phase='starting'], [data-capture-phase='recording']) .chat-recording-pill-stop,
+.chat-recording-pill[data-capture-phase='receiving'] .chat-recording-pill-progress {
+  opacity: 1;
+  transform: scale(1);
+  transition-delay: 45ms;
+}
+
+.chat-recording-pill[data-expanded='false'] .chat-recording-pill-mic {
+  transition-delay: 95ms;
+}
+
+.chat-recording-pill-content {
+  animation: chat-recording-content-in 170ms 115ms ease-out both;
+}
+
+.chat-recording-waveform {
+  mask-image: linear-gradient(to right, transparent, black 8px, black calc(100% - 8px), transparent);
+}
+
+@keyframes chat-recording-content-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-recording-pill[data-expanded],
+  .chat-recording-pill[data-expanded] :is(.chat-recording-pill-surface, .chat-recording-pill-mic,
+      .chat-recording-pill-chevron, .chat-recording-pill-stop, .chat-recording-pill-progress) {
+    transition: none;
+  }
+
+  .chat-recording-pill-content {
+    animation: none;
+  }
 }
 
 /* The column stands above the page, and a shadow is how it says so. It takes
@@ -2124,6 +2435,38 @@ html[data-theme='light'] .history-search-field {
   mask-composite: exclude;
 }
 
+.humming-attachment-card::before {
+  z-index: 1;
+}
+
+.humming-attachment-card[data-playing='true']::before {
+  opacity: 0;
+}
+
+.humming-attachment-progress {
+  background-color: var(--color-brand-accent);
+  opacity: 0.22;
+  transform: scaleX(0);
+  transform-origin: left center;
+}
+
+.humming-attachment-card[data-playing='true'] .humming-attachment-progress {
+  animation-name: humming-attachment-fill;
+  animation-timing-function: ease-in-out;
+  animation-fill-mode: forwards;
+}
+
+@keyframes humming-attachment-fill {
+  to { transform: scaleX(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .humming-attachment-card[data-playing='true'] .humming-attachment-progress {
+    animation-name: none;
+    transform: scaleX(var(--humming-fill-position, 0));
+  }
+}
+
 /* 100% rather than 100vw: once the window is short enough to scroll, 100vw is
    still the width including the scrollbar, and the app would hang off the side
    by exactly that much. */
@@ -2231,6 +2574,12 @@ body:has([data-mobile-studio-viewport='active']) {
 }
 .animate-fade-in {
   animation: fadeIn 0.2s ease-out;
+}
+
+/* A tool row's score thumbnails unfolding out of their stack. */
+@keyframes toolThumbIn {
+  from { opacity: 0; transform: translateY(-6px) scale(0.92); }
+  to { opacity: 1; transform: none; }
 }
 
 /* Its opposite, for the few things that have to be seen leaving rather than
@@ -2370,8 +2719,12 @@ body:has([data-mobile-studio-viewport='active']) {
    by src/lib/editor-preferences.ts at runtime
    ============================================= */
 
-.cm-editor {
+:root {
+  --code-editor-font-size: 13px;
   --code-editor-gutter-width: 72px;
+}
+
+.cm-editor {
   --code-editor-horizontal-scrollbar-height: 0px;
 
   height: 100%;
@@ -2396,9 +2749,13 @@ body:has([data-mobile-studio-viewport='active']) {
   min-width: var(--code-editor-gutter-width) !important;
 }
 
+.cm-editor .cm-content,
+.cm-editor .cm-lineNumbers .cm-gutterElement {
+  font-size: var(--code-editor-font-size) !important;
+}
+
 .cm-editor .cm-lineNumbers .cm-gutterElement {
   font-family: 'ABeeZee', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif !important;
-  font-size: 13px !important;
   line-height: 2.0 !important;
   padding-left: 24px !important;
   padding-right: 24px !important;
@@ -2411,10 +2768,60 @@ body:has([data-mobile-studio-viewport='active']) {
   padding-left: 0px !important;
   padding-top: var(--code-editor-bottom-gap) !important;
   padding-bottom: calc(var(--code-editor-bottom-gap) + var(--spacing-conversation-edge-fade)) !important;
-  font-size: 13px !important;
   font-family: 'ABeeZee', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif !important;
   line-height: 2.0 !important;
   letter-spacing: 0.1em !important;
+}
+
+/* Folded data runs (code-editor-data-folding.ts): a collapsed note / velocity
+   run reads as a quiet summary pill; an open one keeps a small control at the
+   end of its first line to fold it again. */
+.cm-editor .cm-data-fold,
+.live-code-preview .cm-data-fold {
+  display: inline-block;
+  margin: 0 0.15em;
+  padding: 0 0.5em;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--syntax-string) 12%, transparent);
+  color: var(--syntax-string);
+  font: inherit;
+  letter-spacing: inherit;
+  /* Shorter than the 2.0 code line, so pills on neighbouring lines keep a gap. */
+  line-height: 1.5;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.live-code-preview .cm-data-fold {
+  cursor: default;
+}
+
+.cm-editor .cm-data-fold:hover,
+.cm-editor .cm-data-fold:focus-visible {
+  background: color-mix(in srgb, var(--syntax-string) 22%, transparent);
+  outline: none;
+}
+
+.cm-editor .cm-data-fold-collapse {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.5em;
+  padding: 0.15em 0.2em;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--syntax-comment);
+  font: inherit;
+  line-height: 1;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.cm-editor .cm-data-fold-collapse:hover,
+.cm-editor .cm-data-fold-collapse:focus-visible {
+  background: color-mix(in srgb, var(--syntax-comment) 15%, transparent);
+  outline: none;
 }
 
 /* Keep the line-number gutter visually continuous with the code area. */
@@ -2649,6 +3056,14 @@ body:has([data-mobile-studio-viewport='active']) {
 }
 
 .conversation-scroll { container-type: size; overflow-anchor: none; }
+
+[data-live-router-reply]:has(> [data-markdown-text]:empty) {
+  display: none;
+}
+
+[data-live-router-reply]:has(> [data-markdown-text]:not(:empty)) + [data-live-reply-heading] {
+  padding-top: 12px;
+}
 
 /* While the first-run guide is walking a turn through the conversation
    (html[data-guide-active], set by App), its scrollbars are hidden: the
@@ -2906,8 +3321,7 @@ html[data-theme='light'] .reasoning-jump-latest:hover {
 
 /* Mobile: prevent iOS Safari auto-zoom on editor focus (font-size < 16px triggers zoom) */
 @media (pointer: coarse) {
-  .cm-editor .cm-content { font-size: 16px !important; }
-  .cm-editor .cm-lineNumbers .cm-gutterElement { font-size: 16px !important; }
+  :root { --code-editor-font-size: 16px; }
 
   /* The caret at a finger's scale. CodeMirror draws it 1.2px wide, which is a
      hairline meant for a screen at arm's length; on a phone held close, in a
@@ -2927,7 +3341,7 @@ html[data-theme='light'] .reasoning-jump-latest:hover {
    same threshold stated twice, once where JS can read it and once where CSS
    can. */
 @media (max-width: 460px) {
-  .cm-editor {
+  :root {
     --code-editor-gutter-width: 44px;
   }
 
@@ -3407,18 +3821,6 @@ html[data-theme='light'] .code-panel-controls::before {
 
 html[data-theme='light'] .primary-nav-edge {
   background: var(--primary-nav-edge-fill);
-}
-
-/* The thinking flash was drawn to be a light source in a dark room: near-white
-   shapes that, on paper, all but vanish into the conversation surface they sit
-   on. Nothing about the drawing needs to change — only which end of the scale
-   it is read from — so every fill takes the same ink as the status label it
-   sits beside, and the flash reads as a mark on the page instead of a glow.
-   lottie-web writes fills as presentation attributes, which any rule here
-   outranks; the three layers feeding the track mattes are alpha mattes, so
-   recolouring them costs nothing. */
-html[data-theme='light'] .thinking-lottie svg path {
-  fill: var(--color-text-primary);
 }
 
 /* Nothing to densify when the fill is already opaque: expanding the column
@@ -4079,4 +4481,60 @@ html[data-theme='light'] .viz-frame {
     background-color: var(--audition-shimmer);
     opacity: 0.5;
   }
+}
+
+.humming-audio-player-range {
+  appearance: none;
+  background: transparent;
+  outline: none;
+}
+
+.humming-audio-player-range::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--color-brand-accent) var(--humming-progress, 0%),
+    var(--color-border) var(--humming-progress, 0%)
+  );
+}
+
+.humming-audio-player-range::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -3.5px;
+  appearance: none;
+  border: 0;
+  border-radius: 50%;
+  background: var(--color-brand-accent);
+}
+
+.humming-audio-player-range::-moz-range-track {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--color-border);
+}
+
+.humming-audio-player-range::-moz-range-progress {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--color-brand-accent);
+}
+
+.humming-audio-player-range::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--color-brand-accent);
+}
+
+.humming-audio-player-range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--color-text-primary);
+  outline-offset: 2px;
+}
+
+.humming-audio-player-range:focus-visible::-moz-range-thumb {
+  outline: 2px solid var(--color-text-primary);
+  outline-offset: 2px;
 }

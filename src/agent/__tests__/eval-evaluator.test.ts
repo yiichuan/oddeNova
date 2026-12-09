@@ -57,9 +57,21 @@ describe('scoreRules', () => {
   });
 
   it('包含 Tidal-only API 应失败', () => {
-    const code = `setcps(0.5)\nstack(\n  /* @layer drums */ s("bd sd").sometimesBy(0.5, fast(2))\n)`;
+    const code = `setcps(0.5)\nstack(\n  /* @layer drums */ s("bd sd").every(2, by(0.5, fast(2)))\n)`;
     const result = scoreRules(code);
     expect(result.breakdown['noTidalOnly'].pass).toBe(false);
+  });
+
+  it('sometimesBy / within 在 Strudel 中存在，不算 Tidal-only', () => {
+    const code = `setcps(0.5)\nstack(\n  /* @layer drums */ s("bd sd").sometimesBy(0.5, fast(2)).within(0, .5, rev)\n)`;
+    expect(scoreRules(code).breakdown['noTidalOnly'].pass).toBe(true);
+  });
+
+  it('bpmAccuracy 也认 setcpm 和 $: 轨道写法', () => {
+    const code = `setcpm(124/4)\n/* @layer drums */\n$: s("bd*4")\n/* @layer hats */\n$: s("hh*8")`;
+    const result = scoreRules(code, ['来一段 124 BPM 的 house']);
+    expect(result.breakdown['bpmAccuracy'].pass).toBe(true);
+    expect(result.breakdown['layerCount'].pass).toBe(true);
   });
 
   it('silence 代码 hasMusic 应失败，total 应为 20', () => {
@@ -90,5 +102,16 @@ describe('scoreRules', () => {
     expect(result.breakdown['bpmAccuracy']?.pass).toBe(false);
     expect(result.breakdown['bpmAccuracy']?.score).toBe(0);
     expect(result.breakdown['bpmAccuracy']?.detail).toContain('100');
+  });
+
+  it('bassLpf / hhGain 也认引号里的数值和模式，但每个值都要达标', () => {
+    const code = (bass: string, hh: string) => `setcps(0.5)\nstack(\n  /* @layer bass */ note("c2").lpf(${bass}),\n  /* @layer hh */ s("hh*8").gain(${hh})\n)`;
+    let result = scoreRules(code('"300:4"', '"<.3 .45>"'));
+    expect(result.breakdown['bassLpf'].pass).toBe(true);
+    expect(result.breakdown['hhGain'].pass).toBe(true);
+    result = scoreRules(code('"<250 800>"', '".7"'));
+    expect(result.breakdown['bassLpf'].pass).toBe(false);
+    expect(result.breakdown['hhGain'].pass).toBe(false);
+    expect(scoreRules(code('sine.range(200, 400)', '.4')).breakdown['bassLpf'].pass).toBe(false);
   });
 });

@@ -51,8 +51,17 @@ _plans/
 docs/superpowers/
 .worktrees/
 docs/research/
-docs/design/
+docs/design/*
+!docs/design/router-session-architecture.zh.md
+!docs/design/score-code-sync.zh.md
 docs/draft/
+docs/deployment/*.zh.md
+docs/sample-*-experiment.md
+docs/mobile-onboarding-execution-plan.md
+docs/strudel-knowledge-and-flexible-format-plan.md
+docs/new-user-onboarding-plan.md
+docs/product-analytics.md
+docs/daily-active-accounts.md
 .superpowers/
 .agents/
 
@@ -65,3 +74,6 @@ videos/
 .env*
 
 .worktrees
+
+# Eval run outputs
+scripts/eval/real/*/out/

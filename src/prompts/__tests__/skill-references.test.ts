@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from '../active';
 import { splitSections, extractSkillReferences, ADAPTER_PREAMBLE_ZH } from '../skill-references';
-import { buildPersonaBlock } from '../../persona/oddenova';
+import { buildPersonaBlock } from '../persona/oddenova';
 
 describe('splitSections', () => {
   it('splits a prompt into heading/body pairs on ## lines', () => {
@@ -27,29 +27,34 @@ describe('splitSections', () => {
 
 const FAKE_ZH = [
   '## 语言', 'lang body',
-  '## 确立音乐方向（xx）', 'direction body',
+  '## 作曲与编曲', 'composition body',
   '## Strudel 速查表（精简版）', 'cheatsheet body',
   '## 全量采样名称参考（单一权威来源）', 'samples body',
-  '## 提交前自检（yy）', 'selfcheck head',
+  '## 提交前检查', 'selfcheck head',
   '### Commit 规则', 'commit rule body that must be removed',
   '### 其他', 'other subsection kept',
-  '## 音层代码生成', 'layergen body',
-  '## 曲子编排（zz）', 'arrangement body',
 ].join('\n');
 
 describe('extractSkillReferences', () => {
-  it('keeps the six sections, drops the tool loop, and prepends the adapter preamble', () => {
+  it('keeps the composition and pre-commit sections, drops the tool loop, and prepends the adapter preamble', () => {
     const refs = extractSkillReferences(FAKE_ZH, 'zh');
     expect(refs.guide.startsWith(ADAPTER_PREAMBLE_ZH)).toBe(true);
-    expect(refs.guide).toContain('direction body');
-    expect(refs.guide).toContain('layergen body');
-    expect(refs.guide).toContain('arrangement body');
+    expect(refs.guide).toContain('composition body');
     expect(refs.guide).toContain('selfcheck head');
     expect(refs.guide).toContain('other subsection kept');
     expect(refs.guide).not.toContain('commit rule body');
     expect(refs.guide).not.toContain('lang body');
     expect(refs.api).toBe('cheatsheet body');
     expect(refs.samples).toBe('samples body');
+  });
+
+  it('adds the sound design section, with its heading, between composition and the pre-commit check', () => {
+    const withSoundDesign = FAKE_ZH.replace('## Strudel 速查表', '## 音色设计\nsound design body\n## Strudel 速查表');
+    const { guide } = extractSkillReferences(withSoundDesign, 'zh');
+    expect(guide).toContain('## 音色设计\nsound design body');
+    expect(guide.indexOf('composition body')).toBeLessThan(guide.indexOf('sound design body'));
+    expect(guide.indexOf('sound design body')).toBeLessThan(guide.indexOf('selfcheck head'));
+    expect(extractSkillReferences(FAKE_ZH, 'zh').guide).not.toContain('音色设计');
   });
 
   it('throws when an expected section is missing', () => {
@@ -73,7 +78,7 @@ describe('committed references are in sync with the active prompt', () => {
         readFileSync(`${refsDir}${name}.${lang}.md`, 'utf8').replaceAll('\r\n', '\n');
       expect(onDisk('composition-guide')).toBe(`${refs.guide}\n`);
       expect(onDisk('strudel-api')).toBe(`${refs.api}\n`);
-      expect(onDisk('samples')).toBe(`${refs.samples}\n`);
+      if (refs.samples !== undefined) expect(onDisk('samples')).toBe(`${refs.samples}\n`);
     });
   }
 });
@@ -83,14 +88,14 @@ describe('active prompt sample validation guidance', () => {
   const enPrompt = AGENT_SYSTEM_PROMPT_EN(buildPersonaBlock('en'), 'oddeNova');
 
   it('describes scoped custom samples and still forbids undeclared names in both languages', () => {
-    expect(zhPrompt).toContain('内置采样名称的唯一权威参考');
-    expect(zhPrompt).toContain('当前代码中通过内联字面量 `samples({...})` 注册声明的自定义采样名称');
-    expect(zhPrompt).toContain('禁止使用虚构、猜测、未声明或动态生成的采样名称');
-    expect(zhPrompt).not.toContain('所有 `s("...")` 中的名称必须来自《全量采样名称参考》');
+    expect(zhPrompt).toContain('以 `searchSamples` 返回的 playback 为准');
+    expect(zhPrompt).toContain('通过内联字面量 `samples({...})` 注册声明的自定义采样名称');
+    expect(zhPrompt).toContain('禁止使用虚构、猜测、未声明或动态生成的名称');
+    expect(zhPrompt).not.toContain('全量采样名称参考');
 
-    expect(enPrompt).toContain('single authoritative reference for built-in sample names');
-    expect(enPrompt).toContain('declared in the current code by an inline literal `samples({...})` registration');
-    expect(enPrompt).toContain('Do not invent, guess, or use undeclared or dynamically generated sample names');
-    expect(enPrompt).not.toContain('Every name inside `s("...")` must appear in this list');
+    expect(enPrompt).toContain('take the name and playback from the `searchSamples` results');
+    expect(enPrompt).toContain('declared in it by an inline literal `samples({...})` registration');
+    expect(enPrompt).toContain('Do not invent, guess, or use undeclared or dynamically generated names');
+    expect(enPrompt).not.toContain('Sample Name Reference');
   });
 });

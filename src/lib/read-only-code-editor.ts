@@ -36,12 +36,14 @@ export async function createReadOnlyCodeEditor(
     { LRLanguage, LanguageSupport },
     { parser },
     { oddenovaSyntaxHighlight },
+    { codeEditorDataFolding },
   ] = await Promise.all([
     import('@codemirror/view'),
     import('@codemirror/state'),
     import('@codemirror/language'),
     import('@lezer/javascript'),
     import('./oddenova-syntax-highlight'),
+    import('./code-editor-data-folding'),
   ]);
 
   return new View({
@@ -69,6 +71,9 @@ export async function createReadOnlyCodeEditor(
            a keyword is the same colour in both windows, in both palettes. */
         new LanguageSupport(LRLanguage.define({ parser })),
         oddenovaSyntaxHighlight,
+        /* The same folded data runs as the studio's editor, so a long piece
+           reads as its layers here too. */
+        codeEditorDataFolding,
       ],
     }),
   });

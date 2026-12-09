@@ -17,9 +17,9 @@ components/
 │   ├── Sidebar             左栏外壳（标题行 + 对话流 + 输入区）
 │   ├── EditableSessionTitle / HistoryPanel
 │   ├── ConversationView    对话流
-│   │   └── CodeDiffView / ThinkingLottie
+│   │   └── CodeDiffView / AgentStageIndicator
 │   └── ChatInput           输入区
-│       └── ThinkingLevelControl / ContextWindowIndicator* / VoiceButton*
+│       └── ThinkingLevelControl / ContextWindowIndicator* / RecordingDots
 ├── studio/         右栏：工作室（代码 + 动画）
 │   ├── TopActionBar        顶部操作栏（+ mobileTopActions）
 │   ├── CodePanel           代码编辑器
@@ -55,8 +55,7 @@ components/
 ```
 
 每个目录内的 `__tests__/` 只测本目录的组件。带 `*` 的组件当前没有被挂载到界面上
-（`ContextWindowIndicator` 在 `ChatInput` 中被注释保留，`VoiceButton`、`PersonaModal`
-只剩自身测试引用）。
+（`ContextWindowIndicator` 在 `ChatInput` 中被注释保留，`PersonaModal` 只剩自身测试引用）。
 
 ---
 
@@ -94,7 +93,7 @@ components/
 - 实时滚动 reasoning 窗口（progress `reasoning` · 其它环节）：思考指示器下方，仅思考进行时显示，结束即消失
 - 实时状态标签（progress `tool_call` / `commit`，如"编排段落…""准备播放…"）：思考指示器内，随工具执行短暂显示，不留存
 - 警告提示（progress `warn`）：信息流中
-- 思考动画（`ThinkingLottie`，flash01 Lottie）+ 状态文字：AI 回复上方的思考指示器，思考进行时显示
+- 思考动画（`AgentStageIndicator`，lucide 图标 + CSS 动画：思考中 wand-sparkles、理解/构思 ghost（低眼左右看 / 抬眼左右看）、分析 microscope、检查 bot-check）+ 状态文字（`SoftBlurText`，soft-blur-in：逐字模糊上浮出现，切换时旧字上浮模糊淡出、新字重叠 300ms 进入）：AI 回复上方的思考指示器，思考进行时显示
 
 ### 右栏 · main
 
@@ -291,4 +290,4 @@ components/
 - API 密钥弹窗（`ApiKeyModal`）：屏幕居中（模态）
 - 分享加载中 / 加载失败提示：全屏遮罩 · 居中
 - WAV 导出进度 / 弹窗（`TopActionBar` 内）：屏幕居中（模态）
-- 语音输入按钮（`VoiceButton`，按住说话）：随输入区（当前浏览器支持时）
+- 录音菜单（`ChatInput`）：语音和哼唱共用录音控件与 `RecordingDots` 音量图。语音由 DeepSeek ASR 转写，结果填入输入框。

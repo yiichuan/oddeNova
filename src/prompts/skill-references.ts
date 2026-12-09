@@ -23,24 +23,23 @@ export function splitSections(prompt: string): Section[] {
 export interface SkillReferences {
   guide: string;
   api: string;
-  samples: string;
+  /** Absent once the active prompt no longer embeds the sample name list. */
+  samples?: string;
 }
 
 const MARKERS = {
   zh: {
-    direction: '确立音乐方向',
-    layerGen: '音层代码生成',
-    arrangement: '曲子编排',
-    selfCheck: '提交前自检',
+    composition: '作曲与编曲',
+    soundDesign: '音色设计',
+    selfCheck: '提交前检查',
     cheatsheet: 'Strudel 速查表',
     samples: '全量采样名称参考',
     commitSub: '### Commit 规则',
   },
   en: {
-    direction: 'Set the musical direction',
-    layerGen: 'Layer code generation',
-    arrangement: 'Song arrangement',
-    selfCheck: 'Pre-commit self-check',
+    composition: 'Composition and arrangement',
+    soundDesign: 'Sound design',
+    selfCheck: 'Pre-commit check',
     cheatsheet: 'Strudel Cheat Sheet',
     samples: 'Sample Name Reference',
     commitSub: '### Commit rules',
@@ -52,7 +51,7 @@ export const ADAPTER_PREAMBLE_ZH = [
   '',
   '# 作曲指导',
   '',
-  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `setCode`、`validate`、`commit` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序，并通过 helper 脚本发送给 oddeNova。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
+  '以下指导抽取自 oddeNova 应用的作曲知识。其中提到的 `writeScore`、`setCode`、`validate`、`commit`、`strudelDocs` 等是应用内的工具循环，**在本 skill 中不存在**：你直接写出完整的 Strudel 程序（轨道写法，不需要段落写法），并通过 helper 脚本发送给 oddeNova。指导里要求写成 ABC 谱子的声部，先按谱子构思，再逐音翻译成 `note()` 序列（一个声部一条轨道，`@N` 表示时值，整首用 `.slow(小节数)` 铺开）；函数索引里的名称都真实存在，具体用法凭已有知识和速查表判断。你无法在浏览器中运行或校验 Strudel，因此**绝不可声称做过运行时或播放校验**——只做代码与乐理层面的自检。',
 ].join('\n');
 
 export const ADAPTER_PREAMBLE_EN = [
@@ -60,7 +59,7 @@ export const ADAPTER_PREAMBLE_EN = [
   '',
   '# Composition Guide',
   '',
-  "This guidance is extracted from the oddeNova app. References to `setCode`, `validate`, and `commit` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly and send it to oddeNova through the helper script. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
+  "This guidance is extracted from the oddeNova app. References to `writeScore`, `setCode`, `validate`, `commit`, and `strudelDocs` are the app's in-tool loop, which **does not exist in this skill**: you write a complete Strudel program directly (the track view; no section view is needed) and send it to oddeNova through the helper script. Where the guide asks for parts written as an ABC score, plan them as a score and translate them note for note into `note()` sequences yourself (one track per voice, `@N` for lengths, spread over the piece with `.slow(bars)`). Every name in the function index exists; judge exact usage from your own knowledge and the cheat sheet. You cannot run or validate Strudel in a browser, so **never claim runtime or playback validation** — self-review only at the code and music-theory level.",
 ].join('\n');
 
 function findBody(sections: Section[], marker: string): string {
@@ -90,17 +89,18 @@ export function extractSkillReferences(prompt: string, lang: 'zh' | 'en'): Skill
   const preamble = lang === 'zh' ? ADAPTER_PREAMBLE_ZH : ADAPTER_PREAMBLE_EN;
 
   const selfCheck = stripSubsection(findBody(sections, m.selfCheck), m.commitSub);
+  // Sound design joined the prompt in v33; earlier versions have no such section.
+  const soundDesign = sections.find((s) => s.heading.startsWith(m.soundDesign));
   const guide = [
     preamble,
-    findBody(sections, m.direction),
-    findBody(sections, m.layerGen),
-    findBody(sections, m.arrangement),
+    findBody(sections, m.composition),
+    ...(soundDesign ? [`## ${soundDesign.heading}\n${soundDesign.body}`] : []),
     selfCheck,
   ].join('\n\n');
 
   return {
     guide,
     api: findBody(sections, m.cheatsheet),
-    samples: findBody(sections, m.samples),
+    samples: sections.find((s) => s.heading.startsWith(m.samples))?.body,
   };
 }

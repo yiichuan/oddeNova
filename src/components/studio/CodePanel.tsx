@@ -36,9 +36,26 @@ import { anchorAbove, type ControlHoverLabelAnchor } from './control-hover-ancho
 import ControlBarParticles from './ControlBarParticles';
 import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
+import type { LiveCodeDraft } from '../../agent/progress';
+import LiveCodePreview from './LiveCodePreview';
+import { CodeViewToggle, type CodeView } from './CodeViewToggle';
+
+export interface CodeViewControl {
+  /** The arrangement is complex enough to offer the arrange() version. */
+  available: boolean;
+  view: CodeView;
+  pending: boolean;
+  onSelect: (view: CodeView) => void;
+}
 
 interface CodePanelProps {
   code: string;
+  /**
+   * The track / arrange() switch. While the arrange view is on, `code` is the
+   * arrange version: it is what the editor shows and the transport plays.
+   */
+  codeView?: CodeViewControl;
+  codeDraft?: LiveCodeDraft;
   error: string | null;
   isPlaying: boolean;
   isPaused: boolean;
@@ -437,6 +454,15 @@ function PlaybackProgress({
     return () => window.cancelAnimationFrame(frame);
   }, [code, isPaused, isPlaying, totalSeconds, updateElapsedSeconds]);
 
+  // A seek from elsewhere (a time key in a reply) moves the scheduler, not this
+  // clock, so the bar is told and follows.
+  useEffect(() => strudelService.onSeek((cycle) => {
+    if (totalSeconds <= 0 || displayCycles <= 0) return;
+    const seconds = ((cycle % displayCycles) / displayCycles) * totalSeconds;
+    updateElapsedSeconds(seconds);
+    playbackOriginRef.current = { elapsedSeconds: seconds, startedAt: performance.now() };
+  }), [displayCycles, totalSeconds, updateElapsedSeconds]);
+
   // Clamped because a code swap can shorten the loop under a playhead that is
   // already past the new end: the next frame's modulo brings it back, this
   // keeps the one render in between from overrunning the track.
@@ -531,6 +557,8 @@ function PlaybackProgress({
 
 export default function CodePanel({
   code,
+  codeView,
+  codeDraft,
   error,
   isPlaying,
   isPaused,
@@ -562,6 +590,22 @@ export default function CodePanel({
   onExitPreview,
   guidePlay,
 }: CodePanelProps) {
+  const sessionId = session?.id;
+  const [lastEdit, setLastEdit] = useState<{ sessionId?: string; draft: LiveCodeDraft }>();
+  const retainedEdit = !codeDraft && lastEdit?.sessionId === sessionId && lastEdit?.draft.code === code
+    ? lastEdit.draft : undefined;
+  if (codeDraft?.baseline && (lastEdit?.draft !== codeDraft || lastEdit.sessionId !== sessionId)) {
+    setLastEdit({ sessionId, draft: codeDraft });
+  } else if (lastEdit && !retainedEdit && (!codeDraft || !codeDraft.baseline)) {
+    setLastEdit(undefined);
+  }
+  const releaseEdit = useCallback((settled: LiveCodeDraft) => {
+    setLastEdit(current => current?.draft === settled ? undefined : current);
+  }, []);
+  const draft = previewing ? undefined : codeDraft ?? retainedEdit;
+  // The arrange() version is offered only for a complex enough arrangement,
+  // and never over a live edit or an older take.
+  const showToggle = Boolean(codeView?.available) && !draft && !previewing;
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const volumeButtonRef = useRef<HTMLButtonElement>(null);
@@ -842,15 +886,20 @@ export default function CodePanel({
           </div>
         )}
 
-        <div
-          ref={containerRef}
-          data-nosnippet=""
-          data-testid="code-panel-editor-root"
-          data-onboarding-target="code"
-          className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
-            isMobile ? ' code-scroll-autohide' : ''
-          }`}
-        />
+        <div data-nosnippet="" className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={containerRef}
+            data-testid="code-panel-editor-root"
+            data-onboarding-target="code"
+            inert={Boolean(draft)}
+            className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
+              isMobile ? ' code-scroll-autohide' : ''
+            }`}
+          />
+          {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
+            onSettled={retainedEdit ? releaseEdit : undefined} />}
+          {showToggle && codeView && <CodeViewToggle view={codeView.view} pending={codeView.pending} onChange={codeView.onSelect} />}
+        </div>
 
         {error && (
           <div
@@ -858,7 +907,8 @@ export default function CodePanel({
             // Above CodeMirror's whole scale, top fade included: the banner
             // lands in exactly the strip the top mask covers, and an error is
             // never the thing that should be washed out.
-            className="absolute right-[8px] top-[8px] z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word"
+            // Below the view toggle when there is one: both live in the top-right corner.
+            className={`absolute right-[8px] ${showToggle ? 'top-[40px]' : 'top-[8px]'} z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word`}
             style={{ maxWidth: 'min(420px, calc(100% - 24px))' }}
           >
             {error}

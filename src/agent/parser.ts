@@ -1,8 +1,12 @@
-// Strudel code structural parser.
+// Strudel code structural parser — the adapter the rest of the app still reads.
+// Track-view code (`/* @layer NAME */ $: pattern`, see score-model.ts) reports
+// each `$:` statement as a layer, so per-layer consumers work on both views.
 // Recognises the tempo call (`setcps(N)`, or `setcpm(N)` read as N/60 cps) and
 // `stack(...)` calls, splitting the stack args into
 // individually addressable layers. Layers may be tagged with an inline
 // `/* @layer NAME */` marker; otherwise they get auto-names like `layer_0`.
+
+import { analyzeScore, dedentSource, type ScoreShape } from './score-model';
 
 export interface ParsedLayer {
   name: string;
@@ -14,6 +18,8 @@ export interface ParsedLayer {
 
 export interface ParsedScore {
   raw: string;
+  /** How the code is written; see score-model.ts. */
+  shape: ScoreShape;
   cps: number | null;
   bpm: number | null;
   /** Span of the tempo call — `setcps(...)` or `setcpm(...)`, whichever the code uses. */
@@ -60,23 +66,10 @@ function extractEnvelope(source: string): string | undefined {
   return seen.size > 0 ? [...seen].join(' ') : undefined;
 }
 
-/** Remove the common leading whitespace from all lines (dedent), then trim. */
-function dedentSource(text: string): string {
-  const lines = text.split('\n');
-  const nonEmpty = lines.filter((l) => l.trim().length > 0);
-  if (nonEmpty.length === 0) return text.trim();
-  const minIndent = Math.min(
-    ...nonEmpty.map((l) => (l.match(/^(\s*)/)?.[1].length ?? 0))
-  );
-  return lines
-    .map((l) => l.slice(minIndent))
-    .join('\n')
-    .trim();
-}
-
 export function parseScore(code: string): ParsedScore {
   const result: ParsedScore = {
     raw: code,
+    shape: 'single',
     cps: null,
     bpm: null,
     setcpsMatch: null,
@@ -91,8 +84,28 @@ export function parseScore(code: string): ParsedScore {
   const setcps = findSetcps(code);
   if (setcps) {
     result.cps = setcps.cps;
-    result.bpm = Math.round(setcps.cps * 240);
+    // One cycle is one bar. The top comment's meter gives the beats in it, so
+    // the tempo follows the code even after a hand edit; an older comment
+    // states only the BPM, and code without one counts four beats to the bar.
+    const meter = headerMeter(code);
+    result.bpm = Math.round(meter ? setcps.cps * 60 * beatsPerBar(meter) : headerBpm(code) ?? setcps.cps * 240);
     result.setcpsMatch = { start: setcps.start, end: setcps.end };
+  }
+
+  const model = analyzeScore(code);
+  result.shape = model.shape;
+  if (model.trackForm === 'dollar') {
+    result.layers = model.tracks.map(track => {
+      const source = dedentSource(code.slice(track.expression.start, track.expression.end));
+      return {
+        name: track.name,
+        source,
+        rawStart: track.span.start,
+        rawEnd: track.span.end,
+        envelope: extractEnvelope(source),
+      };
+    });
+    return result;
   }
 
   const stackIdx = findTopLevelKeyword(code, 'stack');
@@ -164,7 +177,8 @@ function step(code: string, i: number, st: ScanState): number {
     return 0;
   }
   if (st.inString) {
-    if (ch === st.inString && prev !== '\\') st.inString = null;
+    if (ch === '\\') return 1;
+    if (ch === st.inString) st.inString = null;
     return 0;
   }
   if (ch === '"' || ch === "'" || ch === '`') {
@@ -234,7 +248,7 @@ function findMatchingClose(code: string, openIdx: number): number {
   return -1;
 }
 
-function splitTopLevelCommas(text: string): { start: number; end: number }[] {
+function splitTopLevelCommas(text: string, includeTrailing = true): { start: number; end: number }[] {
   const spans: { start: number; end: number }[] = [];
   let depth = 0;
   const st = newScanState();
@@ -254,8 +268,48 @@ function splitTopLevelCommas(text: string): { start: number; end: number }[] {
       segStart = i + 1;
     }
   }
-  if (segStart < text.length) spans.push({ start: segStart, end: text.length });
+  if (includeTrailing && segStart < text.length) spans.push({ start: segStart, end: text.length });
   return spans;
+}
+
+/** Start offsets of each track slot: its `@layer` marker line, else its `$:` line. */
+function trackSlotStarts(code: string): number[] {
+  const lines = [...code.matchAll(/^[ \t]*(\/\*\s*@layer\b|_?\$\s*:)/gm)];
+  const starts: number[] = [];
+  let pendingMarker: number | undefined;
+  for (const line of lines) {
+    if (line[1].startsWith('/*')) {
+      pendingMarker ??= line.index;
+    } else {
+      starts.push(pendingMarker ?? line.index);
+      pendingMarker = undefined;
+    }
+  }
+  if (pendingMarker !== undefined) starts.push(pendingMarker);
+  return starts;
+}
+
+/**
+ * Preview only tempo and stack arguments that have reached a delimiter. In the
+ * track view a track is complete once the next one has started.
+ */
+export function completedDraftPrefix(code: string): string {
+  if (/^[ \t]*_?\$\s*:/m.test(code)) {
+    const starts = trackSlotStarts(code);
+    if (starts.length > 1) return code.slice(0, starts.at(-1)).trimEnd();
+    const tempo = findSetcps(code);
+    return tempo && tempo.end <= starts[0] ? code.slice(0, tempo.end) : '';
+  }
+  const stack = findTopLevelKeyword(code, 'stack');
+  const open = stack < 0 ? -1 : code.indexOf('(', stack + 'stack'.length);
+  if (open >= 0) {
+    const close = findMatchingClose(code, open);
+    if (close >= 0) return code.slice(0, close + 1);
+    const layer = splitTopLevelCommas(code.slice(open + 1), false).at(-1);
+    if (layer) return code.slice(0, open + layer.end + 2);
+  }
+  const tempo = findSetcps(code);
+  return tempo ? code.slice(0, tempo.end) : '';
 }
 
 // The first top-level tempo call. `setcpm(N)` is Strudel's per-minute form of
@@ -304,6 +358,37 @@ function evalArithmetic(expr: string): number | null {
 }
 
 // Helpers used by tools.ts -----------------------------------------------------
+
+export interface Meter { beats: number; unit: number }
+
+/** Beats per bar as a player counts them: dotted quarters in compound meter (6/8, 9/8, 12/8). */
+export function beatsPerBar(meter: Meter): number {
+  return meter.unit === 8 && meter.beats % 3 === 0 && meter.beats > 3 ? meter.beats / 3 : meter.beats;
+}
+
+/** The top comment of a written score: title, tempo in the meter's beat, and meter. */
+export function codeTopComment(title: string | undefined, cpm: number, meter: Meter): string {
+  const bpm = Math.round(cpm * beatsPerBar(meter) * 10) / 10;
+  return `// ${title ? `${title} | ` : ''}BPM: ${bpm} | ${meter.beats}/${meter.unit}`;
+}
+
+const topLine = (code: string) => code.trimStart().split('\n')[0] ?? '';
+
+/** The tempo the top comment states (`// TITLE | BPM: 84`), in the score's own beat. */
+export function headerBpm(code: string): number | undefined {
+  const match = /BPM:\s*(\d+(?:\.\d+)?)/i.exec(topLine(code));
+  const bpm = match ? Number(match[1]) : NaN;
+  return Number.isFinite(bpm) && bpm > 0 ? bpm : undefined;
+}
+
+/** The meter the top comment states (`// TITLE | BPM: 84 | 5/4`). */
+export function headerMeter(code: string): Meter | undefined {
+  const line = topLine(code);
+  if (!/^\/\/.*BPM:/i.test(line)) return undefined;
+  const match = /\|\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(line);
+  const meter = match ? { beats: Number(match[1]), unit: Number(match[2]) } : undefined;
+  return meter && meter.beats > 0 && meter.unit > 0 ? meter : undefined;
+}
 
 export function bpmToCps(bpm: number): number {
   return Math.max(0.05, Math.min(8, bpm / 240));
