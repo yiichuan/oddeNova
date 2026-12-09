@@ -52,11 +52,13 @@ export function traceModel(
       });
       try {
         const response = await caller.chatWithTools(...args);
-        const { content, toolCalls, usage } = response;
+        const { content, toolCalls, usage, servedBy } = response;
         const reasoning = reasoningText(response.reasoning_content, response.thinking_blocks);
         trace({
-          from: 'model', to: actor, label: label + ' · 响应 ' + id, durationMs: performance.now() - started,
-          data: { content, toolCalls, usage, ...(reasoning ? { reasoning } : {}) },
+          from: 'model', to: actor, label: label + ' · 响应 ' + id + (servedBy ? ' · ' + servedBy.model : ''),
+          durationMs: performance.now() - started,
+          // servedBy: the model that answered; the request's `model` is only what the client asked for.
+          data: { ...(servedBy && { servedBy }), content, toolCalls, usage, ...(reasoning ? { reasoning } : {}) },
         });
         return response;
       } catch (error) {

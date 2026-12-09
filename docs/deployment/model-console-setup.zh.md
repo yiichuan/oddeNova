@@ -42,10 +42,14 @@
      to_regprocedure('public.take_openrouter_request(uuid, integer)') is not null as count_function,
      has_table_privilege('anon', 'public.console_settings', 'select') as anon_can_read_settings,
      has_table_privilege('authenticated', 'public.openrouter_usage', 'select') as users_can_read_usage,
-     has_function_privilege('authenticated', 'public.take_openrouter_request(uuid, integer)', 'execute') as users_can_count;
+     has_function_privilege('authenticated', 'public.take_openrouter_request(uuid, integer)', 'execute') as users_can_count,
+     has_table_privilege('service_role', 'public.console_settings', 'select, insert, update, delete') as server_can_save,
+     has_table_privilege('service_role', 'public.openrouter_usage', 'select, insert, update') as server_can_count;
    ```
 
-   正确结果是：前三列为 `true`，后三列为 `false`。后三列如果有 `true`，说明前端也能读写这些表或调用计数函数，不要继续，先排查。
+   正确结果是 `true, true, true, false, false, false, true, true`：
+   - 第 4～6 列如果有 `true`，说明前端也能读写这些表或调用计数函数，不要继续，先排查；
+   - 最后两列如果有 `false`，控制台保存时会报 `42501`。确认执行的是最新版的迁移文件，再执行一次。
 
 如果你平时用 Supabase CLI，也可以在仓库根目录关联对应项目后执行 `supabase db push`，效果相同。不确定 CLI 关联的是哪个项目时，用上面的 SQL Editor 更稳妥。
 
@@ -82,7 +86,7 @@ Preview 和 Production 是两个 Supabase 项目，同一个邮箱在两边的 U
    |---|---|---|
    | `CONSOLE_ADMIN_USER_IDS` | 第 2 步复制的 User UID。多个管理员用英文逗号分隔 | **新增**。建议打开 **Sensitive** 开关 |
    | `SUPABASE_SERVICE_ROLE_KEY` | 第 3 步复制的 key | 已有就核对环境勾选；没有就新增，并打开 **Sensitive** |
-   | `OPENROUTER_API_KEY` | OpenRouter 的 key | 应该已有，看图功能在用它。确认当前环境勾选了 |
+   | `OPENROUTER_API_KEY` | 这个环境专用的 OpenRouter key | 建议 Preview 和 Production 各用一把 key（例如 `oddenova-test`、`oddenova-prod`），用量和额度分开算。同名变量各建一条，只勾对应环境，类型选 **Sensitive** |
    | `SUPABASE_URL` | 该环境 Supabase 项目的地址 | 应该已有，登录功能在用它。确认当前环境勾选了，并且指向**同一个** Supabase 项目 |
 
 3. 下面这些**不用设**，留空就用默认值，以后都可以在控制台里改：
@@ -135,11 +139,12 @@ Preview 全部通过后，回到第 1 步，对 Production 再做一遍。
 
 ## 第 7 步：在 OpenRouter 设花费上限
 
-两个环境共用一个 OpenRouter key 时，只需要做一次。
+每把部署用的 key 各设一次。
 
 1. 登录 OpenRouter，进入 **Settings → API Keys**（或 **Keys**）。
-2. 找到部署用的那个 key，编辑，设置 **Credit limit**（额度上限）。可以先设一个你能接受的月度金额，之后再按用量调整。
+2. 找到这个环境用的 key，编辑，设置 **Credit limit**（额度上限）和重置周期。测试 key 可以设得低一些，正式 key 按预期用量设。
 3. 保存。
+4. 验收时在 OpenRouter 的 **Activity** 里核对，请求应记在这个环境的 key 名下。
 
 控制台的每日次数上限是按用户计算的；这个额度上限是最后一道保护，即使有人用很多账号来刷，总花费也不会超过它。
 

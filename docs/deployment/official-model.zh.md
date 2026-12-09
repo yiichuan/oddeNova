@@ -36,7 +36,7 @@ Preview 和 Production 各连一个 Supabase 项目，设置分别保存：在�
 |---|---|---|
 | `CONSOLE_ADMIN_USER_IDS` | 管理员的 Supabase 用户 ID，多个用英文逗号分隔 | 不设时控制台对所有人返回 404。Preview 和 Production 的 Supabase 项目不同，用户 ID 也不同，要分别填 |
 | `SUPABASE_SERVICE_ROLE_KEY` | 该环境 Supabase 项目的 service role key | 控制台靠它读写设置，代理靠它统计用量。图片清理任务已经在用它，通常已经配好 |
-| `OPENROUTER_API_KEY` | OpenRouter 的 key | 看图功能已经在用它，确认两个环境都勾选了 |
+| `OPENROUTER_API_KEY` | 这个环境专用的 OpenRouter key | 建议 Preview 和 Production 各用一把，用量和额度分开算 |
 
 用户 ID 在 Supabase 控制台的 **Authentication → Users** 里，点开用户就能看到。不要把它写进代码、文档或提交里。
 
@@ -44,7 +44,7 @@ Preview 和 Production 各连一个 Supabase 项目，设置分别保存：在�
 
 ### 4. 在 OpenRouter 设置花费上限
 
-在 OpenRouter 后台给这个 key 设一个额度上限。控制台里的"每天调用次数"按用户计数；花费上限是最后一道兜底，防止被刷。
+在 OpenRouter 后台给每把部署用的 key 设一个额度上限。控制台里的"每天调用次数"按用户计数；花费上限是最后一道兜底，防止被刷。
 
 ## 日常换模型
 

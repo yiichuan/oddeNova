@@ -99,7 +99,14 @@ export interface LLMCaller {
     reasoning_details?: Record<string, unknown>[];
     toolCalls: ToolCallRequest[];
     usage?: LLMUsage;
+    /** The model that actually answered, as the upstream names it, and through whom (OpenRouter). */
+    servedBy?: ServedBy;
   }>;
+}
+
+export interface ServedBy {
+  model: string;
+  provider?: string;
 }
 
 export type ProgressEvent =

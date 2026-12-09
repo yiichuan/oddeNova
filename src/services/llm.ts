@@ -28,6 +28,7 @@ import {
   type LLMCaller,
   type ProgressEvent,
   type RunAgentResult,
+  type ServedBy,
   type ThinkingBlock,
   type ThinkingLevel,
 } from '../agent/loop';
@@ -403,6 +404,7 @@ const anthropicLLMCaller: LLMCaller = {
       usage: {
         ...anthropicUsage(response.usage),
       },
+      ...(response.model && { servedBy: { model: response.model } }),
     };
   },
 };
@@ -462,8 +464,15 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
       const reasoningDetails: ReasoningDetail[] = [];
       const toolCallBuffers = new Map<number, { id: string; name: string; args: string }>();
       let streamUsage: ReturnType<typeof openAIUsage> | undefined;
+      // The official proxy may send a role to a model other than the one asked
+      // for; each chunk names the model that answered (OpenRouter adds its provider).
+      let servedBy: ServedBy | undefined;
 
       for await (const chunk of stream) {
+        if (!servedBy && chunk.model) {
+          const provider = (chunk as { provider?: unknown }).provider;
+          servedBy = { model: chunk.model, ...(typeof provider === 'string' && provider && { provider }) };
+        }
         if (chunk.usage) {
           streamUsage = openAIUsage(chunk.usage);
         }
@@ -523,6 +532,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
         ...(reasoningDetails.length && { reasoning_details: reasoningDetails }),
         toolCalls,
         usage: streamUsage,
+        ...(servedBy && { servedBy }),
       };
     },
   };

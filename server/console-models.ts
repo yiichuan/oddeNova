@@ -16,7 +16,7 @@ export const CONSOLE_MODEL_CHOICES: ModelChoice[] = [
   { model: 'openrouter:deepseek/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', note: 'OpenRouter' },
   { model: 'openrouter:moonshotai/kimi-k3.1-pro', label: 'Kimi K3.1 Pro', note: 'OpenRouter' },
   { model: 'openrouter:z-ai/glm-5.4', label: 'GLM-5.4', note: 'OpenRouter' },
-  { model: 'openrouter:anthropic/claude-fable-5.2', label: 'Claude Fable 5.2', note: 'OpenRouter' },
+  { model: 'openrouter:anthropic/claude-opus-5.5', label: 'Claude Opus 5.5', note: 'OpenRouter' },
   { model: 'openrouter:google/gemini-4-carbon', label: 'Gemini 4 Carbon', note: 'OpenRouter' },
   { model: 'openrouter:openai/gpt-6.2-sol', label: 'GPT-6.2 Sol', note: 'OpenRouter' },
 ];

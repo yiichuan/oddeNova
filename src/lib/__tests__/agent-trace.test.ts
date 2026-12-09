@@ -32,6 +32,17 @@ describe('agent workflow model trace', () => {
     expect(JSON.stringify(events)).not.toMatch(/private-key|earlier continuation|older thought|sig-secret/);
   });
 
+  it('names the model that answered beside the one asked for', async () => {
+    const caller: LLMCaller = { chatWithTools: vi.fn(async () => ({
+      content: 'ok', toolCalls: [], servedBy: { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic' },
+    })) };
+    const events: Parameters<AgentTraceSink>[0][] = [];
+    await traceModel(caller, event => events.push(event), 'session', '音乐模型', { provider: 'official', model: 'deepseek-flash' }).chatWithTools([], []);
+    expect(events[0].data).toMatchObject({ model: 'deepseek-flash' });
+    expect(events[1].label).toBe('音乐模型 · 响应 1 · anthropic/claude-opus-5.5');
+    expect(events[1].data).toMatchObject({ servedBy: { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic' } });
+  });
+
   it('records Anthropic thinking text without its signature', async () => {
     const caller: LLMCaller = { chatWithTools: vi.fn(async () => ({
       content: null, toolCalls: [],
