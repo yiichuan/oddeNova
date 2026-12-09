@@ -992,26 +992,33 @@ describe('ChatInput humming recording controls', () => {
     expect(getSubmitButton(container).disabled).toBe(true);
   });
 
-  it('keeps voice input available in choice mode and transcribes with the saved DeepSeek key', async () => {
+  it.each([true, false])('records in choice mode and transcribes with the saved DeepSeek key (Audio Session API: %s)', async (hasAudioSession) => {
     const stopTrack = vi.fn();
-    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }));
+    const audioSession = { type: 'playback' };
+    const getUserMedia = vi.fn(async () => {
+      if (hasAudioSession && audioSession.type !== 'play-and-record') {
+        throw new DOMException('Incompatible audio session', 'InvalidStateError');
+      }
+      return { getTracks: () => [{ stop: stopTrack }] };
+    });
+    const start = vi.fn();
     let finishRecording = () => {};
     class TestMediaRecorder {
       static isTypeSupported() { return false; }
       state = 'inactive';
-      mimeType = 'audio/ogg';
+      mimeType = '';
       ondataavailable: ((event: { data: Blob }) => void) | null = null;
       onstop: (() => void) | null = null;
-      start() { this.state = 'recording'; }
+      start(...args: [timeslice?: number]) { start(...args); this.state = 'recording'; }
       stop() {
         this.state = 'inactive';
         finishRecording = () => {
-          this.ondataavailable?.({ data: new Blob(['voice']) });
+          this.ondataavailable?.({ data: new Blob(['voice'], { type: 'audio/ogg' }) });
           this.onstop?.();
         };
       }
     }
-    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+    vi.stubGlobal('navigator', { audioSession: hasAudioSession ? audioSession : undefined, mediaDevices: { getUserMedia } });
     vi.stubGlobal('MediaRecorder', TestMediaRecorder);
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ text: 'add drums' }));
     vi.stubGlobal('fetch', fetchMock);
@@ -1028,6 +1035,7 @@ describe('ChatInput humming recording controls', () => {
       await act(async () => container.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
 
       expect(getUserMedia).toHaveBeenCalledOnce();
+      expect(start.mock.calls).toEqual([[]]);
       expect(document.activeElement).toBe(recordButton);
       expect(field.readOnly).toBe(true);
       expect(container.textContent).toContain('Recording voice');
@@ -1047,6 +1055,7 @@ describe('ChatInput humming recording controls', () => {
 
       await act(async () => finishRecording());
       expect(stopTrack).toHaveBeenCalledOnce();
+      expect(audioSession.type).toBe('playback');
       expect(fetchMock).toHaveBeenCalledWith('https://api.deepseek.com/v1/tools/asr', expect.objectContaining({
         headers: { Authorization: 'Bearer saved-deepseek-key' },
       }));
