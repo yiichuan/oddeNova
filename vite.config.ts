@@ -135,16 +135,20 @@ function officialApiDevMiddleware(): Plugin {
       server.middlewares.use('/api/official/v1/tools/asr', (req, res) => {
         void asrHandler(req, res)
       })
-      server.middlewares.use('/api/official/v1/chat/completions', async (req, res) => {
+      // ?role= picks the model; the console (/api/console) shares the function, as on Vercel.
+      const official = (extra: Record<string, string>) => async (req: IncomingMessage, res: ServerResponse) => {
         try {
-          const body = req.method === 'POST' ? await readJsonBody(req) : undefined
-          await runVercelHandler(officialChatHandler, req, res, {}, body)
+          const body = req.method === 'POST' || req.method === 'PUT' ? await readJsonBody(req) : undefined
+          const query = Object.fromEntries(new URL(req.url ?? '', 'http://localhost').searchParams)
+          await runVercelHandler(officialChatHandler, req, res, { ...query, ...extra }, body)
         } catch {
           res.statusCode = 400
           res.setHeader('Content-Type', 'application/json')
           res.end(JSON.stringify({ error: 'Invalid JSON body' }))
         }
-      })
+      }
+      server.middlewares.use('/api/official/v1/chat/completions', official({}))
+      server.middlewares.use('/api/console', official({ resource: 'console' }))
     },
   }
 }
@@ -576,7 +580,9 @@ export default defineConfig(({ command, isPreview, mode }) => {
   if (command === 'serve' && !isPreview && !process.env.VITEST) {
     useEnvProxyForDevFetch(env.ODDENOVA_DEV_PROXY?.trim())
   }
-  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'VITE_API_KEY', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY']) {
+  // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_OPENROUTER_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
+  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS)$|^OFFICIAL_OPENROUTER_|^CONSOLE_/.test(key))
+  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'VITE_API_KEY', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 

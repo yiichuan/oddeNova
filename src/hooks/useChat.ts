@@ -1,5 +1,6 @@
 import type { RouterProgress } from '../agent/progress';
 import type { PieceIntent } from '../agent/piece-form';
+import type { ScoreSource } from '../agent/score-source';
 import type { ImageAttachment } from '../lib/image-types';
 // Type definitions for chat messages — shared by useSessions and the
 // conversation/sidebar components. The legacy useChat() hook was removed in
@@ -56,6 +57,9 @@ export interface ChatMessage {
   /** For an assistant turn whose code came from a score plan: the planned
    * sections, lead and motif. Kept here, not in the code; Router reads it. */
   intent?: PieceIntent;
+  /** For an assistant turn whose code came from a score: the score it was
+   * written from, kept so a later turn edits the score's text. Never shown. */
+  scoreSource?: ScoreSource;
   /** Present only while an LLM stream attempt is incomplete. */
   agentAttemptId?: string;
   timestamp: number;

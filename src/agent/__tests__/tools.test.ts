@@ -657,6 +657,15 @@ describe('editCode', () => {
     expect(await editCode({ addLayers: ['s("hh")'] }, makeCtx(''))).toMatchObject({ ok: false, error: expect.stringMatching(/setCode/) });
   });
 
+  it('says which bars now sound different, comparing the draft before and after', async () => {
+    const ctx = makeCtx(baseline);
+    ctx.sounding = async code => ({ bass: [{ begin: 0, end: 1, midi: code.includes('c2') ? 36 : 38, level: 0.7 }] });
+    const result = await editCode({ layers: [{ id: 'layer-2', code: 'note("d2")' }] }, ctx);
+    expect(result).toMatchObject({ ok: true, data: { changes: expect.stringContaining('bass 第 1 小节') } });
+    const unchanged = await editCode({ layers: [{ id: 'layer-1', code: 's("bd").gain(0.9)' }] }, ctx);
+    expect(unchanged).toMatchObject({ ok: true, data: { changes: '改前改后实际发出的声音没有变化。' } });
+  });
+
   it('is offered on every turn, since writeScore can create the draft mid-turn', () => {
     for (const delegated of [false, true]) {
       expect(getOpenAIToolSchemas(false, false, delegated).map(tool => tool.function.name))

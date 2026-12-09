@@ -1111,6 +1111,46 @@ describe('Router and Session integration', () => {
     expect(plain[1]).not.toHaveProperty('reasoning_content');
   });
 
+  it('names each official call\'s role and sends the signed-in user\'s token with it', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    expect(openAIChatCreateMock.mock.calls[0][1]).toMatchObject({
+      query: { role: 'router' }, headers: { Authorization: 'Bearer signed-in-token' },
+    });
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    expect(openAIChatCreateMock.mock.calls.at(-1)![1]).toMatchObject({ query: { role: 'session' } });
+  });
+
+  it('shows OpenRouter reasoning and returns its pieces, put back together, to be sent back', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
+    const chunks = (...deltas: object[]) => (async function* () { for (const delta of deltas) yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(chunks({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    openAIChatCreateMock.mockResolvedValueOnce(chunks(
+      { reasoning: 'Think', reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'Think' }] },
+      { reasoning: 'ing', reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'ing', signature: 'sig' }] },
+      { reasoning_details: [{ type: 'reasoning.encrypted', index: 1, data: 'opaque' }] },
+      { content: 'done' },
+    ));
+    const shown: string[] = [];
+    const response = await llm.chatWithTools([{ role: 'user', content: 'go' }], [], undefined, delta => shown.push(delta));
+    expect(shown.join('')).toBe('Thinking');
+    expect(response.reasoning_content).toBe('Thinking');
+    expect(response.reasoning_details).toEqual([
+      { type: 'reasoning.text', index: 0, text: 'Thinking', signature: 'sig' },
+      { type: 'reasoning.encrypted', index: 1, data: 'opaque' },
+    ]);
+  });
+
   it('emits the actual Router to Session handoff and evidence before returning the answer', async () => {
     anthropicStreamMock
       .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What gain changed?' }))
@@ -1258,16 +1298,19 @@ describe('Router and Session integration', () => {
   });
 
   it('carries an earlier turn\'s web research to Router and into the brief, with the score image reader', async () => {
+    // The typed jianpu as the program reads it, bar by bar.
+    const READING = '| 5:½ 5:½ 3:½ 2:½ 3:½ 6,:½ 1:1 | 1:4 |';
     const research = {
       query: '青花瓷 简谱', answer: 'A guzheng score in 1=D.',
       sources: [{ title: '青花瓷古筝简谱', url: 'https://scores.example.com/1.html' }],
       scorePages: [{ url: 'https://scores.example.com/1.html', title: '青花瓷古筝简谱',
+        notation: '1=D 4/4\n5_5_3_2_3_6,_1|1---|',
         images: [{ url: 'https://scores.example.com/1.jpg', width: 900, height: 1272 }] }],
     };
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
     runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
       expect(JSON.parse(String(options.preparedUserContent)).webResearch).toEqual([
-        { query: research.query, answer: research.answer, scorePages: research.scorePages },
+        { query: research.query, answer: research.answer, scorePages: [{ ...research.scorePages[0], notationReading: expect.stringContaining(READING) }] },
       ]);
       expect(options.readScoreImage).toEqual(expect.any(Function));
       return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
@@ -1279,7 +1322,8 @@ describe('Router and Session integration', () => {
     const messages = anthropicStreamMock.mock.calls[0][0].messages;
     expect(JSON.parse(messages.at(-1).content).session.earlierWebResearch).toEqual([{
       query: research.query, answer: research.answer, sources: research.sources,
-      scorePages: [{ url: research.scorePages[0].url, title: research.scorePages[0].title, hasNotationText: false, scoreImages: 1 }],
+      scorePages: [{ url: research.scorePages[0].url, title: research.scorePages[0].title,
+        notation: research.scorePages[0].notation, notationReading: expect.stringContaining(READING), scoreImages: 1 }],
     }]);
   });
 

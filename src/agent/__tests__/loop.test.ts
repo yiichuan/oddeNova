@@ -145,6 +145,92 @@ it('describes a score edit by the bars that changed and the sound settings, not 
   expect(operations).toHaveLength(3);
 });
 
+describe('the score kept with a version', () => {
+  const writeScore = (id: string, abc: string) => ({ id, name: 'writeScore', arguments: JSON.stringify({ abc }) });
+  const commit = { id: 'commit', name: 'commit', arguments: '{}' };
+  const SCORE = 'M:4/4\nL:1/8\nQ:1/4=120\nK:Bb\nV:MEL sound=gm_piano\nd2 f2 e2 d2 | B8 |]\nV:LH sound=gm_piano\nB,,8 | F,,8 |]';
+  const userTurn = (llm: ReturnType<typeof vi.fn>) => String(llm.mock.calls[0][0].find((message: { role: string }) => message.role === 'user').content);
+
+  async function firstVersion() {
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+      .mockResolvedValueOnce({ content: null, toolCalls: [writeScore('first', SCORE), commit] });
+    return runAgentLoop({ llm: { chatWithTools }, initialCode: '', instruction: 'Write a tune', locale: 'en', systemPrompt: '' });
+  }
+
+  it('returns the score it wrote with the committed code', async () => {
+    const result = await firstVersion();
+    expect(result.scoreSource?.voices).toEqual({
+      MEL: 'V:MEL sound=gm_piano\nd2 f2 e2 d2 | B8 |]',
+      LH: 'V:LH sound=gm_piano\nB,,8 | F,,8 |]',
+    });
+    expect(result.scoreSource?.header).toMatchObject({ K: 'Bb', M: '4/4' });
+  });
+
+  it('shows the next run the score to edit, and keeps the voices it does not resend', async () => {
+    const first = await firstVersion();
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+      .mockResolvedValueOnce({ content: null, toolCalls: [writeScore('lh', 'V:LH sound=gm_piano\nB,,4 D,4 | F,,8 |]'), commit] });
+    const result = await runAgentLoop({
+      llm: { chatWithTools }, initialCode: first.code, scoreSource: first.scoreSource,
+      instruction: 'Move the bass', locale: 'en', systemPrompt: '',
+    });
+    const turn = userTurn(chatWithTools);
+    expect(turn).toContain('Current score: layers MEL, LH are translated from this score');
+    expect(turn).toContain('d2 f2 e2 d2 | B8 |]');
+    expect(turn).toContain('K:Bb');
+    expect(result.scoreSource?.voices.MEL).toBe(first.scoreSource?.voices.MEL);
+    expect(result.scoreSource?.voices.LH).toBe('V:LH sound=gm_piano\nB,,4 D,4 | F,,8 |]');
+    // The resent voice was read in the kept key: B, is B flat.
+    expect(result.code).toContain('Bb2');
+  });
+
+  it('writes a hand edit back into the score it shows', async () => {
+    const first = await firstVersion();
+    const edited = first.code.replace('Bb4@4', 'C5@4');
+    expect(edited).not.toBe(first.code);
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce({ content: 'nothing to do', toolCalls: [] });
+    await runAgentLoop({
+      llm: { chatWithTools }, initialCode: edited, scoreSource: first.scoreSource,
+      instruction: 'Listen', locale: 'en', systemPrompt: '',
+    });
+    const turn = userTurn(chatWithTools);
+    expect(turn).toContain('layers MEL, LH are translated from this score');
+    expect(turn).toContain('d2 f2 e2 d2 | c8 |]');
+    expect(turn).toMatch(/MEL: the notes of bar 2.* written back into the score above./);
+  });
+
+  it('leaves a layer the score cannot hold to the code', async () => {
+    const first = await firstVersion();
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce({ content: 'nothing to do', toolCalls: [] });
+    await runAgentLoop({
+      llm: { chatWithTools }, initialCode: first.code.replace('Bb4@4', '<Bb4 C5>@4'), scoreSource: first.scoreSource,
+      instruction: 'Listen', locale: 'en', systemPrompt: '',
+    });
+    const turn = userTurn(chatWithTools);
+    expect(turn).toContain('layers LH are translated from this score');
+    expect(turn).toContain('Layers MEL are hand-written code');
+    expect(turn).toContain('MEL: the edit cannot be written as a score');
+    expect(turn).not.toContain('d2 f2 e2 d2');
+  });
+
+  it('puts calls chained on by hand back on after a resent voice', async () => {
+    const first = await firstVersion();
+    const wrapped = first.code.replace(/(\.s\("gm_piano"\)\s*\.gain\([\d.]+\)[^,]*?)(,\n\n)/, '$1\n    .late(1/8)$2');
+    expect(wrapped).toContain('.late(1/8)');
+    const chatWithTools = vi.fn<LLMCaller['chatWithTools']>()
+      .mockResolvedValueOnce({ content: null, toolCalls: [writeScore('mel', 'V:MEL sound=gm_piano\nd2 f2 g2 d2 | B8 |]'), commit] });
+    const result = await runAgentLoop({
+      llm: { chatWithTools }, initialCode: wrapped, scoreSource: first.scoreSource,
+      instruction: 'Change a note', locale: 'en', systemPrompt: '',
+    });
+    expect(userTurn(chatWithTools)).toContain('MEL: .late(1/8)');
+    expect(result.committed).toBe(true);
+    expect(result.code).toContain('.late(1/8)');
+    expect(result.code).toContain('G5');
+    expect(result.scoreSource?.voices.MEL).toBe('V:MEL sound=gm_piano\nd2 f2 g2 d2 | B8 |]');
+  });
+});
+
 describe('sample search diagnostics', () => {
   it('reports zero calls when the model does not search', async () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});

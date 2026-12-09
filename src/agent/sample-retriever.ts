@@ -55,6 +55,7 @@ export function createSampleRetriever(llm: LLMCaller, options: {
         content: response.content,
         reasoning_content: response.reasoning_content,
         thinking_blocks: response.thinking_blocks,
+        ...(response.reasoning_details?.length && { reasoning_details: response.reasoning_details }),
         tool_calls: calls.map(call => ({
           id: call.id,
           type: 'function',

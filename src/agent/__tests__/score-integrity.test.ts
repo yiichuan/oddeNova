@@ -18,7 +18,20 @@ describe('integrityIssues', () => {
     const scoreTracks = scoreTracksIn(piece(SCORE_TRACK));
     expect(scoreTracks).toEqual({ MEL: normalizeTrack(SCORE_TRACK) });
     expect(integrityIssues(piece(SCORE_TRACK), { scoreTracks })).toEqual([]);
-    expect(integrityIssues(piece(`${SCORE_TRACK}\n  .room(0.3)`), { scoreTracks })).toEqual([{ kind: 'edited-score-track', track: 'MEL' }]);
+    expect(integrityIssues(piece(SCORE_TRACK.replace('D5', 'E5')), { scoreTracks })).toEqual([{ kind: 'edited-score-track', track: 'MEL' }]);
+    expect(integrityIssues(piece(SCORE_TRACK.replace('"gm_piano"', '"gm_harp"')), { scoreTracks })).toEqual([{ kind: 'edited-score-track', track: 'MEL' }]);
+  });
+
+  it('lets calls chained on after a score track change, randomness aside', () => {
+    const scoreTracks = scoreTracksIn(piece(SCORE_TRACK));
+    expect(integrityIssues(piece(`${SCORE_TRACK}\n  .late(1/8)\n  .room(0.3)`), { scoreTracks })).toEqual([]);
+    expect(integrityIssues(piece(`${SCORE_TRACK}.sometimes(x => x.speed(2))`), { scoreTracks }))
+      .toEqual([{ kind: 'random', track: 'MEL', uses: ['sometimes'] }]);
+  });
+
+  it('lets a layer in the score\'s format that the score does not cover change as code', () => {
+    const baselineLayers = { MEL: normalizeTrack(SCORE_TRACK) };
+    expect(integrityIssues(piece(SCORE_TRACK.replace('D5', 'E5')), { scoreTracks: {}, baselineLayers })).toEqual([]);
   });
 
   it('refuses a hand-written track in the score format, randomness, and hand-written drums in a scored piece', () => {

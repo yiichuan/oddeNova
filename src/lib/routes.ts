@@ -3,6 +3,12 @@ export const LEARN_PATH_PREFIX = '/learn';
 export const LOCAL_TOOLS_PATH = '/local-tools';
 export const AGENT_WORKFLOW_PATH = LOCAL_TOOLS_PATH + '/agent-workflow';
 export const CONVERSATION_PREVIEW_PATH = LOCAL_TOOLS_PATH + '/conversation-preview';
+export const CONSOLE_PATH = '/console';
+
+/** The model console: which model the official experience uses, for administrators only. */
+export function isConsolePath(pathname: string = window.location.pathname): boolean {
+  return pathname === CONSOLE_PATH || pathname === `${CONSOLE_PATH}/`;
+}
 
 export function isConversationPreviewPath(pathname: string = window.location.pathname): boolean {
   return pathname === CONVERSATION_PREVIEW_PATH || pathname === CONVERSATION_PREVIEW_PATH + '/';

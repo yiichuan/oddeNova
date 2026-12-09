@@ -4,6 +4,7 @@ import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
 import type { PieceIntent } from './piece-form';
+import type { ScoreSource } from './score-source';
 
 export interface TurnRef {
   sessionId: string;
@@ -16,6 +17,8 @@ export interface SessionVersion {
   revisionId?: string;
   /** The composer's plan for this version, stored beside the code. */
   intent?: PieceIntent;
+  /** The score this version's score layers were written from, stored beside the code. */
+  scoreSource?: ScoreSource;
 }
 
 export type RouterDecision =

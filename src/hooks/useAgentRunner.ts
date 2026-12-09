@@ -184,8 +184,11 @@ function conversationContext(
   // without a new plan keeps the sections it was written in.
   const messages = session?.messages ?? [];
   const baseMessage = latest ? messages.findIndex(message => message.revisionId === latest.id) : -1;
-  const intent = (baseMessage === -1 ? messages : messages.slice(0, baseMessage + 1)).findLast(message => message.intent)?.intent;
-  const planned = intent && { intent };
+  const upToBase = baseMessage === -1 ? messages : messages.slice(0, baseMessage + 1);
+  const intent = upToBase.findLast(message => message.intent)?.intent;
+  // The score kept with the newest version that had one; layers whose code no longer reads as it produced are left to the code.
+  const scoreSource = upToBase.findLast(message => message.scoreSource)?.scoreSource;
+  const planned = { ...(intent && { intent }), ...(scoreSource && { scoreSource }) };
   if (!latest) return { current: { code, ...planned } };
   if (latest.afterCode !== code) {
     return { current: { code, ...planned }, previous: { code: latest.afterCode, revisionId: latest.id } };
@@ -265,6 +268,7 @@ async function applyRoutedExecution(
     summary,
     layerNotes: result.layerNotes,
     intent: result.intent,
+    scoreSource: result.scoreSource,
     inputMode: 'normal',
     suggestions: nextSteps,
   }, canCommit);

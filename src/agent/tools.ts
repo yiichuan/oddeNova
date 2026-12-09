@@ -25,11 +25,14 @@ import { normalizeGmSampleNames } from '../lib/sample-allowlist';
 import { AbcError, layerName, scoreHeader, translateAbc, type ScoreHeader, type ScoreTrack } from './abc-score';
 import { DrumError, translateDrums, type Meter } from './drum-grid';
 import { checkTonality } from './score-tonality';
-import { describeIntegrityIssue, integrityIssues, layersByName, sharedCode, normalizeTrack } from './score-integrity';
+import { describeIntegrityIssue, integrityIssues, layersByName, sharedCode, normalizeTrack, wrapperOf } from './score-integrity';
 import { DEVELOPMENTS, PlanError, checkMelody, checkPlan, compareMotif, describePlanDecisions, parsePlan, type PlanShape, type ScorePlan } from './score-plan';
 import { readScore, voiceBars } from './score-readout';
 import { pieceIntent, type PieceIntent } from './piece-form';
+import { recordScore, type NoteOverride, type ScoreSource } from './score-source';
+import { carryOverrides } from './abc-writeback';
 import { describePlacement, lowestAtDownbeats, mergeDownbeats, type SoundingLayers } from './groove';
+import { describeSoundingChanges } from './sounding-diff';
 
 export interface AgentState {
   selectedSound?: CandidateSound;
@@ -64,6 +67,8 @@ export interface AgentState {
   scoreBars?: Record<string, string[]>;
   /** The meter, unit, tempo and key of the scores written this run: a resent voice that leaves them out is read in them. */
   scoreHeader?: ScoreHeader;
+  /** The score the piece's score layers were written from, kept with the committed version. */
+  scoreSource?: ScoreSource;
 }
 
 export interface ToolContext {
@@ -537,7 +542,27 @@ async function writeScore(
       : 'The draft is empty: a drum grid sent on its own needs a Q: tempo (e.g. Q:1/4=96), or send it together with the abc score.' };
   }
 
-  const tracks = written.map(track => ({ ...track, code: normalizeGmSampleNames(track.code) }));
+  // A resent voice keeps the per-note values set on it in bars it leaves as they were.
+  const kept: Record<string, NoteOverride[]> = {};
+  let dropped = 0;
+  const tracks = written.map(track => {
+    const code = normalizeGmSampleNames(track.code);
+    const previous = state.scoreSource?.generated[track.name];
+    if (!previous) return { ...track, code };
+    const carried = carryOverrides(previous, code, state.scoreSource?.overrides?.[track.name]);
+    if (carried.kept.length) kept[track.name] = carried.kept;
+    dropped += carried.dropped;
+    return { ...track, code: carried.code };
+  });
+  // Calls chained on after a resent voice's old code go back on after the new one.
+  const current = new Map(parseScore(state.code).layers.map(layer => [layer.name, normalizeTrack(layer.source)]));
+  const wrappers: Record<string, string> = {};
+  for (const track of tracks) {
+    const was = state.scoreTracks?.[track.name];
+    const wrapper = was !== undefined ? wrapperOf(was, current.get(track.name) ?? '') : undefined;
+    if (wrapper) wrappers[track.name] = wrapper;
+  }
+  const placed = (track: ScoreTrack) => (wrappers[track.name] ? `${track.code}\n  ${wrappers[track.name]}` : track.code);
   let code: string;
   if (!state.code.trim()) {
     const indent = (text: string) => text.split('\n').map(line => (line ? `  ${line}` : line)).join('\n');
@@ -560,7 +585,7 @@ async function writeScore(
     const edits: ScoreEdits = {};
     for (const track of tracks) {
       const match = existing.find(layer => layer.label?.toUpperCase() === track.name);
-      if (match) (edits.layers ??= []).push({ id: match.id, code: inForm(track.code) });
+      if (match) (edits.layers ??= []).push({ id: match.id, code: inForm(placed(track)) });
       else (edits.addLayers ??= []).push(inForm(track.code));
     }
     if (translation) {
@@ -576,6 +601,8 @@ async function writeScore(
   state.code = code;
   state.scoreTracks ??= {};
   for (const track of tracks) state.scoreTracks[track.name] = normalizeTrack(track.code);
+  // The score as written, so a later turn edits its text instead of reading it back out of the code.
+  state.scoreSource = recordScore(state.scoreSource, input, tracks, kept);
   if (translation) {
     state.scoreShape = { meter: translation.meter, bars: translation.bars };
     state.scoreBars = { ...state.scoreBars, ...voiceBars(translation, layerName) };
@@ -636,6 +663,12 @@ async function writeScore(
       ...(motif?.report && { motif: motif.report }),
       ...(groove && { groove }),
       ...(headerNote && { header: headerNote }),
+      ...(Object.keys(wrappers).length && { reattached: zh
+        ? `这些声部原来接在谱子代码之后的方法链已原样接回：${Object.entries(wrappers).map(([name, wrapper]) => `${name} ${wrapper}`).join('；')}`
+        : `The calls chained on after these voices were put back on as they were: ${Object.entries(wrappers).map(([name, wrapper]) => `${name} ${wrapper}`).join('; ')}` }),
+      ...((Object.keys(kept).length || dropped) && { perNoteValues: zh
+        ? `单独设定的力度或余音：没改的小节保留 ${Object.values(kept).reduce((sum, list) => sum + list.length, 0)} 处${dropped ? `，改写的小节里 ${dropped} 处随之去掉` : ''}。`
+        : `Per-note velocity or envelope values: ${Object.values(kept).reduce((sum, list) => sum + list.length, 0)} kept in unchanged bars${dropped ? `, ${dropped} dropped with the bars rewritten` : ''}.` }),
       // Unambiguous slips already translated as meant; reported so they stop recurring, not to be fixed.
       ...(translation?.corrections.length && { corrected: zh
         ? `已按本意翻译这些记号：升降号写在音名前面（${translation.corrections.join('；')}），无需重交。`
@@ -681,6 +714,28 @@ function sampleSearchParameters(isZh: boolean) {
 }
 
 // ----- tool definitions ------------------------------------------------------
+
+/** The longest stretch compared bar by bar after an edit. */
+const CHANGE_BARS = 64;
+
+/**
+ * What an edit changed in what is heard, bar by bar, with moved bars lined up
+ * against where they were. Nothing when there was no earlier draft, the code
+ * did not change, or the query fails: the edit itself already landed.
+ */
+async function soundingChanges(before: string, after: string, ctx: ToolContext): Promise<string | undefined> {
+  if (!ctx.sounding || !before.trim() || before === after) return undefined;
+  try {
+    const barsOf = (code: string) => Math.min(CHANGE_BARS, Math.max(1, Math.ceil(getStrudelLoopCycles(code))));
+    const barsBefore = barsOf(before);
+    const barsAfter = barsOf(after);
+    const span = Math.max(barsBefore, barsAfter);
+    const [old, now] = await Promise.all([ctx.sounding(before, span), ctx.sounding(after, span)]);
+    return describeSoundingChanges(old, now, barsBefore, barsAfter, ctx.state.scoreShape?.meter.beats ?? 4, ctx.isZh ?? true);
+  } catch {
+    return undefined;
+  }
+}
 
 export const TOOLS: ToolDef[] = [
   {
@@ -877,16 +932,19 @@ export const TOOLS: ToolDef[] = [
     name: 'editCode',
     description: 'Apply targeted edits to the current score.',
     parameters: { type: 'object', properties: {} },
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
       if (!ctx.state.code.trim()) return { ok: false, error: 'There is no score to edit yet; write it with writeScore or setCode.' };
       const edits = parseScoreEdits(args);
       if (typeof edits === 'string') return { ok: false, error: edits };
-      const result = applyScoreEdits(ctx.state.code, edits);
+      const before = ctx.state.code;
+      const result = applyScoreEdits(before, edits);
       if (!result.ok) return { ok: false, error: result.error };
       ctx.state.code = result.code;
       const targets = describeEditTargets(result.code, 0);
+      const changes = await soundingChanges(before, result.code, ctx);
       return { ok: true, data: {
         changed: result.changed,
+        ...(changes && { changes }),
         layers: targets.layers.map(({ id, label }) => ({ id, label })),
         ...(targets.sections.length && { sections: targets.sections.map(({ id, label }) => ({ id, label })) }),
       } };
@@ -973,6 +1031,7 @@ export const TOOLS: ToolDef[] = [
           : `This score is identical to the one you sent last time, so its warnings still stand: ${last.warnings.join('; ')}. Change the bars they name before sending it again.` };
       }
       // A plan whose score was rejected is checked when its resend without a plan lands.
+      const before = ctx.state.code;
       const result = await writeScore({ abc, drums }, ctx.state, zh, plan ?? (abc ? ctx.state.pendingPlan : undefined), ctx.sounding);
       const warnings = result.ok ? (result.data as { warnings?: string[] }).warnings : undefined;
       ctx.state.lastScore = warnings?.length ? { abc: normalized, warnings } : undefined;
@@ -986,7 +1045,8 @@ export const TOOLS: ToolDef[] = [
       if (abc) ctx.state.pendingPlan = undefined;
       if (decided) ctx.state.plan = decided;
       if (decided && abc) ctx.reportSession?.({ kind: 'strategy', facts: { musicalDecisions: describePlanDecisions(decided, abc) } });
-      return result;
+      const changes = await soundingChanges(before, ctx.state.code, ctx);
+      return changes ? { ...result, data: { ...(result.data as object), changes } } : result;
     },
   },
 

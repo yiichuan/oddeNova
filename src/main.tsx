@@ -1,5 +1,5 @@
 import './index.css'
-import { isAgentWorkflowPath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isSampleLibraryPath } from './lib/routes';
+import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isSampleLibraryPath } from './lib/routes';
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
@@ -19,12 +19,20 @@ loadEditorPreferences()
 consumeOddeNovaBridgeBootstrapHash()
 const localAgentWorkflow = import.meta.env.DEV && isAgentWorkflowPath() && isLoopbackHost(window.location.hostname);
 const localConversationPreview = import.meta.env.DEV && isConversationPreviewPath() && isLoopbackHost(window.location.hostname);
-if (!localAgentWorkflow && !localConversationPreview) {
+const modelConsole = isConsolePath();
+if (!localAgentWorkflow && !localConversationPreview && !modelConsole) {
   initializeAnalytics(zh ? 'zh-CN' : 'en');
   installAppErrorTelemetry();
 }
 
-if (localConversationPreview) {
+if (modelConsole) {
+  // The administrators' model console: no audio, sessions or analytics.
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./console/ModelConsolePage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localConversationPreview) {
   const root = mountEntryRoot();
   root.render(entryLoadingView());
   void import('./local-tools/ConversationPreviewPage')

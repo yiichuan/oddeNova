@@ -50,8 +50,11 @@ function event(pitches: string[], length: number): string {
   return Math.abs(length - 1) < EPSILON ? sound : `${sound}:${beats(length)}`;
 }
 
+/** The parts of a note the bar view reads. */
+export type ScoreNoteLike = Pick<ScoreNote, 'at' | 'length' | 'pitches'>;
+
 /** What one voice plays in each bar: each note where it starts, rests where nothing sounds. */
-function barContents(notes: ScoreNote[], bars: number, perBar: number): string[] {
+export function barContents(notes: ScoreNoteLike[], bars: number, perBar: number): string[] {
   const contents: string[] = [];
   let soundingUntil = 0;
   for (let bar = 0; bar < bars; bar++) {

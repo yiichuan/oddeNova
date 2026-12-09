@@ -103,6 +103,18 @@ export function normalizeTrack(source: string): string {
     .trim();
 }
 
+/**
+ * What a layer's code chains on after the code its score produced: '' when it
+ * is exactly that code, undefined when the score's code itself was changed.
+ * Both are normalized (normalizeTrack).
+ */
+export function wrapperOf(generated: string, text: string): string | undefined {
+  if (text === generated) return '';
+  if (!text.startsWith(generated)) return undefined;
+  const rest = text.slice(generated.length);
+  return /^\s*\.[A-Za-z_$]/.test(rest) ? rest.trim() : undefined;
+}
+
 /** Whether a track is in the form writeScore produces (ABC voice or drum grid). */
 export function scoreShaped(source: string): boolean {
   const text = normalizeTrack(source);
@@ -160,11 +172,18 @@ export function integrityIssues(code: string, context: IntegrityContext = {}): I
     const text = normalizeTrack(layer.source);
     const expected = context.scoreTracks?.[layer.name];
     if (expected !== undefined) {
-      if (text !== expected) issues.push({ kind: 'edited-score-track', track: layer.name });
+      // Calls chained on after the score's code are the code's own, and may change.
+      const wrapper = wrapperOf(expected, text);
+      if (wrapper === undefined) issues.push({ kind: 'edited-score-track', track: layer.name });
+      else if (wrapper) {
+        const uses = randomUses(wrapper);
+        if (uses.length) issues.push({ kind: 'random', track: layer.name, uses });
+      }
       continue;
     }
     if (context.baselineLayers?.[layer.name] === text) continue;
-    if (context.scoreTracks && scoreShaped(layer.source)) {
+    // A layer the run started with that the score does not cover is the code's to change.
+    if (context.scoreTracks && scoreShaped(layer.source) && !(layer.name in (context.baselineLayers ?? {}))) {
       issues.push({ kind: 'edited-score-track', track: layer.name });
       continue;
     }
@@ -186,8 +205,8 @@ export function describeIntegrityIssue(issue: IntegrityIssue, zh: boolean): stri
     }
     case 'edited-score-track':
       return zh
-        ? `@layer ${issue.track} 是由谱子翻译出的轨道，代码被改动了（或者它是照谱子格式手写的）。要改这条轨道，用 writeScore 重新交这个声部的谱子（效果写在 V: 行上，如 room=0.3），而不是改它的代码。`
-        : `@layer ${issue.track} is a track translated from the score, and its code was changed (or written by hand in the score's format). To change it, send that voice again with writeScore (effects go on its V: line, e.g. room=0.3) instead of editing its code.`;
+        ? `@layer ${issue.track} 是由谱子翻译出的轨道，它的音符或谱子生成的方法被改动了（或者它是照谱子格式手写的）。要改这些，用 writeScore 重新交这个声部的谱子（效果写在 V: 行上，如 room=0.3）。接在谱子生成的代码之后的方法链（如 .late(1/8)）归代码，可以用 editCode 改。`
+        : `@layer ${issue.track} is a track translated from the score, and its notes or the calls the score produced were changed (or it was written by hand in the score's format). To change those, send that voice again with writeScore (effects go on its V: line, e.g. room=0.3). Calls chained on after the score's code (such as .late(1/8)) belong to the code and can change through editCode.`;
     case 'unscored-drums':
       return zh
         ? `@layer ${issue.track} 直接用 Strudel 写了鼓：鼓组写进 writeScore 的 drums 鼓谱，由程序翻译成轨道，这样拍号、小节和律动都与谱子对齐并经过检查。`

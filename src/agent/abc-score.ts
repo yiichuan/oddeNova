@@ -133,7 +133,8 @@ function keyScale(key: string): number[] {
   return [...new Set(pcs)].sort((a, b) => a - b);
 }
 
-function keyAccidentals(key: string): Record<string, number> {
+/** The accidental a key signature gives each letter. */
+export function keyAccidentals(key: string): Record<string, number> {
   const text = key.trim();
   const accidentals: Record<string, number> = {};
   const unknown = () => new AbcError(`Unknown key "${text}"; use a major or minor key such as G, Bb, F#m, or a mode such as Ddor.`);

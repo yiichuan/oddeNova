@@ -2,6 +2,8 @@ import type { ImageAttachment, UserContent } from '../lib/image-types';
 import type { WebResearch } from '../lib/web-research';
 import type { ImageReading } from '../lib/image-readings';
 import { layersByName, scoreTracksIn, sharedCode } from './score-integrity';
+import { describeSource, followingLayers, type ScoreSource } from './score-source';
+import { syncScore } from './abc-writeback';
 import { hasHummingWaveformReport } from '../lib/humming-context';
 import type { LiveCodeDraft, RouterProgress, RouterStage, SessionProgress } from './progress';
 import { streamedCodePreview } from './streamed-code';
@@ -59,6 +61,8 @@ export interface ChatMsg {
   reasoning_content?: string | null;
   /** Anthropic extended thinking: thinking blocks must be echoed back verbatim. */
   thinking_blocks?: ThinkingBlock[];
+  /** OpenRouter reasoning: the pieces a model's reasoning came in, echoed back verbatim. */
+  reasoning_details?: Record<string, unknown>[];
   tool_calls?: Array<{
     id: string;
     type: 'function';
@@ -92,6 +96,7 @@ export interface LLMCaller {
     /** DeepSeek thinking mode: pass through so the loop can echo it back. */
     reasoning_content?: string | null;
     thinking_blocks?: ThinkingBlock[];
+    reasoning_details?: Record<string, unknown>[];
     toolCalls: ToolCallRequest[];
     usage?: LLMUsage;
   }>;
@@ -151,6 +156,8 @@ export interface RunAgentOptions {
   readScoreImage?: ToolContext['readScoreImage'];
   /** Queries what the code's layers play; the existing groove is shown to the model and writeScore checks against it. */
   sounding?: ToolContext['sounding'];
+  /** The score the starting code's score layers were written from, as kept with its version. */
+  scoreSource?: ScoreSource;
   maxIter?: number;
   timeoutMs?: number;
   onProgress?: (e: ProgressEvent) => void;
@@ -321,6 +328,8 @@ export interface RunAgentResult {
   deviation?: string;
   /** The plan's form, lead and motif, when a plan landed this run; stored beside the code. */
   intent?: PieceIntent;
+  /** The score the committed code's score layers were written from; stored beside the code. */
+  scoreSource?: ScoreSource;
   iterations: number;
   committed: boolean;
   tokenUsage?: TokenUsage;
@@ -521,6 +530,18 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     baselineLayers: layersByName(initialCode || ''),
     baselineShared: sharedCode(initialCode || ''),
   };
+  // The kept score, brought up to the code: hand edits it can hold are written
+  // back, and a layer it cannot hold belongs to the code from now on.
+  const synced = syncScore(opts.scoreSource, initialCode || '');
+  const startingSource = synced.source;
+  // With a kept score, only what it produced is locked; the code chained on after it, and layers it does not cover, may change.
+  if (opts.scoreSource || startingSource) state.scoreTracks = { ...startingSource?.generated };
+  if (Object.keys(synced.layers).length) trace?.({ from: 'client', label: '谱子与代码同步', data: synced.layers });
+  if (startingSource) {
+    state.scoreSource = startingSource;
+    const { M, L, K } = startingSource.header;
+    state.scoreHeader = { ...(M && { M }), ...(L && { L }), ...(K && { K }) };
+  }
   const isZh = locale === 'zh';
   const draftBaseline = initialCode.trim() ? initialCode : undefined;
   let checkingCode = false;
@@ -555,9 +576,11 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     // What the layers actually play, so a new voice is written against the real groove, not one read from the source.
     const sounding = opts.sounding ? await describeExisting(initialCode, opts.sounding, isZh) : undefined;
     const heard = sounding ? `\n\n${sounding}` : '';
+    const source = describeSource(state.scoreSource, initialCode, isZh, synced.layers);
+    const scored = source ? `\n\n${source}` : '';
     userTurn = isZh
-      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`${heard}\n\n用户指令: ${userText}`
-      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`${heard}\n\nUser instruction: ${userText}`;
+      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\n用户指令: ${userText}`
+      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\nUser instruction: ${userText}`;
   } else {
     userTurn = isZh ? `用户指令: ${userText}` : `User instruction: ${userText}`;
   }
@@ -639,6 +662,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       content: resp.content,
       ...(resp.reasoning_content ? { reasoning_content: resp.reasoning_content } : {}),
       ...(resp.thinking_blocks?.length ? { thinking_blocks: resp.thinking_blocks } : {}),
+      ...(resp.reasoning_details?.length ? { reasoning_details: resp.reasoning_details } : {}),
       tool_calls:
         resp.toolCalls.length > 0
           ? resp.toolCalls.map((c) => ({
@@ -928,6 +952,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     : undefined;
 
   const resultCode = committed || finalCode !== initialCode ? finalCode : '';
+  const committedSource = committed ? followingLayers(state.scoreSource, finalCode).source : undefined;
   sampleDebug('finished', {
     searchCalls: sampleSearchCalls, committed, aborted: signal?.aborted ?? false,
     code: resultCode,
@@ -940,6 +965,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     ...(committed && suggestions ? { suggestions } : {}),
     ...(committed && deviation ? { deviation } : {}),
     ...(committed && state.intent ? { intent: state.intent } : {}),
+    ...(committedSource && { scoreSource: committedSource }),
     iterations,
     committed,
     tokenUsage,

@@ -2,6 +2,9 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
 import { requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
+import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody } from '../../../../server/official-model-route.js';
+import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
+import { handleConsoleRequest } from '../../../../server/model-console.js';
 
 const DEEPSEEK_CHAT_COMPLETIONS_URL = 'https://api.deepseek.com/v1/chat/completions';
 const OPENROUTER_CHAT_COMPLETIONS_URL = 'https://openrouter.ai/api/v1/chat/completions';
@@ -66,6 +69,12 @@ async function writeStream(response: Response, res: VercelResponse): Promise<voi
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  // The model console's API shares this function (Vercel Hobby allows 12): /api/console rewrites here.
+  if (req.query?.resource === 'console') {
+    await handleConsoleRequest(req, res);
+    return;
+  }
+
   if (req.method !== 'POST') {
     res.status(405).json({ error: 'Method not allowed' });
     return;
@@ -80,23 +89,46 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const body = req.body ?? {};
   const useVision = !isKimi && hasImageMessages(body.messages);
-  const apiKey = useVision ? process.env.OPENROUTER_API_KEY?.trim() : resolveOfficialApiKey();
+  // The model for the role this request plays (?role=session), chosen on the server:
+  // the model console's setting, else the environment, else DeepSeek as sent.
+  const role = isKimi || useVision ? undefined : officialRole(req.query?.role);
+  const settings = role ? await readConsoleSettings().catch(() => undefined) : undefined;
+  let route = isKimi || useVision ? undefined : resolveOfficialRoute(role, process.env, settings?.models);
+  const limits = openRouterLimits(settings);
+  if (route?.upstream === 'openrouter') {
+    // OpenRouter is paid for per call with the server's key: only for signed-in
+    // users, and only so many calls a day each; past that, DeepSeek answers.
+    let user;
+    try {
+      user = await requireAuthUser(req, res);
+    } catch {
+      res.status(502).json({ error: 'Supabase authentication request failed', code: 'OPENROUTER_AUTH_UNAVAILABLE' });
+      return;
+    }
+    if (!user) return;
+    if (!await takeOpenRouterRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
+  }
+  const viaOpenRouter = useVision || route?.upstream === 'openrouter';
+  const apiKey = viaOpenRouter ? process.env.OPENROUTER_API_KEY?.trim() : resolveOfficialApiKey();
   if (!isKimi && !apiKey) {
     res.status(500).json({
-      error: useVision ? 'OPENROUTER_API_KEY is not configured' : 'OFFICIAL_API_KEY or VITE_API_KEY is not configured',
+      error: viaOpenRouter ? 'OPENROUTER_API_KEY is not configured' : 'OFFICIAL_API_KEY or VITE_API_KEY is not configured',
     });
     return;
   }
 
-  const provider = isKimi ? 'kimi' : useVision ? 'openrouter' : 'official';
+  const provider = isKimi ? 'kimi' : viaOpenRouter ? 'openrouter' : 'official';
+  // Vision is paid for per call with the server's key too: only for signed-in users.
   let stage: 'auth' | 'request' | 'response' = useVision ? 'auth' : 'request';
   try {
     if (useVision && !await requireAuthUser(req, res)) return;
     stage = 'request';
 
     const upstreamUrl = isKimi ? KIMI_CHAT_COMPLETIONS_URL
-      : useVision ? OPENROUTER_CHAT_COMPLETIONS_URL : DEEPSEEK_CHAT_COMPLETIONS_URL;
-    const upstreamBody = useVision ? {
+      : viaOpenRouter ? OPENROUTER_CHAT_COMPLETIONS_URL : DEEPSEEK_CHAT_COMPLETIONS_URL;
+    const upstreamBody = route?.upstream === 'openrouter' ? toOpenRouterBody(body, route, limits.maxTokens)
+      : route?.model ? { ...body, model: route.model }
+      : useVision ? {
       model: process.env.OPENROUTER_VISION_MODEL?.trim() || FALLBACK_VISION_MODEL,
       messages: [
         { role: 'system', content: VISION_SYSTEM_PROMPT },
@@ -128,6 +160,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         status: upstream.status,
         contentType,
         requestId: upstream.headers.get('x-request-id'),
+        ...(route?.upstream === 'openrouter' && { model: route.model }),
         ...(!useVision ? summarizeUpstreamError(errorBody) : {}),
       });
       res.setHeader('Content-Type', contentType);
@@ -161,6 +194,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       res.status(502).json({
         error: stage === 'auth' ? 'Supabase authentication request failed' : 'OpenRouter vision request failed',
         code: stage === 'auth' ? 'VISION_AUTH_UNAVAILABLE' : 'VISION_UPSTREAM_UNAVAILABLE',
+      });
+      return;
+    }
+    if (viaOpenRouter) {
+      console.error('[openrouter-proxy] Chat request failed', { stage, model: route?.upstream === 'openrouter' ? route.model : undefined });
+      res.status(502).json({
+        error: stage === 'auth' ? 'Supabase authentication request failed' : 'OpenRouter request failed',
+        code: stage === 'auth' ? 'OPENROUTER_AUTH_UNAVAILABLE' : 'OPENROUTER_UPSTREAM_UNAVAILABLE',
       });
       return;
     }

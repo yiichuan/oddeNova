@@ -24,7 +24,7 @@ export async function transcribeHumming(
   onWaveformToolCall?: () => void,
 ): Promise<{ result: HummingMelodyResult; modelRhythm: HummingModelRhythm; modelVersion: string }> {
   const modelVersion = getActiveModelConfig().model;
-  const llm = getActiveLLMCaller();
+  const llm = getActiveLLMCaller({ role: 'humming' });
   const messages: ChatMsg[] = [{
     role: 'system',
     content: 'Transcribe solo humming from frame measurements. Read the recording using analyzeHummingWaveform, then submit the estimated notes using submitHummingTranscription. First call only the read tool. After reading, call only the submit tool. Keep notes in chronological, non-overlapping order, with timestamps from the start of the recording. Use fractional MIDI for interpreting the contour and whole MIDI pitches for the notes. Preserve separate attacks even when the pitch repeats. Treat a continuous slide or vibrato as one note unless there is evidence of a new attack. Energy dips and renewed high-frequency energy can mark reattacks. Leave silence and breaths out. Return empty notes when there is no clear melody and leave BPM or meter null when unsupported.',
@@ -42,6 +42,7 @@ export async function transcribeHumming(
     content: request.content,
     reasoning_content: request.reasoning_content,
     thinking_blocks: request.thinking_blocks,
+    ...(request.reasoning_details?.length && { reasoning_details: request.reasoning_details }),
     tool_calls: [{ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } }],
   }, {
     role: 'tool',

@@ -2,6 +2,7 @@ import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-con
 import type { ImageAttachment } from '../lib/image-attachments';
 import type { TurnRef } from '../agent/router';
 import type { PieceIntent } from '../agent/piece-form';
+import type { ScoreSource } from '../agent/score-source';
 import type { LiveRouterProgress } from '../agent/progress';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings, ProgressKind } from './useChat';
@@ -151,6 +152,7 @@ export interface AgentRevisionCommit {
   summary: string;
   layerNotes?: Record<string, string>;
   intent?: PieceIntent;
+  scoreSource?: ScoreSource;
   inputMode: InputMode;
   suggestions: string[];
 }
@@ -1363,7 +1365,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [ownerKey, updateSession]);
 
   const commitAgentRevision = useCallback((commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
     const revisionId = `rev-${ref.turnId}`;
     const messageId = `reply-${ref.turnId}`;
     const now = Date.now();
@@ -1398,7 +1400,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
           messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }), timestamp: now,
+            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
+            ...(scoreSource && { scoreSource }), timestamp: now,
           }],
         };
         rememberAnalyticsMessage(session.id, messageId, ref.turnId);

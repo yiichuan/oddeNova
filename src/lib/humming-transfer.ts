@@ -3,6 +3,7 @@ import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
 import type { ChatMessage } from '../hooks/useChat';
 import { isPieceIntent } from '../agent/piece-form.js';
+import { isScoreSource } from '../agent/score-source-schema.js';
 import { isWebImages, isWebResearchList, isWebSources } from './web-research.js';
 import { isImageReadingList } from './image-readings.js';
 import {
@@ -71,6 +72,7 @@ const MESSAGE_KEYS = new Set([
   'selectedChoice',
   'layerNotes',
   'intent',
+  'scoreSource',
   'webResearch',
   'imageReadings',
   // Briefly stored on committing messages (an agent-written section view);
@@ -269,6 +271,7 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
   if (value.intent !== undefined && !isPieceIntent(value.intent)) return false;
+  if (value.scoreSource !== undefined && (value.role !== 'assistant' || !isScoreSource(value.scoreSource))) return false;
   if (value.webResearch !== undefined && (value.role !== 'user' || !isWebResearchList(value.webResearch))) return false;
   if (value.imageReadings !== undefined && (value.role !== 'user' || !isImageReadingList(value.imageReadings))) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
@@ -319,6 +322,7 @@ export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),
+    ...(value.scoreSource !== undefined ? { scoreSource: value.scoreSource } : {}),
     ...(value.webResearch !== undefined ? { webResearch: value.webResearch } : {}),
     ...(value.imageReadings !== undefined ? { imageReadings: value.imageReadings } : {}),
     ...(humming ? { humming } : {}),

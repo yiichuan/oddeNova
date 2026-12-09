@@ -50,6 +50,10 @@ describe('Vercel API layout', () => {
         destination: '/api/official/v1/chat/completions?provider=kimi',
       },
       {
+        source: '/api/console',
+        destination: '/api/official/v1/chat/completions?resource=console',
+      },
+      {
         source: '/s/:id',
         destination: '/api/share-page?id=:id',
       },

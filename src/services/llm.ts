@@ -4,6 +4,8 @@ import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { describeImages, prepareUserText } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
+import { getAccessToken } from './auth-service';
+import { mergeReasoningDetails, type ReasoningDetail } from './reasoning-details';
 import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type RouterHummingTake, type RouterImage, type SessionVersion, type TurnRef } from '../agent/router';
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
@@ -36,6 +38,7 @@ import { getActiveModelConfig, getSelectedThinkingLevel } from './llm-config';
 import { readScoreImage, readScorePage, readScorePages } from './score-reader';
 import type { ScorePage } from '../../shared/score-reader';
 import { earlierWebResearch } from '../lib/web-research';
+import type { ScoreSource } from '../agent/score-source';
 import { earlierImageReadings, type ImageReading } from '../lib/image-readings';
 import { createDeepSeekWebSearcher, supportsWebSearch, type WebSearchResult } from './web-search';
 import {
@@ -56,6 +59,7 @@ import {
 import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
+import { describeJianpuReading, readJianpuText } from '../lib/jianpu-text';
 import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
 import { appendNextSteps, parseNextSteps, visibleReplyText } from './suggestions';
 import {
@@ -301,7 +305,26 @@ function convertTools(
   }));
 }
 
-export function getActiveLLMCaller(options?: { disableDeepSeekThinking?: boolean }): LLMCaller {
+/**
+ * The part a call plays, sent to the official proxy (?role=session), which picks
+ * the model for it (server/official-model-route.ts). Other providers ignore it.
+ */
+export type CallerRole = 'router' | 'session' | 'samples' | 'intent' | 'humming';
+
+/**
+ * Per-request options for the official proxy: the role, and the signed-in
+ * user's token, which a role routed to OpenRouter requires.
+ */
+async function officialRequestOptions(role: CallerRole | undefined): Promise<{ query?: Record<string, string>; headers?: Record<string, string> }> {
+  if (getActiveModelConfig().provider !== 'official') return {};
+  const token = await getAccessToken().catch(() => null);
+  return {
+    ...(role && { query: { role } }),
+    ...(token && { headers: { Authorization: `Bearer ${token}` } }),
+  };
+}
+
+export function getActiveLLMCaller(options?: { disableDeepSeekThinking?: boolean; role?: CallerRole }): LLMCaller {
   return isOpenAIProvider() ? createOpenAILLMCaller(options) : anthropicLLMCaller;
 }
 
@@ -388,7 +411,7 @@ const anthropicLLMCaller: LLMCaller = {
 // LLMCaller implementation — OpenAI / OpenAI-compat path
 // ===========================================================================
 
-function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCaller {
+function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disableDeepSeekThinking?: boolean; role?: CallerRole } = {}): LLMCaller {
   return {
     async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
       const oai = getOpenAIClient();
@@ -432,10 +455,11 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
       // Type assertion needed: `thinking`/`reasoning_effort` are provider-specific
       // fields accepted at runtime by DeepSeek/Kimi/GLM's OpenAI-compatible
       // endpoints but aren't in the OpenAI SDK's own param types.
-      } as OpenAI.ChatCompletionCreateParamsStreaming, { signal });
+      } as OpenAI.ChatCompletionCreateParamsStreaming, { signal, ...await officialRequestOptions(role) });
 
       let text = '';
       let reasoningContent = '';
+      const reasoningDetails: ReasoningDetail[] = [];
       const toolCallBuffers = new Map<number, { id: string; name: string; args: string }>();
       let streamUsage: ReturnType<typeof openAIUsage> | undefined;
 
@@ -447,8 +471,18 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
         // Cast to access this non-standard field without breaking the TS types.
         const delta = chunk.choices[0]?.delta as (typeof chunk.choices[0]['delta']) & {
           reasoning_content?: string;
+          /** OpenRouter: the reasoning text to show. */
+          reasoning?: string;
+          /** OpenRouter: the reasoning pieces to send back. */
+          reasoning_details?: unknown;
         };
         if (!delta) continue;
+
+        mergeReasoningDetails(reasoningDetails, delta.reasoning_details);
+        if (delta.reasoning && !delta.reasoning_content) {
+          reasoningContent += delta.reasoning;
+          if (enableThinking) onReasoningDelta?.(delta.reasoning);
+        }
 
         if (delta.reasoning_content) {
           reasoningContent += delta.reasoning_content;
@@ -486,6 +520,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false } = {}): LLMCal
       return {
         content: text.trim() || null,
         reasoning_content: reasoningContent || null,
+        ...(reasoningDetails.length && { reasoning_details: reasoningDetails }),
         toolCalls,
         usage: streamUsage,
       };
@@ -650,7 +685,7 @@ export async function runAgent(
   const skipClassification = isDemoMode() || isMoodGeneration;
   let intent: Intent = 'compose';
   if (!skipClassification) {
-    const classifier = getActiveLLMCaller({ disableDeepSeekThinking: true });
+    const classifier = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'intent' });
     intent = await classifyIntent(
       trace ? traceModel(classifier, trace, 'session', '旧入口意图分类', getActiveModelConfig()) : classifier,
       { instruction, currentCode, conversationHistory, signal, images, preparedUserContent, preparedHistory },
@@ -679,6 +714,8 @@ interface MusicRequest {
   trace?: AgentTraceSink;
   instruction: string;
   currentCode: string;
+  /** The score the current code's score layers were written from. */
+  scoreSource?: ScoreSource;
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
@@ -692,6 +729,7 @@ interface MusicRequest {
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
   onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound, readScoreImage,
+  scoreSource,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
@@ -709,7 +747,7 @@ async function executeMusic({
   const isPrefillDemo = isDemoMode() && scenarioInstruction === prefillInstruction;
 
   // Select the LLMCaller implementation corresponding to the current provider
-  const activeLLMCaller = getActiveLLMCaller();
+  const activeLLMCaller = getActiveLLMCaller({ role: 'session' });
 
   const llm = isDemoMode()
     ? isMoodDemo
@@ -721,7 +759,7 @@ async function executeMusic({
 
   const retrievalUsage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, calls: 0 };
   const model = trace ? getActiveModelConfig() : undefined;
-  const sampleCaller = isDemoMode() ? undefined : getActiveLLMCaller({ disableDeepSeekThinking: true });
+  const sampleCaller = isDemoMode() ? undefined : getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' });
   const sampleSearch = sampleCaller && createSampleRetriever(
     model ? traceModel(sampleCaller, trace, 'session', '采样检索模型', model) : sampleCaller,
     {
@@ -742,6 +780,7 @@ async function executeMusic({
     preparedHistory,
     instruction,
     initialCode: currentCode,
+    scoreSource,
     locale,
     systemPrompt: delegated ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
     planShape: PLAN_SHAPE,
@@ -804,9 +843,21 @@ export type ConversationResult =
       synthesize?: (receipt: ExecutionReceipt) => Promise<string>;
     };
 
+/** Longest program reading of a page's jianpu that Router sees. */
+const READING_LIMIT = 6000;
+
+/** The page's typed jianpu read bar by bar, when it has any that adds up. */
+function notationReading(notation: string | undefined, limit?: number): { notationReading: string } | undefined {
+  const reading = notation ? readJianpuText(notation) : undefined;
+  if (!reading) return undefined;
+  const text = describeJianpuReading(reading, isZh());
+  return { notationReading: limit && text.length > limit ? `${text.slice(0, limit)}…` : text };
+}
+
 /** A score page as Router sees it: what it offers toward the score, with what each score image was found to be. */
 function routerScorePage(page: ScorePage) {
   return { url: page.url, title: page.title, ...(page.notation && { notation: page.notation.slice(0, 1500) }),
+    ...notationReading(page.notation, READING_LIMIT),
     scoreImages: page.images.map(image => image.about ?? image.alt ?? 'score image'),
     ...(page.imageNote && { imageNote: page.imageNote }) };
 }
@@ -829,10 +880,17 @@ function routerImageReading({ focus, images, observation }: ImageReading, number
     observation: observation.length > 4000 ? `${observation.slice(0, 4000)}…` : observation };
 }
 
-/** Earlier research as Router sees it: the answer and what each score page offers, without the full notation. */
+/** Longest notation text of one earlier score page that Router sees. */
+const EARLIER_NOTATION_LIMIT = 4000;
+
+/** Earlier research as Router sees it: the answer, and each score page's notation text and image count. */
 function summarizeResearch({ query, answer, sources, scorePages }: WebSearchResult) {
   return { query, answer, sources, ...(scorePages?.length && { scorePages: scorePages.map(page => ({
-    url: page.url, title: page.title, hasNotationText: Boolean(page.notation), scoreImages: page.images.length,
+    url: page.url, title: page.title,
+    ...(page.notation && { notation: page.notation.length > EARLIER_NOTATION_LIMIT
+      ? `${page.notation.slice(0, EARLIER_NOTATION_LIMIT)}…` : page.notation }),
+    ...notationReading(page.notation, READING_LIMIT),
+    scoreImages: page.images.length,
   })) }) };
 }
 
@@ -844,7 +902,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   } });
   const persona = resolvePersonaBlock(getActivePersonaSync(), isZh() ? 'zh' : 'en');
   const voice = { name: persona.name, prompt: persona.block };
-  const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true });
+  const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
   const caller = trace ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
   const router: LLMCaller = {
     async chatWithTools(...args) {
@@ -1225,7 +1283,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       ...(briefImageReadings.length && { imageReadings: briefImageReadings }),
       // Facts Router looked up on the web for this request, as reference.
       ...(briefResearch.length && {
-        webResearch: briefResearch.map(({ query, answer, scorePages }) => ({ query, answer, ...(scorePages && { scorePages }) })),
+        webResearch: briefResearch.map(({ query, answer, scorePages }) => ({ query, answer,
+          ...(scorePages && { scorePages: scorePages.map(page => ({ ...page, ...notationReading(page.notation) })) }) })),
       }),
       // The melody of the hummed takes read for this request.
       ...(briefHummingReadings.length && { hummingReadings: { takes: briefHummingReadings, guidance: HUMMING_BRIEF_GUIDANCE } }),
@@ -1249,6 +1308,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       } }),
       instruction: brief,
       currentCode: current.code,
+      ...(current.scoreSource && { scoreSource: current.scoreSource }),
       preparedUserContent: brief,
       preparedHistory: [],
       demoInstruction: text,
