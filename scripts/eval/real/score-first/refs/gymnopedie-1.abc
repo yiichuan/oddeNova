@@ -1,0 +1,11 @@
+X:2
+T:Gymnopedie No. 1 (Satie) - opening
+M:3/4
+L:1/8
+Q:1/4=72
+K:D
+V:rh sound=gm_piano gain=0.9
+z6 | z6 | z6 | z6 | !p! z2 f2 a2 | g2 f2 c2 | B2 c2 d2 | A6 | F6- | F6- | F6- | F6 |]
+V:lh sound=gm_piano gain=0.65
+!pp! G,,2 [B,DF]4 | D,,2 [A,CF]4 | G,,2 [B,DF]4 | D,,2 [A,CF]4 | G,,2 [B,DF]4 | D,,2 [A,CF]4 |
+G,,2 [B,DF]4 | D,,2 [A,CF]4 | G,,2 [B,DF]4 | D,,2 [A,CF]4 | G,,2 [B,DF]4 | D,,2 [A,CF]4 |]

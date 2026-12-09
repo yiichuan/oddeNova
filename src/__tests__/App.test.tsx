@@ -305,6 +305,7 @@ vi.mock('../components/conversation/ConversationView', () => ({
   default: () => null,
   MarkdownText: ({ content }: { content: string }) => content,
   UserMessageBubble: ({ content }: { content: string }) => content,
+  MessageHummingCards: () => null,
 }));
 vi.mock('../components/conversation/HistoryPanel', () => ({ default: (props: Record<string, unknown>) => {
   mocks.historyProps = props;
@@ -798,6 +799,44 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
   }
+
+  it.each([
+    ['development', false, true],
+    ['development', true, true],
+    ['preview', false, false],
+    ['production', true, false],
+  ])('only enables session tracing and the local tool bubble during local development (%s, mobile=%s)', async (environment, mobile, enabled) => {
+    mocks.isMobile = mobile;
+    vi.stubEnv('VITE_APP_ENVIRONMENT', environment);
+    try {
+      await renderApp();
+      expect(Boolean(mocks.agentRunnerConfig?.beginLocalTrace)).toBe(enabled);
+      if (enabled) {
+        await vi.waitFor(async () => {
+          await act(async () => {});
+          expect(container.querySelector(`button[aria-label="${t('localTools')}"]`)).not.toBeNull();
+        });
+      } else {
+        expect(container.querySelector(`button[aria-label="${t('localTools')}"]`)).toBeNull();
+      }
+      expect(mocks.sidebarProps?.traceActions).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['你选一个，我再往下走。', 'choice'],
+    ['你觉得这版怎么样？', 'normal'],
+  ])('detects actionable choices in a saved reply with normal input mode (%s)', async (ending, expected) => {
+    mocks.isMobile = false;
+    mocks.session.messages = [{
+      id: 'saved-options', role: 'assistant', inputMode: 'normal', timestamp: 2,
+      content: `关于鼓组。\n\n1. 换成 808 音色\n2. 只换踩镲\n\n${ending}`,
+    }];
+    await renderApp();
+    expect(mocks.sidebarProps?.inputMode).toBe(expected);
+  });
 
   async function pressSpace(target: HTMLElement, options: KeyboardEventInit = {}) {
     const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true, ...options });
@@ -1950,7 +1989,7 @@ describe('App session sync boundaries', () => {
 
       await act(async () => { playSegment()('assistant-1', older); });
       // The editor went to look at the older take...
-      expect(mocks.strudel.play).toHaveBeenCalledWith(older, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenCalledWith(older, 'history', expect.any(Object), undefined, undefined);
       mocks.strudel.code = older;
       await renderApp();
 
@@ -1983,7 +2022,7 @@ describe('App session sync boundaries', () => {
       await renderApp();
 
       expect(mocks.strudel.setCode).toHaveBeenCalledWith(edit);
-      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object), undefined, undefined);
     });
 
     it('says the window is read-only, and offers the way back', async () => {
@@ -2009,7 +2048,7 @@ describe('App session sync boundaries', () => {
       await act(async () => { playSegment()('assistant-1', edit); });
       await renderApp();
 
-      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object));
+      expect(mocks.strudel.play).toHaveBeenLastCalledWith(edit, 'history', expect.any(Object), undefined, undefined);
       expect(mocks.codePanelProps?.previewing).toBe(false);
       expect(mocks.strudel.setReadOnly).not.toHaveBeenCalledWith(true);
     });

@@ -1,27 +1,28 @@
 import { zh } from '../lib/i18n';
+import { CANDIDATE_MARKER_MAX_INNER_LENGTH } from '../lib/conversation-sounds';
 
 const STATIC_SUGGESTIONS_ZH = [
   '最近有点失眠，想做一段安静但舒缓的旋律',
-  '140 BPM左右、情绪灰一点的Drum\'n\'Bass',
+  '节奏很快、有点灰暗的电子乐，适合深夜开车',
   '鼓是“咚 哒 咚咚 哒”，按这个感觉',
   '像走在废土上，在荒芜中前进的那种配乐',
-  '来一段Footwork，鼓点切碎',
+  '鼓点碎碎的、停不下来的跳舞音乐',
   '游乐园摩天轮升到最高处，大家突然欢呼起来',
-  '一段 House 吧，sidechain压得明显一点，像在呼吸',
-  '试试UK Garage，贝斯要有滑音，鼓组切得利落一点',
+  '一首让人想跟着点头的舞曲，低音一下一下像在呼吸',
+  '轻快的周末早晨，阳光照进厨房',
   '想要一种空灵、温柔、被治愈的感觉',
   '从简单的旋律，开始创作',
 ];
 
 const STATIC_SUGGESTIONS_EN = [
   'I\'ve been having trouble sleeping lately, want something quiet and soothing',
-  'A drum\'n\'bass around 140 BPM, kind of moody',
+  'Fast, slightly gloomy electronic music for a late-night drive',
   'The drums go "boom tss boom-boom tss," something like that',
   'Like walking through a wasteland, pushing forward through the emptiness',
-  'Give me a footwork beat, chop the drums up',
+  'Restless dance music with choppy, skittering drums',
   'The ferris wheel hits the top and everyone suddenly cheers',
-  'A house track, pump the sidechain harder, make it breathe',
-  'Try a UK garage track, slide the bass around, chop the drums up cleanly',
+  'A dance track that makes you nod along, the bass pulsing like breath',
+  'A bright weekend morning, sunlight in the kitchen',
   'I want something ethereal, gentle, healing',
   'Start with a simple melody, build it out from there',
 ];
@@ -40,47 +41,107 @@ export function stepwiseOptionText(option: string): string {
   return option.replace(/\*\*([^*]+)\*\*/g, '$1');
 }
 
+/** Marks the option the agent recommends most; shown on its card, left out of the message it sends. */
+const RECOMMENDED_MARK = /\s*(?:（推荐）|\(推荐\)|\(recommended\))\s*$/i;
+
+/** The text a clicked option sends as the user's message. */
+export function stepwiseOptionMessage(option: string): string {
+  return stepwiseOptionText(option).replace(RECOMMENDED_MARK, '').trim();
+}
+
 /**
- * Parse the numbered option block emitted by stepwise choice mode.
- * The surrounding summary/question and reply invitation are required so an
- * incidental numbered list in an ordinary explanation is not enough.
+ * Router ends a reply that offers choices with this line and one `- ` line
+ * per option. The block is the contract between Router and the option cards:
+ * it is never shown as text.
+ */
+const OPTIONS_MARKER = '[[options]]';
+/** A reply shows at most this many option buttons; extra lines in the block are dropped. */
+const MAX_OPTIONS = 3;
+const optionsMarkerLine = /^[ \t]*\[\[options\]\][ \t]*$/m;
+
+/** Reads an options block, if the reply has one. */
+function parseOptionsBlock(text: string): StepwiseChoice | null {
+  const marker = optionsMarkerLine.exec(text);
+  if (!marker) return null;
+  const options = text.slice(marker.index + marker[0].length).split('\n')
+    .map(line => /^\s*(?:[-*•]|\d+[.)、])\s+(.*\S)\s*$/.exec(line)?.[1])
+    .filter((option): option is string => Boolean(option))
+    .slice(0, MAX_OPTIONS);
+  if (options.length === 0) return null;
+  return { content: text.slice(0, marker.index).trim(), options };
+}
+
+/** The start of a `{note@layer}`, `{钢琴@layer}`, or `{label@sample:id}` tag at the end of a streaming reply. */
+const PARTIAL_VOICE_MARKER = new RegExp(`\\{[^{}\\n]{0,${CANDIDATE_MARKER_MAX_INNER_LENGTH}}$`);
+
+/**
+ * The part of a streaming reply to show while it arrives: everything before
+ * the options block, and not a half-written marker line at the end.
+ */
+export function visibleReplyText(text: string): string {
+  const marker = optionsMarkerLine.exec(text);
+  if (marker) return text.slice(0, marker.index).trimEnd();
+  const lastLine = text.slice(text.lastIndexOf('\n') + 1).trim();
+  const visible = lastLine && OPTIONS_MARKER.startsWith(lastLine) ? text.slice(0, text.lastIndexOf('\n') + 1).trimEnd() : text;
+  // A layer tag still arriving (`{B4@pa`) waits until it closes and can become a key.
+  return visible.replace(PARTIAL_VOICE_MARKER, '');
+}
+
+const numberedOption = /^[ \t]{0,3}(\d+)(?:[.)][ \t]+|[、．][ \t]*)(\S.*?)\s*$/;
+const chooseInChinese = /^(?:(?:请(?:你)?|你(?:先|来|可以|可)?|先|可以)\s*)?(?:(?:从中)?选(?:择)?\s*(?:一个|一项|一种|一条|一版|其一|其中|你(?:想|喜欢|偏好))|(?:回复|回|输入|发)\s*(?:一个|对应的|选项的)?\s*(?:序号|编号|数字|选项)|告诉我\s*(?:你的选择|你选|你想选))/;
+const chooseInEnglish = /^(?:(?:please|you can|go ahead and)\s+)?(?:(?:pick|choose|select)\s+(?:one|an option|a direction|your (?:favorite|preferred))\b|(?:reply|respond) with\s+(?:a|the|your)\s+(?:number|choice|option)\b)/i;
+
+function asksToChoose(text: string) {
+  const line = text.trim();
+  if (chooseInChinese.test(line) || chooseInEnglish.test(line)) return true;
+  if (!/[?？]$/.test(line)) return false;
+  const chineseChoice = /(?:哪(?:个|一?(?:种|项|条|版|套))|还是|第几项)/.test(line)
+    && /(?:想|希望|喜欢|偏好|愿意|你要|你选|你更|要不要)/.test(line);
+  const englishChoice = /\bwhich\b/i.test(line)
+    && /\b(?:would you|do you (?:want|prefer|choose)|should (?:we|I)|pick|choose)\b/i.test(line);
+  return chineseChoice || englishChoice;
+}
+
+/**
+ * Options come from the reply's options block. Older replies carry them as a
+ * numbered list instead, parsed only when the surrounding text asks the reader
+ * to choose; instructions and numbered summaries stay ordinary Markdown.
  */
 export function parseStepwiseChoice(explanation: string): StepwiseChoice | null {
+  const block = parseOptionsBlock(explanation);
+  if (block) return block;
+  // Replies written before the options block existed: recognise a numbered checkpoint.
   if (parseNextSteps(explanation).length > 0) return null;
 
   const lines = explanation.split('\n');
   for (let start = 0; start < lines.length; start += 1) {
-    if (!/^\s*1\.\s+\S/.test(lines[start])) continue;
+    if (numberedOption.exec(lines[start])?.[1] !== '1') continue;
 
     const options: string[] = [];
     let end = start;
+    let consecutive = true;
     while (end < lines.length) {
-      const match = lines[end].match(/^\s*(\d+)\.\s+(.+?)\s*$/);
+      const match = numberedOption.exec(lines[end]);
       if (!match) break;
+      if (Number(match[1]) !== options.length + 1) consecutive = false;
       options.push(match[2]);
       end += 1;
+      // Markdown can put an empty line between list items.
+      let next = end;
+      while (next < lines.length && !lines[next].trim()) next += 1;
+      if (next < lines.length && numberedOption.test(lines[next])) end = next;
     }
 
-    const consecutive = lines.slice(start, end).every((line, index) => {
-      const match = line.match(/^\s*(\d+)\.\s+/);
-      return Number(match?.[1]) === index + 1;
-    });
     const leadIn = lines.slice(0, start).filter((line) => line.trim().length > 0);
     const invitation = lines.slice(end).filter((line) => line.trim().length > 0);
-    const questionBeforeOptions = /[?？]\s*$/.test(leadIn.at(-1) ?? '');
-    const questionAfterOptions = /[?？]\s*$/.test(invitation[0] ?? '');
-    const structuredQuestionBefore = questionBeforeOptions
-      && start > 0
-      && lines[start - 1].trim() === ''
-      && end < lines.length
-      && lines[end].trim() === '';
+    const asksAfter = asksToChoose(invitation[0] ?? '');
+    const asksBefore = asksToChoose(leadIn.at(-1) ?? '')
+      && start > 0 && !lines[start - 1].trim() && invitation.length === 0;
     if (
       options.length >= 2
       && options.length <= 4
       && consecutive
-      && leadIn.length > 0
-      && invitation.length > 0
-      && (questionAfterOptions || structuredQuestionBefore)
+      && (asksAfter || asksBefore)
     ) {
       const beforeOptions = lines.slice(0, start).join('\n').trim();
       const afterOptions = lines.slice(end).join('\n').trim();
@@ -118,6 +179,13 @@ export function parseNextSteps(explanation: string): string[] {
     .filter((l) => /^\s*-\s/.test(l))
     .map((l) => l.replace(/^\s*-\s*/, '').trim())
     .filter(Boolean);
+}
+
+/** Writes commit suggestions as a "next steps" section, the form parseNextSteps reads back as chips. */
+export function appendNextSteps(explanation: string, suggestions: string[]): string {
+  const items = suggestions.map(stepwiseOptionMessage).filter(Boolean);
+  if (items.length === 0) return explanation;
+  return `${explanation.trim()}\n\n${zh ? '接下来可以：' : 'Next steps:'}\n${items.map(item => `- ${item}`).join('\n')}`;
 }
 
 /**

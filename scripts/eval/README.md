@@ -12,7 +12,7 @@ scripts/eval/
 ├── agent-runner.ts    # Agent 循环封装（无浏览器依赖）
 ├── types.ts           # 共享 TypeScript 接口
 ├── test-cases/
-│   ├── single-turn.ts # 18 个单轮测试用例（TC-001 ~ TC-018）
+│   ├── single-turn.ts # 18 个单轮测试用例（TC-001 ~ TC-018；TC-013 起覆盖两种代码写法、orbit、sidechain、voicing 与按需查询）
 │   └── multi-turn.ts  # 9 个多轮测试用例（MT-A/B/C 各 3 个）
 ├── history/           # 评测快照 JSON（按 label 保存）
 └── review/            # 人工审阅 Markdown（按 label 保存）
@@ -20,19 +20,24 @@ scripts/eval/
 
 ## 评分体系
 
-### 规则分（0–100）
+### 规则分（0–120）
 
 | 规则 | 分值 | 说明 |
 |------|------|------|
 | `syntax` | 20 | JavaScript 语法合法，失败则后续全部级联为 0 |
-| `hasBpm` | 10 | 包含 `setcps(...)` |
+| `hasMusic` | 0 | 门槛：能解析出至少一条轨道，否则后续全部记 0 |
+| `bpmAccuracy` | 10 | 速度（`setcps` 或 `setcpm`）与提示词里的 BPM 相差不超过 5；提示词没写 BPM 时只检查有没有速度 |
 | `layerCount` | 10 | ≥2 层 |
-| `bassLpf` | 10 | bass 层有 `.lpf(N≤500)` |
+| `bassLpf` | 10 | bass 层有 `.lpf(...)`，其中每个截止频率都 ≤ 500（数字、`"300:4"`、`"<250 400>"` 都认） |
 | `padRoom` | 10 | pad/atmo/chord 层有 `.room()` 或 `.delay()` |
-| `hhGain` | 10 | hh/hihat 层 `.gain(N≤0.5)` |
+| `hhGain` | 10 | hh/hihat 层 `.gain(...)` 的每个值都 ≤ 0.5；没有该层算通过 |
 | `breathingSpace` | 10 | ≥4 层时，至少一层有 `.mask(` / `.struct(` / `.sometimes(` 等 |
-| `noTidalOnly` | 10 | 不使用仅 Tidal 有的 API（如 `sometimesBy`） |
+| `noTidalOnly` | 10 | 不使用 Strudel 里不存在的 API（`by`、`whenmod`；`sometimesBy` 等是存在的） |
 | `noSetcpsInLayers` | 10 | 层内不调用 `setcps` |
+| `signalModulation` | 10 | 用了信号调制（`sine.range`、`perlin.range` 等） |
+| `rhythmicVariety` | 10 | 用了欧几里得节奏、`struct`、`swing` 或 `late` |
+
+满分 120（`RULE_SCORE_MAX`）。规则只检查写法，主要按层名判断，不衡量音乐质量。
 
 ### LLM Judge 分（0–10）
 
@@ -67,6 +72,9 @@ npm run eval -- --label v2
 
 # 只跑单轮用例，跳过 LLM Judge（快速验证）
 npm run eval -- --label v2 --only single --no-judge
+
+# 只评 Router 的回答、查询和执行决策，不生成作品
+npm run eval -- --only router
 
 # 指定特定用例
 npm run eval -- --label v2 --case TC-001,MT-A-001

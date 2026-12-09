@@ -1,0 +1,240 @@
+.agent-stage-indicator {
+  position: relative;
+}
+
+.agent-stage-indicator > svg {
+  position: relative;
+  transform-origin: center;
+}
+
+.agent-stage-indicator > .agent-stage-overlay {
+  position: absolute;
+  inset: 0;
+}
+
+/* Overlay transforms run in the icon's 24-unit space: 1.5 units is 1px. */
+
+/* Thinking: the wand holds still while its three sparks catch the light one
+   after another. */
+.agent-stage-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: agent-stage-twinkle 1.8s ease-in-out infinite;
+}
+
+.agent-stage-spark:nth-child(2) { animation-delay: .6s; }
+.agent-stage-spark:nth-child(3) { animation-delay: 1.2s; }
+
+/* Understanding: eyes lowered, the ghost reads the request left and right. */
+.agent-stage-ghost-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: agent-stage-ghost-look 2.8s ease-in-out infinite;
+}
+
+/* Planning: eyes raised, the ghost glances left and right, weighing options. */
+[data-agent-stage-animation="planning"] .agent-stage-ghost-eyes {
+  animation: agent-stage-ghost-scan 2.8s ease-in-out infinite;
+}
+
+/* Analysis: the scope holds still; the slide under it is pulled out leftwards
+   (right to left) and a fresh one is pushed in from the left (left to right). */
+.agent-stage-microscope-slide {
+  animation: agent-stage-swap-slide 2.4s ease-in-out infinite;
+}
+
+/* Checking: the tick is drawn beside the bot, held, then cleared. */
+.agent-stage-tick {
+  stroke-dasharray: 1;
+  animation: agent-stage-tick 1.8s ease-out infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="search"] > svg {
+  width: 13px;
+  height: 13px;
+  animation: agent-stage-search-orbit 1.8s linear infinite;
+}
+
+.agent-stage-indicator > .agent-stage-waves {
+  position: absolute;
+  inset: 0;
+  opacity: .5;
+  animation: agent-stage-sound-wave .875s ease-in-out infinite alternate;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="image"] > svg {
+  animation: agent-stage-scan 2.6s ease-in-out infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="writing"] {
+  --writing-cycle: 2s;
+  isolation: isolate;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="writing"] > svg {
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  fill: var(--color-conversation-surface);
+  animation: agent-stage-write var(--writing-cycle) linear infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="writing"]::before,
+.agent-stage-indicator[data-agent-stage-animation="writing"]::after {
+  position: absolute;
+  left: 3.5px;
+  width: 9px;
+  border-bottom: 1px solid currentColor;
+  content: "";
+  opacity: .65;
+  transform-origin: left center;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="writing"]::before {
+  bottom: 6px;
+  animation: agent-stage-first-line var(--writing-cycle) linear infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="writing"]::after {
+  bottom: 2px;
+  animation: agent-stage-second-line var(--writing-cycle) linear infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="drawing"] {
+  --drawing-cycle: 2s;
+}
+
+.agent-stage-ink path {
+  stroke-dasharray: 1;
+  opacity: .65;
+  animation: agent-stage-draw-ink var(--drawing-cycle) linear infinite;
+}
+
+.agent-stage-indicator[data-agent-stage-animation="drawing"] > .agent-stage-morph {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 11px;
+  height: 11px;
+  /* Match the nib at (2, 22) in the pen's 24-unit viewBox. */
+  offset-anchor: 8.33% 91.67%;
+  offset-rotate: 0deg;
+  offset-distance: 100%;
+  fill: var(--color-conversation-surface);
+  animation: agent-stage-draw-pen var(--drawing-cycle) linear infinite;
+}
+
+/* The stroke stays fully drawn and fades out while the pen returns to the
+   start; it only resets to undrawn once it is invisible, so it never retracts. */
+@keyframes agent-stage-draw-ink {
+  0% { stroke-dashoffset: 1; opacity: 0; }
+  12% { opacity: .65; }
+  72% { stroke-dashoffset: 0; opacity: .65; }
+  92%, 100% { stroke-dashoffset: 0; opacity: 0; }
+}
+
+/* The pen writes along the curve, then returns on a straight line: it stays at
+   the curve's end and `translate` carries it back by the end-to-start vector,
+   (3.8, 12) − (13.6, 12.7) in the 20px box, so 100% lands exactly where 0% begins. */
+@keyframes agent-stage-draw-pen {
+  0% { offset-distance: 0%; translate: 0 0; }
+  72% { offset-distance: 100%; translate: 0 0; animation-timing-function: ease-in-out; }
+  100% { offset-distance: 100%; translate: -9.8px -.7px; }
+}
+
+.agent-stage-indicator[data-agent-stage-animation="playback"] > svg {
+  animation: agent-stage-spin 1.5s linear infinite;
+}
+
+/* Counter-rotation and reciprocal scaling keep the icon upright and undistorted. */
+@keyframes agent-stage-search-orbit {
+  from { transform: scaleY(.625) rotate(0deg) translateX(2px) rotate(0deg) scaleY(1.6); }
+  to { transform: scaleY(.625) rotate(360deg) translateX(2px) rotate(-360deg) scaleY(1.6); }
+}
+
+@keyframes agent-stage-sound-wave {
+  from { opacity: .4; transform: scaleX(1.1); }
+  to { opacity: .8; transform: scaleX(1.28); }
+}
+
+@keyframes agent-stage-scan {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  28%, 40% { transform: translateX(-1px) rotate(-7deg); }
+  65%, 77% { transform: translateX(1px) rotate(7deg); }
+}
+
+@keyframes agent-stage-write {
+  0%, 100% { transform: translate(-1px, -2px); }
+  32% { transform: translate(8px, -2px); }
+  40% { transform: translate(3px, -5px); }
+  48% { transform: translate(-1px, 2px); }
+  80% { transform: translate(8px, 2px); }
+  90% { transform: translate(3px, -5px); }
+}
+
+@keyframes agent-stage-first-line {
+  0%, 100% { opacity: 0; transform: scaleX(0); }
+  32%, 80% { opacity: .65; transform: scaleX(1); }
+  98% { opacity: 0; transform: scaleX(1); }
+}
+
+@keyframes agent-stage-second-line {
+  0%, 48%, 100% { opacity: 0; transform: scaleX(0); }
+  80% { opacity: .65; transform: scaleX(1); }
+  98% { opacity: 0; transform: scaleX(1); }
+}
+
+@keyframes agent-stage-twinkle {
+  0%, 10% { opacity: 0; transform: scale(.3) rotate(-45deg); }
+  30% { opacity: 1; transform: scale(1.1) rotate(0deg); }
+  55%, 100% { opacity: 0; transform: scale(.6) rotate(20deg); }
+}
+
+@keyframes agent-stage-ghost-look {
+  0%, 6% { transform: translate(0, 0); }
+  16% { transform: translate(0, 1.5px); }
+  28%, 42% { transform: translate(-2.25px, 1.5px); }
+  56%, 70% { transform: translate(2.25px, 1.5px); }
+  74% { transform: translate(2.25px, 1.5px) scaleY(.15); }
+  78% { transform: translate(2.25px, 1.5px) scaleY(1); }
+  88% { transform: translate(0, 1.5px); }
+  100% { transform: translate(0, 0); }
+}
+
+@keyframes agent-stage-ghost-scan {
+  0%, 6% { transform: translate(0, 0); }
+  16% { transform: translate(0, -2.25px); }
+  28%, 42% { transform: translate(-2.25px, -2.25px); }
+  56%, 70% { transform: translate(2.25px, -2.25px); }
+  74% { transform: translate(2.25px, -2.25px) scaleY(.15); }
+  78% { transform: translate(2.25px, -2.25px) scaleY(1); }
+  88% { transform: translate(0, -2.25px); }
+  100% { transform: translate(0, 0); }
+}
+
+/* Out to the left, then (invisible) over to the far right and in again. */
+@keyframes agent-stage-swap-slide {
+  0%, 30% { opacity: 1; transform: translateX(0); }
+  48%, 52% { opacity: 0; transform: translateX(-6px); }
+  68%, 100% { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes agent-stage-tick {
+  0%, 10% { stroke-dashoffset: 1; opacity: 1; }
+  40%, 75% { stroke-dashoffset: 0; opacity: 1; }
+  92%, 100% { stroke-dashoffset: 0; opacity: 0; }
+}
+
+@keyframes agent-stage-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-stage-indicator[data-agent-stage-animation] > svg,
+  .agent-stage-ink path,
+  .agent-stage-overlay *,
+  .agent-stage-indicator[data-agent-stage-animation="writing"]::before,
+  .agent-stage-indicator[data-agent-stage-animation]::after {
+    animation: none;
+  }
+}

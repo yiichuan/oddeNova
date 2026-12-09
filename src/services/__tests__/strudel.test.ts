@@ -122,7 +122,7 @@ describe('Strudel code validation', () => {
         s() { return this },
       }
       function chord() { return chain }
-      chord("<Cm7 Fm7 Ebmaj7 Dm7b5>")
+      chord("<Cm7 Fm7 Eb^7 Dh7>")
         .dict("ireal")
         .voicing()
         .s("gm_pad_warm")
@@ -475,8 +475,9 @@ describe('StrudelService editor preferences', () => {
 
     await service.attach(document.createElement('div'));
 
-    // Syntax highlight, scroll margins, tooltip bounds, read-only compartment.
-    expect(dispatch).toHaveBeenCalledTimes(4);
+    // Syntax highlight, scroll margins, tooltip bounds, read-only compartment,
+    // data folding.
+    expect(dispatch).toHaveBeenCalledTimes(5);
     expect(reconfigure).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith({ effects: themeEffect });
     expect(dispatch.mock.calls[1][0]).toHaveProperty('effects');
@@ -717,6 +718,69 @@ describe('StrudelService transport truth', () => {
     now.mockReturnValue(2);
     vi.advanceTimersByTime(100);
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('moves the one-pass stop to the end of the loop reached by a bar seek', async () => {
+    vi.useFakeTimers();
+    const { service, now, stop } = await serviceOnRunningScheduler();
+    service.setCode('s("<bd sd>")');
+    service.togglePlaybackMode();
+    await service.play();
+
+    expect(service.seekToCycle(3)).toBe(true);
+    now.mockReturnValue(3.99);
+    vi.advanceTimersByTime(100);
+    expect(stop).not.toHaveBeenCalled();
+
+    now.mockReturnValue(4);
+    vi.advanceTimersByTime(100);
+    expect(stop).toHaveBeenCalledOnce();
+  });
+});
+
+describe('StrudelService synthesizer audition', () => {
+  afterEach(() => {
+    vi.resetModules();
+    vi.doUnmock('../../lib/soundfont-loader');
+    vi.doUnmock('../../lib/analytics');
+    vi.doUnmock('superdough');
+  });
+
+  it('waits for the current context worklets and schedules one audible event per click', async () => {
+    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
+    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
+    let context = { currentTime: 0 };
+    let finishLoading!: () => void;
+    const loadWorklets = vi.fn(() => new Promise<void>(resolve => { finishLoading = resolve; }));
+    const superdough = vi.fn<(event: Record<string, unknown>) => Promise<void>>().mockResolvedValue(undefined);
+    vi.doMock('superdough', () => ({
+      loadWorklets, superdough,
+      getAudioContext: () => context,
+      getSound: () => ({ data: { type: 'synth' } }),
+    }));
+    const { StrudelService } = await import('../strudel');
+    const service = new StrudelService();
+    (service as unknown as { isAudioInitialized: boolean }).isAudioInitialized = true;
+    vi.spyOn(service, 'prepareAudioForPlayback').mockResolvedValue();
+
+    const pulse = service.previewSound('pulse', { note: 'c3', exact: true });
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(1));
+    expect(superdough).not.toHaveBeenCalled();
+    finishLoading();
+    await pulse;
+    await service.previewSound('supersaw', { note: 'c3', exact: true });
+    expect(loadWorklets).toHaveBeenCalledTimes(1);
+    expect(superdough).toHaveBeenCalledTimes(2);
+    expect(superdough).toHaveBeenNthCalledWith(1, expect.objectContaining({ s: 'pulse', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough).toHaveBeenNthCalledWith(2, expect.objectContaining({ s: 'supersaw', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough.mock.calls.every(([event]) => event.gain !== 0)).toBe(true);
+
+    context = { currentTime: 1 };
+    const afterReset = service.previewSound('pulse');
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(2));
+    finishLoading();
+    await afterReset;
+    expect(superdough).toHaveBeenCalledTimes(3);
   });
 });
 

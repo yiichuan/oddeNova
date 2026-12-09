@@ -13,8 +13,6 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 vi.mock('../../../hooks/useIsMobile', () => ({ useIsMobile: () => true }));
 // ArchivedConversationView shares the studio's message primitives. Stub the
 // live-only thinking animation: it is intentionally excluded from archives.
-vi.mock('../../conversation/ThinkingLottie', () => ({ ThinkingLottie: () => null }));
-vi.mock('lottie-react', () => ({ default: () => null }));
 
 const roots: Root[] = [];
 

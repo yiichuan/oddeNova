@@ -8,11 +8,17 @@ import type { CodeRevision } from '../../../hooks/useSessions';
 import ConversationView, { type GuidedReply } from '../ConversationView';
 import { DRAFT_SEGMENT_ID } from '../../../lib/draft-diff';
 import { t } from '../../../lib/i18n';
+import { hummingAttachment, hummingRecording } from '../../../lib/__tests__/fixtures/humming';
+import { findCandidateSound } from '../../../lib/conversation-sounds';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-// lottie-web crashes at import time in happy-dom (no canvas 2D context)
-vi.mock('lottie-react', () => ({ default: () => null }));
+const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
+vi.mock('../../../lib/humming-storage', () => hummingMocks);
+vi.mock('../../../lib/conversation-sounds', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../lib/conversation-sounds')>(),
+  findCandidateSound: vi.fn(),
+}));
 
 function setMobileViewport(matches: boolean) {
   const listeners = new Set<(event: MediaQueryListEvent) => void>();
@@ -42,11 +48,18 @@ type PlaybackProps = {
   isPlaying?: boolean;
   playingCode?: string;
   onPlaySegment?: (segmentId: string, code: string) => void;
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void;
+  onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
+  onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: React.ComponentProps<typeof ConversationView>['onPlayCandidateSound'];
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onStopCode?: () => void;
   draftCode?: string;
   /** Overrides the helper's own, so one render can run a turn and the next end
    *  it — which is what arms the turn anchor. */
   isLoading?: boolean;
+  onSelectChoice?: React.ComponentProps<typeof ConversationView>['onSelectChoice'];
+  liveRouterProgress?: React.ComponentProps<typeof ConversationView>['liveRouterProgress'];
   /** Which key started what is sounding, and the code it put on. */
   pressedSegmentId?: string | null;
   pressedSegmentCode?: string | null;
@@ -92,7 +105,8 @@ function renderConversationView(
   onRollback = vi.fn(),
   isLoading = false,
   revisions?: CodeRevision[],
-  playback: PlaybackProps = {},
+  playback: PlaybackProps & Pick<React.ComponentProps<typeof ConversationView>, 'pendingHumming'> = {},
+  ownerKey?: string,
 ) {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -103,6 +117,7 @@ function renderConversationView(
       root.render(
         <ConversationView
           messages={nextMessages}
+          ownerKey={ownerKey}
           revisions={revisions}
           isLoading={isLoading}
           onRollback={onRollback}
@@ -117,6 +132,300 @@ function renderConversationView(
 
   return { container, root, render };
 }
+
+it('groups completed Router progress under Process and puts code tools under Completion', () => {
+  setMobileViewport(false);
+  vi.useFakeTimers();
+  const user: ChatMessage = { id: 'u', role: 'user', content: 'Arrange this', timestamp: 1 };
+  const progress = (id: string, entry: NonNullable<ChatMessage['routerProgress']>): ChatMessage => ({
+    id, role: 'progress', progressKind: 'router_progress', content: entry.title, routerProgress: entry, timestamp: 2,
+  });
+  const messages = [
+    user,
+    progress('p', { kind: 'plan', title: 'I’ll listen first' }),
+    progress('t', { kind: 'tool', title: 'Reading the waveform', detail: 'Detected five notes',
+      application: 'I will keep the five-note contour in the keyboard part.' }),
+    progress('s', { kind: 'strategy', title: 'Strategy', detail: 'Use piano for clarity', durationMs: 3200 }),
+    progress('o1', { kind: 'operation', title: 'Writing drums', detail: 'Sparse kick on the downbeat' }),
+    progress('o2', { kind: 'operation', title: 'Writing piano', detail: 'Long release connects the chords' }),
+    progress('v', { kind: 'tool', toolAction: 'validate', title: 'Testing syntax', detail: 'Syntax passed' }),
+    progress('c', { kind: 'tool', title: '提交编曲', detail: 'The candidate was sent' }),
+  ];
+  const { container, root, render } = renderConversationView(messages, vi.fn(), true, undefined, {
+    liveRouterProgress: { stage: 'humming' },
+  });
+  try {
+    const heading = container.querySelector('[data-live-reply-heading]')!;
+    const plan = container.querySelector('[data-router-progress="plan"]')!;
+    const processButton = () => container.querySelector<HTMLButtonElement>('[data-action-process-toggle]');
+    const disclosure = (kind: string) => container.querySelector<HTMLDetailsElement>(`details[data-router-progress="${kind}"]`);
+    expect(heading.textContent).toContain(t('routerStageHumming'));
+    expect(plan.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(plan.textContent).toBe('I’ll listen first');
+    expect(container.textContent).not.toContain('Testing syntax');
+    expect(container.textContent).not.toContain('Syntax passed');
+    const tool = container.querySelector('[data-router-progress="tool"]')!;
+    expect(disclosure('tool')).toBeNull();
+    expect(disclosure('strategy')?.open).toBe(true);
+    expect(tool.querySelector('[data-router-tool-title] .lucide-ear')).not.toBeNull();
+    expect(tool.querySelector('[data-router-tool-text]')?.textContent)
+      .toBe('Detected five notes I will keep the five-note contour in the keyboard part.');
+    act(() => vi.advanceTimersByTime(4000));
+    expect(heading.textContent).toBe(t('routerStageHumming'));
+    expect(disclosure('strategy')?.querySelector('summary')?.textContent).toContain('3s');
+    expect(disclosure('arrangement')).toBeNull();
+    expect(processButton()).toBeNull();
+
+    render({ isLoading: true, liveRouterProgress: { operation: 'Writing piano', reply: 'Here is the first line.' } });
+    act(() => vi.advanceTimersByTime(64));
+    const completeParagraph = 'Here is the first line.\nAnd here is the second.';
+    render({ isLoading: true, liveRouterProgress: { operation: 'Writing piano', reply: `${completeParagraph}\n\n- First choice\n- Sec` } });
+    expect(container.querySelector('[data-live-router-reply]')).toBeNull();
+    act(() => vi.advanceTimersByTime(336));
+    expect(container.querySelector('[data-live-reply-heading]')).toBe(heading);
+    expect(heading.textContent).toContain('Writing piano');
+    expect(container.querySelector('[data-router-progress="operation"]')?.textContent).toBe('Sparse kick on the downbeat');
+    const liveReply = () => container.querySelector('[data-live-router-reply]')?.textContent;
+    expect(container.querySelector('[data-live-router-reply]')?.nextElementSibling).toBe(heading);
+    expect(liveReply()).toContain('Here is the first');
+    expect(liveReply()).toContain('And here is the second.');
+    expect(liveReply()).not.toContain('First choice');
+    render({ isLoading: true, liveRouterProgress: {
+      reply: `${completeParagraph}\n\n- First choice\n- Second choice`, replyComplete: true,
+    } });
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelectorAll('[data-live-router-reply] li')).toHaveLength(2);
+
+    render({ isLoading: false }, [...messages, { id: 'done', role: 'assistant', content: 'Here is your piece.', timestamp: 3 }]);
+    expect(container.querySelector('[data-live-reply-heading]')).toBeNull();
+    expect(container.querySelectorAll('[data-router-progress="operation"]')).toHaveLength(0);
+    expect(processButton()?.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-router-progress]')).toBeNull();
+    act(() => processButton()?.click());
+    for (const kind of ['strategy', 'arrangement', 'completion']) expect(disclosure(kind)?.open).toBe(false);
+    expect(container.querySelectorAll('[data-router-progress="tool"]')).toHaveLength(1);
+    expect(disclosure('completion')?.querySelectorAll('li')).toHaveLength(2);
+    expect(disclosure('completion')?.querySelector('li details')).toBeNull();
+    expect(disclosure('completion')?.querySelector('li:first-child .lucide-file-check')).not.toBeNull();
+    expect(disclosure('completion')?.querySelector('li:last-child .lucide-circle-check')).not.toBeNull();
+    expect(disclosure('completion')?.textContent).toContain('Testing syntax');
+    expect(disclosure('completion')?.textContent).not.toContain('Syntax passed');
+    expect(disclosure('arrangement')?.querySelectorAll('li')).toHaveLength(2);
+    expect(container.querySelector('[data-router-progress="plan"]')?.textContent).toContain('I’ll listen first');
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  }
+});
+
+it('shows the new code widget only after the streamed reply and status finish', () => {
+  setMobileViewport(false);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  const user: ChatMessage = { id: 'u', role: 'user', content: 'Arrange this', timestamp: 1 };
+  const code = 's("bd")';
+  const history: ChatMessage[] = [
+    { id: 'older-user', role: 'user', content: 'Previous request', timestamp: 0 },
+    { id: 'older-reply', role: 'assistant', content: 'Previous reply', code, timestamp: 0 },
+    user,
+  ];
+  const receipt: ChatMessage = { id: 'saved', role: 'assistant', content: 'Saved.', code, revisionId: 'rev', timestamp: 2 };
+  const revision: CodeRevision = {
+    id: 'rev', beforeCode: '', afterCode: code, playbackStatus: 'played', createdAt: 2,
+  };
+  const { container, root, render } = renderConversationView(history, vi.fn(), true, [revision], {
+    liveRouterProgress: { stage: 'playback' },
+  });
+  const getRect = HTMLElement.prototype.getBoundingClientRect;
+  const widgetRects = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.matches('[data-code-diff="saved"], [data-code-diff="saved"] > :first-child')) {
+      const scrollTop = this.closest('.conversation-scroll')!.scrollTop;
+      return new DOMRect(0, 640 - scrollTop, 200, 30);
+    }
+    return getRect.call(this);
+  });
+  try {
+    const box = container.querySelector<HTMLDivElement>('.conversation-scroll')!;
+    Object.defineProperties(box, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 1500 },
+    });
+    const status = container.querySelector<HTMLElement>('[data-live-reply-heading]')!;
+    const statusContent = status.firstElementChild as HTMLElement;
+    const animateStatus = vi.fn();
+    Object.defineProperty(statusContent, 'animate', { value: animateStatus });
+    let bottom = 300;
+    const statusRect = () => ({ top: bottom - box.scrollTop - 24, bottom: bottom - box.scrollTop });
+    stubRect(status, statusRect);
+    stubRect(statusContent, statusRect);
+    render({ liveRouterProgress: { stage: 'reply' } });
+    act(() => vi.advanceTimersByTime(400));
+
+    bottom = 760;
+    render({ liveRouterProgress: { stage: 'reply' } }, [...history, receipt]);
+    act(() => vi.advanceTimersByTime(400));
+    const widget = () => container.querySelector<HTMLElement>('[data-code-diff="saved"]');
+    expect(widget()).toBeNull();
+    expect(container.querySelector('[data-code-bar="older-reply"]')).not.toBeNull();
+    expect(box.scrollTop).toBe(276);
+    expect(animateStatus).not.toHaveBeenCalled();
+
+    bottom = 720;
+    render({ liveRouterProgress: { stage: 'reply', reply: 'Here is' } }, [...history, receipt]);
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector('[data-message-id="saved"] [data-markdown-text]')?.textContent).toBe('');
+    expect(animateStatus).not.toHaveBeenCalled();
+
+    bottom = 980;
+    const reply = 'Here is the arrangement.';
+    render({ liveRouterProgress: { stage: 'reply', reply: `${reply}\n\n` } }, [...history, receipt]);
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector('[data-message-id="saved"]')?.textContent).toContain(reply);
+    expect(widget()).toBeNull();
+    expect(box.scrollTop).toBe(496);
+    expect(animateStatus).not.toHaveBeenCalled();
+
+    render({ liveRouterProgress: { stage: 'reply', reply, replyComplete: true } }, [...history, receipt]);
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector('[data-live-reply-heading]')).toBe(status);
+    expect(widget()).toBeNull();
+
+    const finalMessages = [...history, { ...receipt, content: reply }];
+    render({ isLoading: false }, finalMessages);
+    expect(container.querySelector('[data-live-reply-heading]')).toBeNull();
+    const completedWidget = widget();
+    expect(completedWidget).not.toBeNull();
+    expect(box.scrollTop).toBe(496);
+    expect(completedWidget!.getBoundingClientRect().bottom).toBeGreaterThan(0);
+    render({ isLoading: false }, [...finalMessages]);
+    expect(widget()).toBe(completedWidget);
+    expect(box.scrollTop).toBe(496);
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    widgetRects.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('settles the first reply in place, then glides to later Router batches before revealing them', () => {
+  setMobileViewport(false);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  const createRange = document.createRange.bind(document);
+  const measureLines = vi.spyOn(document, 'createRange').mockImplementation(() => {
+    const range = createRange();
+    Object.defineProperty(range, 'getClientRects', {
+      value: () => [new DOMRect(0, 0, 200, 24), new DOMRect(0, 24, 160, 24)],
+    });
+    return range;
+  });
+  const user: ChatMessage = { id: 'u', role: 'user', content: 'Arrange this', timestamp: 1 };
+  const { container, root, render } = renderConversationView([user]);
+  try {
+    const box = container.querySelector<HTMLDivElement>('.conversation-scroll')!;
+    const bubble = container.querySelector<HTMLElement>('[data-rollback-bubble="u"]')!;
+    Object.defineProperties(box, {
+      clientHeight: { configurable: true, value: 500 },
+      scrollHeight: { configurable: true, value: 1500 },
+    });
+    Object.defineProperties(bubble, {
+      offsetParent: { configurable: true, value: box },
+      offsetTop: { configurable: true, value: 200 },
+    });
+    const scrollTo = vi.fn();
+    box.scrollTo = scrollTo;
+    box.scrollTop = 0;
+    render({ isLoading: true, liveRouterProgress: { stage: 'reply' } });
+    expect(scrollTo).toHaveBeenCalledWith({ top: 200, behavior: 'smooth' });
+    const header = container.querySelector<HTMLElement>('[data-live-reply-heading]')!;
+    const statusContent = header.firstElementChild as HTMLElement;
+    const animateStatus = vi.fn();
+    Object.defineProperty(statusContent, 'animate', { value: animateStatus });
+    let bottom = 850;
+    stubRect(header, () => ({ top: bottom - box.scrollTop - 24, bottom: bottom - box.scrollTop }));
+    stubRect(statusContent, () => ({ top: bottom - box.scrollTop - 24, bottom: bottom - box.scrollTop }));
+    render({ isLoading: true, liveRouterProgress: { stage: 'reply', reply: 'First line and more\n\n' } });
+    expect(box.scrollTop).toBe(0);
+    act(() => vi.advanceTimersByTime(400));
+    expect(box.scrollTop).toBe(366);
+    expect(animateStatus).not.toHaveBeenCalled();
+    const reply = container.querySelector<HTMLElement>('[data-live-router-reply]')!;
+    const animate = vi.fn();
+    const blurAnimation = { cancel: vi.fn(), onfinish: null as (() => void) | null };
+    const animateBlur = vi.fn(() => blurAnimation);
+    const cloneNode = reply.cloneNode.bind(reply);
+    Object.defineProperties(reply, {
+      animate: { configurable: true, value: animate },
+      offsetHeight: { configurable: true, value: 72 },
+      cloneNode: { configurable: true, value: () => {
+        const clone = cloneNode(true);
+        Object.defineProperty(clone, 'animate', { value: animateBlur });
+        return clone;
+      } },
+    });
+    bottom = 1000;
+    const latest = 'Latest line\nSecond line\n\n';
+    render({ isLoading: true, liveRouterProgress: { stage: 'reply', reply: latest } });
+    act(() => vi.advanceTimersByTime(400));
+    expect(box.scrollTop).toBe(366);
+    expect(animateStatus).toHaveBeenLastCalledWith([
+      { transform: 'translateY(-150px)' }, { transform: 'translateY(0)' },
+    ], expect.objectContaining({ duration: 220 }));
+    const timing = { delay: 220, duration: 960, fill: 'backwards' };
+    expect(animate).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ offset: 0.09, maskPosition: '0px 0px, 100% 0px' }),
+      expect.objectContaining({ offset: 0.41, maskPosition: expect.not.stringContaining(', 100% ') }),
+      expect.objectContaining({ offset: 0.5, maskPosition: '0px 0px, 100% 24px' }),
+    ]), timing);
+    expect(animateBlur).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({
+        offset: 0.09,
+        maskImage: expect.stringContaining('linear-gradient(to bottom, transparent,'),
+        maskComposite: 'intersect, subtract',
+        maskPosition: expect.stringMatching(/^0px 0px, (?!100%).+% 0px, 100% 0px$/),
+      }),
+      expect.objectContaining({ offset: 0.41, maskPosition: expect.stringMatching(/^0px 0px, 0% 0px, [^0].*% 0px$/) }),
+      expect.objectContaining({ offset: 0.5, maskPosition: '0px 24px, 100% 24px, 100% 24px' }),
+    ]), timing);
+    act(() => vi.advanceTimersByTime(224));
+    expect(box.scrollTop).toBe(516);
+    const blurLayer = Array.from(box.querySelectorAll<HTMLElement>('[aria-hidden="true"]'))
+      .find(element => element.style.filter === 'blur(2px)');
+    expect(blurLayer?.textContent).toContain('Second line');
+    blurAnimation.onfinish?.();
+    expect(blurLayer?.isConnected).toBe(false);
+    expect(container.querySelector('[data-live-reply-heading]')).toBe(header);
+    expect(header.classList.contains('sticky')).toBe(false);
+    expect(container.querySelector('[data-live-router-reply]')?.nextElementSibling).toBe(header);
+    bottom = 974;
+    render({ isLoading: true, liveRouterProgress: { stage: 'validation', reply: latest } });
+    act(() => vi.advanceTimersByTime(400));
+    expect(header.textContent).toContain(t('routerStageReply'));
+    act(() => vi.advanceTimersByTime(560));
+    expect(header.textContent).toContain(t('routerStageValidation'));
+    expect(box.scrollTop).toBe(516);
+
+    const completedText = 'This is the completed reply.\nIts last line is ready.';
+    render({ isLoading: true, liveRouterProgress: { stage: 'reply', reply: completedText, replyComplete: true } });
+    render({ isLoading: false }, [user, { id: 'done', role: 'assistant', content: completedText, timestamp: 2 }]);
+    expect(container.querySelector('[data-live-router-reply]')?.textContent).toContain('Its last line is ready.');
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector('[data-live-reply-heading]')).not.toBeNull();
+    act(() => vi.advanceTimersByTime(560));
+    expect(container.querySelector('[data-live-reply-heading]')).toBeNull();
+    expect(container.querySelector('[data-message-id="done"]')?.textContent).toContain('Its last line is ready.');
+    expect(box.scrollTop).toBe(1000);
+    act(() => box.dispatchEvent(new Event('wheel')));
+    const positionAfterTakeover = box.scrollTop;
+    act(() => vi.advanceTimersByTime(240));
+    expect(box.scrollTop).toBe(positionAfterTakeover);
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    measureLines.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 describe('ConversationView code revisions', () => {
   const roots: Root[] = [];
@@ -162,6 +471,36 @@ describe('ConversationView code revisions', () => {
     expect(container.textContent).toContain('DRUMS');
     expect(container.querySelector('[data-diff-kind="remove"]')?.textContent).toContain('s("bd")');
     expect(container.querySelector('[data-diff-kind="add"]')?.textContent).toContain('s("bd*2")');
+  });
+
+  /* A reply that names a place in the piece carries a key with that place's
+     time, read against the take the reply is about. */
+  it('puts a time key after each bar a reply names, and seeks the take there', () => {
+    setMobileViewport(false);
+    // 16 bars at 0.5 cps: a bar is two seconds.
+    const code = 'setcps(0.5)\nnote("<c d e f g a b c c d e f g a b c>")';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '写好了', code, timestamp: 1 },
+      { id: 'user-2', role: 'user', content: '讲讲结构', timestamp: 2 },
+      {
+        id: 'assistant-2',
+        role: 'assistant',
+        content: '前四小节只有电钢，第五小节鼓进来，九到十二小节抬升，一共 16 小节。',
+        timestamp: 3,
+      },
+    ];
+    const onSeekBar = vi.fn();
+    const { container, root } = renderConversationView(
+      messages, vi.fn(), false, undefined, { onSeekBar },
+    );
+    roots.push(root);
+
+    const keys = [...container.querySelectorAll<HTMLButtonElement>('[data-message-id="assistant-2"] [data-bar-time-key]')];
+    expect(keys.map((key) => key.textContent)).toEqual(['00:00', '00:08', '00:16']);
+    expect(keys[1].previousSibling?.textContent).toMatch(/第五小节$/);
+
+    act(() => keys[2].click());
+    expect(onSeekBar).toHaveBeenCalledWith('assistant-1', code, 9);
   });
 
   /* The phone's code window is shut behind a key in the corner, so the widget
@@ -455,17 +794,16 @@ describe('ConversationView chat streaming', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders the live status label in the primary text color', () => {
+  it('renders the live status label in the same light gray as its icon', () => {
     setMobileViewport(false);
     const { container, root } = renderConversationView([], vi.fn(), true);
     roots.push(root);
 
-    const statusLabel = Array.from(container.querySelectorAll('div')).find(
-      (element) => element.childElementCount === 0 && element.textContent === 'Thinking...',
-    );
+    const statusLabel = container.querySelector<HTMLElement>('[data-live-reply-heading] [role="status"]');
 
-    expect(statusLabel).toBeDefined();
-    expect(statusLabel?.classList.contains('text-text-primary')).toBe(true);
+    expect(statusLabel?.textContent).toBe('Thinking...');
+    expect(statusLabel?.classList.contains('text-text-muted')).toBe(true);
+    expect(container.querySelector('[data-live-reply-heading] .agent-stage-indicator')?.classList.contains('text-text-muted')).toBe(true);
   });
 
   it('hides retry/branch actions on a greeting bubble but keeps them on a normal assistant message', () => {
@@ -556,6 +894,54 @@ describe('ConversationView chat streaming', () => {
     expect(container.querySelector('strong')?.textContent).toBe('chay');
     expect(container.querySelector('code')?.textContent).toBe('lo-fi');
     expect(container.querySelectorAll('li')).toHaveLength(2);
+  });
+
+  it('highlights chord and root progressions in the action summary and combines repeated opening plans', () => {
+    setMobileViewport(false);
+    const first = '我会先拟一遍整首曲子的走向，让追光的情绪一步步往上走。';
+    const latest = '我会先把整首曲子的走向铺出来，让你听见光怎么一点点亮起来。';
+    const plan = (id: string, title: string): ChatMessage => ({
+      id, role: 'progress', content: title, timestamp: 2, routerProgress: { kind: 'plan', title },
+    });
+    const messages: ChatMessage[] = [
+      { id: 'user', role: 'user', content: '写一首追光的曲子', timestamp: 1 },
+      plan('opening-plan', first),
+      plan('session-plan', latest),
+      plan('sound-plan', '我会去找几种能托住黄昏感的音色。'),
+      {
+        id: 'strategy', role: 'progress', content: '构思', timestamp: 3,
+        routerProgress: {
+          kind: 'strategy', title: '构思', detail: '调性定在 D 大调。',
+          summary: '和弦走 Dadd9–Em7–Gadd9–Aadd9，根音 D→E→G→A。TR-909（鼓机）伴奏，接着演奏 C4–E♭4。',
+        },
+      },
+      { id: 'answer', role: 'assistant', content: '编曲好了。', timestamp: 4 },
+    ];
+    const { container, root } = renderConversationView(messages);
+    roots.push(root);
+    act(() => container.querySelector<HTMLButtonElement>('[data-action-process-toggle="opening-plan"]')!.click());
+    expect(container.textContent).not.toContain(first);
+    expect(container.textContent).toContain(latest);
+    expect(container.textContent).toContain('托住黄昏感的音色');
+    const summary = container.querySelector('[data-router-progress-summary]')!;
+    expect(Array.from(summary.querySelectorAll('[data-music-token="harmony"]'), item => item.textContent))
+      .toEqual(['Dadd9–Em7–Gadd9–Aadd9', 'D→E→G→A']);
+    expect(Array.from(summary.querySelectorAll('[data-music-token="pitch"]'), item => item.textContent))
+      .toEqual(['C4', 'E♭4']);
+    expect(Array.from(summary.querySelectorAll('[data-music-token="sample"]'), item => item.textContent))
+      .toEqual(['TR-909']);
+  });
+
+  it('leaves sample names that are ordinary words unmarked in prose', () => {
+    setMobileViewport(false);
+    const messages: ChatMessage[] = [{
+      id: 'prose', role: 'assistant', timestamp: 1,
+      content: '钢琴 piano comping、低音提琴 walking bass，一点 square wave；换成 `bass`、bass:2 和 arpy，鼓用 bd。',
+    }];
+    const { container, root } = renderConversationView(messages);
+    roots.push(root);
+    expect(Array.from(container.querySelectorAll('[data-music-token="sample"]'), item => item.textContent))
+      .toEqual(['bass', 'bass:2', 'arpy', 'bd']);
   });
 
   it('renders aligned Chinese GFM tables with formatted and escaped cell content', () => {
@@ -654,7 +1040,203 @@ describe('ConversationView chat streaming', () => {
     expect(container.textContent).toContain('<script>alert(1)</script>');
   });
 
-  it('keeps the checkpoint question in the conversation and moves its options to the composer', () => {
+  it('sets the options aside while a hand edit is showing, and brings them back when it is undone', () => {
+    setMobileViewport(false);
+    vi.useFakeTimers();
+    try {
+      const take = 's("bd")';
+      const messages: ChatMessage[] = [{
+        id: 'choice-checkpoint', role: 'assistant', inputMode: 'choice', code: take, timestamp: 1,
+        content: [
+          '加了一层轻轻的合唱，压迫里透出一点悲悯。',
+          '',
+          '1. 加定音鼓，让低音处出现心跳一样的心跳',
+          '2. 让合唱在最后两个和弦处稍微走近、变亮一点',
+          '',
+          '想让我先往哪个方向推，还是你心里已经有画面了？',
+        ].join('\n'),
+      }];
+      const onSelectChoice = vi.fn();
+      const { container, root, render } = renderConversationView(
+        messages, vi.fn(), false, undefined, { onSelectChoice, draftCode: take },
+      );
+      roots.push(root);
+      const options = () => container.querySelectorAll('[data-chat-choice-options] button').length;
+      expect(options()).toBe(2);
+
+      render({ onSelectChoice, draftCode: 's("bd*2")' });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(container.querySelector('[data-code-diff-variant="draft"]')).not.toBeNull();
+      expect(options()).toBe(0);
+
+      render({ onSelectChoice, draftCode: take });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(container.querySelector('[data-code-diff-variant="draft"]')).toBeNull();
+      expect(options()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a saved hand edit in the reading as its widget, not a reply', () => {
+    setMobileViewport(false);
+    const take = 's("bd")';
+    const edited = 's("bd*2")';
+    const messages: ChatMessage[] = [
+      { id: 'reply-0', role: 'assistant', content: '加了鼓。', code: take, revisionId: 'rev-0', timestamp: 1 },
+      { id: 'edit-1', role: 'assistant', content: t('manualEditReceipt'), code: edited, revisionId: 'rev-edit', manualEdit: true, timestamp: 2 },
+      { id: 'user-2', role: 'user', content: '加贝斯', timestamp: 3 },
+    ];
+    const revisions: CodeRevision[] = [
+      { id: 'rev-0', beforeCode: '', afterCode: take, playbackStatus: 'played', createdAt: 1 },
+      { id: 'rev-edit', beforeCode: take, afterCode: edited, playbackStatus: 'not_attempted', createdAt: 2 },
+    ];
+    const { container, root } = renderConversationView(messages, vi.fn(), false, revisions, { draftCode: edited });
+    roots.push(root);
+
+    const saved = container.querySelector('[data-message-id="edit-1"]');
+    expect(saved?.querySelector('[data-code-diff-variant="draft"]')).not.toBeNull();
+    expect(saved?.textContent).not.toContain(t('manualEditReceipt'));
+  });
+
+  it('turns a note in a reply into a key that sounds it on the reply\'s version', () => {
+    setMobileViewport(false);
+    const code = 'note("f#4 a4").s("gm_flute")';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '旋律最后停在 F#4。', code, timestamp: 1 },
+    ];
+    const onPlayNote = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote });
+    roots.push(root);
+
+    const key = container.querySelector<HTMLButtonElement>('[data-message-id="assistant-1"] [data-music-note]');
+    expect(key?.textContent).toBe('F#4');
+    expect(key?.querySelector('kbd.chat-suggestion-key-cap')).not.toBeNull();
+    act(() => key?.click());
+    expect(onPlayNote).toHaveBeenCalledWith(code, 'F#4');
+  });
+
+  it('plays tagged notes and instruments on the layer the reply names, showing only the label', () => {
+    setMobileViewport(false);
+    const code = 'stack(\n/* @layer chords */\nnote("b4 c5").s("gm_epiano1"),\n/* @layer piano */\nnote("c#3").s("gm_piano")\n)';
+    const messages: ChatMessage[] = [
+      { id: 'assistant-1', role: 'assistant', content: '{钢琴@piano}的 {C#3@piano} 留着，{B4@chords} 和 {C5@chords} 不再相撞。', code, timestamp: 1 },
+    ];
+    const onPlayNote = vi.fn();
+    const onPlaySound = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote, onPlaySound });
+    roots.push(root);
+
+    const reply = container.querySelector('[data-message-id="assistant-1"]');
+    expect(reply?.textContent).not.toContain('@');
+    const note = reply?.querySelector<HTMLButtonElement>('[data-music-note="B4"]');
+    expect(note?.getAttribute('data-music-layer')).toBe('chords');
+    act(() => note?.click());
+    expect(onPlayNote).toHaveBeenCalledWith(code, 'B4', 'chords');
+
+    const instrument = reply?.querySelector<HTMLButtonElement>('[data-music-token="sound"][data-music-layer="piano"]');
+    expect(instrument?.textContent).toBe('钢琴');
+    act(() => instrument?.click());
+    expect(onPlaySound).toHaveBeenCalledWith(code, 'piano');
+  });
+
+  it.each([false, true])('auditions a candidate in the reply without a score (mobile: %s)', async mobile => {
+    setMobileViewport(mobile);
+    const id = 'ab'.repeat(32);
+    const sound = { sound: 'oh', variant: 2, playback: 's("oh:2")' };
+    vi.mocked(findCandidateSound).mockImplementation(async ref => ref === id ? sound : undefined);
+    const onPlayCandidateSound = vi.fn();
+    const onPlaySound = vi.fn();
+    const onSelectChoice = vi.fn();
+    const onSeekBar = vi.fn();
+    const { container, root } = renderConversationView([{
+      id: 'assistant-1', role: 'assistant', content: `试试 **{短尾开镲@sample:${id}}**，还有 {柔和沙锤@sample:missing}。`, timestamp: 1,
+    }], vi.fn(), false, undefined, { onPlayCandidateSound, onPlaySound, onSeekBar, onSelectChoice });
+    roots.push(root);
+    await act(async () => {});
+
+    const key = container.querySelector<HTMLButtonElement>(`button[data-music-candidate="${id}"]`);
+    expect(key?.textContent).toBe('短尾开镲');
+    expect(container.textContent).toContain('柔和沙锤');
+    expect(container.textContent).not.toContain('@sample:');
+    expect(container.querySelector('button[data-music-candidate="missing"]')).toBeNull();
+    act(() => key?.click());
+    expect(onPlayCandidateSound).toHaveBeenCalledOnce();
+    expect(onPlayCandidateSound).toHaveBeenCalledWith(sound);
+    expect(onPlaySound).not.toHaveBeenCalled();
+    expect(onSelectChoice).not.toHaveBeenCalled();
+    expect(onSeekBar).not.toHaveBeenCalled();
+  });
+
+  it('shows the time of a bar an option names, as text', () => {
+    setMobileViewport(false);
+    // 16 bars at 0.5 cps: a bar is two seconds.
+    const code = 'setcps(0.5)\nnote("<c d e f g a b c c d e f g a b c>")';
+    const messages: ChatMessage[] = [{
+      id: 'choice-checkpoint', role: 'assistant', inputMode: 'choice', code, timestamp: 1,
+      content: [
+        '加了一层轻轻的合唱，压迫里透出一点悲悯。',
+        '',
+        '1. 在第九小节加定音鼓，让低音处出现心跳一样的心跳',
+        '2. 让合唱在最后两个和弦处稍微走近、变亮一点',
+        '',
+        '想让我先往哪个方向推，还是你心里已经有画面了？',
+      ].join('\n'),
+    }];
+    const { container, root } = renderConversationView(
+      messages, vi.fn(), false, undefined, { onSelectChoice: vi.fn(), onSeekBar: vi.fn(), draftCode: code },
+    );
+    roots.push(root);
+    const first = container.querySelector('[data-chat-choice-options] button')!;
+    expect(first.querySelector('[data-bar-time]')?.textContent).toBe('(00:16)');
+    expect(first.querySelector('kbd, [data-bar-time-key]')).toBeNull();
+  });
+
+  it('turns named chords into keys that sound them, but not a line of bare roots', () => {
+    setMobileViewport(false);
+    const code = 'note("<[e3,g#3,b3]>").s("gm_epiano1")';
+    const messages: ChatMessage[] = [{
+      id: 'assistant-1', role: 'assistant', code, timestamp: 1,
+      content: '电钢的 E、F#、G、A 四个和弦往上走，副歌换成 Dadd9–Em7，贝斯根音 D→E→G→A。',
+    }];
+    const onPlayChord = vi.fn();
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayChord });
+    roots.push(root);
+
+    const keys = [...container.querySelectorAll<HTMLButtonElement>('[data-music-chord]')];
+    expect(keys.map(key => key.textContent)).toEqual(['E', 'F#', 'G', 'A', 'Dadd9', 'Em7']);
+    act(() => keys[4].click());
+    expect(onPlayChord).toHaveBeenCalledWith(code, 'Dadd9');
+  });
+
+  it('shows three dots on a key while its sound loads', async () => {
+    setMobileViewport(false);
+    vi.useFakeTimers();
+    try {
+      const code = 'note("f#4 a4").s("gm_flute")';
+      const messages: ChatMessage[] = [
+        { id: 'assistant-1', role: 'assistant', content: '旋律最后停在 F#4。', code, timestamp: 1 },
+      ];
+      let finish!: () => void;
+      const onPlayNote = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+      const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, { onPlayNote });
+      roots.push(root);
+
+      const key = container.querySelector<HTMLButtonElement>('[data-music-note]')!;
+      act(() => key.click());
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(key.getAttribute('data-pending')).toBe('true');
+      expect(key.querySelectorAll('.reply-key-dots > span')).toHaveLength(3);
+
+      await act(async () => { finish(); await Promise.resolve(); await Promise.resolve(); });
+      expect(key.hasAttribute('data-pending')).toBe(false);
+      expect(key.querySelector('.reply-key-dots')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows checkpoint options under the reply and keeps only the selected user reply', async () => {
     setMobileViewport(false);
     const messages: ChatMessage[] = [{
       id: 'choice-checkpoint',
@@ -670,7 +1252,8 @@ describe('ConversationView chat streaming', () => {
       ].join('\n'),
       timestamp: 1,
     }];
-    const { container, root, render } = renderConversationView(messages);
+    const onSelectChoice = vi.fn().mockRejectedValueOnce(new Error('Session changed')).mockResolvedValue(undefined);
+    const { container, root, render } = renderConversationView(messages, vi.fn(), false, undefined, { onSelectChoice });
     roots.push(root);
 
     const rendered = container.querySelector('[data-markdown-text]');
@@ -680,8 +1263,50 @@ describe('ConversationView chat streaming', () => {
     expect(rendered?.querySelector('ol')).toBeNull();
     expect(container.querySelector('details')).toBeNull();
 
-    render({}, [...messages, { id: 'answer', role: 'user', content: '加定音鼓', timestamp: 2 }]);
-    expect(container.querySelector('details')).toBeNull();
+    const choices = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-chat-choice-options] button'));
+    expect(choices).toHaveLength(2);
+    expect(choices[0].closest('[data-message-id="choice-checkpoint"]')).not.toBeNull();
+    vi.useFakeTimers();
+    try {
+      act(() => { choices[0].click(); choices[1].click(); });
+      expect(choices[1].getAttribute('aria-hidden')).toBe('true');
+      expect(onSelectChoice).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(onSelectChoice).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe('Session changed');
+      expect(choices[1].disabled).toBe(false);
+
+      act(() => choices[1].click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(onSelectChoice).toHaveBeenLastCalledWith('让合唱在最后两个和弦处稍微走近、变亮一点');
+      render({ onSelectChoice }, [...messages, {
+        id: 'answer', role: 'user', content: '让合唱在最后两个和弦处稍微走近、变亮一点', selectedChoice: true, timestamp: 2,
+      }]);
+      expect(container.querySelector('[data-chat-choice-options]')).toBeNull();
+      expect(container.querySelector('details')).toBeNull();
+      expect(container.querySelector('[data-selected-choice]')?.textContent).toContain('让合唱在最后两个和弦处稍微走近、变亮一点');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders an explicit choice invitation as existing option buttons for a saved normal reply', () => {
+    setMobileViewport(true);
+    const reply: ChatMessage = {
+      id: 'old-choice', role: 'assistant', inputMode: 'normal', timestamp: 2,
+      content: '可以从这两处入手：\n\n1. **换成 808**\n2. 只换踩镲\n\n你选一个，我再往下走。',
+    };
+    const onSelectChoice = vi.fn();
+    const { container, root, render } = renderConversationView([reply], vi.fn(), false, undefined, { onSelectChoice });
+    roots.push(root);
+    const options = container.querySelectorAll<HTMLButtonElement>('[data-chat-choice-options] button');
+    expect(Array.from(options, button => button.textContent)).toEqual(['换成 808', '只换踩镲']);
+    act(() => options[1].click());
+    expect(onSelectChoice).toHaveBeenCalledWith('只换踩镲');
+
+    render({ onSelectChoice }, [{ ...reply, content: '我改了两处：\n\n1. 收紧底鼓\n2. 降低贝斯\n\n你觉得这版怎么样？' }]);
+    expect(container.querySelector('[data-chat-choice-options]')).toBeNull();
+    expect(container.querySelector('[data-markdown-text] ol li')?.textContent).toBe('收紧底鼓');
   });
 
   it('keeps footnote targets unique across separate assistant messages', () => {
@@ -910,7 +1535,7 @@ describe('ConversationView chat streaming', () => {
     expect(scrollBox?.className).toContain('overflow-y-auto');
   });
 
-  it('leaves the streamed reasoning where it is and jumps a window past its last line', () => {
+  it('follows streamed reasoning until the reader scrolls back, then offers a jump to the live end', () => {
     setMobileViewport(false);
     // happy-dom lays nothing out and never resizes, so the window's geometry,
     // and the observer that reports changes to it, are driven by hand here.
@@ -947,10 +1572,11 @@ describe('ConversationView chat streaming', () => {
       act(() => resize.fire());
       expect(container.querySelector('[data-reasoning-jump-latest]')).toBeNull();
 
-      // It outgrows the window, and the way to the live end is offered.
+      // It outgrows the window and the latest reasoning is revealed.
       contentHeight = 1200;
       act(() => resize.fire());
-      expect(container.querySelector('[data-reasoning-jump-latest]')).not.toBeNull();
+      expect(scrollBox!.scrollTop).toBe(900);
+      expect(container.querySelector('[data-reasoning-jump-latest]')).toBeNull();
 
       // Where the reader put the window, and where more text finds it: the
       // stream does not drag it along.
@@ -958,6 +1584,7 @@ describe('ConversationView chat streaming', () => {
         scrollBox!.scrollTop = 100;
         scrollBox!.dispatchEvent(new Event('scroll'));
       });
+      expect(container.querySelector('[data-reasoning-jump-latest]')).not.toBeNull();
       contentHeight = 1500;
       render(undefined, [messages[0], { ...reasoning, content: `${reasoning.content}继续推理` }]);
       act(() => resize.fire());
@@ -1081,6 +1708,44 @@ describe('ConversationView chat streaming', () => {
     expect(box.scrollTop).toBe(800);
   });
 
+  it('offers a jump to the latest output once the reader scrolls away mid-turn, and follows again after it', () => {
+    setMobileViewport(false);
+    const reasoning: ChatMessage = { id: 'r1', role: 'progress', content: '一段推理', timestamp: 2, progressKind: 'reasoning' };
+    const messages: ChatMessage[] = [{ id: 'u1', role: 'user', content: '来点好听的', timestamp: 1 }, reasoning];
+    const { container, root, render } = renderConversationView(messages, vi.fn(), true);
+    roots.push(root);
+    const box = container.querySelector<HTMLElement>('.conversation-scroll')!;
+    Object.defineProperty(box, 'clientHeight', { configurable: true, value: 300 });
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, writable: true, value: 1000 });
+    box.scrollTo = ((options: { top: number }) => { box.scrollTop = options.top; }) as typeof box.scrollTo;
+    const delta = (content: string) => render(undefined, [messages[0], { ...reasoning, content }]);
+    const jump = () => container.querySelector<HTMLButtonElement>('[data-conversation-jump-latest]');
+
+    delta('一段推理，继续');
+    act(() => { box.dispatchEvent(new Event('scroll')); });
+    expect(jump()).toBeNull();
+
+    // A small drift is not "the output moved on below": no button yet.
+    act(() => { box.scrollTop = 660; box.dispatchEvent(new Event('wheel')); box.dispatchEvent(new Event('scroll')); });
+    expect(jump()).toBeNull();
+
+    // Scrolled well away while the stream runs on below.
+    act(() => { box.scrollTop = 400; box.dispatchEvent(new Event('wheel')); box.dispatchEvent(new Event('scroll')); });
+    delta('一段推理，继续，再继续');
+    expect(box.scrollTop).toBe(400);
+    expect(jump()).not.toBeNull();
+
+    act(() => jump()!.click());
+    expect(box.scrollTop).toBe(700);
+    expect(jump()).toBeNull();
+    act(() => { box.dispatchEvent(new Event('scroll')); });
+
+    // Following again: new output keeps the view on the live end.
+    Object.defineProperty(box, 'scrollHeight', { configurable: true, writable: true, value: 1100 });
+    delta('一段推理，继续，再继续，收尾');
+    expect(box.scrollTop).toBe(800);
+  });
+
   it.each([998, 1000])('preserves manual outer scrolling at %ipx near the bottom while a turn is anchored above it', (scrollTop) => {
     setMobileViewport(false);
     const user: ChatMessage = { id: 'u1', role: 'user', content: '来点鼓', timestamp: 1 };
@@ -1102,6 +1767,8 @@ describe('ConversationView chat streaming', () => {
     box.scrollTo = ((options: ScrollToOptions) => { box.scrollTop = options.top ?? 0; }) as typeof box.scrollTo;
     render({ isLoading: true }, [user, reasoning]);
     expect(box.scrollTop).toBe(200);
+    const status = box.querySelector<HTMLElement>('[data-live-reply-heading]')!;
+    stubRect(status, () => ({ top: 600 - box.scrollTop, bottom: 624 - box.scrollTop }));
     act(() => box.dispatchEvent(new Event('scroll')));
 
     act(() => {
@@ -1109,9 +1776,9 @@ describe('ConversationView chat streaming', () => {
       box.scrollTop = scrollTop;
       box.dispatchEvent(new Event('scroll'));
     });
-    render(undefined, [user, { ...reasoning, content: '继续检查鼓点' }]);
+    render({ isLoading: true }, [user, { ...reasoning, content: '继续检查鼓点' }]);
     expect(box.scrollTop).toBe(scrollTop);
-    render(undefined, [user, { ...reasoning, content: '继续检查鼓点和贝斯' }]);
+    render({ isLoading: true }, [user, { ...reasoning, content: '继续检查鼓点和贝斯' }]);
     expect(box.scrollTop).toBe(scrollTop);
 
     // Returning to the actual turn anchor still resumes automatic positioning.
@@ -1120,7 +1787,7 @@ describe('ConversationView chat streaming', () => {
       box.dispatchEvent(new Event('scroll'));
     });
     Object.defineProperty(bubble, 'offsetTop', { configurable: true, value: 250 });
-    render(undefined, [user, { ...reasoning, content: '检查完成' }]);
+    render({ isLoading: true }, [user, { ...reasoning, content: '检查完成' }]);
     expect(box.scrollTop).toBe(250);
   });
 
@@ -1168,7 +1835,7 @@ describe('ConversationView chat streaming', () => {
       render({ isLoading: false }, [user, {
         id: 'a1', role: 'assistant', content: '好了', timestamp: 3,
       }]);
-      expect(box.scrollTop).toBe(200);
+      expect(box.scrollTop).toBe(1050);
     } finally {
       resize.restore();
     }
@@ -1220,8 +1887,63 @@ describe('ConversationView chat streaming', () => {
     render({ isLoading: false }, [user, reasoning, preparing, {
       id: 'a1', role: 'assistant', content: '好了', timestamp: 4,
     }]);
-    expect(box.scrollTop).toBe(200);
+    expect(box.scrollTop).toBe(1000);
     expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it('shows and expands only the current sample search summary while loading', () => {
+    setMobileViewport(false);
+    const user: ChatMessage = { id: 'u1', role: 'user', content: '做一段碎拍', timestamp: 1 };
+    const search: ChatMessage = {
+      id: 'search', role: 'progress', progressKind: 'tool_call', toolName: 'searchSamples',
+      content: 'searchSamples({"queries":', timestamp: 2,
+      sampleSearchSummary: [
+        { query: 'Short kick', labels: ['Sharp attack'] },
+        { query: 'Dry snare', labels: [] },
+        { query: 'Fine hi-hats', labels: [] },
+      ],
+    };
+    const { container, root, render } = renderConversationView([user, search], vi.fn(), true);
+    roots.push(root);
+
+    const summary = container.querySelector('[data-sample-search-summary]')!;
+    expect(summary.textContent).toContain('Short kick');
+    expect(summary.textContent).toContain('Sharp attack');
+    expect(summary.textContent).not.toContain('Fine hi-hats');
+    expect(container.textContent).not.toContain(search.content);
+    const stageIcon = container.querySelector('[data-agent-stage-animation="search"] .agent-stage-morph');
+    expect(stageIcon).not.toBeNull();
+    act(() => summary.querySelector('button')!.click());
+    expect(summary.textContent).toContain('Fine hi-hats');
+
+    const nextSearch = { ...search, id: 'search-2' };
+    render({}, [user, search, nextSearch]);
+    expect(container.textContent).not.toContain('Fine hi-hats');
+
+    const arrange = { ...search, id: 'arrange', toolName: 'setCode', content: 'Arranging…' };
+    const path = stageIcon!.querySelector('path')!;
+    const startingShape = path.getAttribute('d');
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'performance'] });
+    try {
+      render({}, [user, search, arrange]);
+      expect(container.textContent).toContain('Arranging…');
+      expect(container.querySelector('[data-agent-stage-animation="drawing"] .agent-stage-morph path')).toBe(path);
+      expect(path.getAttribute('d')).toBe(startingShape);
+      act(() => vi.advanceTimersByTime(64));
+      const intermediateShape = path.getAttribute('d');
+      expect(intermediateShape).not.toBe(startingShape);
+      act(() => vi.advanceTimersByTime(1200));
+      expect(path.getAttribute('d')).not.toBe(intermediateShape);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
+
+    render({}, [user, { ...search, sampleSearchSummary: undefined }]);
+    expect(container.textContent).toContain('Searching sounds…');
+    expect(container.textContent).not.toContain(search.content);
+    render({ isLoading: false }, [user, search]);
+    expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
   });
 
   it('renders always-visible top and bottom fades around the conversation viewport', () => {
@@ -1295,7 +2017,9 @@ describe('ConversationView chat streaming', () => {
       'gm_electric_bass_finger',
     );
     const wrapper = container.querySelector<HTMLElement>('[data-markdown-text]')?.parentElement;
-    expect(wrapper?.className).toContain('text-text-reasoning');
+    expect(wrapper?.classList.contains('text-text-secondary')).toBe(true);
+    expect(wrapper?.classList.contains('border-l')).toBe(true);
+    expect(wrapper?.classList.contains('text-sm')).toBe(true);
     expect(wrapper?.className).toContain('font-mono');
 
     // Muted headings stay gray.
@@ -1665,7 +2389,8 @@ describe('ConversationView manual draft segment', () => {
       { id: 'a2', role: 'assistant', content: '加好了', code: nextTake, timestamp: 3 },
     ]);
     expect(segment(container)).toBe(saved);
-    expect(box.scrollTop).toBe(362);
+    expect(box.scrollTop).toBe(1000);
+    expect(editRow.offsetTop + editRow.offsetHeight).toBeLessThan(box.scrollTop);
     expect(container.querySelector(`[data-code-diff="${DRAFT_SEGMENT_ID}"]`)).toBeNull();
   });
 
@@ -1685,11 +2410,10 @@ describe('ConversationView manual draft segment', () => {
       ];
       render({ draftCode: edited, isLoading: false }, completed);
 
-      // No transient widget to steal the filler and trigger a scroll reveal.
+      // No transient widget can trigger a scroll reveal after the reply lands.
       expect(segment(container)).toBeNull();
-      // The reply keeps the reservation throughout the debounce window.
       const rows = container.querySelectorAll<HTMLElement>('div.flex.justify-start');
-      expect(rows[rows.length - 1].style.minHeight).toBe('calc(100cqh - 132px)');
+      expect(rows[rows.length - 1].style.minHeight).toBe('');
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
       expect(segment(container)).toBeNull();
 
@@ -1844,11 +2568,7 @@ describe('ConversationView manual draft segment', () => {
     expect(onPlaySegment).toHaveBeenCalledWith(DRAFT_SEGMENT_ID, edited);
   });
 
-  /* The turn filler reserves nearly a viewport below the reading's last block,
-     so the anchor has somewhere to pin the user bubble to. Held by the reply
-     while a segment stands after it, that reservation lands *between* the two
-     and pushes the segment a whole screen down. */
-  it('takes the turn filler off the reply above it, rather than sitting below it', async () => {
+  it('leaves no turn filler under the finished reply or a later draft segment', async () => {
     vi.useFakeTimers();
     setMobileViewport(false);
     const withTurn: ChatMessage[] = [
@@ -1859,8 +2579,6 @@ describe('ConversationView manual draft segment', () => {
       withTurn, vi.fn(), false, revisions, { draftCode: base },
     );
     roots.push(root);
-    // The anchor arms itself when a turn runs in this component's lifetime —
-    // and the filler exists only to give that anchor somewhere to pin to.
     render({ draftCode: base, isLoading: true });
     render({ draftCode: base, isLoading: false });
 
@@ -1869,15 +2587,12 @@ describe('ConversationView manual draft segment', () => {
       .closest<HTMLElement>('div.flex.justify-start')!;
     const draftRow = () => segment(container)!.closest<HTMLElement>('div.flex.justify-start')!;
 
-    // No edit yet: the reply is last, so the reply holds the reservation.
-    expect(replyRow().style.minHeight).not.toBe('');
+    expect(replyRow().style.minHeight).toBe('');
 
     render({ draftCode: edited, isLoading: false });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    // The edit is last now. The reservation moved with it, and exactly one
-    // block holds it — two would stack a second screen between them.
     expect(replyRow().style.minHeight).toBe('');
-    expect(draftRow().style.minHeight).not.toBe('');
+    expect(draftRow().style.minHeight).toBe('');
     vi.useRealTimers();
   });
 
@@ -2059,5 +2774,110 @@ describe('ConversationView manual draft segment', () => {
     const lit = [...container.querySelectorAll<HTMLElement>('[data-code-diff-sounding]')];
     expect(lit).toHaveLength(1);
     expect(lit[0].getAttribute('data-code-diff-variant')).toBe('draft');
+  });
+});
+
+describe('ConversationView humming attachments', () => {
+  const roots: Root[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => root.unmount());
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('renders an audio-only message without a duplicate text placeholder and keeps its attachment visible', async () => {
+    setMobileViewport(false);
+    hummingMocks.getHummingAsset.mockResolvedValue(null);
+    const messages: ChatMessage[] = [{
+      id: 'user-humming',
+      role: 'user',
+      content: '',
+      timestamp: 1,
+      humming: {
+        kind: 'humming', schemaVersion: 1,
+        id: '11111111-1111-4111-8111-111111111111',
+        recordingDurationSeconds: 12, trimStartSeconds: 0, melodyDurationSeconds: 11,
+        transcription: {
+          engine: 'basic-pitch', modelVersion: 'spotify-basic-pitch-ts@1.0.1',
+          preprocessingVersion: 'mono-sinc-22050-v1', notes: [], warnings: [],
+        },
+      },
+    }];
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, {}, 'guest');
+    roots.push(root);
+    await act(async () => { await Promise.resolve(); });
+
+    const bubble = container.querySelector<HTMLElement>('[data-rollback-bubble="user-humming"]')!;
+    expect(bubble.textContent).not.toContain('Humming recording');
+    expect(bubble.textContent).toContain('Humming 01');
+    expect(bubble.textContent).toContain('The original recording is no longer on this device');
+    expect(bubble.querySelector('audio')).not.toBeNull();
+    expect(bubble.querySelector<HTMLButtonElement>('[aria-label="Play Humming 01"]')?.disabled).toBe(true);
+  });
+
+  it('keeps the recording player outside the five-line text clamp', async () => {
+    setMobileViewport(false);
+    hummingMocks.getHummingAsset.mockResolvedValue({
+      blob: new Blob(['recording'], { type: 'audio/webm' }),
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:message-audio');
+    const messages: ChatMessage[] = [{
+      id: 'long-humming-user',
+      role: 'user',
+      content: Array.from({ length: 8 }, (_, index) => `Line ${index + 1}`).join('\n'),
+      timestamp: 1,
+      humming: {
+        kind: 'humming', schemaVersion: 1,
+        id: '11111111-1111-4111-8111-111111111111',
+        recordingDurationSeconds: 12, trimStartSeconds: 0, melodyDurationSeconds: 11,
+        transcription: {
+          engine: 'basic-pitch', modelVersion: 'spotify-basic-pitch-ts@1.0.1',
+          preprocessingVersion: 'mono-sinc-22050-v1', notes: [], warnings: [],
+        },
+      },
+    }];
+    const { container, root } = renderConversationView(messages, vi.fn(), false, undefined, {}, 'guest');
+    roots.push(root);
+    await act(async () => { await Promise.resolve(); });
+
+    const bubble = container.querySelector<HTMLElement>('[data-rollback-bubble="long-humming-user"]')!;
+    expect(bubble.querySelector('p')?.className).toContain('line-clamp-5');
+    expect(bubble.querySelector('[data-humming-audio-player]')).not.toBeNull();
+    const card = bubble.querySelector('[data-humming-audio-player]')!;
+    const textBubble = bubble.querySelector('.bg-message-user')!;
+    expect(textBubble.contains(card)).toBe(false);
+    expect(card.compareDocumentPosition(textBubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('renders pending humming in the user turn and the read melody on the assistant side', async () => {
+    setMobileViewport(false);
+    hummingMocks.getHummingAsset.mockResolvedValue(null);
+    const { container, root, render } = renderConversationView([], vi.fn(), false, undefined, {
+      pendingHumming: {
+        id: 'pending', text: 'Arrange this', timestamp: 1,
+        takes: [{ id: 'take', audioUrl: 'blob:take', durationSeconds: 2 }],
+      },
+    });
+    roots.push(root);
+    const pending = container.querySelector('[data-rollback-bubble="pending"]')!;
+    expect(pending.querySelector('.bg-message-user')?.textContent).toBe('Arrange this');
+    expect(pending.querySelector('audio')?.getAttribute('src')).toBe('blob:take');
+
+    // A take Router has not read has no melody to summarize.
+    render({}, [
+      { id: 'sent', role: 'user', content: 'Arrange this', timestamp: 1, humming: hummingRecording() },
+      { id: 'reply', role: 'assistant', content: 'Start with a soft piano.', timestamp: 2 },
+    ]);
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('[data-message-id="reply"] [aria-label="Humming analysis"]')).toBeNull();
+
+    render({}, [
+      { id: 'sent', role: 'user', content: 'Arrange this', timestamp: 1, humming: hummingAttachment() },
+      { id: 'reply', role: 'assistant', content: 'Start with a soft piano.', timestamp: 2 },
+    ]);
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('[data-message-id="reply"] [aria-label="Humming analysis"]')?.textContent).toContain('C4');
+    expect(container.querySelector('[data-rollback-bubble="sent"] [aria-label="Humming analysis"]')).toBeNull();
   });
 });

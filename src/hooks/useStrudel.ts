@@ -5,6 +5,7 @@ import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { getErrorMessage, isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
 import { strudelService, type StrudelState } from '../services/strudel';
+import type { SoundPreviewOptions } from '../lib/sample-preview';
 
 const MAX_HISTORY = 50;
 const unavailablePlayback = new PlaybackTelemetry();
@@ -43,8 +44,13 @@ export function useStrudel() {
     void strudelService.attach(el).catch(() => {});
   }, []);
 
-  // play(code?) — if code provided, set it first then evaluate
-  const play = useCallback(async (code?: string, source: PlaybackSource = 'manual', context?: AnalyticsContext) => {
+  // play(code?) — if code provided, set it first then evaluate. `startCycle`
+  // starts the piece that far in rather than where it was left.
+  const play = useCallback(async (
+    code?: string, source: PlaybackSource = 'manual', context?: AnalyticsContext, signal?: AbortSignal,
+    startCycle?: number,
+  ) => {
+    if (signal?.aborted) return false;
     if (!strudelService.isReady) {
       const attempt = unavailablePlayback.request(source, context);
       unavailablePlayback.finish('startup_failed', attempt, undefined, 'engine_unavailable');
@@ -59,13 +65,14 @@ export function useStrudel() {
       if (code !== undefined && code !== currentCode) {
         strudelService.setCode(code);
       }
+      if (startCycle !== undefined) strudelService.seekToCycle(startCycle);
       if (currentCode) {
         historyRef.current.push(currentCode);
         if (historyRef.current.length > MAX_HISTORY) historyRef.current.shift();
         setHistoryLen(historyRef.current.length);
       }
-      await strudelService.play(source, context);
-      return true;
+      const playing = await strudelService.play(source, context, signal);
+      return signal ? playing : true;
     } catch {
       return false;
     }
@@ -156,7 +163,12 @@ export function useStrudel() {
   );
 
   const previewSound = useCallback(
-    (name: string, options?: { variant?: number; note?: string }) => strudelService.previewSound(name, options),
+    (name: string, options?: SoundPreviewOptions) => strudelService.previewSound(name, options),
+    [],
+  );
+
+  const previewChord = useCallback(
+    (name: string, options: { variant?: number; notes: readonly string[] }) => strudelService.previewChord(name, options),
     [],
   );
 
@@ -200,6 +212,7 @@ export function useStrudel() {
     exportAudio,
     resetExportState,
     previewSound,
+    previewChord,
     describeSounds,
     scrollCodeToBottom: () => strudelService.scrollCodeToBottom(),
     scrollCodeToPosition: (pos: number) => strudelService.scrollCodeToPosition(pos),
@@ -207,6 +220,7 @@ export function useStrudel() {
     scrollCodePositionIntoViewEased: (from: number, ms: number) => strudelService.scrollCodePositionIntoViewEased(from, ms),
     getCodeRangeRect: (from: number, to: number) => strudelService.getCodeRangeRect(from, to),
     getPlaybackCycle: () => strudelService.getPlaybackCycle(),
+    seekToCycle: (cycle: number) => strudelService.seekToCycle(cycle),
     scrollCodeToBottomEased: (ms: number, easing?: 'out' | 'inOut') => strudelService.scrollCodeToBottomEased(ms, easing),
     // [video] Frame-driven scroll for Remotion rendering (VIDEO_SCROLL_PROGRESS); unused in normal app flow
     scrollCodeToBottomProgress: (p: number) => strudelService.scrollCodeToBottomProgress(p),

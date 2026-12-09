@@ -272,6 +272,72 @@ describe('/api/official/v1/chat/completions', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('sends a role with a DeepSeek model set to DeepSeek with that model', async () => {
+    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'deepseek:deepseek-v4-pro');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true })));
+
+    await handler(makeReq('POST', { model: 'deepseek-flash', stream: false }, { role: 'session' }), makeRes() as unknown as VercelResponse);
+
+    const [url, request] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(JSON.parse(String(request?.body)).model).toBe('deepseek-v4-pro');
+  });
+
+  it('sends a role routed to OpenRouter there for a signed-in user, rewritten', async () => {
+    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+    vi.stubEnv('SUPABASE_URL', 'https://auth.test');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
+      .mockResolvedValueOnce(new Response('data: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
+
+    await handler(makeReq('POST', {
+      model: 'deepseek-flash', stream: true, temperature: 0.7, thinking: { type: 'enabled' }, reasoning_effort: 'high',
+      messages: [{ role: 'user', content: 'write' }],
+    }, { role: 'session' }, { authorization: 'Bearer user-token' }), res as unknown as VercelResponse);
+
+    const [url, request] = fetchMock.mock.calls[1];
+    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(request.headers.Authorization).toBe('Bearer sk-router');
+    expect(JSON.parse(request.body)).toEqual({
+      model: 'anthropic/claude-x', stream: true, reasoning: { effort: 'high' }, messages: [{ role: 'user', content: 'write' }],
+      max_tokens: 65536,
+    });
+    expect(res.chunks.join('')).toContain('data: {"ok":true}');
+  });
+
+  it('does not spend the OpenRouter key on a routed request without a signed-in user', async () => {
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
+
+    await handler(makeReq('POST', { stream: true }, { role: 'session' }), res as unknown as VercelResponse);
+
+    expect(res.statusCodeValue).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps requests without a role, such as web search, on DeepSeek', async () => {
+    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubEnv('OFFICIAL_ROUTER_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true })));
+    const search = { model: 'deepseek-flash', tools: [{ type: 'deepseek_web_search' }], stream: false };
+
+    await handler(makeReq('POST', search), makeRes() as unknown as VercelResponse);
+
+    const [url, request] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(JSON.parse(String(request?.body))).toEqual(search);
+  });
+
   it('proxies streaming responses as text/event-stream', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
     const upstream = new ReadableStream({

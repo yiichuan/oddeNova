@@ -1,14 +1,18 @@
 import { analyticsContext, analyticsMessageTurn, setAnalyticsWorkspace } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { ownImage, type ImageAttachment } from './lib/image-attachments';
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
+import { chordNotes, noteNameOf, soundForLayer, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
+import type { CandidateSound } from './lib/conversation-sounds';
+import { isAbortError } from './lib/errors';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
 import VizPlaceholder from './components/studio/VizPlaceholder';
 import { useStrudel } from './hooks/useStrudel';
+import { useArrangeView } from './hooks/useArrangeView';
 import {
   makeGreetingMessage,
   useSessions,
@@ -28,10 +32,12 @@ import { generateConversationTitle } from './services/conversation-title';
 import { parseStepwiseChoice } from './services/suggestions';
 import type { ConversationTurn } from './services/llm-loader';
 import { conversationHistoryBefore, conversationHistoryFromMessages } from './lib/conversation-history';
-import { createAgentProgressHandler } from './lib/agent-progress-handler';
+import { createBatchedAgentProgressHandler } from './lib/agent-progress-handler';
 import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/demo-config';
-import { hasApiKeyConfigured } from './services/llm-config';
-import { resetClient } from './services/llm-loader';
+import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
+import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
+import { isLoopbackHost } from './lib/routes';
+import { chatOnce, resetClient } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
 import { DownloadIcon, EllipsisIcon, SquareTerminalIcon, XIcon } from './components/icons';
@@ -41,6 +47,7 @@ import { useOddeNovaImport } from './hooks/useOddeNovaImport';
 import { useOddeNovaBridge, type OddeNovaBridgePresentationReason } from './hooks/useOddeNovaBridge';
 import { useReplay } from './hooks/useReplay';
 import { useAgentRunner } from './hooks/useAgentRunner';
+import { useHummingInput } from './hooks/useHummingInput';
 import { useVideoDemo } from './hooks/useVideoDemo';
 import { useLayout, VIZ_DIVIDER_HEIGHT } from './hooks/useLayout';
 import ConversationView from './components/conversation/ConversationView';
@@ -59,10 +66,12 @@ import { hasSeenWelcome, markWelcomeSeen, shouldAutoOpenWelcomeModal } from './l
 import type { AgentEntryPoint } from './lib/analytics';
 import type { ChatEntryPoint } from './hooks/useChat';
 import { useAccountActivity } from './hooks/useAccountActivity';
+import type { HummingAttachment } from './types/humming';
 import { conversationTitle, type FavoriteConversation } from './lib/favorite-conversations';
 import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
+import { withSessionTurnLock } from './lib/session-turn-lock';
 import { useVisualViewport } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
 import { useFeaturedPreview } from './hooks/useFeaturedPreview';
@@ -121,6 +130,10 @@ import { type Session } from './hooks/useSessions';
  * session column or the divider beside it.
  */
 const FULL_WIDTH_PAGES = new Set<PrimaryNavItem>(['featured', 'favorites', 'audition']);
+
+const LazyLocalToolsBubble = import.meta.env.DEV
+  ? retryableLazy(() => import('./local-tools/LocalToolsBubble'))
+  : null;
 
 // Stable shells keep chunks lazy and renew failed loads on a boundary retry.
 const LazyFeaturedPage = retryableLazy(() => import('./components/featured/FeaturedPage'), 'FeaturedPage');
@@ -403,7 +416,7 @@ export default function App() {
     handleChatFocusChange,
     handleCodeFocusChange,
   } = useLayout();
-  useEffect(() => {
+  useLayoutEffect(() => {
     currentIdRef.current = sessions.currentId;
   }, [sessions.currentId]);
 
@@ -678,6 +691,46 @@ export default function App() {
   }, [guestImportError, guestImportSessions, importGuestHistory]);
 
   const current = sessions.currentSession;
+  /**
+   * The older take the editor is showing instead of the working draft, named by
+   * the segment in the reading that put it there.
+   *
+   * Deliberately not persisted and not part of the session: it says what is
+   * being *read*, never what is being *changed*. The draft stays where it is —
+   * in `session.code` — for the whole time, which is what lets an edit survive
+   * going back to listen to an earlier version.
+   */
+  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
+  /* A turn outlives renders, so it reads the preview through a ref. While an
+     older take is on screen the draft is still `session.code`: that, not the
+     take being read, is what a turn's revision baseline compares against. */
+  const previewDraftRef = useRef<string | null>(null);
+
+  /**
+   * The arrange() version of the draft, shown and played in the editor on
+   * request (see useArrangeView). Like `preview`, it is read, never saved:
+   * `draftCode` is what the session, the agent and every save see.
+   */
+  const arrangeView = useArrangeView({
+    sessionId: current?.id,
+    trackCode: strudel.code,
+    editorCode: strudel.code,
+    engineReady: strudel.engineReady,
+    busy: (!!current?.id && loadingSessions.has(current.id)) || isReplaying || isVideoMode || preview !== null,
+    zh,
+    isPlaying: strudel.isPlaying,
+    setEditorCode: strudel.setCode,
+    update: strudel.update,
+    chat: isDemoMode() ? undefined : (system, user) => chatOnce(system, user, { thinking: 'disabled', maxTokens: 400 }),
+  });
+  const draftCode = arrangeView.active ? arrangeView.active.trackCode : strudel.code;
+  const { available: arrangeAvailable, active: arrangeActive, pending: arrangePending, select: selectArrangeView, exit: exitArrangeView } = arrangeView;
+  const codeViewControl = useMemo(() => ({
+    available: arrangeAvailable,
+    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
+    pending: arrangePending,
+    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
+  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView]);
   // The bridge resolver is intentionally stable. It reads these refs so a
   // long-poll/read barrier never closes over the session that happened to be
   // first in an older render.
@@ -688,7 +741,7 @@ export default function App() {
   const bridgeDisplayedCodeReaderRef = useRef<() => string | undefined>(() => undefined);
   bridgeSessionsRef.current = sessions.sessions;
   bridgeCurrentRef.current = current;
-  bridgeEditorCodeRef.current = strudel.code;
+  bridgeEditorCodeRef.current = draftCode;
   bridgeDisplayedCodeReaderRef.current = strudel.getDisplayedCode;
   bridgeDisplayedCodeRef.current = strudel.getDisplayedCode();
   const visibleSyncStatus = !sessions.isPersistent
@@ -698,7 +751,7 @@ export default function App() {
   const messages = isReplaying ? replayMessages : (current?.messages ?? []);
   // Session code = last committed/played code (used as agent context)
   // Fall back to live editor code so manually-pasted code is visible to the agent.
-  const currentCode = strudel.code || (current?.code ?? '');
+  const currentCode = draftCode || (current?.code ?? '');
   const currentBpm = parseScore(currentCode).bpm ?? 120;
   const isLoading = !!current?.id && loadingSessions.has(current.id);
   const historyItems: readonly (Session | SessionSummary)[] = auth.user
@@ -776,7 +829,7 @@ export default function App() {
     });
   }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, openCloudSession]);
 
-  const { suggestions } = useSuggestions({
+  const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
     currentCode: current?.code ?? '',
     defaults: dailySuggestionDefaults,
@@ -789,6 +842,8 @@ export default function App() {
     ? (demoStep < activeSet.length ? [activeSet[demoStep].prompt] : [])
     : suggestions;
   const visibleSuggestions = demoSuggestions;
+  // Demo prompts, like default chips, are requests rather than offered options.
+  const suggestionsAreStarters = isDemoMode() || startersOnly;
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
@@ -871,16 +926,6 @@ export default function App() {
     </>
   );
 
-  /**
-   * The older take the editor is showing instead of the working draft, named by
-   * the segment in the reading that put it there.
-   *
-   * Deliberately not persisted and not part of the session: it says what is
-   * being *read*, never what is being *changed*. The draft stays where it is —
-   * in `session.code` — for the whole time, which is what lets an edit survive
-   * going back to listen to an earlier version.
-   */
-  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
 
   /**
    * The key that started what is sounding, and the code it put on.
@@ -999,7 +1044,7 @@ export default function App() {
   }, [sessions.isLoading]);
   const bridgePageStateVersion = useMemo(() => JSON.stringify({
     currentId: current?.id,
-    editorCode: strudel.code,
+    editorCode: draftCode,
     displayedCode: bridgeDisplayedCodeRef.current,
     sessions: sessions.sessions
       .filter((session) => session.externalSource?.type === 'oddenova-strudel-skill')
@@ -1011,7 +1056,7 @@ export default function App() {
         source: session.externalSource,
         messages: session.messages,
       })),
-  }), [current?.id, sessions.sessions, strudel.code]);
+  }), [current?.id, sessions.sessions, draftCode]);
   const bridgeResult = useOddeNovaBridge({
     importer: importBridgeSnapshot,
     isReady: !sessions.isLoading && !auth.loading && !auth.recoveringPassword,
@@ -1043,9 +1088,13 @@ export default function App() {
   /* Reading an older take is reading, so the editor refuses edits for as long
      as it is showing one. CodeMirror's `readOnly` stops the typist and not the
      program, so `setCode` still puts the next version on screen. */
+  useLayoutEffect(() => {
+    previewDraftRef.current = preview ? current?.code ?? '' : null;
+  }, [preview, current?.code]);
+
   useEffect(() => {
-    strudel.setReadOnly(preview !== null);
-  }, [preview, strudel]);
+    strudel.setReadOnly(preview !== null || arrangeView.active !== null);
+  }, [preview, arrangeView.active, strudel]);
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
@@ -1068,7 +1117,7 @@ export default function App() {
     // moves from the editor through this mirror, so while the editor is showing
     // somebody else's version, the mirror is off and the draft is frozen
     // exactly where the typist left it.
-    if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
+    if (!current?.id || isLoading || isReplaying || isVideoMode || preview || arrangeView.active) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
     if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
@@ -1088,6 +1137,7 @@ export default function App() {
     isReplaying,
     isVideoMode,
     preview,
+    arrangeView.active,
     setManualCode,
     strudel.code,
     isMobile,
@@ -1096,17 +1146,30 @@ export default function App() {
   // Build the agent progress→UI handler for a given session. Shared verbatim by
   // handleInstruction and handleMoodInstruction.
   const makeAgentProgressHandler = useCallback(
-    (sessionId: string) => createAgentProgressHandler(sessions, sessionId),
+    (sessionId: string, canPublish?: () => boolean) => createBatchedAgentProgressHandler(sessions, sessionId, canPublish),
     [sessions]
   );
 
   // One Agent turn (instruction → generation → playback + persistence), shared by
   // the text and mood entry points below. See src/hooks/useAgentRunner.ts.
+  const [localToolsHidden, setLocalToolsHidden] = useState(false);
+  const localTraceEnabled = import.meta.env.DEV
+    && import.meta.env.VITE_APP_ENVIRONMENT === 'development'
+    && isLoopbackHost(window.location.hostname);
+  useEffect(() => {
+    if (localTraceEnabled) return maintainLocalAgentTraces();
+  }, [localTraceEnabled]);
   const runTurn = useAgentRunner({
     analyticsOwnerKey: ownerKey,
+    beginLocalTrace: localTraceEnabled
+      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, getActiveModelConfig().apiKey)
+      : undefined,
     strudel,
     sessions,
     currentCode: preview ? (current?.code ?? '') : currentCode,
+    getLiveEditorCode: () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode?.()
+      ?? (strudelRef.current.code || sessions.currentSession?.code || ''),
+    isPreviewing: () => previewDraftRef.current !== null,
     abortControllersRef,
     currentIdRef,
     setLoadingSessions,
@@ -1116,7 +1179,18 @@ export default function App() {
   });
 
   const imageScopeRef = useRef('');
-  imageScopeRef.current = `${auth.user?.id ?? 'guest'}:${sessions.currentId ?? ''}`;
+  const agentTraceSessionId = sessions.currentId;
+  const imageScope = `${auth.user?.id ?? 'guest'}:${agentTraceSessionId ?? ''}`;
+  imageScopeRef.current = imageScope;
+  const readCurrentAgentTrace = useCallback(async () => {
+    if (!localTraceEnabled || !agentTraceSessionId) return null;
+    return readLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope);
+  }, [agentTraceSessionId, imageScope, localTraceEnabled, ownerKey]);
+  const currentAgentTraceActions = localTraceEnabled && agentTraceSessionId ? {
+    key: imageScope,
+    read: readCurrentAgentTrace,
+    download: () => exportLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope),
+  } : undefined;
 
   const requestFirstMessageTitle = useCallback(async (
     sessionId: string,
@@ -1174,9 +1248,12 @@ export default function App() {
       entryPoint?: AgentEntryPoint;
       selectedChoice?: true;
       skipAddMessage?: boolean;
+      messageId?: string;
+      initialRevisionId?: string;
       initialCode?: string;
       history?: ConversationTurn[];
       images?: ImageAttachment[];
+      humming?: HummingAttachment;
     }) => {
       if (isDemoMode() && activeSet[demoStep]?.prompt === text) {
         setDemoStep((s) => s + 1);
@@ -1185,8 +1262,9 @@ export default function App() {
       // A turn works on the draft (`getCurrentCode` reads the session), so the
       // editor has to be back on the draft before it starts — otherwise the
       // reader watches an older take sit there while something else is being
-      // rewritten underneath it.
+      // rewritten underneath it. The same holds for the arrange view.
       exitPreview();
+      exitArrangeView();
 
       const scope = imageScopeRef.current;
       const source = sessions.currentSession?.externalSource;
@@ -1221,6 +1299,8 @@ export default function App() {
         selectedChoice: options?.selectedChoice,
         includeHistory: true,
         skipAddMessage: options?.skipAddMessage,
+        messageId: options?.messageId,
+        initialRevisionId: options?.initialRevisionId,
         initialCode: options?.initialCode,
         suppliedHistory: history?.map(turn => ({ ...turn, images: turn.images?.map(image => replacements.get(image.id) ?? image) })),
         onFirstUserMessage: shouldGenerateTitle && sessionId
@@ -1236,6 +1316,7 @@ export default function App() {
               );
             }
           : undefined,
+        humming: options?.humming,
       });
     },
     [
@@ -1243,6 +1324,7 @@ export default function App() {
       demoStep,
       activeSet,
       exitPreview,
+      exitArrangeView,
       sessions,
       requestFirstMessageTitle,
       titleOwnerScope,
@@ -1258,7 +1340,7 @@ export default function App() {
    * the editor going to look. The draft's own key is the way back.
    */
   const handlePlaySegment = useCallback(
-    (segmentId: string, code: string) => {
+    (segmentId: string, code: string, startCycle?: number) => {
       const context = analyticsContext(undefined, undefined, code);
       const draft = current?.code ?? '';
       // A take the draft still is — the latest one, untouched since — has
@@ -1266,19 +1348,81 @@ export default function App() {
       if (segmentId === DRAFT_SEGMENT_ID || code === draft) {
         exitPreview();
         setSoundingSegment({ id: segmentId, code: draft });
-        void strudel.play(draft, 'history', context).then(ok => {
+        return strudel.play(draft, 'history', context, undefined, startCycle).then(ok => {
           emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
         });
-        return;
       }
       setPreview({ segmentId, code });
       setSoundingSegment({ id: segmentId, code });
-      void strudel.play(code, 'history', context).then(ok => {
+      return strudel.play(code, 'history', context, undefined, startCycle).then(ok => {
         emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
       });
     },
     [current?.code, exitPreview, strudel],
   );
+
+  /**
+   * A time key in a reply: the playhead goes to the start of `bar` of the
+   * version the reply is about. Already sounding — just move. Otherwise the
+   * version is put on as its own key would put it on, starting at that bar.
+   */
+  const handleSeekBar = useCallback(
+    (segmentId: string, code: string, bar: number) => {
+      const startCycle = bar - 1;
+      const target = segmentId === DRAFT_SEGMENT_ID ? current?.code ?? '' : code;
+      if (strudel.isPlaying && strudel.activeCode === target) {
+        strudel.seekToCycle(startCycle);
+        return;
+      }
+      return handlePlaySegment(segmentId, code, startCycle);
+    },
+    [current?.code, handlePlaySegment, strudel],
+  );
+
+  /** A note key in a reply: the note alone, on the instrument the reply's version plays it with. */
+  // Engine not ready or the sound failed to load: a key press has nothing to
+  // report, and the key's loading dots end either way.
+  const handlePlayNote = useCallback((code: string, note: string, layer?: string) => {
+    const voice = voiceForNote(code, note, layer);
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: strudelNoteName(note) })
+      .catch(() => {});
+  }, [strudel]);
+
+  /** An instrument key in a reply: the tagged layer's sound, as that version plays it. */
+  const handlePlaySound = useCallback((code: string, layer: string) => {
+    const voice = soundForLayer(code, layer);
+    if (!voice) return;
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: voice.note })
+      .catch(() => {});
+  }, [strudel]);
+
+  const candidatePreview = useRef<AbortController | null>(null);
+  useEffect(() => () => candidatePreview.current?.abort(), [ownerKey, sessions.currentId, primaryNavItem]);
+  const { previewSound, setError: setPlaybackError } = strudel;
+  const handlePlayCandidateSound = useCallback(async ({ sound, variant, note }: CandidateSound) => {
+    candidatePreview.current?.abort();
+    const controller = new AbortController();
+    candidatePreview.current = controller;
+    try {
+      await previewSound(sound, { variant, note, exact: true, signal: controller.signal });
+    } catch (error) {
+      if (!isAbortError(error, controller.signal)) {
+        console.warn('[sound audition] Playback failed', sound, error);
+        setPlaybackError(t('auditionPlayFailed'));
+      }
+    } finally {
+      if (candidatePreview.current === controller) candidatePreview.current = null;
+    }
+  }, [previewSound, setPlaybackError]);
+
+  /** A chord key in a reply: the chord, on the instrument the reply's version plays chords with. */
+  const handlePlayChord = useCallback((code: string, name: string) => {
+    const notes = chordNotes(name);
+    if (!notes.length) return;
+    const voice = voiceForChord(code, notes);
+    return strudel.previewChord(voice.sound, { variant: voice.variant, notes: notes.map(noteNameOf) })
+      .catch(() => {});
+  }, [strudel]);
 
   // Set once the guide is wired up below; a genuine instruction is what ends
   // a practice left at its last step, and what the funnel counts after it.
@@ -1286,22 +1430,57 @@ export default function App() {
   // Both composer layouts can submit to the same session while image preparation is pending.
   const pendingComposerSendsRef = useRef(new Set<string>());
   const handleChatInstruction = useCallback(
-    async (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[]) => {
+    async (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment) => {
       const scope = imageScopeRef.current;
       const pending = pendingComposerSendsRef.current;
       if (pending.has(scope)) throw new Error(t('chatSendInProgress'));
       pending.add(scope);
       try {
         noteRealInstructionRef.current();
-        await handleInstruction(text, entryPoint === 'choice'
-          ? { entryPoint: 'suggestion', selectedChoice: true }
-          : { entryPoint, images });
+        await withSessionTurnLock(ownerKey, sessions.currentSession, readCachedDetail, async () => {
+          if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
+          await handleInstruction(text, entryPoint === 'choice'
+            ? { entryPoint: 'suggestion', selectedChoice: true }
+            : { entryPoint, images, humming });
+        });
       } finally {
         pending.delete(scope);
       }
     },
-    [handleInstruction],
+    [handleInstruction, ownerKey, sessions.currentSession, readCachedDetail],
   );
+  const hummingInput = useHummingInput({
+    ownerKey,
+    sessionId: sessions.currentId,
+    busy: isLoading || isReplaying || isVideoMode || isDemoMode(),
+    pauseTransport: strudel.pause,
+    onSend: (text, entryPoint, attachment) => handleChatInstruction(text, entryPoint, undefined, attachment),
+  });
+  const {
+    stopRecording: stopHummingRecording,
+    cancelSubmission: cancelHummingSubmission,
+    restoreAttachment: restoreHummingAttachment,
+    discard: discardHummingDraft,
+  } = hummingInput;
+  useEffect(() => {
+    if (
+      primaryNavItem !== 'home'
+      || sidebarCollapsed
+      || isVideoMode
+      || isReplaying
+      || isDemoMode()
+    ) {
+      stopHummingRecording();
+      cancelHummingSubmission();
+    }
+  }, [
+    cancelHummingSubmission,
+    stopHummingRecording,
+    isReplaying,
+    isVideoMode,
+    primaryNavItem,
+    sidebarCollapsed,
+  ]);
 
   // Abort any in-progress run and rewind strudel/session code state to before messageId was sent.
   // Shared by handleResend (edit + resend) and handleRollback (rewind only);
@@ -1347,28 +1526,38 @@ export default function App() {
 
   const handleResend = useCallback(
     async (messageId: string, newContent: string, action: 'retry' | 'edit_resend' = 'edit_resend', sourceTurn?: string) => {
-      const context = analyticsContext();
-      const allMessages = sessions.currentSession?.messages ?? [];
-      const targetIndex = allMessages.findIndex(message => message.id === messageId);
-      const followingReply = targetIndex < 0 ? undefined : allMessages[targetIndex + 1];
-      context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
-      const allMsgs = sessions.currentSession?.messages ?? [];
-      const history = conversationHistoryBefore(allMsgs, messageId);
+      const scope = imageScopeRef.current;
+      try {
+        await withSessionTurnLock(ownerKey, sessions.currentSession, readCachedDetail, async () => {
+          if (scope !== imageScopeRef.current) return;
+          const context = analyticsContext();
+          const allMessages = sessions.currentSession?.messages ?? [];
+          const targetIndex = allMessages.findIndex(message => message.id === messageId);
+          const followingReply = targetIndex < 0 ? undefined : allMessages[targetIndex + 1];
+          context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
+          const history = conversationHistoryBefore(allMessages, messageId);
 
-      const rewound = rewindBeforeMessage(messageId);
-      emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
-      if (!rewound) return;
+          const rewound = rewindBeforeMessage(messageId);
+          emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
+          if (!rewound) return;
 
-      sessions.truncateAndEdit(messageId, newContent);
-      await handleInstruction(newContent, {
-        images: allMsgs.find(message => message.id === messageId)?.images,
-        entryPoint: 'retry',
-        skipAddMessage: true,
-        initialCode: rewound.previousCode,
-        history,
-      });
+          sessions.truncateAndEdit(messageId, newContent);
+          await handleInstruction(newContent, {
+            images: rewound.target.images,
+            entryPoint: 'retry',
+            skipAddMessage: true,
+            messageId,
+            initialRevisionId: allMessages.slice(0, targetIndex).findLast(message => message.revisionId)?.revisionId,
+            initialCode: rewound.previousCode,
+            history,
+            humming: rewound.target.humming,
+          });
+        });
+      } catch (error) {
+        if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+      }
     },
-    [sessions, handleInstruction, rewindBeforeMessage]
+    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail]
   );
 
   const handleRollback = useCallback(
@@ -1384,6 +1573,9 @@ export default function App() {
       if (!rewound) return;
 
       sessions.truncate(messageId);
+      if (rewound.target.humming) {
+        void restoreHummingAttachment(rewound.target.humming);
+      }
 
       // Hand the instruction back to the input in the same commit as the
       // truncation. This used to sit behind the checkpoint below, which is a
@@ -1401,7 +1593,7 @@ export default function App() {
         void sessions.checkpointSession(currentSessionId);
       }
     },
-    [sessions, rewindBeforeMessage]
+    [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
 
   const handleRetry = useCallback(
@@ -1455,14 +1647,14 @@ export default function App() {
   }, [flushCloudSaves, setManualCode, isMobile]);
 
   const handlePlay = useCallback(async () => {
-    const context = analyticsContext(sessions.currentId, ownerKey, strudel.code);
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
     const ok = await strudel.play(undefined, 'manual', context);
     if (strudel.isDirty) emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
-  }, [flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const handlePlayCodeOnly = useCallback(async (code: string) => {
     const context = analyticsContext(sessions.currentId, ownerKey, code);
@@ -1476,14 +1668,14 @@ export default function App() {
   // Live update: the edit is persisted the same way a play is, then handed to
   // the running transport instead of restarting it.
   const handleUpdate = useCallback(async () => {
-    const context = analyticsContext(sessions.currentId, ownerKey, strudel.code);
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
     const ok = await strudel.update();
     emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
-  }, [flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const importSession = sessions.importSession;
   const playFeatured = featuredPreview.play;
@@ -1523,7 +1715,7 @@ export default function App() {
   const handleNewSession = useCallback(async () => {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId) {
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     if (isMobile && mobileNavigationRef.current !== navigation) return;
@@ -1533,7 +1725,7 @@ export default function App() {
     setCommitSuggestions(null);
     sessions.newSession();
     if (isDemoMode()) setDemoStep(0);
-  }, [strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
+  }, [draftCode, strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
 
   /* The notice delays release/delete writes long enough for Undo to remain a
      real cancellation while the session stays in its current collection. */
@@ -1821,7 +2013,7 @@ export default function App() {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId !== id) {
       if (sessions.currentId) {
-        const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+        const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
         if (!isMobile) await save;
       }
     }
@@ -1898,6 +2090,7 @@ export default function App() {
     persistAndFlushOutgoingSession,
     sessions,
     strudel,
+    draftCode,
   ]);
 
   /* The first-run guide: four preset turns of a first creation, on either
@@ -1906,11 +2099,11 @@ export default function App() {
   const leaveSessionForPractice = useCallback(async () => {
     if (sessions.currentId) {
       // Same as a switch: a phone does not wait on the network to move on.
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     setCommitSuggestions(null);
-  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
   const focusChatInput = useCallback(() => setInputFocusTrigger((n) => n + 1), []);
   const guideEnabled = isTopWindow && !isVideoMode && !isDemoMode();
   const guideCanAutoInvite = !arrivedForTask
@@ -2161,7 +2354,7 @@ export default function App() {
     && !creationGuiding
     && !onboardingPresetLock
     && lastConversationMessage?.role === 'assistant'
-    && lastConversationMessage.inputMode === 'choice'
+    && !lastConversationMessage.isGreeting
     ? parseStepwiseChoice(lastConversationMessage.content)
     : null;
   const composerInputMode = pendingStepwiseChoice ? 'choice' : 'normal';
@@ -2172,8 +2365,9 @@ export default function App() {
      action runs. See mobileNavigationRef. */
   const handleDeleteSession = useCallback((id: string) => {
     if (isMobile) ++mobileNavigationRef.current;
+    if (sessions.currentId === id) discardHummingDraft();
     deleteSessionAction(id);
-  }, [deleteSessionAction, isMobile]);
+  }, [deleteSessionAction, discardHummingDraft, isMobile, sessions.currentId]);
 
 
   const handleOpenFavoriteInStudio = useCallback((code: string) => {
@@ -2211,13 +2405,13 @@ export default function App() {
        before the first local read is what put a spinner on a page whose
        contents this device already has. */
     if (sessions.currentId && sessions.currentId !== summary.id) {
-      void persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      void persistAndFlushOutgoingSession(sessions.currentId, draftCode);
     }
     setSelectedFavoriteId(summary.id);
     void openCloudFavorite(summary).catch((error) => {
       if (cloudErrorStatus(error) === 401) setAccountOpen(true);
     });
-  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
 
   const retrySelectedFavorite = useCallback(() => {
     void retryCloudDetail().catch((error) => {
@@ -2376,6 +2570,7 @@ export default function App() {
   const favoritesPage = favoritesVisited ? (
     <FeatureLoadBoundary fallback={<LazyOverlayFallback />}>
       <LazyFavoritesPage
+        ownerKey={ownerKey}
         // Hidden rather than unmounted when you leave, so the page has
         // to be told when it is the one being looked at.
         active={primaryNavItem === 'favorites'}
@@ -2465,6 +2660,19 @@ export default function App() {
    * the work.
    */
   const hasPlayableCode = strudel.code.trim().length > 0;
+
+  const localTools = primaryNavItem === 'home' && currentAgentTraceActions && LazyLocalToolsBubble ? (
+    <FeatureLoadBoundary fallback={null}>
+      <LazyLocalToolsBubble
+        key={currentAgentTraceActions.key}
+        mobile={isMobile}
+        hidden={localToolsHidden}
+        onHiddenChange={setLocalToolsHidden}
+        read={currentAgentTraceActions.read}
+        download={currentAgentTraceActions.download}
+      />
+    </FeatureLoadBoundary>
+  ) : null;
 
   const responsiveLayout = isMobile ? (
       /* The page stands on the conversation surface rather than on the page
@@ -2563,9 +2771,13 @@ export default function App() {
           <div className="flex-1 min-h-0 overflow-hidden mb-5">
             <ConversationView
               key={sessions.currentId ?? 'default'}
+              ownerKey={ownerKey}
               messages={messages}
+              liveRouterProgress={sessions.liveRouterProgress}
+              pendingHumming={hummingInput.pendingSubmission}
               revisions={sessions.currentSession?.revisions}
               isLoading={isLoading}
+              onSelectChoice={pendingStepwiseChoice && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
               onRollback={handleRollback}
               onBranch={sessions.branchFromMessage}
               onRetry={handleRetry}
@@ -2587,6 +2799,11 @@ export default function App() {
                  has already edited away from. */
               playingCode={strudel.activeCode}
               onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}
@@ -2617,12 +2834,14 @@ export default function App() {
                 than with Tab, so no separate chip row. */}
             <ChatInput
               key={`${auth.user?.id ?? "guest"}:${current?.id ?? "new"}`}
+              recordingScope={`${ownerKey}:${sessions.currentId ?? ''}`}
               presetLock={onboardingPresetLock}
               guided={creationGuiding}
               isLoading={isLoading}
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
               onSendText={handleChatInstruction}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onReinitEngine={strudel.reinit}
               prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
@@ -2630,8 +2849,8 @@ export default function App() {
               focusTrigger={inputFocusTrigger}
               onFocusChange={handleChatFocusChange}
               inputMode={composerInputMode}
-              choiceOptions={pendingStepwiseChoice?.options}
               suggestions={isVideoMode ? [] : visibleSuggestions}
+              starterSuggestions={suggestionsAreStarters}
               isVideoMode={isVideoMode}
               signedIn={Boolean(auth.user)}
               onRequestSignIn={openAccount}
@@ -2780,6 +2999,8 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
+                codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}
                 isPaused={strudel.isPaused}
@@ -2928,6 +3149,7 @@ export default function App() {
           </div>
         )}
         {accountOverlays}
+        {localTools}
       </div>
     ) : (
     <div
@@ -2946,6 +3168,7 @@ export default function App() {
         </FeatureLoadBoundary>
       )}
       {accountOverlays}
+      {localTools}
       <PrimaryNav
         selectedItem={primaryNavItem}
         onSelect={handlePrimaryNavSelect}
@@ -2966,8 +3189,10 @@ export default function App() {
           <div className={primaryNavItem === 'home' ? 'h-full' : 'hidden'}>
             <Sidebar
               key={auth.user?.id ?? "guest"}
+              ownerKey={ownerKey}
               title={isVideoMode && videoTitle ? videoTitle : (isReplaying && !replayMessages.some((m) => m.role === 'user') ? t('newSessionTitle') : (current?.title ?? t('newSessionTitle')))}
               messages={videoDemoMsgs ?? messages}
+              liveRouterProgress={sessions.liveRouterProgress}
               revisions={current?.revisions}
               isLoading={isLoading || isReplaying}
               engineReady={strudel.engineReady}
@@ -2975,11 +3200,12 @@ export default function App() {
               sessions={historyItems}
               currentId={sessions.currentId}
               inputMode={composerInputMode}
-              choiceOptions={pendingStepwiseChoice?.options}
+              starterSuggestions={suggestionsAreStarters}
               suggestions={isVideoMode ? [] : visibleSuggestions}  // [video] Hide suggestion chips in video mode to avoid obscuring the frame
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal
               onSendText={handleChatInstruction}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onNewSession={handleNewSession}
               onMoodGenerate={handleMoodInstruction}
@@ -3017,6 +3243,11 @@ export default function App() {
               onPauseCode={strudel.pause}
               playingCode={strudel.activeCode}
               onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}
@@ -3081,6 +3312,8 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
+                codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}
                 isPaused={strudel.isPaused}

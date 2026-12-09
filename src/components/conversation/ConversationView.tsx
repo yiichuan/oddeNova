@@ -1,6 +1,10 @@
+import RouterProgressView, { ActionProcessHeader, RouterProcessView } from './RouterProgressView';
+import { groupRouterProcess, isCodeMaintenanceText, isCompletionTool, routerStageLabels, routerStrategySeconds } from './router-progress-display';
+import type { LiveRouterProgress } from '../../agent/progress';
 import MessageImages from './MessageImages';
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
+import { handleExternalLinkClick } from '../../lib/open-external';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import type { ChatMessage } from '../../hooks/useChat';
@@ -11,27 +15,25 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, 
 import { t, zh } from '../../lib/i18n';
 import { DRAFT_SEGMENT_ID, draftBaseCode, manualEditRevisions } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
-import { parseStepwiseChoice } from '../../services/suggestions';
-
-// The lottie player and its JSON stay out of first paint: declared at module
-// scope (never inside render) and mounted only where the thinking indicator
-// already was. Declaring here keeps a single lazy component per module load.
-const LazyThinkingLottie = lazy(() =>
-  import('./ThinkingLottie').then((m) => ({ default: m.ThinkingLottie })),
-);
-
-/** Same footprint as an empty ThinkingLottie placeholder (h-5 beside the label). */
-function ThinkingLottieFallback({ className }: { className?: string }) {
-  return <span className={className ? `thinking-lottie ${className}` : 'thinking-lottie'} />;
-}
-
-function ThinkingLottieSuspense({ className }: { className?: string }) {
-  return (
-    <Suspense fallback={<ThinkingLottieFallback className={className} />}>
-      <LazyThinkingLottie className={className} />
-    </Suspense>
-  );
-}
+import { parseStepwiseChoice, visibleReplyText } from '../../services/suggestions';
+import { SampleSearchSummary } from './SampleSearchSummary';
+import { useStreamBatch } from './useStreamBatch';
+import { revealStreamBatch } from './reveal-stream-batch';
+import { streamMarkdownBlocks } from './stream-markdown';
+import { MusicText, rehypeMusicText } from './music-text';
+import { BarSeekContext, barTimingOf, CandidateSoundPlayContext, ChordPlayContext, NotePlayContext, rehypeBarTimes, SoundPlayContext, type BarTiming } from './bar-time-keys';
+import { BarTimeKey } from './BarTimeKey';
+import { CandidateSoundKey, ChordKey, NoteKey, SoundKey } from './NoteKey';
+import type { CandidateSound } from '../../lib/conversation-sounds';
+import StepwiseChoices from './StepwiseChoices';
+import AgentStageIndicator from './AgentStageIndicator';
+import SoftBlurText from './SoftBlurText';
+import HummingAudioPlayer from './HummingAudioPlayer';
+import { getHummingAsset } from '../../lib/humming-storage';
+import { hummingTakes } from '../../lib/humming-transfer';
+import { buildHummingWaveformReport } from '../../lib/humming-context';
+import type { PendingHummingSubmission } from '../../hooks/useHummingInput';
+import { isTranscribedHumming, type HummingAttachment } from '../../types/humming';
 
 type MobileNoSelectStyle = CSSProperties & {
   WebkitTouchCallout?: 'none';
@@ -61,11 +63,26 @@ const REASONING_FALLBACK_LINE = 23;          // px
 const TAKEOVER_GESTURE_EPS = 2;
 const TAKEOVER_IDLE_EPS = 80;
 const FOLLOW_RESUME_EPS = 4;
+// How far below the reader the live output must be before the jump-to-latest
+// button appears: past a line or two, not every pixel of drift.
+const JUMP_LATEST_EPS = 48;
 /* How long after a wheel/touch/press the reading is still considered to be
    under the reader's hand — one gesture spreads its scroll events over a good
    while (momentum, the browser's smooth-wheel interpolation, a scrollbar held
    mid-drag). */
 const SCROLL_GESTURE_MS = 700;
+const LIVE_FOLLOW_MS = 220;
+const LIVE_FOLLOW_EASING = 'cubic-bezier(0.333333, 0, 0.666667, 1)';
+// Retargeting a live glide (the scroll or the status) while it runs. Text can
+// grow every frame; restarting the ease-in-out glide each time starts it from
+// rest, so it barely moves. A retarget instead finishes by the running glide's
+// deadline (at least LIVE_RETARGET_MIN_MS away) on an ease-out curve that
+// starts at speed. Scroll and status use the same rule, so neither runs ahead
+// of the other and the status does not bob on screen.
+const LIVE_RETARGET_MIN_MS = 80;
+// Quadratic ease-out, 1 - (1 - t)^2, written as a cubic Bézier.
+const LIVE_RETARGET_EASING = 'cubic-bezier(0.333333, 0.666667, 0.666667, 1)';
+const liveRetargetMs = (remaining: number) => Math.max(LIVE_RETARGET_MIN_MS, remaining);
 
 /**
  * How far the streamed text runs past the bottom of its window, in px. Read
@@ -136,7 +153,7 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
           id={id}
           aria-describedby={describedBy === 'footnote-label' ? footnoteLabelId : describedBy}
           aria-label={label}
-          {...(isFragment ? {} : { target: '_blank', rel: 'noreferrer' })}
+          {...(isFragment ? {} : { target: '_blank', rel: 'noreferrer', onClick: handleExternalLinkClick })}
           className="text-diff-accent underline decoration-diff-accent/40 underline-offset-2 hover:decoration-diff-accent"
         >
           {children}
@@ -149,10 +166,21 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
       </blockquote>
     ),
     code: ({ children, className }) => (
-      <code className={`rounded bg-surface-selected px-1 py-0.5 font-mono text-[0.92em] [overflow-wrap:anywhere] ${inlineCodeColor} ${className ?? ''}`}>
+      <code className={`rounded bg-surface-selected px-1 py-0.5 font-mono text-[0.92em] [overflow-wrap:anywhere] has-[>[data-music-token]]:bg-transparent has-[>[data-music-token]]:p-0 ${inlineCodeColor} ${className ?? ''}`}>
         {children}
       </code>
     ),
+    // Only rehypeBarTimes and rehypeMusicText make buttons: Markdown here renders no raw HTML.
+    button: ({ children, node }) => typeof node?.properties.dataMusicNote === 'string'
+      ? <NoteKey note={node.properties.dataMusicNote}
+        layer={typeof node.properties.dataMusicLayer === 'string' ? node.properties.dataMusicLayer : undefined}>{children}</NoteKey>
+      : typeof node?.properties.dataMusicSound === 'string'
+        ? <SoundKey layer={node.properties.dataMusicSound}>{children}</SoundKey>
+      : typeof node?.properties.dataMusicCandidate === 'string'
+        ? <CandidateSoundKey id={node.properties.dataMusicCandidate}>{children}</CandidateSoundKey>
+      : typeof node?.properties.dataMusicChord === 'string'
+        ? <ChordKey chord={node.properties.dataMusicChord}>{children}</ChordKey>
+        : <BarTimeKey bar={Number(node?.properties.dataBarTime)}>{children}</BarTimeKey>,
     del: ({ children }) => <del className="opacity-75">{children}</del>,
     h1: ({ children }) => <h1 className={`mt-1 text-lg font-semibold leading-snug ${headingColor}`.trim()}>{children}</h1>,
     h2: ({ children, className, id }) => (
@@ -229,6 +257,7 @@ function createMarkdownComponents(tone: MarkdownTone, footnotePrefix: string): C
 }
 
 const markdownPlugins = [remarkGfm, remarkBreaks];
+const markdownRehypePlugins = [rehypeMusicText];
 
 // ChatInput.doSubmit() always .trim()s before a user message is stored, so a
 // stored user message's content can never legitimately start or end with a
@@ -252,33 +281,161 @@ function handleUserBubbleCopy(e: ClipboardEvent<HTMLElement>) {
 /**
  * Memoized so completed messages skip parsing during each streamed token.
  */
-export const MarkdownText = memo(function MarkdownText({ content, tone = 'default' }: { content: string; tone?: MarkdownTone }) {
+export const MarkdownText = memo(function MarkdownText({ content, tone = 'default', liveBatch = false, completeBlocksOnly = false, barTiming = null }: {
+  content: string;
+  tone?: MarkdownTone;
+  liveBatch?: boolean;
+  completeBlocksOnly?: boolean;
+  /** Gives each place named in the text a time key; see `bar-time-keys.tsx`. */
+  barTiming?: BarTiming | null;
+}) {
   const reactId = useId();
   const footnotePrefix = `oddenova-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}-`;
   const remarkRehypeOptions = useMemo(() => ({ clobberPrefix: footnotePrefix }), [footnotePrefix]);
   const components = useMemo(() => createMarkdownComponents(tone, footnotePrefix), [tone, footnotePrefix]);
+  const markdown = completeBlocksOnly ? content.slice(0, content.lastIndexOf('\n') + 1) : content;
+  const rehypePlugins = useMemo(() => {
+    const plugins = barTiming ? [rehypeBarTimes(barTiming), ...markdownRehypePlugins] : markdownRehypePlugins;
+    return completeBlocksOnly ? [streamMarkdownBlocks(markdown), ...plugins] : plugins;
+  }, [barTiming, completeBlocksOnly, markdown]);
   return (
     <div
       data-markdown-text
+      data-live-batch-text={liveBatch || undefined}
       className="min-w-0 max-w-full space-y-2 whitespace-normal break-words [overflow-wrap:anywhere]"
     >
       <ReactMarkdown
         remarkPlugins={markdownPlugins}
+        rehypePlugins={rehypePlugins}
         remarkRehypeOptions={remarkRehypeOptions}
         components={components}
         urlTransform={(url) => (isSafeUrl(url) ? url : undefined)}
       >
-        {content}
+        {markdown}
       </ReactMarkdown>
     </div>
   );
 });
 
+function MessageHummingTake({ humming, ownerKey, label }: {
+  humming: HummingAttachment;
+  ownerKey?: string;
+  label: string;
+}) {
+  const [audioAsset, setAudioAsset] = useState<{
+    key: string;
+    url: string | null;
+    unavailable: boolean;
+    loading: boolean;
+  } | null>(null);
+  const hummingId = humming.id;
+  const audioAssetKey = hummingId && ownerKey ? `${ownerKey}:${hummingId}` : null;
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    if (!hummingId || !ownerKey) return () => { active = false; };
+
+    void getHummingAsset(ownerKey, hummingId).then((asset) => {
+      if (!active) return;
+      if (!asset) {
+        setAudioAsset({ key: `${ownerKey}:${hummingId}`, url: null, unavailable: true, loading: false });
+        return;
+      }
+      createdUrl = URL.createObjectURL(asset.blob);
+      setAudioAsset({ key: `${ownerKey}:${hummingId}`, url: createdUrl, unavailable: false, loading: false });
+    }).catch(() => {
+      if (active) {
+        setAudioAsset({ key: `${ownerKey}:${hummingId}`, url: null, unavailable: true, loading: false });
+      }
+    });
+
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [hummingId, ownerKey]);
+  const currentAudioAsset = audioAsset?.key === audioAssetKey ? audioAsset : null;
+  return (
+    <div className="min-w-0">
+      <HummingAudioPlayer
+        compact
+        src={currentAudioAsset?.url}
+        durationSeconds={humming.recordingDurationSeconds}
+        label={label}
+        loading={Boolean(ownerKey && (!currentAudioAsset || currentAudioAsset.loading))}
+        disabled={!ownerKey || Boolean(currentAudioAsset?.unavailable)}
+      />
+      {(!ownerKey || currentAudioAsset?.unavailable) && (
+        <p className="mt-1 text-[11px] text-text-muted">{t('hummingAudioUnavailable')}</p>
+      )}
+    </div>
+  );
+}
+
+export function MessageHummingCards({ humming, pending, ownerKey }: {
+  humming?: HummingAttachment;
+  pending?: PendingHummingSubmission;
+  ownerKey?: string;
+}) {
+  const takes = hummingTakes(humming);
+  if (!takes.length && !pending) return null;
+  const label = (index: number) => `${zh ? '哼唱' : 'Humming'} ${String(index + 1).padStart(2, '0')}`;
+  return (
+    <div className="flex max-w-full flex-wrap justify-end gap-2">
+      {pending ? pending.takes.map((take, index) => (
+        <HummingAudioPlayer key={take.id} compact src={take.audioUrl} durationSeconds={take.durationSeconds} label={label(index)} />
+      )) : takes.map((take, index) => (
+        <MessageHummingTake key={take.id} humming={take} ownerKey={ownerKey} label={label(index)} />
+      ))}
+    </div>
+  );
+}
+
+function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
+  // Only the takes Router read have a melody to summarize.
+  if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
+  return (
+    <section data-humming-analysis className="mb-3 w-full text-sm text-text-secondary [@media(max-width:460px)]:text-base" aria-label={t('hummingAnalysisSummary')}>
+      <p className="font-medium text-text-primary">{t('hummingAnalysisSummary')}</p>
+      <p className="mb-1 text-xs text-text-muted">
+        {t('hummingWaveformReadComplete')}
+      </p>
+      {hummingTakes(humming).map((take, index) => {
+        if (!isTranscribedHumming(take)) return null;
+        const { tempo, meter, notes } = buildHummingWaveformReport(take);
+        const byPitch = [...notes].sort((a, b) => a.midi - b.midi);
+        const low = byPitch[0]?.pitch;
+        const high = byPitch.at(-1)?.pitch;
+        const unknown = zh ? '未知' : 'Unknown';
+        const pitches = notes.slice(0, 12).map(note => note.pitch).join(' · ');
+        return (
+          <div key={take.id} className="mt-2 space-y-0.5">
+            <p>{zh ? '哼唱' : 'Humming'} {String(index + 1).padStart(2, '0')}</p>
+            <p>{zh ? '估计速度' : 'Estimated tempo'} {tempo ? `${tempo.bpm} BPM` : unknown}
+              {' · '}{zh ? '估计拍号' : 'Estimated meter'} {meter?.time_signature ?? unknown}</p>
+            <p>{zh ? '音域' : 'Range'} <MusicText text={low && high ? (low === high ? low : `${low}–${high}`) : unknown} />
+              {' · '}{notes.length}{zh ? ' 个音符' : ' notes'}</p>
+            {pitches && <p>{zh ? '音高顺序' : 'Pitch sequence'} <MusicText text={pitches} />{notes.length > 12 ? ' …' : ''}</p>}
+            <p>{take.understanding
+              ? `${zh ? '听感' : 'Style'} ${take.understanding.melodyStyle}`
+              : t('hummingStyleAnalysisFailed')}</p>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
 // User message text with a "show more / less" affordance. Long messages are
 // clamped to five lines with the fifth faded into the bubble background; the
 // "show more" control reveals on hover (and stays visible on touch, which has
 // no hover), and once expanded a "show less" control collapses it again.
-export function UserMessageBubble({ content }: { content: string }) {
+export function UserMessageBubble({
+  content,
+}: {
+  content: string;
+}) {
   const [expanded, setExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
   const textRef = useRef<HTMLParagraphElement>(null);
@@ -292,6 +449,7 @@ export function UserMessageBubble({ content }: { content: string }) {
   // check can't run); the last collapsed measurement stays valid.
   useLayoutEffect(() => {
     if (expanded) return;
+    if (!content.trim()) return;
     const el = textRef.current;
     if (!el) return;
     const measure = () => setOverflowing(el.scrollHeight - el.clientHeight > 1);
@@ -301,22 +459,23 @@ export function UserMessageBubble({ content }: { content: string }) {
     return () => ro.disconnect();
   }, [content, expanded]);
 
-  const clamped = !expanded && overflowing;
+  const clamped = Boolean(content.trim()) && !expanded && overflowing;
 
   return (
     <>
       {/* When clamped, extend the bubble's bottom (pb-5) so the fade region has
           extra room below the fifth line and the "show more" control can sit
           lower, clear of the text. Adjust this pb-* to grow/shrink that gap. */}
-      <div className={`relative${clamped ? ' pb-6' : ''}`}>
-        <p
-          ref={textRef}
-          className={`whitespace-pre-wrap break-words${expanded ? '' : ' line-clamp-5'}`}
-        >
-          {content}
-        </p>
-        {clamped && (
-          <>
+      {content.trim() && (
+        <div className={`relative${clamped ? ' pb-6' : ''}`}>
+          <p
+            ref={textRef}
+            className={`whitespace-pre-wrap break-words${expanded ? '' : ' line-clamp-5'}`}
+          >
+            {content}
+          </p>
+          {clamped && (
+            <>
             {/* Taller fade of the fifth line + the added space into the bubble
                 background. Keyed to `--color-message-user`, the bubble's own
                 fill, rather than to any page surface: the fade only ever runs
@@ -331,10 +490,11 @@ export function UserMessageBubble({ content }: { content: string }) {
             >
               {t('showMore')}
             </button>
-          </>
-        )}
-      </div>
-      {expanded && overflowing && (
+            </>
+          )}
+        </div>
+      )}
+      {content.trim() && expanded && overflowing && (
         <button
           onClick={() => setExpanded(false)}
           className="mt-1 flex w-full justify-start text-[11px] font-medium text-text-muted transition-colors hover:text-text-secondary"
@@ -348,13 +508,18 @@ export function UserMessageBubble({ content }: { content: string }) {
 
 interface ConversationViewProps {
   messages: ChatMessage[];
+  liveRouterProgress?: LiveRouterProgress;
+  pendingHumming?: PendingHummingSubmission | null;
+  ownerKey?: string;
   revisions?: CodeRevision[];
+  initialExpandedActions?: readonly string[];
   isLoading: boolean;
   isVideoMode?: boolean;
   scrollBottom?: boolean;
   onRollback: (messageId: string) => void;
   onBranch: (messageId: string) => void;
   onRetry: (messageId: string) => void;
+  onSelectChoice?: (text: string) => boolean | void | Promise<boolean | void>;
   /**
    * Sound the take a reply committed, from the widget in the reading that
    * reports it.
@@ -366,6 +531,19 @@ interface ConversationViewProps {
    * named is where it can be heard, on either layout.
    */
   onPlaySegment?: (segmentId: string, code: string) => void;
+  /**
+   * A time key in a reply was pressed: play the version the reply is about
+   * (named as `onPlaySegment` names it) from the start of `bar`.
+   */
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
+  /** A note key in a reply was pressed: sound `note` as `code` (the reply's version) plays it. */
+  /** `layer`: the layer the reply tagged the note with (`{B4@pad}`), when it did. */
+  onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
+  /** An instrument key in a reply (`{钢琴@piano}`): play `layer`'s sound in `code`. */
+  onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: (sound: CandidateSound) => void | Promise<unknown>;
+  /** A chord key in a reply was pressed: sound the chord `name` as `code` would voice it. */
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
   onPauseCode?: () => void;
   engineReady?: boolean;
@@ -462,15 +640,25 @@ function useSettledDraft(
 const DRAFT_DIFF_SETTLE_MS = 180;
 
 export default function ConversationView({
-  messages,
+  messages: sessionMessages,
+  liveRouterProgress,
+  pendingHumming,
+  ownerKey,
   revisions,
-  isLoading,
+  initialExpandedActions,
+  isLoading: agentLoading,
   isVideoMode = false,
   scrollBottom = false,
   onRollback,
   onBranch,
   onRetry,
+  onSelectChoice,
   onPlaySegment,
+  onSeekBar,
+  onPlayNote,
+  onPlaySound,
+  onPlayCandidateSound,
+  onPlayChord,
   onPlayCode,
   onPauseCode,
   engineReady = false,
@@ -484,18 +672,89 @@ export default function ConversationView({
   guidedReply,
   startingSegmentId = null,
 }: ConversationViewProps) {
+  const revealUntil = useRef(0);
+  const incomingReply = agentLoading ? liveRouterProgress?.reply : undefined;
+  const turnId = sessionMessages.findLast(message => message.role === 'user')?.id;
+  const incomingReplyComplete = liveRouterProgress?.replyComplete;
+  const incomingStage = liveRouterProgress?.stage;
+  const incomingOperation = liveRouterProgress?.operation;
+  const stream = useMemo(() => ({
+    messages: sessionMessages, reply: incomingReply, replyComplete: incomingReplyComplete,
+    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading,
+  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading]);
+  const routedStream = Boolean(liveRouterProgress || sessionMessages.at(-1)?.routerProgress);
+  const batch = useStreamBatch(stream, agentLoading && routedStream && !isVideoMode, turnId, revealUntil);
+  const { isLoading, reply: liveReply } = batch;
+  const turnInProgress = isLoading || Boolean(pendingHumming);
+  const onlyCompleteLiveBlocks = !batch.replyComplete && !isVideoMode;
+  const messages = useMemo<ChatMessage[]>(() => pendingHumming
+    ? [...batch.messages, { id: pendingHumming.id, role: 'user', content: pendingHumming.text, timestamp: pendingHumming.timestamp }]
+    : batch.messages, [batch.messages, pendingHumming]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const liveRevealOverlayRef = useRef<HTMLDivElement>(null);
+  const previousLiveText = useRef(new WeakMap<HTMLElement, string>());
+  const liveStatusRef = useRef<HTMLDivElement>(null);
+  const liveStatusContentRef = useRef<HTMLDivElement>(null);
+  const liveStatusPosition = useRef<{ node: HTMLElement; top: number } | null>(null);
+  const liveStatusAnimation = useRef<Animation | null>(null);
+  // When the running status glide is due to land (performance.now() time).
+  const liveStatusGlideEnd = useRef(0);
+  const previousReplyLayout = useRef<{ receiptId?: string; body: 'waiting' | 'partial' | 'visible' } | null>(null);
+  const completedReplyCodeId = useRef<string | undefined>(undefined);
+  // Track programmatic moves so their scroll events never count as a gesture.
+  const autoScrollRef = useRef<{ target: number; until: number } | null>(null);
+  const liveScroll = useRef<{ frame: number; end: number } | null>(null);
+  const cancelLiveScroll = useCallback(() => {
+    if (liveScroll.current) cancelAnimationFrame(liveScroll.current.frame);
+    liveScroll.current = null;
+  }, []);
+  const glideLiveScroll = useCallback((scroll: HTMLElement, target: number) => {
+    const running = liveScroll.current;
+    const nativeGlide = autoScrollRef.current && !running;
+    cancelLiveScroll();
+    const from = scroll.scrollTop;
+    if (nativeGlide) scroll.scrollTop = from;
+    const start = performance.now();
+    const remaining = running ? running.end - start : 0;
+    const retarget = remaining > 0;
+    const duration = retarget ? liveRetargetMs(remaining) : LIVE_FOLLOW_MS;
+    const end = start + duration;
+    autoScrollRef.current = { target, until: end + 100 };
+    function advance(now: number) {
+      const fraction = Math.min(1, Math.max(0, (now - start) / duration));
+      const eased = retarget ? 1 - (1 - fraction) ** 2 : fraction * fraction * (3 - 2 * fraction);
+      scroll.scrollTop = from + (target - from) * eased;
+      liveScroll.current = fraction < 1 ? { frame: requestAnimationFrame(advance), end } : null;
+    }
+    liveScroll.current = { frame: requestAnimationFrame(advance), end };
+  }, [cancelLiveScroll]);
+  const [liveLayoutVersion, setLiveLayoutVersion] = useState(0);
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const status = liveStatusRef.current;
+    if (!scroll || isVideoMode || typeof ResizeObserver === 'undefined') return;
+    const rows = scroll.querySelectorAll<HTMLElement>('[data-live-router-progress], [data-sample-search-summary]');
+    // Progress animations, wrapping and disclosure toggles can move the
+    // status without changing the message array or the reply text.
+    const elements = [scroll, ...(status ? [status] : []), ...rows];
+    const size = (element: HTMLElement) => element === scroll
+      ? `${element.clientWidth}:${element.clientHeight}`
+      : `${element.offsetWidth}:${element.offsetHeight}`;
+    let sizes = elements.map(size);
+    const observer = new ResizeObserver(() => {
+      const next = elements.map(size);
+      if (next.every((size, index) => size === sizes[index])) return;
+      sizes = next;
+      setLiveLayoutVersion(version => version + 1);
+    });
+    for (const element of elements) observer.observe(element);
+    return () => observer.disconnect();
+  }, [isLoading, isVideoMode, messages]);
   const userScrolledRef = useRef(false);
   const prevIsLoadingRef = useRef(false);
   const prevHasDraftSegmentRef = useRef(false);
-  // Once the first turn starts (in this component's lifetime — it remounts
-  // per session, see the `key` in App.tsx), stays true so the top-anchor and
-  // the turn filler survive a turn ending — whether by completion or
-  // interrupt — without falling back to pinning the bottom. Stays false for a
-  // freshly opened past session (no turn has run yet here), so it opens
-  // pinned to the bottom of its actual last message instead of reserving
-  // filler space below it. State, not a ref: it also gates the filler's
-  // inline style, so it must trigger a render.
+  // Turns started in this view can anchor their prompt while generating.
+  // Idle conversations pin to the bottom when the reader is following.
   const [turnAnchorActive, setTurnAnchorActive] = useState(false);
   // Flips turnAnchorActive the same render isLoading first turns true — the
   // "adjust state during rendering" pattern (see React docs: storing
@@ -503,14 +762,11 @@ export default function ConversationView({
   // the filler/anchor are already correct on the very commit that starts the
   // turn instead of lagging a frame behind. Uses state (not a ref) to track
   // the previous value: refs may not be read during render.
-  const [prevIsLoadingSnapshot, setPrevIsLoadingSnapshot] = useState(isLoading);
-  if (isLoading !== prevIsLoadingSnapshot) {
-    setPrevIsLoadingSnapshot(isLoading);
-    if (isLoading && !turnAnchorActive) setTurnAnchorActive(true);
+  const [prevIsLoadingSnapshot, setPrevIsLoadingSnapshot] = useState(turnInProgress);
+  if (turnInProgress !== prevIsLoadingSnapshot) {
+    setPrevIsLoadingSnapshot(turnInProgress);
+    if (turnInProgress && !turnAnchorActive) setTurnAnchorActive(true);
   }
-  // In-flight programmatic smooth scroll (turn-start anchoring): its target
-  // and a deadline after which it's considered interrupted/finished.
-  const autoScrollRef = useRef<{ target: number; until: number } | null>(null);
   // When the reader last touched the scroll themselves (wheel, touch, or a
   // press that may be a scrollbar drag). Programmatic scrolls never set it, so
   // it is what separates "the reader moved this" from "the page moved under
@@ -527,11 +783,18 @@ export default function ConversationView({
   // first layout pass and in video mode (falls back to the bottom-distance
   // test).
   const anchorTargetRef = useRef<number | null>(null);
+  // The reader scrolled away mid-turn and the live output has moved on below
+  // them. Shown as a jump-to-latest button; refs drive it, so it is state.
+  const [outputBelowView, setOutputBelowView] = useState(false);
+  const syncOutputBelowView = useCallback((el: HTMLElement) => {
+    const target = anchorTargetRef.current;
+    setOutputBelowView(userScrolledRef.current && target != null && target - el.scrollTop > JUMP_LATEST_EPS);
+  }, []);
   const reasoningScrollRef = useRef<HTMLDivElement>(null);
-  const draftSegmentRef = useRef<HTMLDivElement>(null);
+  const reasoningFollowRef = useRef<{ box: HTMLDivElement; top: number; following: boolean } | null>(null);
   const [expandedCode, setExpandedCode] = useState<Set<string>>(new Set());
   const [expandedReasoning, setExpandedReasoning] = useState<Set<string>>(new Set());
-  const [expandedActions, setExpandedActions] = useState<Set<string>>(new Set());
+  const [expandedActions, setExpandedActions] = useState(() => new Set(initialExpandedActions));
   const [copiedId, setCopiedId] = useState<string | null>(null);
   // User-collapsed state of the live streaming reasoning window.
   const [reasoningCollapsed, setReasoningCollapsed] = useState(false);
@@ -564,6 +827,7 @@ export default function ConversationView({
     // Travel the distance that brings the text's last line to the window's top.
     const boxTop = el.getBoundingClientRect().top;
     el.scrollTop += content.getBoundingClientRect().bottom - boxTop - line;
+    reasoningFollowRef.current = { box: el, top: el.scrollTop, following: true };
     setReasoningOverflows(reasoningTailBelowFold(el) > REASONING_BOTTOM_EPS);
   }, []);
 
@@ -573,21 +837,8 @@ export default function ConversationView({
    * sits beside is read at, and the size below which the browser magnifies the
    * page out from under a focused field (see the floor in index.css). The
    * studio's column keeps its 14: there the stream is one panel of a workspace
-   * being worked in, not the whole of what is on screen.
-   *
-   * Reasoning is deliberately one step under the reply in both. It is the
-   * work, not the answer — something to be able to look into rather than to
-   * read — and set level with the reply it competes with it for the same
-   * attention. That relationship is the point, so it is stated as its own
-   * constant rather than left to be rediscovered per call site. */
+   * being worked in, not the whole of what is on screen. */
   const bodyText = isMobile ? 'text-base' : 'text-sm';
-  /* Only the resolved reasoning *body* moves. Everything else that belongs to
-     the thinking — the sticky header over it, the actions heading, the status
-     lines, the live window — is already at 14px on both layouts, which is
-     exactly the step under the phone's reading size this wants, so those stay
-     the literal `text-sm` they were rather than being routed through here and
-     dragging the studio's own column down with them. */
-  const reasoningText = isMobile ? 'text-sm' : 'text-[12px]';
   /* Marks set against `bodyText`: a glyph reads lighter than a letterform, so
      it runs a step over the type it stands beside rather than level with it. */
   const markSize = isMobile ? 16 : 14;
@@ -600,6 +851,12 @@ export default function ConversationView({
     [messages],
   );
   const lastUserMsgId = messages[lastUserIndex]?.id;
+  const liveReplyMessageId = liveReply && isLoading && lastUserIndex >= 0
+    ? messages.findLast((message, index) => index > lastUserIndex && message.role === 'assistant')?.id
+    : undefined;
+  const replyCodeMessageId = lastUserIndex >= 0
+    ? messages.findLast((message, index) => index > lastUserIndex && message.role === 'assistant' && message.code)?.id
+    : undefined;
   // The greeting bubble only ever occupies a fresh session (one message, the
   // greeting itself) — once a real turn has happened it stays out of the
   // scrollback entirely rather than sitting inline as a normal reply.
@@ -640,6 +897,29 @@ export default function ConversationView({
      so the reading is brought to the segment once, when it appears, and then
      left alone for every keystroke that follows. */
   const hasDraftSegment = draftRevision !== null;
+  /**
+   * The version each reply is talking about, for its time keys: the take it
+   * landed, or else the latest take before it; before any take, the editor's.
+   */
+  const takeVersions = useMemo(() => {
+    const versions = new Map<string, { segmentId: string; code: string }>();
+    let latest: { segmentId: string; code: string } | null = null;
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue;
+      if (message.code) {
+        const revision = message.revisionId ? revisionsById.get(message.revisionId) : undefined;
+        latest = { segmentId: message.id, code: revision?.afterCode ?? message.code };
+      }
+      if (latest) versions.set(message.id, latest);
+    }
+    return versions;
+  }, [messages, revisionsById]);
+  const replyVersionOf = (messageId: string) => {
+    const version = takeVersions.get(messageId)
+      ?? (settledDraft.trim() ? { segmentId: DRAFT_SEGMENT_ID, code: settledDraft } : undefined);
+    const timing = version ? barTimingOf(version.code) : null;
+    return version && timing ? { ...version, timing } : undefined;
+  };
 
   /**
    * The one widget that is sounding, or none — resolved here so it cannot be
@@ -684,6 +964,11 @@ export default function ConversationView({
     const el = scrollRef.current;
     if (!el) return;
     const handleScroll = () => {
+      followScroll();
+      syncOutputBelowView(el);
+    };
+    const followScroll = () => {
+      if (liveScroll.current) return;
       const auto = autoScrollRef.current;
       if (auto) {
         if (Math.abs(el.scrollTop - auto.target) < 2) {
@@ -695,7 +980,7 @@ export default function ConversationView({
       }
       const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       // The anchor is where the scroll effect holds the reading — the top of
-      // the current turn's user bubble in turn-anchor mode, the bottom pin
+      // the live tail or user bubble in turn-anchor mode, the bottom pin
       // otherwise. Deviation is measured from it in *either* direction: with a
       // user bubble taller than the viewport the anchor sits near the top, so
       // scrolling down past it to reach the reasoning window is as much a
@@ -722,7 +1007,8 @@ export default function ConversationView({
     };
     const handleUserScrollIntent = () => {
       lastGestureRef.current = performance.now();
-      if (autoScrollRef.current) {
+      if (autoScrollRef.current || liveScroll.current) {
+        cancelLiveScroll();
         autoScrollRef.current = null;
         userScrolledRef.current = true;
       }
@@ -733,18 +1019,39 @@ export default function ConversationView({
     // clicking in the scrollback shouldn't abort the turn-start animation.
     const handlePointerDown = () => {
       lastGestureRef.current = performance.now();
+      if (liveScroll.current) handleUserScrollIntent();
     };
     el.addEventListener('scroll', handleScroll, { passive: true });
     el.addEventListener('wheel', handleUserScrollIntent, { passive: true });
     el.addEventListener('touchmove', handleUserScrollIntent, { passive: true });
     el.addEventListener('pointerdown', handlePointerDown, { passive: true });
     return () => {
+      cancelLiveScroll();
+      liveStatusAnimation.current?.cancel();
       el.removeEventListener('scroll', handleScroll);
       el.removeEventListener('wheel', handleUserScrollIntent);
       el.removeEventListener('touchmove', handleUserScrollIntent);
       el.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, []);
+  }, [cancelLiveScroll, syncOutputBelowView]);
+
+  // Resume following: the next streamed output keeps the view on the live end.
+  const jumpToLatestOutput = useCallback(() => {
+    const el = scrollRef.current;
+    const target = anchorTargetRef.current;
+    if (!el || target == null) return;
+    userScrolledRef.current = false;
+    setOutputBelowView(false);
+    cancelLiveScroll();
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      autoScrollRef.current = null;
+      el.scrollTop = target;
+      return;
+    }
+    // Marked as our own move so its scroll events do not read as a new takeover.
+    autoScrollRef.current = { target, until: performance.now() + 800 };
+    el.scrollTo({ top: target, behavior: 'smooth' });
+  }, [cancelLiveScroll]);
 
   const toggleCode = (id: string) => {
     setExpandedCode((prev) => {
@@ -831,29 +1138,50 @@ export default function ConversationView({
   // (no flicker). Once a turn starts, the view anchors that turn's user bubble
   // to the top of the viewport via its layout offset (the turn filler
   // guarantees enough room below from the very first commit) and keeps
-  // anchoring there — through streaming, through the turn ending normally, and
-  // through interrupts — so stopping/retrying never re-pins to the bottom and
-  // yanks the bubble to a different position. Turn start animates there
-  // smoothly — one continuous, natural glide; every commit after that keeps
-  // the position without motion. Before the first turn (e.g. a freshly opened
-  // past session) it falls back to pinning the bottom.
+  // anchoring there until live output extends below the visible area. Then
+  // follow the status at the end of the output. Before the first turn (e.g.
+  // a freshly opened past session) it falls back to pinning the bottom.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const turnJustStarted = isLoading && !prevIsLoadingRef.current;
-    prevIsLoadingRef.current = isLoading;
+    const turnJustStarted = turnInProgress && !prevIsLoadingRef.current;
+    const replyJustFinished = !turnInProgress && prevIsLoadingRef.current
+      && messages.findLast(message => message.role !== 'progress')?.role === 'assistant';
+    prevIsLoadingRef.current = turnInProgress;
+    if (turnJustStarted) completedReplyCodeId.current = undefined;
+    if (replyJustFinished) completedReplyCodeId.current = replyCodeMessageId;
+    const replyContainer = liveReplyMessageId
+      ? `[data-message-id="${CSS.escape(liveReplyMessageId)}"]`
+      : '[data-live-router-reply]';
+    const replyBody = !liveReply ? 'waiting'
+      : el.querySelector(`${replyContainer} > [data-markdown-text]:not(:empty)`) ? 'visible' : 'partial';
+    const receiptId = isLoading && routedStream ? replyCodeMessageId : undefined;
+    const previous = previousReplyLayout.current;
+    // The receipt text can appear before the streamed answer replaces it.
+    // Settle both layout changes before painting, then reveal text.
+    const replyLayoutChanged = isLoading && routedStream
+      && (previous?.receiptId !== receiptId
+        || ((previous?.body ?? 'waiting') !== replyBody && (Boolean(receiptId) || replyBody === 'visible')));
+    previousReplyLayout.current = isLoading ? { receiptId, body: replyBody } : null;
+    if (replyLayoutChanged) {
+      liveStatusAnimation.current?.cancel();
+      liveStatusAnimation.current = null;
+      cancelLiveScroll();
+      autoScrollRef.current = null;
+    }
     const draftJustAppeared = hasDraftSegment && !prevHasDraftSegmentRef.current;
     prevHasDraftSegmentRef.current = hasDraftSegment;
     if (isVideoMode && !scrollBottom) {
+      cancelLiveScroll();
       // [video] Video mode: display from the top; only scroll to bottom when scrollBottom=true
       el.scrollTop = 0;
       anchorTargetRef.current = null;
     } else {
       // Turn start overrides any manual scroll (the user just acted on this turn).
       if (turnJustStarted) userScrolledRef.current = false;
-      const bottomPin = el.scrollHeight - el.clientHeight;
+      const bottomPin = Math.max(0, el.scrollHeight - el.clientHeight);
       let target = bottomPin;
-      if (turnAnchorActive && lastUserMsgId) {
+      if (turnInProgress && turnAnchorActive && lastUserMsgId) {
         const bubble = el.querySelector<HTMLElement>(
           `[data-rollback-bubble="${CSS.escape(lastUserMsgId)}"]`,
         );
@@ -877,11 +1205,11 @@ export default function ConversationView({
           if (node === el) target = Math.min(bottomPin, top - topInset);
         }
       }
-      // Fit the reasoning window into the space below the anchored user
-      // bubble AND any progress rows. The loading filler still reserves a
-      // full viewport for stable scroll range, but its inner window must not
-      // fill all of that height: revealing that oversized window scrolls the
-      // user bubble offscreen, then brings it back when reasoning ends.
+      const liveStatus = liveStatusRef.current;
+      const allowMotion = !isVideoMode && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const statusHeight = liveStatus?.offsetHeight ?? 0;
+      // Fit the reasoning window above the status. Keep enough space for the
+      // badge when revealing the reasoning window at the bottom of the stream.
       const preEl = reasoningScrollRef.current;
       if (preEl) {
         let reasoningTop = 0;
@@ -895,32 +1223,69 @@ export default function ConversationView({
           if (frame && !isVideoMode) {
             // Match the window's CSS min-height so long prompts still get a
             // readable window, revealed below only when it truly cannot fit.
-            frame.style.maxHeight = `${Math.max(160, el.clientHeight - (reasoningTop - target) - 16)}px`;
+            frame.style.maxHeight = `${Math.max(160, el.clientHeight - (reasoningTop - target) - statusHeight - 16)}px`;
           }
-          const rBottom = reasoningTop + preEl.offsetHeight;
+          const rBottom = reasoningTop + preEl.offsetHeight + statusHeight;
           const revealTarget = rBottom - el.clientHeight + 16;
           if (revealTarget > target) target = Math.min(bottomPin, revealTarget);
         }
       }
-      // Reveal the manual-edit segment, the same way and for the same reason
-      // as the reasoning window above. It arrives at the very end of the
-      // reading, below a reply the turn anchor is holding near the top — so
-      // the first edit after a turn would otherwise put it out of sight, and
-      // a typist would have no way of knowing their change had been recorded
-      // at all. Runs when the segment appears and not as it grows (see the
-      // dependency list): the reveal is news, the keystrokes after it are
-      // not, and a reading that chased every one of them would be unusable.
-      const draftEl = draftSegmentRef.current;
-      if (draftEl) {
-        let dBottom = draftEl.offsetHeight;
-        let walk: HTMLElement | null = draftEl;
-        while (walk && walk !== el) {
-          dBottom += walk.offsetTop;
-          walk = walk.offsetParent as HTMLElement | null;
+      if (liveStatus) {
+        const status = liveStatus.getBoundingClientRect();
+        const viewportTop = el.getBoundingClientRect().top + el.clientTop;
+        const revealTarget = Math.min(bottomPin, el.scrollTop + status.bottom - viewportTop - el.clientHeight + 16);
+        // Keep the current position when the status gets shorter, provided
+        // the last lines and the status can still share the viewport.
+        const statusTop = el.scrollTop + status.top - viewportTop;
+        const statusAlreadyAboveTarget = status.height > 0 && target > statusTop;
+        target = statusAlreadyAboveTarget ? revealTarget : Math.max(target, revealTarget);
+        if (!turnJustStarted && !preEl && status.height > 0 && status.top - viewportTop >= 48) {
+          target = Math.max(target, Math.min(bottomPin, el.scrollTop));
         }
-        if (walk === el) {
-          const revealTarget = dBottom - el.clientHeight + 16;
-          if (revealTarget > target) target = Math.min(bottomPin, revealTarget);
+        const moving = liveStatusContentRef.current;
+        if (moving) {
+          const contentTop = statusTop + moving.offsetTop;
+          const previous = liveStatusPosition.current;
+          if (previous?.node === moving && Math.abs(previous.top - contentTop) > 1 && allowMotion && !replyLayoutChanged) {
+            const offset = moving.getBoundingClientRect().top - status.top - moving.offsetTop;
+            const now = performance.now();
+            const remaining = liveStatusAnimation.current ? liveStatusGlideEnd.current - now : 0;
+            const duration = remaining > 0 ? liveRetargetMs(remaining) : LIVE_FOLLOW_MS;
+            liveStatusAnimation.current?.cancel();
+            liveStatusAnimation.current = moving.animate?.([
+              { transform: `translateY(${previous.top - contentTop + offset}px)` },
+              { transform: 'translateY(0)' },
+            ], { duration, easing: remaining > 0 ? LIVE_RETARGET_EASING : LIVE_FOLLOW_EASING }) ?? null;
+            liveStatusGlideEnd.current = now + duration;
+          }
+          liveStatusPosition.current = { node: moving, top: contentTop };
+        }
+      } else {
+        liveStatusPosition.current = null;
+        liveStatusAnimation.current?.cancel();
+        liveStatusAnimation.current = null;
+      }
+      if (replyJustFinished) target = bottomPin;
+      if (replyCodeMessageId && completedReplyCodeId.current === replyCodeMessageId) {
+        const id = CSS.escape(replyCodeMessageId);
+        const diff = el.querySelector<HTMLElement>(`[data-code-diff="${id}"]`);
+        const bar = diff?.firstElementChild ?? el.querySelector(`[data-code-bar="${id}"]`);
+        const widget = diff ?? bar?.parentElement;
+        if (widget && bar && el.clientHeight > 0) {
+          // Use the widget's layout edge: its sticky bar can measure at the
+          // current scroll position rather than where it will end up.
+          const bounds = el.getBoundingClientRect();
+          const barTop = el.scrollTop + widget.getBoundingClientRect().top - bounds.top - el.clientTop;
+          const barHeight = bar.getBoundingClientRect().height;
+          if (barHeight > 0) {
+            const inset = parseFloat(getComputedStyle(el).paddingTop) || 0;
+            const earliest = barTop + barHeight + 16 - el.clientHeight;
+            const latest = barTop - inset;
+            // If the bottom pin would bury the widget above the viewport,
+            // keep the current reading position when it still shows the bar.
+            if (target > latest) target = el.scrollTop;
+            target = Math.min(bottomPin, Math.max(earliest, Math.min(target, latest)));
+          }
         }
       }
       target = Math.max(0, target);
@@ -929,12 +1294,27 @@ export default function ConversationView({
       // scrollback would never let a reader who scrolls back down resume
       // following (see handleScroll / anchorTargetRef).
       anchorTargetRef.current = target;
-      if (!userScrolledRef.current) {
+      if (replyJustFinished) {
+        // The finished reply may add footer space below the code widget.
+        // Keep the widget visible while settling the final layout.
+        cancelLiveScroll();
+        autoScrollRef.current = null;
+        userScrolledRef.current = false;
+        el.scrollTop = target;
+      } else if (!userScrolledRef.current) {
         const auto = autoScrollRef.current;
-        if (turnJustStarted || (draftJustAppeared && !restoredDraft)) {
+        const hasLiveOutput = liveStatus && routedStream
+          && el.querySelector('[data-live-router-progress], [data-live-batch-text]');
+        const followsStreamingReply = !preEl && hasLiveOutput;
+        if (replyLayoutChanged) {
+          el.scrollTop = target;
+        } else if (followsStreamingReply && allowMotion && Math.abs(el.scrollTop - target) > 1) {
+          if (!liveScroll.current || Math.abs((auto?.target ?? -1) - target) > 1) glideLiveScroll(el, target);
+        } else if ((turnJustStarted || (draftJustAppeared && !restoredDraft)) && !hasLiveOutput && allowMotion) {
+          cancelLiveScroll();
           autoScrollRef.current = { target, until: performance.now() + 800 };
           el.scrollTo({ top: target, behavior: 'smooth' });
-        } else if (auto && performance.now() < auto.until && Math.abs(auto.target - target) <= 1) {
+        } else if (!hasLiveOutput && auto && performance.now() < auto.until && Math.abs(auto.target - target) <= 1) {
           // Let an intentional reveal finish while its destination is stable.
         } else {
           // Layout changes are not navigation. In particular, the reasoning
@@ -942,15 +1322,29 @@ export default function ConversationView({
           // arrives. Animating that correction leaves the new reply moving
           // through the old window's scroll position. Settle before paint and
           // cancel any flight whose destination no longer matches the layout.
+          cancelLiveScroll();
           autoScrollRef.current = null;
           el.scrollTop = target;
         }
       }
-      // Deliberately nothing here for the reasoning window's own scroll: the
-      // streamed text is left where the reader put it, and the jump-to-latest
-      // button below is what takes them to the live end when they want it.
+      syncOutputBelowView(el);
     }
-  }, [messages, isLoading, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, restoredDraft, reasoningCollapsed, reasoningViewportSize]);
+  }, [messages, isLoading, turnInProgress, isVideoMode, scrollBottom, lastUserMsgId, turnAnchorActive, hasDraftSegment, restoredDraft, reasoningCollapsed, reasoningViewportSize, liveReply, batch.replyComplete, liveReplyMessageId, replyCodeMessageId, liveLayoutVersion, routedStream, cancelLiveScroll, glideLiveScroll, syncOutputBelowView]);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const overlay = liveRevealOverlayRef.current;
+    if (!isLoading || isVideoMode || !scroll || !overlay || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    // The mask stays closed until the scroll glide reaches the new content.
+    const delay = Math.max(0, (liveScroll.current?.end ?? 0) - performance.now());
+    const reveal = revealStreamBatch(scroll, overlay, previousLiveText.current, delay);
+    if (!reveal) return;
+    revealUntil.current = performance.now() + delay + reveal.duration;
+    return () => {
+      reveal.cleanup();
+      revealUntil.current = 0;
+    };
+  }, [batch, isLoading, isVideoMode]);
 
   // Pre-process: attach each reasoning progress message to the next assistant message.
   const { absorbedReasoningIds } = useMemo(() => {
@@ -978,11 +1372,12 @@ export default function ConversationView({
   const turnFinalAssistantIds = useMemo(() => {
     const ids = new Set<string>();
     for (let i = 0; i < messages.length; i++) {
-      if (messages[i].role !== 'assistant') continue;
+      if (messages[i].role !== 'assistant' || messages[i].manualEdit) continue;
       let isFinal = true;
       for (let j = i + 1; j < messages.length; j++) {
         if (messages[j].role === 'user') break;
-        if (messages[j].role === 'assistant') { isFinal = false; break; }
+        // A saved hand edit is not a reply: the turn's last reply keeps its actions.
+        if (messages[j].role === 'assistant' && !messages[j].manualEdit) { isFinal = false; break; }
       }
       if (isFinal) ids.add(messages[i].id);
     }
@@ -1018,7 +1413,7 @@ export default function ConversationView({
       for (let j = i + 1; j < messages.length; j++) {
         const n = messages[j];
         if (n.role === 'progress' && n.progressKind === 'tool_call') {
-          if (n.toolName === 'setCode') ids.add(m.id);
+          if (n.toolName === 'setCode' || n.toolName === 'editCode' || n.toolName === 'writeScore') ids.add(m.id);
           break;
         }
       }
@@ -1076,10 +1471,10 @@ export default function ConversationView({
     // assistant summary that ends the turn.
     const durationSec = new Map<string, number>();
     for (let i = 0; i < messages.length; ) {
-      if (messages[i].role !== 'progress') { i++; continue; }
+      if (messages[i].role !== 'progress' || messages[i].routerProgress) { i++; continue; }
       let j = i;
       const run: ChatMessage[] = [];
-      while (j < messages.length && messages[j].role === 'progress') run.push(messages[j++]);
+      while (j < messages.length && messages[j].role === 'progress' && !messages[j].routerProgress) run.push(messages[j++]);
       const followedByAssistant = j < messages.length && messages[j].role === 'assistant';
       if (followedByAssistant && run.some(isVisible)) {
         const gid = run[0].id;
@@ -1113,39 +1508,10 @@ export default function ConversationView({
       .slice(streamingReasoningIdx + 1)
       .every((m) => m.role === 'progress' && m.progressKind === 'reasoning');
 
-  // Turn filler: the in-flight loading block and the final assistant message
-  // of the latest turn are stretched to (at least) the visible conversation
-  // height, so the current user bubble can always anchor at the top of the
-  // viewport and every swap during a turn (truncate on retry → loading
-  // indicator → final reply) is height-neutral: nothing jumps. Both blocks
-  // must reach the same OUTER height (margin included) for that to hold.
-  // Expressed in cqh (see .conversation-scroll) instead of a JS-measured
-  // height: the container resizes in the same commit a turn starts (the
-  // suggestion chips row hides), and a one-frame-stale measurement here left
-  // the filler short — visible as a two-step scroll with flicker.
-  // 68 = stack gaps (22×2) + bottom spacer (24); cqh is content-box based, so
-  // container paddings are already excluded. The assistant block additionally
-  // subtracts its mb-16 (64px, room for its hanging action buttons).
-  // The assistant block's filler only applies once turnAnchorActive (a turn
-  // has actually run in this mount) — a freshly opened past session has no
-  // in-progress turn to stay height-neutral for, and reserving this much
-  // space below its last message would just leave a dead gap and pin the
-  // scroll below the visible content instead of at it.
-  //
-  // The loading block uses a hard `height` (turnFillerHeight), not a
-  // `minHeight`: it's a flex column, and its reasoning box is `flex-1` so it
-  // fills exactly the remaining room and scrolls its own overflow. flex-grow
-  // only has "extra" space to hand out when the container's own height is
-  // definite — with a mere minHeight, the container would just keep growing
-  // to fit the reasoning text (unbounded, no internal scroll, so it can
-  // never actually catch up to new lines and any manual scroll inside it
-  // gets fought on the next render). A fixed height sidesteps that: the
-  // reasoning box is properly clipped and owns its own auto-scroll-to-bottom
-  // and manual-scroll tracking, same as it always was meant to.
+  // Only the loading block reserves room to anchor the user's prompt.
+  // It can grow for streamed text, while expanded reasoning needs a fixed
+  // height to share the available space with the status.
   const turnFillerHeight = 'calc(100cqh - 68px)';
-  const assistantFillerMinHeight = 'calc(100cqh - 132px)';
-
-  const lastMessageId = messages[messages.length - 1]?.id;
 
   // Whether the live streaming reasoning window has content to show right now.
   const reasoningWindowAvailable =
@@ -1162,6 +1528,16 @@ export default function ConversationView({
   useLayoutEffect(() => {
     const measure = (): void => {
       const box = reasoningScrollRef.current;
+      if (box) {
+        const current = reasoningFollowRef.current;
+        const follow = current?.box === box ? current : { box, top: box.scrollTop, following: true };
+        if (follow.following) {
+          const below = reasoningTailBelowFold(box);
+          if (below > 0) box.scrollTop += below;
+          follow.top = box.scrollTop;
+        }
+        reasoningFollowRef.current = follow;
+      }
       setReasoningOverflows(box !== null && reasoningTailBelowFold(box) > REASONING_BOTTOM_EPS);
       const width = scrollRef.current?.clientWidth ?? 0;
       const height = scrollRef.current?.clientHeight ?? 0;
@@ -1188,14 +1564,22 @@ export default function ConversationView({
   // with the indicator when the turn ends. Only the current in-flight turn's
   // progress counts — completed turns keep their progress messages (for the
   // "思考过程" group) and always end with a stale commit ("准备播放").
-  const liveStatusLabel = useMemo(() => {
-    const lastAssistantIdx = messages.findLastIndex((m) => m.role === 'assistant');
-    const last = messages.slice(lastAssistantIdx + 1).findLast((m) => m.role === 'progress');
-    if (last && (last.progressKind === 'tool_call' || last.progressKind === 'commit')) {
-      return last.content;
-    }
-    return t('thinking');
-  }, [messages]);
+  const lastMessage = messages.at(-1);
+  const latestConversationMessage = messages.findLast(message => message.role !== 'progress');
+  const liveStatus = lastMessage?.role === 'progress' &&
+    (lastMessage.progressKind === 'tool_call' || lastMessage.progressKind === 'commit')
+    ? lastMessage
+    : undefined;
+  const isSearchingSamples = liveStatus?.toolName === 'searchSamples';
+  const stage = batch.stage;
+  const liveStatusLabel = batch.operation
+    ?? (stage ? t(routerStageLabels[stage])
+      : isSearchingSamples ? t('searchingSamples') : liveStatus?.content ?? t('thinking'));
+  const routerProcess = useMemo(
+    () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),
+    [messages, isLoading, lastUserIndex],
+  );
+  const sampleSearchSummary = isSearchingSamples ? liveStatus?.sampleSearchSummary : undefined;
 
   // Renders a single progress message's content (thinking narration, the
   // collapsed "思考" reasoning window, or a warning). Reused both inline while
@@ -1235,6 +1619,7 @@ export default function ConversationView({
                 it back down to the inset, a visible jump. */}
             <button
               data-reasoning-header={msg.id}
+              aria-expanded={isExpanded}
               onClick={() => {
                 toggleReasoning(msg.id);
                 requestAnimationFrame(() => {
@@ -1251,13 +1636,13 @@ export default function ConversationView({
                 size={markSize}
                 className={`flex-shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
               />
-              <span>{t('reasoningTitle')}</span>
+              <span className="font-bold text-text-primary">{t('reasoningTitle')}</span>
               {reasoningDurationSec.get(msg.id) != null && (
                 <span>· {formatThinkDuration(reasoningDurationSec.get(msg.id)!)}</span>
               )}
             </button>
             {isExpanded && (
-              <div className={`mt-1.5 ${reasoningText} text-text-reasoning font-mono break-words leading-relaxed animate-fade-in`}>
+              <div className={`mt-1.5 ${bodyText} border-l border-border/60 pl-3 text-text-secondary font-mono break-words leading-relaxed animate-fade-in`}>
                 <MarkdownText content={msg.content} tone="muted" />
               </div>
             )}
@@ -1268,6 +1653,9 @@ export default function ConversationView({
     // Tool-call / commit labels ("编排段落…", "准备播放…") are transient
     // status — don't keep them in the conversation stream once the tool
     // call is done.
+    if (msg.progressKind === 'tool_call' && msg.toolName === 'analyzeHummingWaveform') {
+      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{t('hummingReadingWaveform')}</div>;
+    }
     if (msg.progressKind === 'tool_call' || msg.progressKind === 'commit') {
       return null;
     }
@@ -1278,24 +1666,55 @@ export default function ConversationView({
         return null;
       }
       return (
-        <div key={msg.id} className="flex justify-start animate-fade-in">
+        <div key={msg.id} data-progress-message={msg.id} className="flex justify-start animate-fade-in">
           <div className="w-full text-sm text-text-secondary px-2 flex items-start gap-1.5">
             <span className="flex w-3.5 justify-center flex-shrink-0 mt-[7px]">
               <span className="w-1.5 h-1.5 rounded-full bg-current" />
             </span>
-            <span>{stripMarkdown(msg.content)}</span>
+            <span><MusicText text={stripMarkdown(msg.content)} /></span>
           </div>
         </div>
       );
     }
     return (
-      <div key={msg.id} className="flex justify-start animate-fade-in">
+      <div key={msg.id} data-progress-message={msg.id} className="flex justify-start animate-fade-in">
         <div className="w-full text-sm text-text-muted/70 px-2">
           <span>{msg.content}</span>
         </div>
       </div>
     );
   };
+
+  const loadingStatus = isLoading ? (
+    <div ref={liveStatusRef} data-live-reply-heading
+      className={`relative shrink-0 px-1.5${reasoningWindowExpanded || sampleSearchSummary?.length ? ' pt-3' : ''}`}>
+      <div ref={liveStatusContentRef}
+        className={`flex items-start gap-1.5 ${bodyText} [&>.agent-stage-indicator]:mt-[calc((1lh_-_var(--spacing)*5)/2)]`}>
+        <AgentStageIndicator stage={stage} operation={batch.operation} status={liveStatus} />
+        <div className="min-w-0">
+          {reasoningWindowAvailable ? (
+            <button
+              data-live-reasoning-toggle
+              onClick={() => setReasoningCollapsed((v) => !v)}
+              aria-expanded={reasoningWindowExpanded}
+              className="flex min-w-0 items-center gap-1.5 text-left text-text-muted transition-colors hover:text-text-secondary"
+              title={reasoningWindowExpanded ? t('collapseReasoning') : t('expandReasoning')}
+            >
+              <span data-live-reasoning-label className="min-w-0"><SoftBlurText text={liveStatusLabel} /></span>
+              <ChevronRightIcon
+                size={18}
+                className={`flex-shrink-0 transition-transform ${reasoningWindowExpanded ? 'rotate-90' : ''}`}
+              />
+            </button>
+          ) : (
+            <div role="status" className="min-w-0 text-text-muted">
+              <SoftBlurText text={liveStatusLabel} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   const renderManualEdit = (revision: CodeRevision, animateOnMount = true) => (
     <div className="w-full rounded-xl px-2 pb-2">
@@ -1374,7 +1793,25 @@ export default function ConversationView({
 
       {messages.map((msg, messageIndex) => {
         if (msg.isGreeting) return null;
+        if (routerProcess.groupOf.has(msg.id)) {
+          const process = routerProcess.groups.get(msg.id);
+          return process ? <RouterProcessView key={msg.id} id={msg.id} process={process}
+            expanded={expandedActions.has(msg.id)} onToggle={() => toggleActions(msg.id)}
+            markSize={markSize} formatDuration={formatThinkDuration}
+            renderNarration={content => <MarkdownText content={content} />} /> : null;
+        }
         if (msg.role === 'progress') {
+          if (msg.routerProgress) {
+            const live = isLoading && messageIndex > lastUserIndex;
+            if (live && (isCompletionTool(msg.routerProgress)
+              || (msg.routerProgress.kind !== 'operation' && isCodeMaintenanceText(msg.routerProgress.title)))) return null;
+            const duration = routerStrategySeconds(msg.routerProgress);
+            return <RouterProgressView key={msg.id} entry={msg.routerProgress}
+              live={live}
+              durationLabel={duration === undefined ? undefined : formatThinkDuration(duration)} />;
+          }
+          if (isLoading && messageIndex > lastUserIndex && msg.progressKind !== 'reasoning'
+            && isCodeMaintenanceText(msg.content)) return null;
           const gid = actionGroupOf.get(msg.id);
           if (gid) {
             // Part of a completed turn's "行动过程" group.
@@ -1393,23 +1830,8 @@ export default function ConversationView({
                 }}
               >
                 {isHeader && (
-                  <div className="px-2">
-                    <button
-                      data-action-process-toggle={gid}
-                      onClick={() => toggleActions(gid)}
-                      className="flex items-center gap-1.5 text-sm text-text-secondary/60 hover:text-text-secondary transition-colors"
-                    >
-                      <span>{t('actionsTitle')}</span>
-                      {actionGroupDurationSec.get(gid) != null && (
-                        <span>· {formatThinkDuration(actionGroupDurationSec.get(gid)!)}</span>
-                      )}
-                      <ChevronRightIcon
-                        size={markSize}
-                        className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
-                      />
-                    </button>
-                    <div className="mt-2 border-b border-border/60" />
-                  </div>
+                  <ActionProcessHeader id={gid} expanded={expanded} onToggle={() => toggleActions(gid)}
+                    markSize={markSize} duration={formatThinkDuration(actionGroupDurationSec.get(gid)!)} />
                 )}
                 {content && <div className={isHeader ? 'mt-3' : ''}>{content}</div>}
               </div>
@@ -1419,11 +1841,12 @@ export default function ConversationView({
         }
 
         if (msg.role === 'user') {
+          const pending = msg.id === pendingHumming?.id ? pendingHumming : undefined;
           const hasText = Boolean(msg.content.trim());
           const imageOnly = !hasText && Boolean(msg.images?.length);
-          const rollbackButtonEnabled = !isMobile || imageOnly || longPressedId === msg.id;
+          const rollbackButtonEnabled = !pending && (!isMobile || imageOnly || longPressedId === msg.id);
           const rollbackButton = (
-            <div className={`absolute -top-2.5 -right-2.5 transition-opacity ${
+            <div className={`absolute -right-2.5 transition-opacity ${hasText || imageOnly ? '-top-2.5' : 'bottom-2.5'} ${
               isMobile
                 ? (rollbackButtonEnabled ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none')
                 : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
@@ -1447,21 +1870,61 @@ export default function ConversationView({
                 </div>
               )}
               <div
-                className="flex justify-end items-end gap-1.5 animate-fade-in group"
+                data-selected-choice={msg.selectedChoice || undefined}
+                className={`flex justify-end items-end gap-1.5 group ${msg.selectedChoice ? 'conversation-selected-choice' : 'animate-fade-in'}`}
               >
                 <div
-                  className={`relative flex max-w-[85%] flex-col items-end gap-2 ${bodyText} text-text-primary${
+                  className={`relative flex min-w-0 max-w-[85%] flex-col items-end gap-2 ${bodyText} text-text-primary${
                     isMobile ? ' mobile-rollback-bubble-no-select' : ''
                   }`}
                   data-rollback-bubble={msg.id}
                   onCopy={handleUserBubbleCopy}
-                  {...getMobileRollbackBubbleProps(msg.id)}
+                  {...(!pending ? getMobileRollbackBubbleProps(msg.id) : {})}
                 >
-                  {Boolean(msg.images?.length) && <div className="relative max-w-full"><div className="[&>div]:justify-end [&>div]:py-0"><MessageImages images={msg.images} /></div>{imageOnly && rollbackButton}</div>}
-                  {hasText && <div className="relative max-w-full rounded-[6px] bg-message-user px-3 py-2"><UserMessageBubble content={msg.content} />{rollbackButton}</div>}
+                  {Boolean(msg.images?.length) && (
+                    <div className="relative max-w-full">
+                      <div className="[&>div]:justify-end [&>div]:py-0"><MessageImages images={msg.images} /></div>
+                      {imageOnly && !pending && rollbackButton}
+                    </div>
+                  )}
+                  <MessageHummingCards humming={msg.humming} pending={pending} ownerKey={ownerKey} />
+                  {hasText && (
+                    <div className="relative max-w-full rounded-[6px] bg-message-user px-3 py-2">
+                      <UserMessageBubble content={msg.content} />
+                      {!pending && rollbackButton}
+                    </div>
+                  )}
+                  {!hasText && !imageOnly && !pending && <div className="relative">{rollbackButton}</div>}
                 </div>
               </div>
             </Fragment>
+          );
+        }
+
+        if (loadingTurnAssistantIds.has(msg.id) && msg.id !== liveReplyMessageId
+          && !msg.code && isCodeMaintenanceText(msg.content)) return null;
+
+        // A hand edit the next turn saved as a version: the same widget the
+        // live draft segment shows, now kept in its place in the reading.
+        if (msg.manualEdit) {
+          const revision = msg.revisionId ? revisionsById.get(msg.revisionId) : undefined;
+          if (!revision) return null;
+          return (
+            <div key={msg.id} data-message-id={msg.id} className="flex justify-start items-start animate-fade-in">
+              <div className="w-full rounded-xl px-2 pb-2">
+                <CodeDiffView
+                  messageId={msg.id}
+                  revision={revision}
+                  variant="draft"
+                  expanded={expandedCode.has(msg.id)}
+                  onToggle={() => toggleCode(msg.id)}
+                  playing={soundingSegmentId === msg.id}
+                  starting={startingSegmentId === msg.id}
+                  onPlay={onPlaySegment ? () => onPlaySegment(msg.id, revision.afterCode) : undefined}
+                  onStop={onStopCode}
+                />
+              </div>
+            </div>
           );
         }
 
@@ -1471,38 +1934,66 @@ export default function ConversationView({
         // hanging space below the bubble for them — only apply to the turn's
         // final bubble; on intermediate narration the margin would just read
         // as a dead gap between paragraphs.
-        const showsTurnActions =
-          turnFinalAssistantIds.has(msg.id) && !loadingTurnAssistantIds.has(msg.id);
-        const stepwiseChoice = msg.inputMode === 'choice' ? parseStepwiseChoice(msg.content) : null;
+        const isLiveAssistant = loadingTurnAssistantIds.has(msg.id);
+        const showsTurnActions = turnFinalAssistantIds.has(msg.id) && !isLiveAssistant;
+        const replyCode = isLiveAssistant ? undefined : msg.code;
+        // Keys wait for the reply to land: mid-stream text is still changing.
+        const replyVersion = isLiveAssistant ? undefined : replyVersionOf(msg.id);
+        // Notes sound on the reply's version even when it is too short to time.
+        const replyNoteCode = isLiveAssistant ? undefined
+          : takeVersions.get(msg.id)?.code ?? (settledDraft.trim() ? settledDraft : undefined);
+        // Options answer the take they were offered on. A hand edit since (its widget
+        // is showing) moves the piece away from that take, so they step aside, and
+        // come back if the edit is undone.
+        const choiceHandler = msg === latestConversationMessage && !turnInProgress && !isVideoMode && !hasDraftSegment
+          ? onSelectChoice : undefined;
+        const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(msg.content) : null;
+        const analyzedHumming = showsTurnActions
+          ? messages.slice(0, messageIndex).findLast(message => message.role === 'user')?.humming
+          : undefined;
         const previousMessage = messages[messageIndex - 1];
         const previousActionGroupId = previousMessage
-          ? actionGroupOf.get(previousMessage.id)
+          ? routerProcess.groupOf.get(previousMessage.id) ?? actionGroupOf.get(previousMessage.id)
           : undefined;
         const followsCollapsedActionGroup =
           previousActionGroupId !== undefined && !expandedActions.has(previousActionGroupId);
-        const assistantStyle: CSSProperties = {
-          /* The turn filler reserves the room the turn anchor needs below the
-             reading's last block. Once a manual edit is standing at the tail,
-             that block is the edit's, not this reply's — so the reservation
-             goes with it. Held here as well as there, the reply would push the
-             segment a whole viewport down the page. */
-          ...(msg.id === lastMessageId && !hasDraftSegment && !isVideoMode && turnAnchorActive && !isLoading
-            ? { minHeight: assistantFillerMinHeight }
-            : {}),
-        };
         return (
           <div
             key={msg.id}
             // items-start keeps the bubble (and its hanging action buttons)
             // at content height when the turn filler stretches the row
             className={`flex justify-start items-start animate-fade-in group${showsTurnActions ? ' mb-16' : ''}`}
-            style={assistantStyle}
           >
             <div data-message-id={msg.id} className={`relative w-full rounded-xl px-2 pb-2 ${bodyText} bg-transparent text-text-primary ${
               followsCollapsedActionGroup ? 'pt-0' : 'pt-2'
             }`}>
-              <MarkdownText content={stepwiseChoice?.content ?? msg.content} />
-              {msg.code && msg.revisionId && revisionsById.has(msg.revisionId) && (
+              {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} />}
+              <ChordPlayContext.Provider value={replyNoteCode !== undefined && onPlayChord
+                ? (name) => onPlayChord(replyNoteCode, name)
+                : null}>
+              <NotePlayContext.Provider value={replyNoteCode !== undefined && onPlayNote
+                ? ({ note, layer }) => (layer ? onPlayNote(replyNoteCode, note, layer) : onPlayNote(replyNoteCode, note))
+                : null}>
+              <SoundPlayContext.Provider value={replyNoteCode !== undefined && onPlaySound
+                ? (layer) => onPlaySound(replyNoteCode, layer)
+                : null}>
+              <CandidateSoundPlayContext.Provider value={isLiveAssistant || isVideoMode ? null : onPlayCandidateSound ?? null}>
+              <BarSeekContext.Provider value={replyVersion && onSeekBar
+                ? (bar) => onSeekBar(replyVersion.segmentId, replyVersion.code, bar)
+                : null}>
+                <MarkdownText liveBatch={isLiveAssistant}
+                  completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
+                  barTiming={onSeekBar ? replyVersion?.timing : null}
+                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
+              </BarSeekContext.Provider>
+              </CandidateSoundPlayContext.Provider>
+              </SoundPlayContext.Provider>
+              </NotePlayContext.Provider>
+              </ChordPlayContext.Provider>
+              {stepwiseChoice && choiceHandler && (
+                <StepwiseChoices options={stepwiseChoice.options} isMobile={isMobile} onSelect={choiceHandler} barTiming={replyVersion?.timing} />
+              )}
+              {replyCode && msg.revisionId && revisionsById.has(msg.revisionId) && (
                 <CodeDiffView
                   messageId={msg.id}
                   revision={revisionsById.get(msg.revisionId)!}
@@ -1521,9 +2012,9 @@ export default function ConversationView({
                   onStop={onStopCode}
                 />
               )}
-              {msg.code && (!msg.revisionId || !revisionsById.has(msg.revisionId)) && (() => {
+              {replyCode && (!msg.revisionId || !revisionsById.has(msg.revisionId)) && (() => {
                 const isExpanded = expandedCode.has(msg.id);
-                const code = msg.code;
+                const code = replyCode;
                 const lineCount = code.split('\n').length;
                 // Hoisted out of the play key below: the firmer edge is worn by
                 // the whole widget, not just the key that started it.
@@ -1637,47 +2128,22 @@ export default function ConversationView({
           bubble, no retry, no branch: nothing generated this, so there is no
           turn to run again. */}
       {draftRevision && (
-        <div
-          ref={draftSegmentRef}
-          // items-start holds the segment at the top of the row when the turn
-          // filler stretches it — the same arrangement the assistant block uses.
-          className={`flex justify-start items-start${restoredDraft ? '' : ' animate-fade-in'}`}
-          style={!isVideoMode && turnAnchorActive && !isLoading
-            ? { minHeight: assistantFillerMinHeight }
-            : undefined}
-        >
+        <div className={`flex justify-start items-start${restoredDraft ? '' : ' animate-fade-in'}`}>
           {renderManualEdit(draftRevision, !restoredDraft)}
         </div>
       )}
 
-      {/* No bottom margin here (unlike the assistant block): the full outer
-          height goes to content, so the reasoning window can reach down —
-          turnFillerHeight keeps the swap with the final reply neutral */}
+      {/* Reserve space below the user while the turn is still running. */}
       {isLoading && (
         <div
           className="animate-fade-in flex flex-col"
-          style={!isVideoMode ? { height: turnFillerHeight } : undefined}
+          style={isVideoMode ? undefined : reasoningWindowExpanded ? { height: turnFillerHeight } : { minHeight: turnFillerHeight }}
         >
-          <div className="flex items-start gap-1.5 px-1.5 shrink-0">
-            <ThinkingLottieSuspense className="w-5 h-5 flex-shrink-0" />
-            {reasoningWindowAvailable ? (
-              <button
-                data-live-reasoning-toggle
-                onClick={() => setReasoningCollapsed((v) => !v)}
-                aria-expanded={reasoningWindowExpanded}
-                className={`flex min-w-0 items-center gap-1.5 text-left ${bodyText} text-text-primary transition-colors hover:text-text-secondary`}
-                title={reasoningWindowExpanded ? t('collapseReasoning') : t('expandReasoning')}
-              >
-                <span data-live-reasoning-label className="min-w-0">{liveStatusLabel}</span>
-                <ChevronRightIcon
-                  size={18}
-                  className={`flex-shrink-0 transition-transform ${reasoningWindowExpanded ? 'rotate-90' : ''}`}
-                />
-              </button>
-            ) : (
-              <div className={`min-w-0 ${bodyText} text-text-primary`}>{liveStatusLabel}</div>
-            )}
-          </div>
+          {liveReply && !liveReplyMessageId && (
+            <div className={`shrink-0 px-2 ${bodyText} text-text-primary`} data-live-router-reply data-live-batch-text>
+              <MarkdownText content={visibleReplyText(liveReply)} completeBlocksOnly={onlyCompleteLiveBlocks} />
+            </div>
+          )}
           {reasoningWindowExpanded && streamingReasoningMsg && (
             // flex-1 (rather than a calc'd height) fills exactly whatever
             // room the fixed height above leaves after the indicator row.
@@ -1686,7 +2152,7 @@ export default function ConversationView({
             // min-h-0 lets it size below its content's natural height, which
             // is what lets the scroll box's own h-full resolve to a real,
             // clipped value instead of just growing to fit the streamed text.
-            <div className="relative mt-3 w-full px-2 flex-1 min-h-0 animate-fade-in">
+            <div className="relative w-full px-2 flex-1 min-h-0 animate-fade-in">
               <div
                 // Keyed by the reasoning it shows, so each one opens at its own
                 // beginning. A turn runs many of these, and two land back to
@@ -1694,17 +2160,17 @@ export default function ConversationView({
                 // `validate` or `commit` — neither of which puts a message in
                 // the stream, so nothing breaks the reasoning run and the
                 // window is never unmounted. Reused, it would carry the last
-                // window's scroll into the new one: with nothing following the
-                // stream any more, the reader would be handed a box already
-                // scrolled past text they have not seen — or, once the browser
-                // clamps that offset against shorter content, the empty tail
-                // below it.
+                // window's scroll and manual-follow state into the new one.
                 key={streamingReasoningMsg.id}
                 ref={reasoningScrollRef}
                 onScroll={(e) => {
-                  setReasoningOverflows(
-                    reasoningTailBelowFold(e.currentTarget) > REASONING_BOTTOM_EPS,
-                  );
+                  const box = e.currentTarget;
+                  const behind = reasoningTailBelowFold(box) > REASONING_BOTTOM_EPS;
+                  const follow = reasoningFollowRef.current;
+                  if (follow?.box === box && Math.abs(follow.top - box.scrollTop) > FOLLOW_RESUME_EPS) {
+                    follow.following = !behind;
+                  }
+                  setReasoningOverflows(behind);
                 }}
                 // Stop boundary gestures from moving the outer conversation,
                 // whose next streamed update would otherwise snap it back.
@@ -1723,8 +2189,7 @@ export default function ConversationView({
                     claims there is more to read. */}
                 <div aria-hidden style={{ height: 'calc(100% - 1lh)' }} />
               </div>
-              {/* Offered whenever streamed text sits below the fold — which,
-                  with nothing following the stream, is most of a long answer.
+              {/* Offered when the reader has scrolled back from the live end.
                   Opaque on the conversation surface so the line it overlays
                   stays hidden rather than showing through it. */}
               {reasoningOverflows && (
@@ -1741,9 +2206,16 @@ export default function ConversationView({
               )}
             </div>
           )}
+          {sampleSearchSummary && sampleSearchSummary.length > 0 && (
+            <div data-live-batch-text className="shrink-0 px-2">
+              <SampleSearchSummary key={liveStatus?.id} items={sampleSearchSummary} />
+            </div>
+          )}
+          {loadingStatus}
         </div>
       )}
 
+      <div ref={liveRevealOverlayRef} aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 !m-0" />
       <div className="h-6" />
       </div>
       <div
@@ -1754,6 +2226,21 @@ export default function ConversationView({
         data-conversation-edge-fade="bottom"
         className="conversation-edge-fade conversation-edge-fade--bottom"
       />
+      {/* Offered while a turn is streaming and the reader has scrolled away
+          from the live output: one press resumes following it. Same disc as
+          the reasoning window's, above the bottom fade. */}
+      {turnInProgress && outputBelowView && !isVideoMode && (
+        <button
+          type="button"
+          data-conversation-jump-latest
+          onClick={jumpToLatestOutput}
+          aria-label={t('jumpToLatest')}
+          title={t('jumpToLatest')}
+          className="reasoning-jump-latest animate-fade-in absolute bottom-3 left-1/2 z-40 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border text-text-secondary shadow-[0_2px_8px_rgba(0,0,0,0.25)] transition-colors hover:text-text-primary"
+        >
+          <ChevronDownIcon size={18} />
+        </button>
+      )}
     </div>
   );
 }

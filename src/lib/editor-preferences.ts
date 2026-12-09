@@ -176,15 +176,7 @@ export function getFontSize(): number | null {
 export function setEditorFontSize(size: number, save = true): void {
   if (typeof window === "undefined") return;
 
-  const styleId = "vibe-editor-font-size";
-  let el = document.getElementById(styleId) as HTMLStyleElement | null;
-  if (!el) {
-    el = document.createElement("style");
-    el.id = styleId;
-    document.head.appendChild(el);
-  }
-
-  el.innerHTML = `.cm-editor .cm-content, .cm-editor .cm-gutters { font-size: ${size}px !important; }`;
+  document.documentElement.style.setProperty("--code-editor-font-size", `${size}px`);
 
   if (save) localStorage.setItem(STORAGE_KEYS.fontSize, String(size));
 }
