@@ -757,6 +757,32 @@ describe('ChatInput thinking level focus decoupling', () => {
 
     expect(document.activeElement).toBe(textarea);
   });
+
+  it('does not auto-focus on mobile mount when focusTrigger is already set, but focuses when it increments', () => {
+    mobileState.value = true;
+    const baseProps = {
+      isLoading: false,
+      engineReady: true,
+      engineStatus: 'ready' as const,
+      onSendText: vi.fn(),
+      onReinitEngine: vi.fn(),
+    };
+    const { container, root } = renderChatInput({ ...baseProps, focusTrigger: 1 });
+    roots.push(root);
+
+    try {
+      const textarea = container.querySelector('textarea');
+      expect(textarea).not.toBeNull();
+      expect(document.activeElement).not.toBe(textarea);
+
+      act(() => {
+        root.render(<ChatInput {...baseProps} focusTrigger={2} />);
+      });
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      mobileState.value = false;
+    }
+  });
 });
 
 describe('ChatInput guide preset on a phone', () => {

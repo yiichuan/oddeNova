@@ -516,11 +516,17 @@ export default function ChatInput({
     }
   }, [prefill, prefillImages, focusTrigger]);
 
+  const prevFocusTriggerRef = useRef(focusTrigger);
   useEffect(() => {
-    if (focusTrigger && textareaRef.current) {
-      focusComposer(textareaRef.current, preventKeyboardPan);
-    }
-  }, [focusTrigger, preventKeyboardPan]);
+    const changed = focusTrigger !== prevFocusTriggerRef.current;
+    prevFocusTriggerRef.current = focusTrigger;
+    if (!focusTrigger || !textareaRef.current) return;
+    // On mobile, remounting the composer for another session carries the last
+    // trigger value; do not auto-focus on mount and pop the soft keyboard over
+    // the conversation. Only focus when focusTrigger increments in place.
+    if (isMobile && !changed) return;
+    focusComposer(textareaRef.current, preventKeyboardPan);
+  }, [focusTrigger, isMobile, preventKeyboardPan]);
 
   const prevReplayRef = useRef<string | undefined>(undefined);
   useEffect(() => {
