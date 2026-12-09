@@ -259,12 +259,10 @@ vi.mock('../hooks/useModelSettingsDraft', () => ({
 vi.mock('../hooks/useLayout', () => ({
   VIZ_DIVIDER_HEIGHT: 6,
   useLayout: () => ({
-    isMobile: mocks.isMobile, keyboardHeight: 0, sidebarWidth: 0, sidebarCollapsed: false, vizHeight: 0, isDragging: false,
+    isMobile: mocks.isMobile, sidebarWidth: 0, sidebarCollapsed: false, vizHeight: 0, isDragging: false,
     vizCollapsed: false, toggleVizCollapsed: vi.fn(),
     mainRef: { current: null }, topActionsRef: { current: null }, hDragHandlers: {}, vDragHandlers: {},
     codeSheetOpen: false, setCodeSheetOpen: mocks.setCodeSheetOpen, navDrawerOpen: false, setNavDrawerOpen: vi.fn(),
-    mobileFocusedArea: null, shouldLiftBottomBar: false,
-    handleChatFocusChange: vi.fn(), handleCodeFocusChange: vi.fn(),
   }),
 }));
 vi.mock('../lib/session-storage', () => ({
@@ -1873,6 +1871,7 @@ describe('App session sync boundaries', () => {
     mocks.cloudLibrary.history.items = [{ id: 's-1', title: 'Session', updatedAt: 1 }];
     mocks.cloudLibrary.history.initialStatus = 'ready';
     await renderApp();
+    const activeStudio = () => container.querySelector('[data-mobile-studio-viewport="active"]');
 
     /* A phone navigates from the drawer: there is no PrimaryNav on this layout,
        and these rows are the only way to either gallery. */
@@ -1888,6 +1887,7 @@ describe('App session sync boundaries', () => {
     };
 
     expect(mocks.historyProps?.currentId).toBe('s-1');
+    expect(activeStudio()).not.toBeNull();
 
     /* The studio stays mounted behind a gallery and keeps holding the
        conversation — which is what the list used to read, and why a row stayed
@@ -1895,10 +1895,12 @@ describe('App session sync boundaries', () => {
        nothing switches away, nothing is cleared. */
     await goToGallery(t('navFavorites'));
     expect(mocks.historyProps?.currentId).toBeNull();
+    expect(activeStudio()).toBeNull();
     expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
 
     await goToGallery(t('navFeatured'));
     expect(mocks.historyProps?.currentId).toBeNull();
+    expect(activeStudio()).toBeNull();
     expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
 
     // Picking a row out of the drawer carries the shell back to the studio
@@ -1908,6 +1910,7 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
     expect(mocks.historyProps?.currentId).toBe('s-1');
+    expect(activeStudio()).not.toBeNull();
   });
 
   it.each(['s("bd sd")', ''])(
@@ -2169,6 +2172,47 @@ describe('App session sync boundaries', () => {
         isGreeting: true,
       })],
     });
+  });
+
+  it('keeps the mobile studio inside the visual viewport as the keyboard opens and closes', async () => {
+    mocks.isMobile = true;
+    const viewport = Object.assign(new EventTarget(), {
+      offsetTop: 0,
+      offsetLeft: 0,
+      width: 390,
+      height: 780,
+    });
+    vi.stubGlobal('visualViewport', viewport);
+    try {
+      await renderApp();
+      const studio = container.querySelector<HTMLElement>('[data-mobile-studio-viewport="active"]')!;
+      const composer = studio.querySelector<HTMLElement>('[data-mobile-bottom-bar]')!;
+      expect(studio.querySelector('[data-testid="mobile-code-key"]')).not.toBeNull();
+      expect(studio.style.height).toBe('780px');
+
+      act(() => {
+        viewport.height = 455;
+        viewport.dispatchEvent(new Event('resize'));
+      });
+      expect(studio.style.height).toBe('455px');
+
+      act(() => {
+        viewport.offsetTop = 84;
+        viewport.dispatchEvent(new Event('scroll'));
+      });
+      expect(studio.style.top).toBe('84px');
+      expect(composer.style.transform).toBe('');
+
+      act(() => {
+        viewport.offsetTop = 0;
+        viewport.height = 780;
+        viewport.dispatchEvent(new Event('resize'));
+      });
+      expect(studio.style.top).toBe('0px');
+      expect(studio.style.height).toBe('780px');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   /* The phone keeps the code behind one key, so the key has to say whether

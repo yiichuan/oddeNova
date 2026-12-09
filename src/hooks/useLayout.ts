@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Dispatch, PointerEventHandler, RefObject, SetStateAction } from 'react';
 import { useIsMobile } from './useIsMobile';
-import { useKeyboardHeight } from './useKeyboardHeight';
 
 const SIDEBAR_RATIO_DEFAULT = 0.25;
 const SIDEBAR_RATIO_MIN = 0.20;
@@ -35,7 +34,6 @@ export interface PointerDragHandlers {
 
 export interface UseLayoutReturn {
   isMobile: boolean;
-  keyboardHeight: number;
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   vizHeight: number;
@@ -51,26 +49,19 @@ export interface UseLayoutReturn {
   /** The full-height navigation drawer that slides in from the left. */
   navDrawerOpen: boolean;
   setNavDrawerOpen: Dispatch<SetStateAction<boolean>>;
-  mobileFocusedArea: 'chat' | 'code' | null;
-  shouldLiftBottomBar: boolean;
-  handleChatFocusChange: (focused: boolean) => void;
-  handleCodeFocusChange: (focused: boolean) => void;
 }
 
 /**
  * Owns App's layout chrome: the resizable desktop sidebar/viz split (pointer
- * drag + window-resize clamping) and the mobile drawer / keyboard-focus state.
+ * drag + window-resize clamping) and the mobile overlays.
  * Orthogonal to audio and conversation — extracted so App reads as orchestration.
  */
 export function useLayout(): UseLayoutReturn {
   const isMobile = useIsMobile();
-  const keyboardHeight = useKeyboardHeight();
 
   // ── Mobile chrome ──────────────────────────────────────────────────────────
   const [codeSheetOpen, setCodeSheetOpen] = useState(false);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
-  const [mobileFocusedArea, setMobileFocusedArea] = useState<'chat' | 'code' | null>(null);
-  const shouldLiftBottomBar = mobileFocusedArea === 'chat' && keyboardHeight > 0;
 
   // Either overlay covers the page outright, so the page behind it must not be
   // the thing that scrolls under a drag meant for the panel on top.
@@ -79,27 +70,6 @@ export function useLayout(): UseLayoutReturn {
     document.body.style.overflow = codeSheetOpen || navDrawerOpen ? 'hidden' : '';
     return () => { document.body.style.overflow = ''; };
   }, [codeSheetOpen, isMobile, navDrawerOpen]);
-
-  useEffect(() => {
-    if (!isMobile || keyboardHeight > 0) return;
-    // Clear focus sync when leaving mobile / the keyboard closes; deliberate effect-driven reset.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setMobileFocusedArea(null);
-  }, [isMobile, keyboardHeight]);
-
-  const handleChatFocusChange = useCallback((focused: boolean) => {
-    setMobileFocusedArea((current) => {
-      if (focused) return 'chat';
-      return current === 'chat' ? null : current;
-    });
-  }, []);
-
-  const handleCodeFocusChange = useCallback((focused: boolean) => {
-    setMobileFocusedArea((current) => {
-      if (focused) return 'code';
-      return current === 'code' ? null : current;
-    });
-  }, []);
 
   // ── Desktop split ──────────────────────────────────────────────────────────
   const [sidebarWidth, setSidebarWidth] = useState(() => window.innerWidth * SIDEBAR_RATIO_DEFAULT);
@@ -217,7 +187,6 @@ export function useLayout(): UseLayoutReturn {
 
   return {
     isMobile,
-    keyboardHeight,
     sidebarWidth,
     sidebarCollapsed,
     vizHeight,
@@ -231,9 +200,5 @@ export function useLayout(): UseLayoutReturn {
     setCodeSheetOpen,
     navDrawerOpen,
     setNavDrawerOpen,
-    mobileFocusedArea,
-    shouldLiftBottomBar,
-    handleChatFocusChange,
-    handleCodeFocusChange,
   };
 }

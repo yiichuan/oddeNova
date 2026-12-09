@@ -55,6 +55,145 @@ function getSubmitButton(container: HTMLElement): HTMLButtonElement {
   return button;
 }
 
+describe('ChatInput keyboard viewport on iOS', () => {
+  it('focuses a tap without native scrolling and leaves drag and focused gestures alone', () => {
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone');
+    const frames = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    mobileState.value = true;
+    const { container, root } = renderChatInput();
+    const textarea = container.querySelector('textarea')!;
+    const focus = vi.spyOn(textarea, 'focus');
+    const start = () => textarea.dispatchEvent(Object.assign(new Event('touchstart'), { touches: [{}] }));
+    const end = () => {
+      const event = new Event('touchend', { cancelable: true });
+      textarea.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    try {
+      start();
+      textarea.dispatchEvent(new Event('touchmove'));
+      expect(end()).toBe(false);
+      expect(focus).not.toHaveBeenCalled();
+
+      act(() => {
+        start();
+        expect(end()).toBe(true);
+      });
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.style.transform).toBe('translateY(-100vh)');
+      act(() => frames.mock.calls.at(-1)?.[0](0));
+      expect(textarea.style.transform).toBe('');
+
+      start();
+      expect(end()).toBe(false);
+      expect(focus).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      frames.mockRestore();
+      userAgent.mockRestore();
+      mobileState.value = false;
+    }
+  });
+
+  it('tolerates small touch jitter within tap slop and cancels beyond it', () => {
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone');
+    const frames = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1);
+    mobileState.value = true;
+    const { container, root } = renderChatInput();
+    const textarea = container.querySelector('textarea')!;
+    const focus = vi.spyOn(textarea, 'focus');
+    const touch = (type: string, x: number, y: number) =>
+      textarea.dispatchEvent(Object.assign(new Event(type), { touches: [{ clientX: x, clientY: y }] }));
+    const end = () => {
+      const event = new Event('touchend', { cancelable: true });
+      textarea.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    try {
+      // Movement beyond slop cancels tap
+      touch('touchstart', 100, 100);
+      touch('touchmove', 100, 120);
+      expect(end()).toBe(false);
+      expect(focus).not.toHaveBeenCalled();
+
+      // Micro-jitter within slop still focuses without native scroll
+      act(() => {
+        touch('touchstart', 100, 100);
+        touch('touchmove', 103, 102);
+        expect(end()).toBe(true);
+      });
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+      act(() => frames.mock.calls.at(-1)?.[0](0));
+      expect(textarea.style.transform).toBe('');
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      frames.mockRestore();
+      userAgent.mockRestore();
+      mobileState.value = false;
+    }
+  });
+
+  it('skips transform when disabled and restores original transform across re-entrant focuses', () => {
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone');
+    const queue = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextId++;
+      queue.set(id, cb);
+      return id;
+    });
+    const cancelRaf = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      queue.delete(id);
+    });
+    mobileState.value = true;
+    const disabledRender = renderChatInput({ isLoading: true });
+    const enabledRender = renderChatInput();
+
+    try {
+      const disabledTextarea = disabledRender.container.querySelector('textarea')!;
+      const disabledCard = disabledRender.container.querySelector('.chat-input-surface')!;
+      act(() => {
+        disabledCard.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(disabledTextarea.style.transform).toBe('');
+      expect(raf).not.toHaveBeenCalled();
+
+      const textarea = enabledRender.container.querySelector('textarea')!;
+      const card = enabledRender.container.querySelector('.chat-input-surface')!;
+      act(() => {
+        card.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(textarea.style.transform).toBe('translateY(-100vh)');
+
+      act(() => {
+        textarea.blur();
+        card.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(cancelRaf).toHaveBeenCalledTimes(1);
+      expect(queue.size).toBe(1);
+
+      act(() => {
+        for (const cb of [...queue.values()]) cb(0);
+      });
+      expect(textarea.style.transform).toBe('');
+    } finally {
+      act(() => disabledRender.root.unmount());
+      disabledRender.container.remove();
+      act(() => enabledRender.root.unmount());
+      enabledRender.container.remove();
+      raf.mockRestore();
+      cancelRaf.mockRestore();
+      userAgent.mockRestore();
+      mobileState.value = false;
+    }
+  });
+});
+
 describe('ChatInput engine initialization status', () => {
   const roots: Root[] = [];
 

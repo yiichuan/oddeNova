@@ -17,6 +17,34 @@ import type { HummingAttachment } from '../../types/humming';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useTypewriter } from '../../hooks/useTypewriter';
 
+const TAP_SLOP_PX = 10;
+const pendingTransformRestores = new WeakMap<HTMLTextAreaElement, { rafId: number; previousTransform: string }>();
+
+function focusComposer(textarea: HTMLTextAreaElement, preventKeyboardPan: boolean) {
+  if (textarea === document.activeElement || textarea.disabled) return;
+  if (!preventKeyboardPan || textarea.readOnly) {
+    textarea.focus();
+    return;
+  }
+
+  // WebKit can center the field while opening the keyboard even with preventScroll.
+  // Move only its focus geometry for that operation, then restore it before paint.
+  const pending = pendingTransformRestores.get(textarea);
+  const previousTransform = pending ? pending.previousTransform : textarea.style.transform;
+  if (pending) cancelAnimationFrame(pending.rafId);
+
+  textarea.style.transform = 'translateY(-100vh)';
+  try {
+    textarea.focus({ preventScroll: true });
+  } finally {
+    const rafId = requestAnimationFrame(() => {
+      pendingTransformRestores.delete(textarea);
+      textarea.style.transform = previousTransform;
+    });
+    pendingTransformRestores.set(textarea, { rafId, previousTransform });
+  }
+}
+
 const IMAGE_UPLOAD_CONCURRENCY = 3;
 type ImageUploadQueue = { jobs: Array<() => Promise<void>>; active: number; disposed: boolean };
 
@@ -295,6 +323,62 @@ export default function ChatInput({
   // Mobile has no Tab key, so the return key adopts the suggestion instead
   // (see onKeyDown), with a corresponding keycap beside the suggestion.
   const isMobile = useIsMobile();
+  const preventKeyboardPan = isMobile && (
+    /iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!preventKeyboardPan || !textarea) return;
+
+    let tapOrigin: { x: number; y: number } | null = null;
+    const startTap = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        tapOrigin = null;
+        return;
+      }
+      const touch = event.touches[0];
+      tapOrigin = { x: touch?.clientX ?? 0, y: touch?.clientY ?? 0 };
+    };
+    const trackMove = (event: TouchEvent) => {
+      if (!tapOrigin) return;
+      if (event.touches?.length !== 1) {
+        tapOrigin = null;
+        return;
+      }
+      const touch = event.touches[0];
+      if (touch.clientX === undefined || touch.clientY === undefined) {
+        tapOrigin = null;
+        return;
+      }
+      if (Math.hypot(touch.clientX - tapOrigin.x, touch.clientY - tapOrigin.y) > TAP_SLOP_PX) {
+        tapOrigin = null;
+      }
+    };
+    const cancelTap = () => { tapOrigin = null; };
+    const focusOnTap = (event: TouchEvent) => {
+      const wasTapping = tapOrigin !== null;
+      tapOrigin = null;
+      if (!wasTapping || !event.cancelable || event.defaultPrevented
+        || textarea.disabled || textarea.readOnly || textarea === document.activeElement) return;
+      event.preventDefault();
+      focusComposer(textarea, true);
+    };
+
+    textarea.addEventListener('touchstart', startTap, { passive: true });
+    textarea.addEventListener('touchmove', trackMove, { passive: true });
+    textarea.addEventListener('touchcancel', cancelTap);
+    textarea.addEventListener('contextmenu', cancelTap);
+    textarea.addEventListener('touchend', focusOnTap, { passive: false });
+    return () => {
+      textarea.removeEventListener('touchstart', startTap);
+      textarea.removeEventListener('touchmove', trackMove);
+      textarea.removeEventListener('touchcancel', cancelTap);
+      textarea.removeEventListener('contextmenu', cancelTap);
+      textarea.removeEventListener('touchend', focusOnTap);
+    };
+  }, [preventKeyboardPan]);
   // The mobile keycap only appears once the on-screen keyboard is requested.
   const [focused, setFocused] = useState(false);
 
@@ -612,7 +696,7 @@ export default function ChatInput({
     if (!(target instanceof Element)) return;
     if (target.closest('[data-chat-input-focus-ignore]')) return;
     if (target.closest('button, input, textarea, select, a[href], [contenteditable="true"]')) return;
-    textareaRef.current?.focus();
+    if (textareaRef.current) focusComposer(textareaRef.current, preventKeyboardPan);
   };
 
   const inputDisabled = (isLoading || moodPending || Boolean(humming?.isSubmitting))
