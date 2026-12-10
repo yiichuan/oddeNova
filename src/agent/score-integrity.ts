@@ -12,7 +12,7 @@
 // Layers that come into the run unchanged are left alone, so older pieces can
 // still be edited elsewhere.
 
-import { parseScore } from './parser';
+import { parseScore } from './parser.js';
 
 export type IntegrityIssue =
   | { kind: 'random'; track?: string; uses: string[] }

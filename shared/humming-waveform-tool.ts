@@ -42,10 +42,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function parseHummingModelRhythm(value: unknown): HummingModelRhythm | null {
   if (!isRecord(value) || Object.keys(value).some(key => key !== 'bpm' && key !== 'timeSignature')) return null;
-  const { bpm = null, timeSignature = null } = value;
+  const bpm = value.bpm ?? null;
+  const timeSignature = value.timeSignature ?? null;
   if (bpm !== null && (typeof bpm !== 'number' || !Number.isFinite(bpm) || bpm < 20 || bpm > 400)) return null;
   if (timeSignature !== null && (typeof timeSignature !== 'string' || !/^(?:[1-9]|1[0-9]|2[0-4])\/(?:2|4|8|16)$/.test(timeSignature))) return null;
-  return { bpm, timeSignature };
+  return { bpm: typeof bpm === 'number' ? bpm : null, timeSignature: typeof timeSignature === 'string' ? timeSignature : null };
 }
 
 export function parseHummingToolResult(value: unknown, durationSeconds: number) {
@@ -63,7 +64,7 @@ export function parseHummingToolResult(value: unknown, durationSeconds: number) 
       || typeof endSeconds !== 'number' || !Number.isFinite(endSeconds)
       || endSeconds <= startSeconds || endSeconds > durationSeconds
       || (uncertain !== undefined && typeof uncertain !== 'boolean')) return null;
-    notes.push({ pitchMidi, startSeconds, endSeconds, ...(uncertain ? { uncertain } : {}) });
+    notes.push({ pitchMidi, startSeconds, endSeconds, ...(uncertain === true ? { uncertain: true } : {}) });
     previousEnd = endSeconds;
   }
   return { notes, ...rhythm };

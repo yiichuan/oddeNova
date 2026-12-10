@@ -6,7 +6,7 @@
 // how the composer checks that the notes written are the notes meant; it
 // reports facts and judges nothing.
 
-import { layerName, type ScoreNote } from './abc-score';
+import { layerName, type ScoreNote } from './abc-score.js';
 
 export interface ReadoutInput {
   bars: number;

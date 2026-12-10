@@ -14,9 +14,9 @@
 // against the planned chord, the lead voice against the notes it names. They
 // never judge the music itself.
 
-import type { ScoreNote } from './abc-score';
-import { layerName } from './abc-score';
-import { midi } from './score-readout';
+import type { ScoreNote } from './abc-score.js';
+import { layerName } from './abc-score.js';
+import { midi } from './score-readout.js';
 
 export const DEVELOPMENTS = [
   'repeat', 'sequence', 'extend', 'contract', 'fragment', 'vary', 'augment', 'counterpoint', 'new', 'recap',

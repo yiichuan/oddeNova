@@ -11,15 +11,15 @@
 // to the code until its edit is folded back (see score-sync.ts). The user never
 // sees the score: it is the agent's working copy.
 
-import { layerName, type ScoreTrack } from './abc-score';
-import { parseScore } from './parser';
-import { normalizeTrack, wrapperOf } from './score-integrity';
+import { layerName, type ScoreTrack } from './abc-score.js';
+import { parseScore } from './parser.js';
+import { normalizeTrack, wrapperOf } from './score-integrity.js';
 
-export { wrapperOf } from './score-integrity';
-import type { NoteOverride, ScoreSource, SourceHeader } from './score-source-schema';
+export { wrapperOf } from './score-integrity.js';
+import type { NoteOverride, ScoreSource, SourceHeader } from './score-source-schema.js';
 
-export type { NoteOverride, ScoreSource, SourceHeader } from './score-source-schema';
-export { isScoreSource } from './score-source-schema';
+export type { NoteOverride, ScoreSource, SourceHeader } from './score-source-schema.js';
+export { isScoreSource } from './score-source-schema.js';
 
 const HEADER_FIELDS = ['T', 'M', 'L', 'Q', 'K'] as const;
 
