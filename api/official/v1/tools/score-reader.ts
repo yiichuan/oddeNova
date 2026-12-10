@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticateUser } from '../../../../server/session-utils.js';
 import { officialGlanceModel, readScoreImage, readScorePage, ScoreReaderError } from '../../../../server/score-reader.js';
+import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
+import { openRouterLimits } from '../../../../server/official-model-route.js';
+import { VisionError } from '../../../../server/official-vision.js';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
 
 export const config = { api: { bodyParser: false }, maxDuration: 120 };
@@ -61,16 +64,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return send(200, await readScorePage(url, signal, officialKey ? officialGlanceModel(officialKey) : undefined));
     }
     if (body?.action === 'image') {
-      const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-      if (!apiKey) return send(503, { code: 'not_configured' });
       phase = 'read_image';
+      const settings = await readConsoleSettings().catch(() => undefined);
+      if (!await takeOpenRouterRequest(auth.user.id, openRouterLimits(settings).dailyRequests)) {
+        return send(429, { code: 'vision_limit_reached' });
+      }
       const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]);
       const transcription = await readScoreImage({
         url,
         page: text(body.page, 2000),
         focus: text(body.focus, 600),
-        apiKey,
-        model: process.env.OPENROUTER_VISION_MODEL,
+        settings,
         signal,
       });
       return send(200, { transcription });
@@ -78,6 +82,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     send(400, { code: 'invalid_action' });
   } catch (error) {
     if (cancel.signal.aborted) return;
+    if (error instanceof VisionError) return send(error.status === 429 ? 429 : 502, { code: 'vision_failed' });
     if (error instanceof ScoreReaderError) return send(error.code === 'vision_failed' ? 502 : 422, { code: error.code, error: error.message });
     if (error instanceof DOMException && error.name === 'TimeoutError') return send(504, { code: 'timeout' });
     // A network failure's own code (a connect timeout, a refused or reset connection) says why the page could not be reached.

@@ -279,7 +279,7 @@ describe('runAgent conversationHistory pass-through', () => {
       expect(opts.preparedUserContent).toBe('Slow down the drums');
 
       await expect(runAgent('Read this new image', '', undefined, undefined, undefined, undefined, [image]))
-        .rejects.toThrow('Could not reach OpenRouter');
+        .rejects.toThrow('Image analysis is temporarily unavailable');
       expect(openAIChatCreateMock).toHaveBeenCalledTimes(1);
       expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
     } finally {

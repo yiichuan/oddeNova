@@ -3,15 +3,18 @@
 
 import { getAccessToken } from '../services/auth-service';
 
-export type ConsoleRole = 'router' | 'session' | 'samples' | 'intent' | 'humming';
+export type ConsoleRole = 'router' | 'session' | 'samples' | 'intent' | 'humming' | 'image' | 'score';
 export type SettingSource = 'console' | 'environment' | 'default';
 
 export interface ConsoleState {
   environment: string;
+  environmentGroup: 'production' | 'nonproduction';
+  officialVisionConfigured: boolean;
   storeConfigured: boolean;
   openRouterConfigured: boolean;
   roles: {
     role: ConsoleRole;
+    fallback?: boolean;
     model: string | null;
     providers: string[];
     source: SettingSource;
@@ -19,6 +22,8 @@ export interface ConsoleState {
   }[];
   limits: { dailyRequests: number; maxTokens: number; dailyRequestsSource: SettingSource; maxTokensSource: SettingSource };
   choices: { model: string; label: string; note?: string }[];
+  visionChoices: ConsoleState['choices'];
+  visionFallbackChoices: ConsoleState['choices'];
 }
 
 export interface ProbeResult {
@@ -52,7 +57,7 @@ async function call<T>(method: 'GET' | 'PUT' | 'POST', body?: unknown): Promise<
 
 export const consoleApi = {
   state: () => call<ConsoleState>('GET'),
-  setModel: (role: ConsoleRole, model: string | null, providers: string[]) => call<ConsoleState>('PUT', { kind: 'model', role, model, providers }),
+  setModel: (role: ConsoleRole, model: string | null, providers: string[], fallback?: boolean) => call<ConsoleState>('PUT', { kind: 'model', role, model, providers, fallback }),
   setLimits: (limits: { dailyRequests?: number | null; maxTokens?: number | null }) => call<ConsoleState>('PUT', { kind: 'limits', ...limits }),
-  test: (model: string, providers: string[]) => call<ProbeResult>('POST', { action: 'test', model, providers }),
+  test: (role: ConsoleRole, model: string, providers: string[], fallback?: boolean) => call<ProbeResult>('POST', { action: 'test', role, model, providers, fallback }),
 };
