@@ -179,6 +179,33 @@ describe('console API', () => {
     expect(await update('intent', 'deepseek:deepseek-flash')).toBe(400);
   });
 
+  it('reports the effective fallback models without offering fallback edits or probes', async () => {
+    authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
+    vi.stubEnv('OFFICIAL_SCORE_FALLBACK_MODEL', 'qwen:score-from-env');
+    const store = fakeStore([{ key: 'nonproduction.fallback.image', value: { model: 'qwen:previously-saved' } }]);
+    setConsoleClientForTests(store.client);
+    const state = makeRes();
+    await handleConsoleRequest(req('GET'), state as unknown as VercelResponse);
+    expect(state.body).toMatchObject({
+      roles: expect.arrayContaining([
+        expect.objectContaining({ role: 'image', fallback: true, model: 'qwen:previously-saved' }),
+        expect.objectContaining({ role: 'score', fallback: true, model: 'qwen:score-from-env' }),
+      ]),
+    });
+    expect(state.body).not.toHaveProperty('visionFallbackChoices');
+
+    for (const [method, options] of [
+      ['PUT', { kind: 'model', model: null }],
+      ['PUT', { kind: 'model', model: 'qwen:qwen4-max' }],
+      ['POST', { action: 'test', model: 'qwen:qwen4-max' }],
+    ] as const) {
+      const response = makeRes();
+      await handleConsoleRequest(req(method, { ...options, role: 'image', fallback: true }), response as unknown as VercelResponse);
+      expect(response.statusCode).toBe(400);
+    }
+    expect(store.calls).toEqual([]);
+  });
+
   it('saves only offered models, valid upstream names and whole-number limits', async () => {
     authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
     const store = fakeStore();
