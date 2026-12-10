@@ -25,7 +25,7 @@ function sessionWith(turnsDone: number, tail: ChatMessage[] = []): Session {
     const t = creationTurn(turn, 'zh');
     messages.push(
       msg('user', t.instruction),
-      msg('progress', t.reasoning, { progressKind: 'reasoning' }),
+      msg('progress', t.plan, { progressKind: 'router_progress', routerProgress: { kind: 'plan', title: t.plan } }),
       msg('assistant', t.reply, { code: t.code, revisionId: `r${turn}` }),
     );
   }
@@ -71,7 +71,7 @@ describe('first-creation session', () => {
 
   it('takes off what an unfinished turn left behind, and nothing else', () => {
     expect(withoutUnfinishedTurn(sessionWith(2))).toBeNull();
-    const cut = sessionWith(2, [msg('user', creationTurn(3, 'zh').instruction), msg('progress', '…', { progressKind: 'reasoning' })]);
+    const cut = sessionWith(2, [msg('user', creationTurn(3, 'zh').instruction), msg('progress', '…', { progressKind: 'router_progress', routerProgress: { kind: 'plan', title: '…' } })]);
     const trimmed = withoutUnfinishedTurn(cut);
     expect(trimmed?.messages).toEqual(sessionWith(2).messages.map((m, i) => ({ ...m, id: cut.messages[i].id, timestamp: cut.messages[i].timestamp })));
     expect(trimmed?.revisions?.map((r) => r.id)).toEqual(['r1', 'r2']);

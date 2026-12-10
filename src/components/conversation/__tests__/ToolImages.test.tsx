@@ -45,10 +45,9 @@ describe('score images on a tool row', () => {
     expect(stack.getAttribute('aria-expanded')).toBe('false');
     expect(row.textContent).toBe('4');
     expect(container.querySelector('[data-router-tool-image-list]')).toBeNull();
-    expect(container.querySelector('[data-router-tool-image-preview]')).toBeNull();
   });
 
-  it('opens the stack into every thumbnail, previews one, goes full screen, and closes the stack again', async () => {
+  it('opens the stack into every thumbnail, opens one full screen, and closes the stack again', async () => {
     await act(async () => { root.render(<RouterProgressView entry={entry} />); });
     const stack = container.querySelector('[data-router-tool-image-stack]')!;
     await click(stack);
@@ -57,11 +56,6 @@ describe('score images on a tool row', () => {
     expect([...thumbs].map(thumb => thumb.querySelector('img')?.getAttribute('src'))).toEqual([1, 2, 3, 4].map(n => page(n).url));
 
     await click(thumbs[1]);
-    const preview = container.querySelector('[data-router-tool-image-preview]');
-    expect(preview?.querySelector('img')?.getAttribute('src')).toBe(page(2).url);
-    expect(thumbs[1].getAttribute('aria-pressed')).toBe('true');
-
-    await click(preview);
     const viewer = document.querySelector('[data-router-tool-image-viewer]')!;
     expect(viewer.querySelector('img')?.getAttribute('src')).toBe(page(2).url);
     expect(viewer.textContent).toContain('2 / 4');
@@ -70,20 +64,15 @@ describe('score images on a tool row', () => {
     await click(viewer.querySelector('[aria-label="关闭预览"]'));
     expect(document.querySelector('[data-router-tool-image-viewer]')).toBeNull();
 
-    await click(container.querySelectorAll('[data-router-tool-image-list] button')[1]);
-    expect(container.querySelector('[data-router-tool-image-preview]')).toBeNull();
-
-    await click(container.querySelectorAll('[data-router-tool-image-list] button')[0]);
     await click(stack);
     expect(container.querySelector('[data-router-tool-image-list]')).toBeNull();
-    expect(container.querySelector('[data-router-tool-image-preview]')).toBeNull();
   });
 
-  it('shows a single image as its own thumbnail', async () => {
+  it('shows a single image as its own thumbnail that opens full screen', async () => {
     await act(async () => { root.render(<RouterProgressView entry={{ ...entry, images: [page(1)] }} />); });
     expect(container.querySelector('[data-router-tool-image-stack]')).toBeNull();
     await click(container.querySelector('[data-router-tool-images] button'));
-    expect(container.querySelector('[data-router-tool-image-preview] img')?.getAttribute('src')).toBe(page(1).url);
+    expect(document.querySelector('[data-router-tool-image-viewer] img')?.getAttribute('src')).toBe(page(1).url);
   });
 
   it('leaves out an image the site will not serve', async () => {

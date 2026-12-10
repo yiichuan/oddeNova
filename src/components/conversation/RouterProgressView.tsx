@@ -1,6 +1,6 @@
 import { CircleCheck, Cog, Ear, FileCheck, FileMusic, FilePenLine, Glasses, Globe, Search } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { ToolImagePreview, ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
+import { ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
 import { t, zh } from '../../lib/i18n';
 import { ChevronRightIcon } from '../icons';
@@ -175,14 +175,10 @@ export default function RouterProgressView({ entry, live = false, durationLabel 
 /** A tool step: its title, what it found, the pages it drew on and the score images it found or read. */
 function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live: boolean; label: string; toolText: string }) {
   const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
-  const [previewed, setPreviewed] = useState<number | null>(null);
   const [stackOpen, setStackOpen] = useState(false);
   const [viewing, setViewing] = useState<number | null>(null);
   const images = (entry.images ?? []).filter(image => !broken.has(image.url));
-  const preview = previewed === null ? undefined : images[previewed];
   const listed = stackOpen && images.length > 1;
-  // A thumbnail shows its image at the text's width; a second click puts it away.
-  const select = (index: number) => setPreviewed(current => current === index ? null : index);
   const markBroken = (url: string) => setBroken(current => new Set(current).add(url));
   return (
     <div data-router-progress={entry.kind} data-live-router-progress={live || undefined}
@@ -191,21 +187,18 @@ function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live
         <ToolIcon entry={entry} />
         <span className="min-w-0"><MusicText text={label} /></span>
         {images.length > 0 && (
-          <ToolThumbnails images={images} expanded={listed} selected={preview ? previewed : null}
-            // Closing the stack also puts away the image opened from it.
-            onToggle={() => { if (listed) setPreviewed(null); setStackOpen(!listed); }}
-            onSelect={select} onBroken={markBroken} />
+          <ToolThumbnails images={images} expanded={listed} onToggle={() => setStackOpen(!listed)}
+            onOpen={setViewing} onBroken={markBroken} />
         )}
       </div>
       {listed && (
-        <ToolThumbnailList images={images} selected={preview ? previewed : null} onSelect={select} onBroken={markBroken} />
+        <ToolThumbnailList images={images} onOpen={setViewing} onBroken={markBroken} />
       )}
       {toolText && (
         <p data-router-tool-text className={`mt-1 ${bodyClass} text-text-primary`}>
           <MusicText text={toolText} />
         </p>
       )}
-      {preview && <ToolImagePreview image={preview} onOpen={() => setViewing(previewed)} />}
       {entry.sources?.length ? <SourceLinks sources={entry.sources} /> : null}
       {viewing !== null && images[viewing] && (
         <ToolImageViewer images={images} initialIndex={viewing} onClose={() => setViewing(null)} />

@@ -160,8 +160,6 @@ function formatToolCall(name: string): string {
   switch (name) {
     case 'searchSamples':
       return t('searchingSamples');
-    case 'analyzeHummingWaveform':
-      return t('hummingReadingWaveform');
     case 'strudelDocs':
       return t('readingStrudelDocs');
     case 'styleGuide':

@@ -77,3 +77,7 @@ videos/
 
 # Eval run outputs
 scripts/eval/real/*/out/
+
+# Score-sync eval fixtures copied from jianpu.space (copyrighted lyrics; keep local)
+scripts/eval/real/score-sync/jiangnan.txt
+scripts/eval/real/score-sync/moon.txt

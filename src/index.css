@@ -1940,8 +1940,29 @@ html[data-theme='light'] .code-panel-controls.code-panel-mobile-controls {
 }
 
 .code-panel-right-actions {
-  gap: var(--code-panel-volume-to-actions-gap);
   padding-right: var(--code-panel-actions-to-edge-gap);
+}
+
+/* Volume and loop/once merging into the capsule (and back): the buttons'
+   margins, their discs and the capsule's ground all move on one curve, so
+   the goo field and the glyphs above it stay in step. */
+.code-panel-fold-motion {
+  transition:
+    margin-right 360ms cubic-bezier(0.5, 0, 0.2, 1),
+    right 360ms cubic-bezier(0.5, 0, 0.2, 1),
+    width 360ms cubic-bezier(0.5, 0, 0.2, 1),
+    clip-path 360ms cubic-bezier(0.5, 0, 0.2, 1);
+}
+
+.code-panel-controls .code-panel-playback-layout {
+  transition: padding-right 360ms cubic-bezier(0.5, 0, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .code-panel-fold-motion,
+  .code-panel-controls .code-panel-playback-layout {
+    transition: none;
+  }
 }
 
 .code-panel-volume-slider,
@@ -2019,21 +2040,6 @@ html[data-theme='light'] .code-panel-controls.code-panel-mobile-controls {
 
 .control-button-surface {
   background: #000;
-}
-
-/* Apple-style continuous capsule: the curve begins more gradually than a
-   semicircular border-radius, smoothing the transition into the straight run.
-   path() takes no percentages, so every button count needs its own cut: 112×32
-   for the three-button capsule, 76×32 for the two-button one it becomes when
-   Settings → Appearance switches the studio animation off and the visualizer
-   toggle leaves the bar. Both are the same shape — 16px corners, a 4px gap
-   between buttons — with 36px taken out of the straight run. */
-.control-button-capsule {
-  clip-path: path('M 16 0 H 96 C 106.8 0 112 5.2 112 16 C 112 26.8 106.8 32 96 32 H 16 C 5.2 32 0 26.8 0 16 C 0 5.2 5.2 0 16 0 Z');
-}
-
-.control-button-capsule-pair {
-  clip-path: path('M 16 0 H 60 C 70.8 0 76 5.2 76 16 C 76 26.8 70.8 32 60 32 H 16 C 5.2 32 0 26.8 0 16 C 0 5.2 5.2 0 16 0 Z');
 }
 
 .code-panel-light-field {

@@ -4,7 +4,7 @@ import { t, zh } from '../../lib/i18n';
 import {
   getSelectedModel,
   getSelectedThinkingLevel,
-  normalizeProvider,
+  getActiveProvider,
   setSelectedThinkingLevel,
   type ThinkingLevel,
 } from '../../services/llm-config';
@@ -118,9 +118,9 @@ export default function ThinkingLevelControl({
   }, []);
 
   // Re-read the active provider/model on every render (cheap localStorage lookups,
-  // no context/event plumbing) so switching provider in ApiKeyModal is reflected
+  // no context/event plumbing) so a provider switch in a local tool is reflected
   // here without prop threading — see the file-level comment above.
-  const provider = normalizeProvider(localStorage.getItem('vibe_provider'));
+  const provider = getActiveProvider();
   const model = getSelectedModel(provider);
   const supportedLevels = getSupportedThinkingLevels(provider, model);
   const levelsKey = supportedLevels.join('|');

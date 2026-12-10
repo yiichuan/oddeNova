@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { LiveRouterProgress, RouterProgress } from '../agent/progress';
 import type { CodeRevisionDraft, Session, SessionImportPayload } from '../hooks/useSessions';
 import { trackOnboardingProgressed, type OnboardingStage } from '../lib/analytics';
-import { t } from '../lib/i18n';
 import {
   FIRST_CREATION_CASE_ID,
   FIRST_CREATION_TURN_COUNT,
@@ -39,11 +39,12 @@ import { useCloudSettled } from './use-cloud-settled';
  * The first-run guide, wired to the studio — on both layouts.
  *
  * Four turns over the studio's own controls: the preset sits in the real
- * message box, the reader presses the real send key, and the turn plays out in
- * the conversation the way a real one does — the instruction, a short stretch
- * of thinking, the reply with its code — and the code then plays. Every
- * message is written through the session's ordinary writers, so the practice
- * is a real conversation afterwards. Nothing here reaches the model.
+ * message box, the reader presses the real send key, and the turn plays out the
+ * way a Router turn does — the instruction, Router's plan, the ideation, the
+ * arrangement step by step while the draft writes itself into the code panel,
+ * the closing checks, then the new version plays and its reply streams in.
+ * Every message is written through the session's ordinary writers, so the
+ * practice is a real conversation afterwards. Nothing here reaches the model.
  */
 
 export type CreationView = 'hidden' | 'invite' | 'resume' | 'cannot-resume' | 'step';
@@ -51,8 +52,10 @@ export type CreationView = 'hidden' | 'invite' | 'resume' | 'cannot-resume' | 's
 /** The session writers a turn plays out through — the same ones a real turn uses. */
 export interface CreationTurnWriter {
   addUserMessage: (text: string, sessionId: string) => void;
-  appendReasoning: (delta: string, sessionId: string) => void;
-  addProgress: (kind: 'tool_call' | 'commit', content: string, opts: { toolName?: string; sessionId: string }) => void;
+  /** A row of the turn's process, kept as a message as Router's narration is. */
+  addRouterProgress: (entry: RouterProgress, sessionId: string) => void;
+  /** The turn's live state: its stage, the draft in the code panel, the reply as it streams. */
+  updateLive: (sessionId: string, update: (current: LiveRouterProgress) => LiveRouterProgress) => void;
   addAssistantMessage: (text: string, code: string, sessionId: string, revision: CodeRevisionDraft) => void;
   setCurrentCode: (code: string, sessionId: string) => void;
   checkpoint: (sessionId: string) => Promise<void>;
@@ -86,11 +89,18 @@ export interface UseFirstCreationOptions {
 
 /** Pauses that let each part of the turn be seen arriving. */
 const TIMING = {
-  beforeThinking: 600,
-  thinkingTotal: 1600,
-  thinkingTick: 50,
-  beforeArranging: 400,
-  arranging: 1200,
+  /** "Working out the task" before Router's plan. */
+  routing: 700,
+  /** "Planning" before the ideation lands. */
+  planning: 1000,
+  /** Between the arrangement's steps, while the draft writes itself. */
+  operation: 750,
+  /** The draft settling in the code panel after the last step. */
+  writing: 900,
+  /** The closing check. */
+  checking: 700,
+  replyTotal: 1400,
+  replyTick: 50,
   /**
    * Phone only: how long the reply and its widget, already playing, are left
    * in view before the next turn's card comes up over them.
@@ -148,9 +158,9 @@ function wait(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
-/** `text` in pieces sized so that streaming it takes about `total` ms. */
+/** `text` in pieces sized so that streaming it takes about `TIMING.replyTotal` ms. */
 function streamChunks(text: string): string[] {
-  const ticks = Math.max(1, Math.round(TIMING.thinkingTotal / TIMING.thinkingTick));
+  const ticks = Math.max(1, Math.round(TIMING.replyTotal / TIMING.replyTick));
   const size = Math.max(1, Math.ceil(text.length / ticks));
   const chunks: string[] = [];
   for (let i = 0; i < text.length; i += size) chunks.push(text.slice(i, i + size));
@@ -347,9 +357,10 @@ export function useFirstCreation(options: UseFirstCreationOptions) {
   // ── A turn ──────────────────────────────────────────────────────────────
 
   /**
-   * Play one preset turn out in the conversation: the instruction, a short
-   * stretch of streamed thinking, "arranging", then the code — played, made
-   * the session's code, and given its reply and revision as a real turn is.
+   * Play one preset turn out as a Router turn: the instruction, the plan, the
+   * ideation, the arrangement's steps over the live draft, the closing checks,
+   * then the code — played, made the session's code, given its revision — and
+   * the reply streaming in under it.
    */
   const sendTurn = useCallback(async () => {
     const p = progressRef.current;
@@ -381,17 +392,43 @@ export function useFirstCreation(options: UseFirstCreationOptions) {
         && generation === generationRef.current
         && optionsRef.current.currentId === sessionId;
 
-      writer.addUserMessage(turn.instruction, sessionId);
-      if (!(await wait(TIMING.beforeThinking, signal)) || !alive()) return;
-      for (const chunk of streamChunks(turn.reasoning)) {
-        writer.appendReasoning(chunk, sessionId);
-        if (!(await wait(TIMING.thinkingTick, signal)) || !alive()) return;
-      }
-      if (!(await wait(TIMING.beforeArranging, signal)) || !alive()) return;
-      writer.addProgress('tool_call', t('arrangeMusic'), { toolName: 'setCode', sessionId });
-      if (!(await wait(TIMING.arranging, signal)) || !alive()) return;
-      writer.addProgress('commit', t('preparingToPlay'), { sessionId });
+      const live = (update: Partial<LiveRouterProgress>) =>
+        writer.updateLive(sessionId, (current) => ({ ...current, ...update }));
+      const row = (entry: RouterProgress) => writer.addRouterProgress(entry, sessionId);
 
+      writer.addUserMessage(turn.instruction, sessionId);
+      live({ stage: 'routing' });
+      if (!(await wait(TIMING.routing, signal)) || !alive()) return;
+      row({ kind: 'plan', title: turn.plan });
+      live({ stage: 'structure' });
+      if (!(await wait(TIMING.planning, signal)) || !alive()) return;
+      row({
+        kind: 'strategy',
+        title: turn.strategy.summary,
+        detail: turn.strategy.detail,
+        summary: turn.strategy.summary,
+        durationMs: turn.strategy.seconds * 1000,
+      });
+
+      // The draft writes itself into the code panel — over the previous
+      // version when there is one — while the arrangement's steps come in.
+      live({
+        stage: 'composition',
+        codeDraft: { code: turn.code, phase: 'writing', ...(turn.beforeCode && { baseline: turn.beforeCode }) },
+      });
+      for (const op of turn.operations) {
+        if (!(await wait(TIMING.operation, signal)) || !alive()) return;
+        row({ kind: 'operation', title: op.title, detail: op.detail, summary: op.summary });
+        live({ operation: op.title });
+      }
+      if (!(await wait(TIMING.writing, signal)) || !alive()) return;
+      for (const step of turn.completion) {
+        row({ kind: 'tool', title: step.title, detail: step.detail, toolAction: step.action });
+      }
+      live({ stage: 'validation', operation: undefined });
+      if (!(await wait(TIMING.checking, signal)) || !alive()) return;
+
+      live({ stage: 'playback' });
       const played = await studio.play(turn.code);
       if (!alive()) return;
       writer.setCurrentCode(turn.code, sessionId);
@@ -400,6 +437,14 @@ export function useFirstCreation(options: UseFirstCreationOptions) {
         afterCode: turn.code,
         playbackStatus: played ? 'played' : 'failed',
       });
+      live({ stage: 'reply' });
+      let reply = '';
+      for (const chunk of streamChunks(turn.reply)) {
+        reply += chunk;
+        live({ reply });
+        if (!(await wait(TIMING.replyTick, signal)) || !alive()) return;
+      }
+      live({ reply: turn.reply, replyComplete: true });
       dispatch({ type: 'delivered', turn: turnNumber, layout: optionsRef.current.layout });
       delivered = true;
     } catch {

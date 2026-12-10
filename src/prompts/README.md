@@ -23,7 +23,6 @@ src/prompts/
 ├── persona/oddenova.ts       内置人格 oddeNova（Session 与 Router 共用的人格块）
 ├── session-execution.ts      Session 接 Router 任务简报时追加的执行职责
 ├── router.ts                 Router：对话与派单、结果回复、进度播报
-├── intent-classifier.ts      意图分类（compose / chat）
 ├── sample-search.ts          searchSamples 背后的选样模型
 └── skill-references.ts       从当前提示词抽取 skills/oddenova-strudel 的参考文件
 ```

@@ -15,7 +15,7 @@
 // to DeepSeek as the client wrote it. Web search sends no role, so it always
 // reaches DeepSeek's own search.
 
-export const OFFICIAL_ROLES = ['router', 'session', 'samples', 'intent', 'humming'] as const;
+export const OFFICIAL_ROLES = ['router', 'session', 'samples', 'humming'] as const;
 export type OfficialRole = typeof OFFICIAL_ROLES[number];
 
 export type OfficialRoute =

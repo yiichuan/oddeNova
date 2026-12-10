@@ -203,12 +203,28 @@ export function normalizeProvider(raw: string | null): ProviderType {
 }
 
 // ---------------------------------------------------------------------------
+// Active provider
+// ---------------------------------------------------------------------------
+
+// The app runs on the official models; users no longer bring their own. Local
+// developer tools opt in to the stored provider choice to compare models.
+let providerChoiceAllowed = false;
+
+export function allowProviderChoice(allowed = true): void {
+  providerChoiceAllowed = allowed;
+}
+
+export function getActiveProvider(): ProviderType {
+  return providerChoiceAllowed ? normalizeProvider(localStorage.getItem('vibe_provider')) : 'official';
+}
+
+// ---------------------------------------------------------------------------
 // Main entry point
 // ---------------------------------------------------------------------------
 
 /** Read runtime configuration from environment variables or localStorage. */
 export function getActiveModelConfig(): ModelConfig {
-  const provider = normalizeProvider(localStorage.getItem('vibe_provider'));
+  const provider = getActiveProvider();
 
   if (provider === 'anthropic') {
     return resolveAnthropicConfig(localStorage.getItem('vibe_api_key') || '');
@@ -227,7 +243,7 @@ export function getActiveModelConfig(): ModelConfig {
 
 /** Whether an API Key has already been configured. */
 export function hasApiKeyConfigured(): boolean {
-  const provider = normalizeProvider(localStorage.getItem('vibe_provider'));
+  const provider = getActiveProvider();
   if (provider === 'official') return true;
 
   return Boolean(localStorage.getItem('vibe_api_key'));

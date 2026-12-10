@@ -1,5 +1,5 @@
 // Re-runs one user request through Router and Session as the app does, several
-// times, and keeps the whole process: Router's brief and depth, every Session
+// times, and keeps the whole process: Router's brief, every Session
 // round (whether it thought, how long it took, its reasoning, its tool calls)
 // and every tool result, including writeScore's readout and warnings.
 //
@@ -104,8 +104,7 @@ async function runOnce(take: number) {
   const router = createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'medium' } });
   const decision = await routeConversation(router, [], task, { hasCode: false, hasHumming: false });
   if (decision.kind !== 'execute') return { take, decision, rounds: [], code: '', seconds: (Date.now() - started) / 1000 };
-  const depth = decision.task.depth;
-  const brief = JSON.stringify({ task: decision.task.instruction, depth, waveformAvailable: false });
+  const brief = JSON.stringify({ task: decision.task.instruction, waveformAvailable: false });
   const rounds: Round[] = [];
   // Narration as the app runs it: session progress, minus non-tool rows while repairing, through Router.
   const facts: SessionProgress[] = [];
@@ -122,7 +121,7 @@ async function runOnce(take: number) {
     llm: music,
     sampleSearch: createSampleRetriever(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' } })),
     enableThinking: true,
-    thinkingRounds: depth === 'light' ? 'repair' : 'writing',
+    thinkingRounds: 'writing',
     thinkingLevel: 'medium',
     timeoutMs: 20 * 60_000,
     onProgress: event => {
@@ -138,7 +137,7 @@ async function runOnce(take: number) {
   await narration.finish();
   const check = result.code.trim() ? await validateCommittedCode(result.code, true) : { ok: false, error: 'no code' };
   return {
-    take, decision, brief, depth, rounds, facts, narrated, code: result.code, committed: result.committed,
+    take, decision, brief, rounds, facts, narrated, code: result.code, committed: result.committed,
     valid: check.ok, error: check.ok ? undefined : String((check as { error?: unknown }).error).slice(0, 400),
     seconds: Math.round((Date.now() - started) / 100) / 10,
   };

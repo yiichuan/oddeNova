@@ -456,6 +456,26 @@ describe('useSessions', () => {
     });
   });
 
+  it('is not ready for a new owner until that owner\'s sessions have loaded', async () => {
+    let resolveAccountSessions!: (sessions: Session[]) => void;
+    storageMocks.getAllSessions
+      .mockResolvedValueOnce([makeSession({ id: 'guest-session' })])
+      .mockImplementationOnce(() => new Promise<Session[]>((resolve) => {
+        resolveAccountSessions = resolve;
+      }));
+    const { root, getHook, rerender } = await renderUseSessions({ ownerKey: 'guest' });
+    roots.push(root);
+    expect(getHook().isReadyForOwner).toBe(true);
+
+    await rerender({ ownerKey: 'user:u-1' });
+    expect(getHook().isReadyForOwner).toBe(false);
+
+    await act(async () => {
+      resolveAccountSessions([]);
+    });
+    expect(getHook().isReadyForOwner).toBe(true);
+  });
+
   it('does not copy the previous owner\'s session into the new owner while it loads', async () => {
     const accountSession = makeSession({
       id: 'account-session',

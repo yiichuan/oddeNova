@@ -1,14 +1,15 @@
 /**
  * The practice the desktop first-run guide walks through: `first-creation-v1`.
  *
- * Four instructions, each answered by a reply and a complete script made ahead
- * of time. Nothing here reaches a model or the agent loop; only the sound is
+ * Four instructions, each answered the way a real turn is — Router's plan, the
+ * ideation, the arrangement's steps, the reply — with a complete script made
+ * ahead of time by the same score translator the Session uses. Nothing here reaches a model or the agent loop; only the sound is
  * live, through the real Strudel engine. The practice starts from an empty
  * piece — the default theme song stays ordinary history and takes no part.
  */
 
 import { zh } from '../lib/i18n';
-import { TURN_COPY, type Pair } from './first-creation-copy';
+import { TURN_COPY, type CompletionCopy, type Pair } from './first-creation-copy';
 import step1En from '../../onboarding/first-creation-v1/step-1.en.strudel.js?raw';
 import step1Zh from '../../onboarding/first-creation-v1/step-1.zh.strudel.js?raw';
 import step2En from '../../onboarding/first-creation-v1/step-2.en.strudel.js?raw';
@@ -49,11 +50,18 @@ const ADDED_LAYERS: readonly (readonly string[])[] = [
   ['FILL'],
 ];
 
-/** One answered instruction, 1-based by `turn`. */
+/** One answered instruction, 1-based by `turn`, as a real turn reports itself. */
 export interface CreationTurn {
   turn: number;
   instruction: string;
-  reasoning: string;
+  /** Router's opening line. */
+  plan: string;
+  /** The ideation: its full text, the line shown under it, and how long it "took". */
+  strategy: { detail: string; summary: string; seconds: number };
+  /** The steps of the arrangement. */
+  operations: readonly { title: string; detail: string; summary: string }[];
+  /** The tool steps the turn finishes with: written, checked, committed. */
+  completion: readonly { action: CompletionCopy['action']; title: string; detail: string }[];
   reply: string;
   /** The complete script after this turn. */
   code: string;
@@ -74,7 +82,18 @@ export function creationTurn(turn: number, lang: CreationLang): CreationTurn {
   return {
     turn,
     instruction: pick(copy.instruction, lang),
-    reasoning: pick(copy.reasoning, lang),
+    plan: pick(copy.plan, lang),
+    strategy: {
+      detail: pick(copy.strategy.detail, lang),
+      summary: pick(copy.strategy.summary, lang),
+      seconds: copy.strategy.seconds,
+    },
+    operations: copy.operations.map((op) => ({
+      title: pick(op.title, lang), detail: pick(op.detail, lang), summary: pick(op.summary, lang),
+    })),
+    completion: copy.completion.map((step) => ({
+      action: step.action, title: pick(step.title, lang), detail: pick(step.detail, lang),
+    })),
     reply: pick(copy.reply, lang),
     code: creationScript(turn, lang),
     beforeCode: creationScript(turn - 1, lang),
@@ -96,7 +115,12 @@ export function firstCreationContentHash(lang: CreationLang): string {
   const parts: string[] = [];
   for (let turn = 1; turn <= FIRST_CREATION_TURN_COUNT; turn++) {
     const t = creationTurn(turn, lang);
-    parts.push(t.instruction, t.reasoning, t.reply, t.code);
+    parts.push(
+      t.instruction, t.plan, t.strategy.detail, t.strategy.summary,
+      ...t.operations.flatMap((op) => [op.title, op.detail, op.summary]),
+      ...t.completion.flatMap((step) => [step.title, step.detail]),
+      t.reply, t.code,
+    );
   }
   return fnv1a(parts.join('\u0000'));
 }

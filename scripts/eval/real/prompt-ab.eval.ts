@@ -5,7 +5,7 @@
 //   (EVAL_VERSIONS=v34,v35 picks the versions, EVAL_TASK the request, EVAL_RUNS the takes
 //   per version, EVAL_LABEL the output folder)
 //
-// Each take runs the Session as the app runs a Router task of depth "full": the
+// Each take runs the Session as the app runs a Router task: the
 // version's execution-only system prompt plus SESSION_EXECUTION_PROMPT, the
 // real tools and loop, thinking in writing rounds at medium effort. The brief
 // carries the user's words unchanged (no Router), so the prompt version is the
@@ -124,7 +124,7 @@ async function runSession(version: string, take: number): Promise<Omit<Run, 'id'
   const started = Date.now();
   try {
     const result = await runAgentLoop({
-      instruction: JSON.stringify({ task, depth: 'full', waveformAvailable: false }),
+      instruction: JSON.stringify({ task, waveformAvailable: false }),
       initialCode: '',
       locale: 'zh',
       ...await promptVersion(version),

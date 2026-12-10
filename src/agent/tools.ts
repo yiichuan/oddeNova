@@ -19,8 +19,6 @@ import { describeCodeWarning, findCodeWarnings } from './code-warnings';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { MAX_FUNCTIONS_PER_LOOKUP, MAX_TOPICS_PER_LOOKUP, TOPIC_IDS } from './knowledge/topic-ids';
 import { GUIDE_STYLE_CATALOG, GUIDE_STYLE_IDS, MAX_STYLES_PER_LOOKUP, STYLE_IDS } from './styles/catalog';
-import { buildHummingTurnReport, hasHummingWaveformReport } from '../lib/humming-context';
-import type { HummingAttachment } from '../types/humming';
 import { normalizeGmSampleNames } from '../lib/sample-allowlist';
 import { AbcError, layerName, scoreHeader, translateAbc, type ScoreHeader, type ScoreTrack } from './abc-score';
 import { DrumError, translateDrums, type Meter } from './drum-grid';
@@ -75,7 +73,6 @@ export interface ToolContext {
   state: AgentState;
   reportSession?: (entry: SessionProgress) => void;
   isZh?: boolean;
-  humming?: HummingAttachment;
   sampleSearch?: (input: SampleBatchQuery) => Promise<SampleSearchResult[]>;
   /** Queries what each layer of the code plays over [0, cycles); one cycle is one bar. */
   sounding?: (code: string, cycles: number) => Promise<SoundingLayers>;
@@ -1051,18 +1048,6 @@ export const TOOLS: ToolDef[] = [
   },
 
   {
-    name: 'analyzeHummingWaveform',
-    description: 'Read the waveform analysis and available style reference for each humming take attached to the current turn.',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
-    handler: (_args, ctx) => {
-      if (!hasHummingWaveformReport(ctx.humming)) {
-        return { ok: false, error: ctx.isZh ? '当前消息没有可分析的哼唱录音' : 'This turn has no analyzed humming recording' };
-      }
-      return { ok: true, data: buildHummingTurnReport(ctx.humming) };
-    },
-  },
-
-  {
     name: 'readScoreImage',
     description: 'Transcribe a score image from the brief\'s web research bar by bar.',
     parameters: {
@@ -1184,10 +1169,6 @@ const TOOL_SCHEMAS_ZH = {
       explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步在写什么，会作为进度消息展示给用户。如 "写下钢琴的主题和左手伴奏"。',
     },
   },
-  analyzeHummingWaveform: {
-    description: '按录制顺序读取当前消息每段哼唱的时间轴、音高、时长、休止、音量、音高轮廓与可用的风格参考。速度与拍号仅在线索充足时提供估计。',
-    params: {},
-  },
   readScoreImage: {
     description: '用视觉模型把一张谱子图片逐小节转写成文字：调（简谱的 1= ）、拍号、速度，每小节每个音写成 音高:拍数（简谱高八度点写 \'、低八度点写 ,），读不清的音标 ?。图片来自简报 webResearch.scorePages 的 images。多页谱子逐页读，按页序拼接；只需要某段时用 focus 说明。转写是视觉模型读出来的，可能有错：与页面上的文字谱或你确知的旋律对不上时，以可核实的为准。',
     params: {
@@ -1249,10 +1230,6 @@ const TOOL_SCHEMAS_EN = {
       drums: 'The drum grid: an `M:` line (the abc score\'s meter), then for each drum a line `V:ID sound=SAMPLE` (bank=, gain=, name=, nudge= and numeric effects may follow) and its bars from start to end: one group per beat separated by spaces, the cells dividing the beat evenly, X accent, x hit, g ghost, . silence, % repeats the previous bar, Z rests a whole bar. Lines up bar for bar with the abc score. See the drum grid in Composition and arrangement',
       explanation: '[Required] In your persona voice, one present-tense sentence on what this step writes; shown to the user as a progress message. E.g. "Writing the piano theme and the left-hand accompaniment".',
     },
-  },
-  analyzeHummingWaveform: {
-    description: 'Read estimated pitches, recording-relative timing, rests, dynamics, pitch contours, and available style references for the attached takes in recording order. Tempo and meter estimates are supplied when supported.',
-    params: {},
   },
   readScoreImage: {
     description: 'Transcribe one score image into text with a vision model: the key (jianpu\'s 1= line), meter and tempo, then every bar with each note as pitch:beats (in jianpu, \' for each dot above, , for each dot below), unreadable notes marked ?. The images come from the brief\'s webResearch.scorePages. Read a multi-page score page by page and join the pages in order; use focus when you need only part of it. The transcription is a vision model\'s reading and can be wrong: where it disagrees with notation text on the page or a melody you know for certain, go by what can be checked.',
@@ -1339,15 +1316,14 @@ const WRITE_SCORE_FORM_EN = {
 };
 
 // OpenAI ChatCompletion `tools` array.
-export function getOpenAIToolSchemas(isZh = true, hasHummingWaveform = false, delegatedExecution = false, planShape: PlanShape = 'sections'): Array<{
+export function getOpenAIToolSchemas(isZh = true, delegatedExecution = false, planShape: PlanShape = 'sections'): Array<{
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
 }> {
   const schemas = isZh ? TOOL_SCHEMAS_ZH : TOOL_SCHEMAS_EN;
-  return TOOLS.filter(tool => (hasHummingWaveform || tool.name !== 'analyzeHummingWaveform')
-    // editCode is offered even on an empty draft: writeScore can create the
-    // draft mid-turn, and drums are then appended with editCode.
-    && (delegatedExecution || tool.name !== 'reportArrangement')).map((t) => {
+  // editCode is offered even on an empty draft: writeScore can create the
+  // draft mid-turn, and drums are then appended with editCode.
+  return TOOLS.filter(tool => delegatedExecution || tool.name !== 'reportArrangement').map((t) => {
     if (t.name === 'reportArrangement') return { type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } };
     if (t.name === 'editCode') return { type: 'function', function: {
       name: t.name, description: isZh ? EDIT_CODE_DESCRIPTION_ZH : EDIT_CODE_DESCRIPTION_EN, parameters: editCodeParameters(isZh),

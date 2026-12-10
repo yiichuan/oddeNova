@@ -26,13 +26,9 @@ export type RouterDecision =
   | { kind: 'inspect'; question: string; includeSoundCandidates?: boolean }
   | { kind: 'execute'; task: SessionTask };
 
-export type SessionDepth = 'light' | 'full';
-
 export interface SessionTask {
   instruction: string;
   needsSynthesis: boolean;
-  /** Whether the brief invents musical material; 'light' work, whose notes are given or kept, writes without a thinking pass. */
-  depth: SessionDepth;
   /** A catalog variant explicitly adopted from a prior reply. */
   sampleCandidateId?: string;
 }
@@ -99,13 +95,8 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
           instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and for a stepwise step, the step (sketch, development or finish) and what it develops (a role, or a stretch of form).' },
           needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
           sampleCandidateId: { type: 'string', description: 'Exact variant ID from an earlier {label@sample:ID} in this conversation, when the user has chosen it.' },
-          depth: {
-            type: 'string',
-            enum: ['light', 'full'],
-            description: 'Whether the work invents musical material. light: the notes are given or kept (a familiar or hummed tune; a change of sound, tempo or mix; an edit that keeps the existing material). full: the work invents a melody, theme, harmony or form, at any length (an original piece, an accompaniment, a stepwise sketch, a style change, an extension of the form).',
-          },
         },
-        required: ['instruction', 'needsSynthesis', 'depth'],
+        required: ['instruction', 'needsSynthesis'],
         additionalProperties: false,
       },
     },
@@ -294,17 +285,15 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     return { kind: 'inspect', question: properties.question.trim(),
       ...(properties.includeSoundCandidates && { includeSoundCandidates: true }) };
   }
+  // depth was a former executeSession field; a call that still sends it is accepted and the field ignored.
   if (name === 'executeSession'
-    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis', 'depth', 'sampleCandidateId'].includes(key))
+    && Object.keys(properties).every(key => ['instruction', 'needsSynthesis', 'sampleCandidateId', 'depth'].includes(key))
     && typeof properties.instruction === 'string' && properties.instruction.trim()
     && typeof properties.needsSynthesis === 'boolean'
-    && (properties.depth === undefined || properties.depth === 'light' || properties.depth === 'full')
     && (properties.sampleCandidateId === undefined || typeof properties.sampleCandidateId === 'string' && isValidCandidateSoundId(properties.sampleCandidateId))) {
     return { kind: 'execute', task: {
       instruction: properties.instruction.trim(),
       needsSynthesis: properties.needsSynthesis,
-      // A missing depth keeps the thorough path.
-      depth: properties.depth === 'light' ? 'light' : 'full',
       ...(properties.sampleCandidateId && { sampleCandidateId: properties.sampleCandidateId }),
     } };
   }

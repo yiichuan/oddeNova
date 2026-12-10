@@ -2349,6 +2349,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
       : undefined,
     currentId: currentIdForOwner,
     isLoading,
+    // True only once the sessions in memory belong to the current owner. Right
+    // after an owner change, `isLoading` is still the previous owner's `false`
+    // for a render; writing into the store then gets replaced by the new
+    // owner's load.
+    isReadyForOwner: ownerLoaded && !isLoading,
     isPersistent,
     addUserMessage,
     replaceSessionImages,

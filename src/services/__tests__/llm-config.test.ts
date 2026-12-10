@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
+  allowProviderChoice,
   getActiveModelConfig,
   getSelectedModel,
   getSelectedThinkingLevel,
@@ -26,6 +27,7 @@ beforeEach(() => {
   vi.stubEnv('VITE_API_KEY', '');
   vi.stubEnv('VITE_BASE_URL', '');
   installLocalStorage();
+  allowProviderChoice(false);
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -157,7 +159,16 @@ describe('official provider API key defaults', () => {
     expect(getActiveModelConfig().baseURL).toBe('https://www.oddenova.com/api/official/v1');
   });
 
-  it('still requires a user key for non-official providers', () => {
+  it('runs on the official models whatever provider is stored', () => {
+    localStorage.setItem('vibe_provider', 'deepseek');
+    localStorage.setItem('vibe_api_key', 'user-key');
+
+    expect(getActiveModelConfig()).toMatchObject({ provider: 'official', apiKey: 'official-proxy' });
+    expect(hasApiKeyConfigured()).toBe(true);
+  });
+
+  it('still requires a user key for non-official providers in a tool that allows the choice', () => {
+    allowProviderChoice();
     localStorage.setItem('vibe_provider', 'deepseek');
     localStorage.removeItem('vibe_api_key');
 
@@ -219,6 +230,8 @@ describe('getSelectedModel', () => {
 });
 
 describe('getActiveModelConfig with model overrides', () => {
+  beforeEach(() => allowProviderChoice());
+
   it('uses the stored model override for an openai-compat provider', () => {
     localStorage.setItem('vibe_provider', 'deepseek');
     localStorage.setItem('vibe_api_key', 'sk-test');

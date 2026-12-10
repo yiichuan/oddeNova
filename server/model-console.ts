@@ -82,7 +82,7 @@ async function state() {
     environment: process.env.VERCEL_ENV ?? 'development',
     storeConfigured: Boolean(consoleClient()),
     openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
-    roles: [...OFFICIAL_ROLES.filter(role => role !== 'intent').map(role => {
+    roles: [...OFFICIAL_ROLES.map(role => {
       const route = resolveOfficialRoute(role, process.env, settings.models);
       return {
         role,
@@ -134,7 +134,7 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
     if (req.method === 'PUT' && body.kind === 'model') {
       const role = vision ?? officialRole(body.role);
       const providers = providersOf(body.providers);
-      if (!role || role === 'intent' || providers === false) return void res.status(400).json({ error: 'Invalid role or providers' });
+      if (!role || providers === false) return void res.status(400).json({ error: 'Invalid role or providers' });
       const settingKey = SETTING_KEYS.model(role);
       if (body.model === null) {
         await writeConsoleSetting(settingKey, null, user.id);

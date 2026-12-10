@@ -174,8 +174,10 @@ export function CodeDiffView({
               className={`shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
             />
             <span>{variant === 'draft' ? t('yourEdits') : t('viewChanges')}</span>
-            <span className="text-diff-add">+{diff.additions}</span>
-            <span className="text-diff-remove">−{diff.deletions}</span>
+            <span data-code-diff-counts className={`ml-1.5 inline-flex items-baseline gap-0.5 opacity-70 ${isMobile ? 'text-[11px]' : 'text-[10px]'}`}>
+              <span className="text-diff-add">+{diff.additions}</span>
+              <span className="text-diff-remove">−{diff.deletions}</span>
+            </span>
             {variant === 'turn' && revision.playbackStatus === 'failed' && (
               <span data-code-diff-playback-failed className="ml-1 truncate text-amber-300/70">{t('revisionPlaybackFailed')}</span>
             )}
