@@ -6,7 +6,7 @@ import { t } from '../../lib/i18n';
 import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
 
 // services/strudel pulls in the audio/soundfont chain (@kabelsalat/web) at module
-// eval; cut it the same way tools.test.ts does. runAgent is injected per test anyway.
+// eval; cut it the same way tools.test.ts does. Router is injected per test anyway.
 vi.mock('../../services/strudel', () => ({
   validateCodeRuntime: vi.fn().mockReturnValue({ ok: true }),
   validateCodeTranspiler: vi.fn().mockReturnValue({ ok: true }),
@@ -17,29 +17,32 @@ function makeResult(over: Partial<RunAgentResult> = {}): RunAgentResult {
   return { code: 'note("c3")', explanation: 'done', iterations: 1, committed: true, ...over };
 }
 
-/** A runAgent mock typed with the real arg tuple so `mock.calls[0][n]` is indexable. */
-function makeRunAgent(impl: () => Promise<RunAgentResult> = async () => makeResult()) {
-  return vi.fn(async (..._args: Parameters<AgentTurnDeps['runAgent']>) => impl());
+/** A Router that hands the turn to Session and gets a candidate back; override per test. */
+function makeRouter(over: Partial<AgentTurnDeps['router']> = {}): AgentTurnDeps['router'] {
+  return {
+    run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: makeResult() }),
+    snapshot: () => ({ id: 'S1', title: 'Song', messages: [], code: 'CURRENT', createdAt: 0, updatedAt: 0 }),
+    commit: vi.fn(async (_commit, canCommit) => canCommit() ? 'revision-1' : null),
+    updateReceipt: vi.fn(),
+    flushLocalWrites: vi.fn(async () => undefined),
+    getLiveEditorCode: () => 'CURRENT',
+    setEditorCode: vi.fn(),
+    ...over,
+  };
 }
 
 /** Deps with sensible green-path defaults; override per test to steer one branch. */
 function makeDeps(over: Partial<AgentTurnDeps> = {}): AgentTurnDeps {
   return {
-    runAgent: vi.fn(async () => makeResult()),
+    router: makeRouter(),
     makeProgressHandler: () => () => {},
     play: vi.fn(async () => true),
-    getStrudelError: () => null,
-    setStrudelError: vi.fn(),
     engineStatus: () => 'ready',
     getCurrentId: () => 'S1',
     isCurrentSession: () => true,
-    getCurrentCode: () => 'CURRENT',
     snapshotHistory: () => [],
-    addUserMessage: vi.fn(),
-    addAssistantMessage: vi.fn(),
+    addUserMessage: vi.fn(() => ({ id: 'message-1', isFirstUserMessage: false })),
     finalizeLastAssistantMessage: vi.fn(),
-    setCurrentCode: vi.fn(),
-    setSessionSuggestions: vi.fn(),
     checkpointSession: vi.fn(async () => undefined),
     beginLoading: (id) => {
       void id;
@@ -57,6 +60,15 @@ function makeDeps(over: Partial<AgentTurnDeps> = {}): AgentTurnDeps {
   };
 }
 
+function makeRoutedDeps(router: AgentTurnDeps['router'], over: Partial<AgentTurnDeps> = {}) {
+  return makeDeps({ router, ...over });
+}
+
+/** The request the turn handed to Router. */
+function routerRequest(deps: AgentTurnDeps) {
+  return vi.mocked(deps.router.run).mock.calls[0][0];
+}
+
 function makeInput(over: Partial<AgentTurnInput> = {}): AgentTurnInput {
   return { text: 'make a beat', entryPoint: 'text', includeHistory: true, ...over };
 }
@@ -64,13 +76,12 @@ function makeInput(over: Partial<AgentTurnInput> = {}): AgentTurnInput {
 describe('runAgentTurn', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('does not block the unified turn while the engine is still initializing', async () => {
+  it('does not block the turn while the engine is still initializing', async () => {
     const deps = makeDeps({ engineStatus: () => 'initializing' });
 
     await runAgentTurn(makeInput(), deps);
 
-    expect(deps.setStrudelError).not.toHaveBeenCalled();
-    expect(deps.runAgent).toHaveBeenCalled();
+    expect(deps.router.run).toHaveBeenCalled();
   });
 
   it('adds the user message by default', async () => {
@@ -86,146 +97,50 @@ describe('runAgentTurn', () => {
     expect(deps.addUserMessage).toHaveBeenCalledWith(text, { selectedChoice: true, codeAtSend: 'CURRENT' });
   });
 
-  it('hands a humming batch to the composer with the user text', async () => {
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent });
+  it('hands a humming batch to Router with the user text', async () => {
+    const deps = makeDeps();
     const first = hummingAttachment();
     const second = { ...first, id: '22222222-2222-4222-8222-222222222222' };
 
     await runAgentTurn(makeInput({ text: 'arrange both takes', humming: { ...first, additionalTakes: [second] } }), deps);
 
-    expect(runAgent.mock.calls[0][0]).toContain('arrange both takes');
-    expect(runAgent).toHaveBeenCalledOnce();
+    expect(deps.router.run).toHaveBeenCalledOnce();
+    expect(routerRequest(deps)).toMatchObject({
+      text: 'arrange both takes',
+      humming: { id: first.id, additionalTakes: [expect.objectContaining({ id: second.id })] },
+    });
   });
 
   it('suppresses the user message when skipAddMessage is set', async () => {
     const deps = makeDeps();
-    await runAgentTurn(makeInput({ skipAddMessage: true }), deps);
+    await runAgentTurn(makeInput({ skipAddMessage: true, messageId: 'message-0' }), deps);
     expect(deps.addUserMessage).not.toHaveBeenCalled();
+    expect(routerRequest(deps).ref).toMatchObject({ messageId: 'message-0' });
   });
 
-  it('on the current session, plays then persists the generated code', async () => {
-    const deps = makeDeps();
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.play).toHaveBeenCalledWith('note("c3")', expect.objectContaining({ turn_id: expect.any(String) }));
-    expect(deps.setCurrentCode).toHaveBeenCalledWith('note("c3")', 'S1');
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', {
-      beforeCode: 'CURRENT',
-      afterCode: 'note("c3")',
-      playbackStatus: 'played',
-    }, 'normal', undefined, expect.any(String));
-    expect(deps.checkpointSession).toHaveBeenCalledOnce();
-    expect(deps.checkpointSession).toHaveBeenCalledWith('S1');
-  });
-
-  it('persists the code even when playback fails — latest code is always the session truth', async () => {
-    const deps = makeDeps({ play: vi.fn(async () => false), getStrudelError: () => 'bad node' });
-    await runAgentTurn(makeInput(), deps);
-    // always persist the newest code, regardless of whether it ran
-    expect(deps.setCurrentCode).toHaveBeenCalledWith('note("c3")', 'S1');
-    // and still surface the runtime error so the user knows it didn't play
-    const call = (deps.addAssistantMessage as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(call[1]).toBe('note("c3")');
-    expect(String(call[0])).toContain('bad node');
-    expect(call[3]).toEqual({
-      beforeCode: 'CURRENT',
-      afterCode: 'note("c3")',
-      playbackStatus: 'failed',
-    });
-    expect(deps.checkpointSession).toHaveBeenCalledOnce();
-  });
-
-  it('stores the commit\'s layer notes on the committed assistant message', async () => {
+  it('stores the commit\'s layer notes with the saved revision', async () => {
     const layerNotes = { pad: '温暖pad铺出天空和声' };
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ layerNotes })) });
+    const router = makeRouter({
+      run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: makeResult({ layerNotes }) }),
+    });
+    const deps = makeDeps({ router });
     await runAgentTurn(makeInput(), deps);
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', expect.anything(), 'normal', layerNotes, expect.any(String));
-  });
-
-  it('on a background (non-current) session, persists without playing', async () => {
-    const deps = makeDeps({ isCurrentSession: () => false });
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.play).not.toHaveBeenCalled();
-    expect(deps.setCurrentCode).toHaveBeenCalledWith('note("c3")', 'S1');
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', {
-      beforeCode: 'CURRENT',
-      afterCode: 'note("c3")',
-      playbackStatus: 'not_attempted',
-    }, 'normal', undefined, expect.any(String));
-    expect(deps.checkpointSession).toHaveBeenCalledOnce();
-  });
-
-  it('does not create a revision when code was not committed', async () => {
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ committed: false })) });
-
-    await runAgentTurn(makeInput(), deps);
-
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1');
-  });
-
-  it('surfaces next-step suggestions parsed from the explanation', async () => {
-    const explanation = '搞定\n\n接下来可以：\n- 加鼓\n- 提速';
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ explanation })) });
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.setCommitSuggestions).toHaveBeenCalledWith(['加鼓', '提速']);
-    // the next-steps block is stripped from the chat message
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('搞定', 'note("c3")', 'S1', {
-      beforeCode: 'CURRENT',
-      afterCode: 'note("c3")',
-      playbackStatus: 'played',
-    }, 'normal', undefined, expect.any(String));
-  });
-
-  it('marks a successful stepwise numbered response as choice input mode', async () => {
-    const explanation = [
-      '先写了一段明亮的旋律。这个方向对吗？',
-      '',
-      '1. 加入鼓和贝斯',
-      '2. 换个方向',
-      '3. 按这个方向写完',
-      '',
-      '回复序号，或者直接说出你的想法。',
-    ].join('\n');
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ explanation })) });
-
-    await runAgentTurn(makeInput(), deps);
-
-    expect(deps.setCommitSuggestions).not.toHaveBeenCalled();
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith(explanation, 'note("c3")', 'S1', {
-      beforeCode: 'CURRENT',
-      afterCode: 'note("c3")',
-      playbackStatus: 'played',
-    }, 'choice', undefined, expect.any(String));
-  });
-
-  it('finalizes the streamed assistant message when the result carries no code', async () => {
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ code: '', explanation: 'hmm' })) });
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('hmm', 'S1');
-    expect(deps.addAssistantMessage).not.toHaveBeenCalled();
-    expect(deps.setCurrentCode).not.toHaveBeenCalled();
-    expect(deps.checkpointSession).toHaveBeenCalledOnce();
-  });
-
-  it('falls back to the agentNoCode label when there is neither code nor explanation', async () => {
-    const deps = makeDeps({ runAgent: vi.fn(async () => makeResult({ code: '', explanation: '' })) });
-    await runAgentTurn(makeInput(), deps);
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('agentNoCode'), 'S1');
+    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ layerNotes }), expect.any(Function));
   });
 
   it('on abort, posts the interrupted message and skips playback', async () => {
     const controller = new AbortController();
     const deps = makeDeps({
       beginLoading: () => controller,
-      runAgent: vi.fn(async () => {
+      router: makeRouter({ run: vi.fn(async () => {
         controller.abort();
-        return makeResult();
-      }),
+        return { kind: 'execute', created: false, status: 'candidate', result: makeResult() } as const;
+      }) }),
     });
     await runAgentTurn(makeInput(), deps);
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1');
     expect(deps.play).not.toHaveBeenCalled();
-    expect(deps.setCurrentCode).not.toHaveBeenCalled();
+    expect(deps.router.commit).not.toHaveBeenCalled();
     expect(deps.checkpointSession).toHaveBeenCalledOnce();
   });
 
@@ -237,12 +152,12 @@ describe('runAgentTurn', () => {
       beginLoading: () => controller,
       isCurrentController: () => ownsTurn,
       makeProgressHandler: () => onProgress,
-      runAgent: vi.fn(async (_text, _code, progress) => {
+      router: makeRouter({ run: vi.fn(async request => {
         ownsTurn = false;
         controller.abort();
-        progress?.({ kind: 'assistant_reply_delta', delta: 'late reply' });
+        request.onProgress?.({ kind: 'router_reply_delta', delta: 'late reply' });
         throw new DOMException('Aborted', 'AbortError');
-      }),
+      }) }),
     });
     await runAgentTurn(makeInput(), deps);
     expect(onProgress).not.toHaveBeenCalled();
@@ -250,55 +165,47 @@ describe('runAgentTurn', () => {
     expect(deps.checkpointSession).not.toHaveBeenCalled();
   });
 
-  it('passes undefined history to runAgent when includeHistory is false', async () => {
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent, snapshotHistory: () => [{ role: 'user', content: 'old' }] });
+  it('passes no history to Router when includeHistory is false', async () => {
+    const deps = makeDeps({ snapshotHistory: () => [{ role: 'user', content: 'old' }] });
     await runAgentTurn(makeInput({ includeHistory: false }), deps);
-    expect(runAgent.mock.calls[0][5]).toBeUndefined();
+    expect(routerRequest(deps).history).toBeUndefined();
   });
 
-  it('passes the snapshot history to runAgent when includeHistory is true', async () => {
+  it('passes the snapshot history to Router when includeHistory is true', async () => {
     const history: ConversationTurn[] = [{ role: 'user', content: 'old' }];
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent, snapshotHistory: () => history });
+    const deps = makeDeps({ snapshotHistory: () => history });
     await runAgentTurn(makeInput({ includeHistory: true }), deps);
-    expect(runAgent.mock.calls[0][5]).toEqual(history);
+    expect(routerRequest(deps).history).toEqual(history);
   });
 
   it('prefers suppliedHistory over the snapshot', async () => {
     const supplied: ConversationTurn[] = [{ role: 'assistant', content: 'supplied' }];
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent, snapshotHistory: () => [{ role: 'user', content: 'snap' }] });
+    const deps = makeDeps({ snapshotHistory: () => [{ role: 'user', content: 'snap' }] });
     await runAgentTurn(makeInput({ includeHistory: true, suppliedHistory: supplied }), deps);
-    expect(runAgent.mock.calls[0][5]).toEqual(supplied);
+    expect(routerRequest(deps).history).toEqual(supplied);
   });
 
-  it('uses initialCode as the agent input code when provided', async () => {
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent, getCurrentCode: () => 'CURRENT' });
+  it('uses initialCode as the turn\'s starting code when provided', async () => {
+    const deps = makeDeps();
     await runAgentTurn(makeInput({ initialCode: 'OVERRIDE' }), deps);
-    expect(runAgent.mock.calls[0][1]).toBe('OVERRIDE');
-    expect(deps.addAssistantMessage).toHaveBeenCalledWith('done', 'note("c3")', 'S1', {
-      beforeCode: 'OVERRIDE',
-      afterCode: 'note("c3")',
-      playbackStatus: 'played',
-    }, 'normal', undefined, expect.any(String));
+    expect(routerRequest(deps).current.code).toBe('OVERRIDE');
+    expect(deps.router.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ beforeCode: 'OVERRIDE', code: 'note("c3")' }), expect.any(Function),
+    );
   });
 
-  it('forwards moodContext to runAgent', async () => {
-    const runAgent = makeRunAgent();
-    const deps = makeDeps({ runAgent });
+  it('forwards moodContext to Router', async () => {
+    const deps = makeDeps();
     await runAgentTurn(makeInput({ moodContext: 'feeling blue' }), deps);
-    expect(runAgent.mock.calls[0][3]).toBe('feeling blue');
+    expect(routerRequest(deps).moodContext).toBe('feeling blue');
   });
 
   it('on a non-abort error, shows a retryable message and logs diagnostic details', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const deps = makeDeps({ runAgent: vi.fn(async () => { throw new Error('boom'); }) });
+    const deps = makeDeps({ router: makeRouter({ run: vi.fn(async () => { throw new Error('boom'); }) }) });
 
     await runAgentTurn(makeInput(), deps);
 
-    expect(deps.setStrudelError).toHaveBeenCalledWith('boom');
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('agentResponseFailed'), 'S1', expect.any(String));
     expect(consoleError).toHaveBeenCalledWith('[agent] Request failed', {
       provider: 'p',
@@ -310,23 +217,14 @@ describe('runAgentTurn', () => {
     consoleError.mockRestore();
   });
 
-  it('persists terminal messages before checkpointing without writing token stats to the session', async () => {
-    const deps = makeDeps({
-      runAgent: vi.fn(async () => makeResult({
-        explanation: '完成\n\n接下来可以：\n- 加贝斯',
-        tokenUsage: { promptTokens: 12, systemEstimate: 3 },
-      })),
-    });
+  it('saves the revision and its receipt before checkpointing', async () => {
+    const deps = makeDeps();
 
     await runAgentTurn(makeInput(), deps);
 
-    const checkpointOrder = (
-      deps.checkpointSession as ReturnType<typeof vi.fn>
-    ).mock.invocationCallOrder[0];
-    expect((deps.setSessionSuggestions as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0])
-      .toBeLessThan(checkpointOrder);
-    expect((deps.addAssistantMessage as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0])
-      .toBeLessThan(checkpointOrder);
+    const checkpointOrder = vi.mocked(deps.checkpointSession).mock.invocationCallOrder[0];
+    expect(vi.mocked(deps.router.commit).mock.invocationCallOrder[0]).toBeLessThan(checkpointOrder);
+    expect(vi.mocked(deps.router.updateReceipt).mock.invocationCallOrder[0]).toBeLessThan(checkpointOrder);
   });
 
   it('takes the thinking indicator down without waiting for the turn to be saved', async () => {
@@ -336,21 +234,19 @@ describe('runAgentTurn', () => {
     let releaseCheckpoint!: () => void;
     const deps = makeDeps({
       beginLoading: () => controller,
-      runAgent: vi.fn(async () => {
+      router: makeRouter({ run: vi.fn(async () => {
         controller.abort();
         throw new DOMException('Aborted', 'AbortError');
-      }),
+      }) }),
       checkpointSession: vi.fn(() => new Promise<void>((resolve) => {
         releaseCheckpoint = resolve;
       })),
     });
 
     const turn = runAgentTurn(makeInput(), deps);
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(deps.checkpointSession).toHaveBeenCalledOnce());
 
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1');
-    expect(deps.checkpointSession).toHaveBeenCalledOnce();
     expect(deps.endLoading).toHaveBeenCalledWith('S1', controller);
 
     releaseCheckpoint();
@@ -367,21 +263,21 @@ describe('runAgentTurn', () => {
   it('does nothing past message-add when there is no current session', async () => {
     const deps = makeDeps({ getCurrentId: () => null });
     await runAgentTurn(makeInput(), deps);
-    expect(deps.runAgent).not.toHaveBeenCalled();
+    expect(deps.router.run).not.toHaveBeenCalled();
     expect(deps.endLoading).not.toHaveBeenCalled();
     expect(deps.trackAgentTurnStarted).not.toHaveBeenCalled();
     expect(deps.trackAgentTurnFinished).not.toHaveBeenCalled();
   });
 
-  it('captures one started event before the agent request with safe turn context', async () => {
+  it('captures one started event before the Router request with safe turn context', async () => {
     const priorHistory: ConversationTurn[] = [{ role: 'user', content: 'old turn' }];
     const trackAgentTurnStarted = vi.fn();
-    const runAgent = vi.fn(async () => {
+    const run = vi.fn(async () => {
       expect(trackAgentTurnStarted).toHaveBeenCalledOnce();
-      return makeResult();
+      return { kind: 'execute', created: false, status: 'candidate', result: makeResult() } as const;
     });
     const deps = makeDeps({
-      runAgent,
+      router: makeRouter({ run }),
       snapshotHistory: () => priorHistory,
       trackAgentTurnStarted,
     });
@@ -398,7 +294,7 @@ describe('runAgentTurn', () => {
     }));
   });
 
-  it('captures played exactly once after a committed current-session playback succeeds', async () => {
+  it('captures played exactly once after a saved revision plays in the current session', async () => {
     const dateNow = vi.spyOn(Date, 'now')
       .mockReturnValueOnce(1_000)
       .mockReturnValue(1_450);
@@ -424,31 +320,25 @@ describe('runAgentTurn', () => {
   it.each([
     {
       outcome: 'generated',
-      overrides: {
-        isCurrentSession: () => false,
-      },
+      overrides: () => ({ isCurrentSession: () => false }),
     },
     {
       outcome: 'playback_failed',
-      overrides: {
-        play: vi.fn(async () => false),
-      },
+      overrides: () => ({ play: vi.fn(async () => false) }),
     },
     {
       outcome: 'not_committed',
-      overrides: {
-        runAgent: vi.fn(async () => makeResult({ committed: false })),
-      },
+      overrides: () => ({ router: makeRouter({ run: vi.fn().mockResolvedValue({
+        kind: 'execute', created: false, status: 'no_change', result: makeResult({ committed: false }),
+      }) }) }),
     },
     {
       outcome: 'agent_failed',
-      overrides: {
-        runAgent: vi.fn(async () => { throw new Error('boom'); }),
-      },
+      overrides: () => ({ router: makeRouter({ run: vi.fn(async () => { throw new Error('boom'); }) }) }),
     },
   ] as const)('captures $outcome exactly once', async ({ outcome, overrides }) => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const deps = makeDeps(overrides);
+    const deps = makeDeps(overrides());
 
     await runAgentTurn(makeInput({ entryPoint: 'retry' }), deps);
 
@@ -465,10 +355,10 @@ describe('runAgentTurn', () => {
     const controller = new AbortController();
     const deps = makeDeps({
       beginLoading: () => controller,
-      runAgent: vi.fn(async () => {
+      router: makeRouter({ run: vi.fn(async () => {
         controller.abort();
-        return makeResult();
-      }),
+        return { kind: 'execute', created: false, status: 'candidate', result: makeResult() } as const;
+      }) }),
     });
 
     await runAgentTurn(makeInput({ entryPoint: 'mood', includeHistory: false }), deps);
@@ -483,14 +373,16 @@ describe('runAgentTurn', () => {
 
   it('preserves progress and pairs a failed turn after a provider retry', async () => {
     const deps = makeDeps({
-      runAgent: async (_text, _code, progress) => {
-        progress?.({ kind: 'iteration', index: 2 });
-        progress?.({ kind: 'request_retry' });
-        progress?.({ kind: 'tool_result', name: 'validate', ok: false });
+      router: makeRouter({ run: vi.fn(async request => {
+        request.onProgress?.({ kind: 'iteration', index: 2 });
+        request.onProgress?.({ kind: 'request_retry' });
+        request.onProgress?.({ kind: 'tool_result', name: 'validate', ok: false });
         throw Object.assign(new Error('private request details'), { status: 429 });
-      },
+      }) }),
     });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     await runAgentTurn(makeInput(), deps);
+    consoleError.mockRestore();
     const [started] = vi.mocked(deps.trackAgentTurnStarted).mock.calls[0];
     const [finished] = vi.mocked(deps.trackAgentTurnFinished).mock.calls[0];
     expect(finished.context?.turn_id).toBe(started.context?.turn_id);
@@ -501,7 +393,7 @@ describe('runAgentTurn', () => {
     expect(JSON.stringify(finished)).not.toContain('private request details');
   });
 
-  it('keeps Agent playback and persistence successful when analytics throws', async () => {
+  it('keeps playback and saving successful when analytics throws', async () => {
     const deps = makeDeps({
       trackAgentTurnStarted: vi.fn(() => { throw new Error('analytics start failed'); }),
       trackAgentTurnFinished: vi.fn(() => { throw new Error('analytics finish failed'); }),
@@ -509,18 +401,17 @@ describe('runAgentTurn', () => {
 
     await expect(runAgentTurn(makeInput(), deps)).resolves.toBeUndefined();
 
-    expect(deps.play).toHaveBeenCalledWith('note("c3")', expect.objectContaining({ turn_id: expect.any(String) }));
-    expect(deps.setCurrentCode).toHaveBeenCalledWith('note("c3")', 'S1');
+    expect(deps.play).toHaveBeenCalledWith('note("c3")', expect.objectContaining({ turn_id: expect.any(String) }), expect.any(AbortSignal));
+    expect(deps.router.commit).toHaveBeenCalledOnce();
   });
 });
 
 describe('useAgentRunner production adapter', () => {
-  it('forwards the successful response input mode into session persistence', () => {
-    const addAssistantMessage = vi.fn();
+  it('forwards the input mode of a finished reply into session persistence', () => {
+    const finalizeLastAssistantMessage = vi.fn();
     const config = {
       strudel: {},
-      sessions: { addAssistantMessage },
-      currentCode: '',
+      sessions: { finalizeLastAssistantMessage },
       abortControllersRef: { current: new Map() },
       currentIdRef: { current: 'S1' },
       setLoadingSessions: vi.fn(),
@@ -530,38 +421,15 @@ describe('useAgentRunner production adapter', () => {
     } as unknown as UseAgentRunnerConfig;
 
     const deps = createAgentTurnDeps(config);
-    deps.addAssistantMessage('请选择', 'note("c3")', 'S1', undefined, 'choice', { pad: '温暖pad铺出天空和声' });
+    deps.finalizeLastAssistantMessage('请选择', 'S1', 'turn-1', 'choice');
+    deps.finalizeLastAssistantMessage('好的', 'S1', 'turn-2');
 
-    expect(addAssistantMessage).toHaveBeenCalledWith(
-      '请选择',
-      'note("c3")',
-      'S1',
-      undefined,
-      'choice',
-      { pad: '温暖pad铺出天空和声' },
-      undefined,
-    );
+    expect(finalizeLastAssistantMessage).toHaveBeenNthCalledWith(1, '请选择', 'S1', 'turn-1', 'choice');
+    expect(finalizeLastAssistantMessage).toHaveBeenNthCalledWith(2, '好的', 'S1', 'turn-2');
   });
 });
 
 describe('routed turns', () => {
-  function makeRouter(over: Partial<NonNullable<AgentTurnDeps['router']>> = {}): NonNullable<AgentTurnDeps['router']> {
-    return {
-      run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'candidate', result: makeResult() }),
-      snapshot: () => ({ id: 'S1', title: 'Song', messages: [], code: 'CURRENT', createdAt: 0, updatedAt: 0 }),
-      commit: vi.fn(async (_commit, canCommit) => canCommit() ? 'revision-1' : null),
-      updateReceipt: vi.fn(),
-      flushLocalWrites: vi.fn(async () => undefined),
-      getLiveEditorCode: () => 'CURRENT',
-      setEditorCode: vi.fn(),
-      ...over,
-    };
-  }
-
-  function makeRoutedDeps(router: NonNullable<AgentTurnDeps['router']>, over: Partial<AgentTurnDeps> = {}) {
-    return makeDeps({ router, addUserMessage: vi.fn(() => ({ id: 'message-1', isFirstUserMessage: false })), ...over });
-  }
-
   it('stores the original once and accepts exactly one Router reply', async () => {
     const router = makeRouter({ run: vi.fn().mockResolvedValue({ kind: 'reply', route: 'reply', text: 'Hi' }) });
     const deps = makeRoutedDeps(router);
@@ -575,12 +443,11 @@ describe('routed turns', () => {
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('Hi', 'S1', expect.any(String));
     expect(router.commit).not.toHaveBeenCalled();
     expect(deps.play).not.toHaveBeenCalled();
-    expect(deps.runAgent).not.toHaveBeenCalled();
   });
 
   it('publishes only Router statuses and a standard receipt, including for the mood entry', async () => {
     const onProgress = vi.fn();
-    const run: NonNullable<AgentTurnDeps['router']>['run'] = vi.fn(async request => {
+    const run: AgentTurnDeps['router']['run'] = vi.fn(async request => {
       request.onProgress?.({ kind: 'router_progress', entry: { kind: 'plan', title: 'Review the score' } });
       request.onProgress?.({ kind: 'reasoning_delta', delta: 'private reasoning' });
       request.onProgress?.({ kind: 'assistant_text_delta', delta: 'private narration' });
@@ -595,7 +462,6 @@ describe('routed turns', () => {
     const deps = makeRoutedDeps(router, { makeProgressHandler: () => onProgress });
     await runAgentTurn(makeInput({ entryPoint: 'mood', moodContext: 'context', includeHistory: false }), deps);
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ entryPoint: 'mood', moodContext: 'context' }));
-    expect(deps.runAgent).not.toHaveBeenCalled();
     expect(onProgress.mock.calls).toEqual([
       [{ kind: 'router_progress', entry: { kind: 'plan', title: 'Review the score' } }],
       [{ kind: 'router_stage', stage: 'playback' }],
@@ -612,7 +478,6 @@ describe('routed turns', () => {
     const deps = makeRoutedDeps(router);
     await runAgentTurn(makeInput(), deps);
     expect(router.commit).not.toHaveBeenCalled();
-    expect(deps.setCurrentCode).not.toHaveBeenCalled();
     expect(deps.play).not.toHaveBeenCalled();
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledOnce();
   });

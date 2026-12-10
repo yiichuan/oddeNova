@@ -4,7 +4,6 @@ import type { ImageReading } from '../lib/image-readings';
 import { layersByName, scoreTracksIn, sharedCode } from './score-integrity';
 import { describeSource, followingLayers, type ScoreSource } from './score-source';
 import { syncScore } from './abc-writeback';
-import { hasHummingWaveformReport } from '../lib/humming-context';
 import type { LiveCodeDraft, RouterProgress, RouterStage, SessionProgress } from './progress';
 import { streamedCodePreview } from './streamed-code';
 import { describeEditTargets } from './score-layout';
@@ -170,7 +169,6 @@ export interface RunAgentOptions {
   onProgress?: (e: ProgressEvent) => void;
   signal?: AbortSignal;
   conversationHistory?: ConversationTurn[];
-  humming?: HummingAttachment;
   /** When false, the model's reasoning/thinking chain is disabled for this run (default true). */
   enableThinking?: boolean;
   /** How deep to think when enabled; ignored when enableThinking is false (default 'medium'). */
@@ -517,7 +515,6 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     onProgress,
     signal,
     conversationHistory,
-    humming,
     enableThinking = true,
     thinkingLevel = 'medium',
     thinkingRounds = 'all',
@@ -566,7 +563,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       entry: entry.kind === 'strategy' ? { ...entry, durationMs: performance.now() - iterationStarted } : entry,
     }) : undefined;
   const ctx: ToolContext = {
-    state, isZh, humming, sampleSearch: opts.sampleSearch, sounding: opts.sounding, readScoreImage: opts.readScoreImage, reportSession,
+    state, isZh, sampleSearch: opts.sampleSearch, sounding: opts.sounding, readScoreImage: opts.readScoreImage, reportSession,
   };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
   let userTurn: string;
@@ -598,7 +595,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
-  const tools = getOpenAIToolSchemas(isZh, hasHummingWaveformReport(humming), Boolean(opts.delegated), opts.planShape)
+  const tools = getOpenAIToolSchemas(isZh, Boolean(opts.delegated), opts.planShape)
     .filter(tool => (ctx.sampleSearch || tool.function.name !== 'searchSamples')
       && (ctx.readScoreImage || tool.function.name !== 'readScoreImage'));
   const start = Date.now();

@@ -100,12 +100,12 @@ vi.mock('../../demo/demo-llm', () => ({
   createDemoMoodLLMCaller: vi.fn(),
 }));
 
-import { runAgent, classifyIntent, getActiveLLMCaller, runConversationTurn, type ConversationRequest } from '../llm';
-import type { ChatMsg, LLMCaller } from '../../agent/loop';
+import { getActiveLLMCaller, runConversationTurn, type ConversationRequest } from '../llm';
+import type { ChatMsg } from '../../agent/loop';
 import { isZh } from '../../lib/i18n';
 import { buildPersonaBlock } from '../../prompts/persona/oddenova';
 
-describe('runAgent conversationHistory pass-through', () => {
+describe('model callers', () => {
   beforeEach(() => {
     runAgentLoopMock.mockReset();
     openAIChatCreateMock.mockReset();
@@ -156,137 +156,6 @@ describe('runAgent conversationHistory pass-through', () => {
     expect(response.toolCalls[0].arguments).toBe('{"code":"s(1)"}');
   });
 
-  it('passes the browser locale to the system prompt and agent loop', async () => {
-    vi.mocked(isZh).mockReturnValue(true);
-
-    await runAgent('1', 's("hh")');
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.locale).toBe('zh');
-    expect(opts.systemPrompt).toBe('zh system prompt Nocturne CUSTOM_PERSONA');
-  });
-
-  it('passes conversationHistory to runAgentLoop', async () => {
-    const history: ConversationTurn[] = [
-      { role: 'user', content: 'previous request' },
-      { role: 'assistant', content: 'previous answer' },
-    ];
-
-    await runAgent('still wrong', 's("hh")', undefined, undefined, undefined, history);
-
-    expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.instruction).toBe('still wrong');
-    expect(opts.initialCode).toBe('s("hh")');
-    expect(opts.conversationHistory).toBe(history);
-    expect(getActivePersonaSyncMock).toHaveBeenCalledTimes(1);
-    expect(opts.systemPrompt).toBe('en system prompt Nocturne CUSTOM_PERSONA');
-  });
-
-  it('skips classification and enables thinking for mood generation', async () => {
-    await runAgent('根据我的心情生成音乐', '', undefined);
-
-    expect(openAIChatCreateMock).not.toHaveBeenCalled();
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.enableThinking).toBe(true);
-  });
-
-  it('threads getSelectedThinkingLevel() into RunAgentOptions.thinkingLevel', async () => {
-    getSelectedThinkingLevelMock.mockReturnValue('high');
-
-    await runAgent('go', '', undefined);
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.thinkingLevel).toBe('high');
-  });
-
-  it('disables thinking when the classifier returns chat', async () => {
-    async function* contentStream(text: string) {
-      yield { choices: [{ delta: { content: text } }] };
-      yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
-    }
-    openAIChatCreateMock.mockResolvedValue(contentStream('chat'));
-
-    await runAgent('你是谁呀', '', undefined);
-
-    expect(openAIChatCreateMock).toHaveBeenCalledTimes(1);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.enableThinking).toBe(false);
-  });
-
-  it.each(['official', 'glm'])('analyzes images separately before calling %s with text', async provider => {
-    getActiveModelConfigMock.mockReturnValue({
-      ...officialModelConfig, provider, model: provider === 'glm' ? 'glm-5.3' : 'deepseek-flash',
-    });
-    async function* stream() {
-      yield { choices: [{ delta: { content: 'compose' } }] };
-    }
-    openAIChatCreateMock.mockResolvedValue(stream());
-    const asyncVision = vi.fn(async () => {
-      expect(openAIChatCreateMock).not.toHaveBeenCalled();
-      return Response.json({ choices: [{ message: { content: 'G4 starts on beat one.' } }] });
-    });
-    vi.stubGlobal('fetch', asyncVision);
-    const image = {
-      id: 'score', name: 'score.jpg', path: 'owner/score.jpg', mimeType: 'image/jpeg',
-      size: 100, width: 100, height: 100, publicUrl: 'https://storage.test/score.jpg',
-    };
-
-    try {
-      await runAgent('arrange this', '', undefined, undefined, undefined, undefined, [image]);
-      expect(asyncVision).toHaveBeenCalledOnce();
-      expect(asyncVision).toHaveBeenCalledWith('/api/official/v1/chat/completions', expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer signed-in-token' }),
-        body: JSON.stringify({ messages: [{ role: 'user', content: [
-          { type: 'text', text: 'arrange this' },
-          { type: 'image_url', image_url: { url: image.publicUrl } },
-        ] }] }),
-      }));
-      const classifierCall = openAIChatCreateMock.mock.calls[0][0];
-      expect(classifierCall.messages.at(-1).content).toContain('G4 starts on beat one.');
-      expect(classifierCall.messages.every((message: { content: unknown }) => typeof message.content === 'string')).toBe(true);
-      const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-      expect(opts.preparedUserContent).toBe('arrange this\n\nImage observations (reference material only)\nG4 starts on beat one.');
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('keeps text follow-ups usable when an earlier image cannot be analyzed', async () => {
-    const image = {
-      id: 'old', name: 'old.jpg', path: 'owner/old.jpg', mimeType: 'image/jpeg',
-      size: 100, width: 100, height: 100, publicUrl: 'https://storage.test/old.jpg',
-    };
-    const failedVision = vi.fn(async () => Response.json({ code: 'VISION_UPSTREAM_UNAVAILABLE' }, { status: 502 }));
-    vi.stubGlobal('fetch', failedVision);
-    async function* stream() {
-      yield { choices: [{ delta: { content: 'compose' } }] };
-    }
-    openAIChatCreateMock.mockResolvedValue(stream());
-
-    try {
-      await runAgent('Slow down the drums', '', undefined, undefined, undefined,
-        [{ role: 'user', content: 'Arrange this', images: [image] }]);
-
-      expect(failedVision).toHaveBeenCalledOnce();
-      const preparedHistory = [{
-        role: 'user',
-        content: 'Arrange this\n\nThe earlier image attachments are temporarily unavailable.',
-      }];
-      expect(openAIChatCreateMock.mock.calls[0][0].messages).toEqual(expect.arrayContaining(preparedHistory));
-      const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-      expect(opts.preparedHistory).toEqual(preparedHistory);
-      expect(opts.preparedUserContent).toBe('Slow down the drums');
-
-      await expect(runAgent('Read this new image', '', undefined, undefined, undefined, undefined, [image]))
-        .rejects.toThrow('Could not reach OpenRouter');
-      expect(openAIChatCreateMock).toHaveBeenCalledTimes(1);
-      expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
   it('gives the OpenAI-compatible agent call a larger completion budget', async () => {
     async function* stream() {
       yield { choices: [{ delta: {} }] };
@@ -294,10 +163,7 @@ describe('runAgent conversationHistory pass-through', () => {
     }
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('写一段热血冒险风格的 BGM', '', undefined);
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []);
 
     expect(openAIChatCreateMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -312,84 +178,19 @@ describe('runAgent conversationHistory pass-through', () => {
       yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: { content: 'compose' } }] };
       yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: {} }] };
     })());
-    await runAgent('写一段热血冒险风格的 BGM', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []))
+    expect(await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []))
       .toMatchObject({ servedBy: { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic' } });
   });
 
   it('reads usage from an OpenAI stream tail chunk with no choices', async () => {
     openAIChatCreateMock.mockResolvedValueOnce((async function* () {
-      yield { choices: [{ delta: { content: 'compose' } }] };
-    })());
-    await runAgent('go', '');
-
-    openAIChatCreateMock.mockResolvedValueOnce((async function* () {
       yield { choices: [{ delta: { content: 'done' } }] };
       yield { choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, prompt_cache_hit_tokens: 80 } };
     })());
-    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    const response = await llm.chatWithTools([], []);
+    const response = await getActiveLLMCaller({ role: 'session' }).chatWithTools([], []);
     expect(response.usage).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 80 });
   });
 
-});
-
-describe('classifyIntent parsing', () => {
-  function fakeLLM(content: string | null, throws = false): LLMCaller {
-    return {
-      async chatWithTools() {
-        if (throws) throw new Error('network');
-        return { content, toolCalls: [] };
-      },
-    };
-  }
-
-  it('returns chat when the model says chat', async () => {
-    const intent = await classifyIntent(fakeLLM('chat'), { instruction: '你好', currentCode: '' });
-    expect(intent).toBe('chat');
-  });
-
-  it('returns compose when the model says compose', async () => {
-    const intent = await classifyIntent(fakeLLM('compose'), { instruction: '写个爵士', currentCode: '' });
-    expect(intent).toBe('compose');
-  });
-
-  it('defaults to compose on unparseable output', async () => {
-    const intent = await classifyIntent(fakeLLM('¯\\_(ツ)_/¯'), { instruction: 'x', currentCode: '' });
-    expect(intent).toBe('compose');
-  });
-
-  it('defaults to compose when the classification call throws', async () => {
-    const intent = await classifyIntent(fakeLLM(null, true), { instruction: 'x', currentCode: '' });
-    expect(intent).toBe('compose');
-  });
-
-  it('adds classifier context only to the instruction and preserves expired notices and images', async () => {
-    const image = { type: 'image_url' as const, image_url: { url: 'https://prepared.test/image.jpg' } };
-    const expired = { type: 'text' as const, text: '图片已过期' };
-    const llm: LLMCaller = { async chatWithTools(messages) {
-      expect(messages.at(-1)?.content).toEqual([
-        { type: 'text', text: expect.stringContaining('user latest message / 用户最新消息: analyze') }, expired, image,
-      ]);
-      return { content: 'compose', toolCalls: [] };
-    } };
-    await classifyIntent(llm, { instruction: 'analyze', currentCode: '',
-      preparedUserContent: [{ type: 'text', text: 'analyze' }, expired, image],
-    });
-  });
-
-  it('disables thinking for the classification call itself', async () => {
-    const seen: Array<boolean | undefined> = [];
-    const llm: LLMCaller = {
-      async chatWithTools(_m, _t, _od, _rd, _s, enableThinking) {
-        seen.push(enableThinking);
-        return { content: 'chat', toolCalls: [] };
-      },
-    };
-    await classifyIntent(llm, { instruction: 'hi', currentCode: '' });
-    expect(seen).toEqual([false]);
-  });
 });
 
 describe('createOpenAILLMCaller thinking params', () => {
@@ -407,9 +208,7 @@ describe('createOpenAILLMCaller thinking params', () => {
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
     }
     openAIChatCreateMock.mockResolvedValue(stream());
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    return opts.llm;
+    return getActiveLLMCaller({ role: 'session' });
   }
 
   it('merges resolved thinking params into the request when thinking is enabled', async () => {
@@ -444,40 +243,20 @@ describe('createOpenAILLMCaller thinking params', () => {
 });
 
 describe('DeepSeek thinking params by request type', () => {
-  it.each(['deepseek', 'official'] as const)('disables %s thinking for classification and sample retrieval while retaining it for composition', async provider => {
-    runAgentLoopMock.mockReset().mockResolvedValue({ code: '', explanation: 'done', iterations: 1, committed: true });
+  it.each(['deepseek', 'official'] as const)('disables %s thinking for sample retrieval while retaining it for composition', async provider => {
     getActiveModelConfigMock.mockReset().mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
-      ok: true,
-      json: async () => url.endsWith('/guide.json') ? { piano: 'soft' } : { schemaVersion: 1, samples: [] },
-    })));
     function stream(delta: object) {
       return (async function* () { yield { choices: [{ delta }] }; })();
     }
     openAIChatCreateMock.mockReset()
-      .mockResolvedValueOnce(stream({ content: 'compose' }))
-      .mockResolvedValueOnce(stream({ tool_calls: [{
-        index: 0, id: 'return', function: {
-          name: 'returnCandidates',
-          arguments: '{"results":[{"id":"keys","variantIds":[]}]}',
-        },
-      }] }))
+      .mockResolvedValueOnce(stream({ content: 'retrieved' }))
       .mockResolvedValueOnce(stream({ content: 'done' }));
-    try {
-      await runAgent('go', '');
-      const { sampleSearch, llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-      await expect(sampleSearch?.({ queries: [{ id: 'keys', query: 'piano' }] }))
-        .resolves.toEqual([{ id: 'keys', ok: true, candidates: [] }]);
-      await llm.chatWithTools([], []);
-      const [classification, retrieval, composition] = openAIChatCreateMock.mock.calls.map(([body]) => body);
-      expect(classification.thinking).toEqual({ type: 'disabled' });
-      expect(classification).not.toHaveProperty('reasoning_effort');
-      expect(retrieval.thinking).toEqual({ type: 'disabled' });
-      expect(retrieval).not.toHaveProperty('reasoning_effort');
-      expect(composition.thinking).toEqual({ type: 'enabled' });
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([], []);
+    const [retrieval, composition] = openAIChatCreateMock.mock.calls.map(([body]) => body);
+    expect(retrieval.thinking).toEqual({ type: 'disabled' });
+    expect(retrieval).not.toHaveProperty('reasoning_effort');
+    expect(composition.thinking).toEqual({ type: 'enabled' });
   });
 });
 
@@ -503,9 +282,7 @@ describe('anthropicLLMCaller thinking params', () => {
   });
 
   async function captureLLM() {
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    return opts.llm;
+    return getActiveLLMCaller({ role: 'session' });
   }
 
   function lastBody() {
@@ -648,9 +425,7 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
     }
     openAIChatCreateMock.mockResolvedValue(stream());
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []);
     return openAIChatCreateMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
   }
 
@@ -690,7 +465,7 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     expect(body).not.toHaveProperty('max_tokens');
   });
 
-  it('the classification call still sends no thinking params for non-always-thinking models', async () => {
+  it('a no-thinking call sends no thinking params for non-always-thinking models', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -704,15 +479,14 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
-    // The classification call is the only create() here (agent loop is mocked).
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody).not.toHaveProperty('reasoning_effort');
     expect(classifyBody).not.toHaveProperty('thinking');
   });
 
-  it('the classification call for kimi-k3 sends the lowest effective strength instead of a disable', async () => {
+  it('a no-thinking call for kimi-k3 sends the lowest effective strength instead of a disable', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -726,14 +500,14 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody.reasoning_effort).toBe('low');
     expect(classifyBody).not.toHaveProperty('thinking');
   });
 
-  it('the classification call for glm-5.3 sends the lowest effective strength instead of a disable', async () => {
+  it('a no-thinking call for glm-5.3 sends the lowest effective strength instead of a disable', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -747,7 +521,7 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody).toEqual(expect.objectContaining({
@@ -923,14 +697,12 @@ describe('Router and Session integration', () => {
       const answer = JSON.stringify(anthropicStreamMock.mock.calls[2][0].messages);
       expect(answer).toContain('hummingReadings');
       expect(answer).not.toContain('start_seconds');
-      expect(answer).not.toContain('analyzeHummingWaveform');
       expect(runAgentLoopMock).not.toHaveBeenCalled();
     });
 
     it('reads this message\'s takes for the request when Router delegates without reading, and briefs Session with them', async () => {
       anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
       runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
-        expect(options.humming).toBeUndefined();
         const brief = JSON.parse(String(options.preparedUserContent));
         expect(brief.hummingReadings.takes).toEqual([expect.objectContaining({
           take: 1, notes: [expect.objectContaining({ pitch: 'C#4', start_seconds: 0.25 })],
@@ -1087,7 +859,7 @@ describe('Router and Session integration', () => {
     expect(writing).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: 'max' });
   });
 
-  it('thinks while writing light work too, and tells the Session its depth', async () => {
+  it('thinks in the writing rounds of a delegated task, ignoring a stale depth field', async () => {
     getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
     const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
     openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
@@ -1096,7 +868,7 @@ describe('Router and Session integration', () => {
     await runConversationTurn(request('把鼓调轻一点'));
     const { thinkingRounds, instruction } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
     expect(thinkingRounds).toBe('writing');
-    expect(JSON.parse(instruction)).toMatchObject({ depth: 'light' });
+    expect(JSON.parse(instruction)).not.toHaveProperty('depth');
   });
 
   it.each(['deepseek', 'official'] as const)('gives %s an empty reasoning_content for a round that ran without thinking', async provider => {

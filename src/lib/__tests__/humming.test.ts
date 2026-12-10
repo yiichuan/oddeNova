@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { decodeHummingMelody } from '../humming-decoder';
 import { noteFramesToTime, outputToNotesPoly } from '@spotify/basic-pitch';
-import { buildHummingTurnReport, formatHummingContext, summarizeHumming } from '../humming-context';
+import { buildHummingTakeReport, summarizeHumming } from '../humming-context';
 import { isSafeChatMessageTransfer, projectChatMessageForTransfer } from '../humming-transfer';
 import { conversationHistoryFromMessages } from '../conversation-history';
 import { hummingAttachment, hummingRecording } from './fixtures/humming';
 
 describe('humming melody and transfer', () => {
-  it('preserves ordered takes across transfer and includes each phrase in the agent context', () => {
+  it('preserves ordered takes across transfer and reports each take\'s melody', () => {
     const first = hummingAttachment();
     const second = { ...hummingAttachment(), id: '22222222-2222-4222-8222-222222222222' };
     second.transcription.notes[0].pitchMidi = 67;
@@ -17,14 +17,11 @@ describe('humming melody and transfer', () => {
     };
     const transferred = projectChatMessageForTransfer(message);
     expect(transferred.humming?.additionalTakes).toEqual([second]);
-    const context = formatHummingContext('', transferred.humming);
-    expect(context).toMatch(/\[Humming take 1\][\s\S]+\[Humming take 2\][\s\S]+"pitch":"G4"/);
-    expect(buildHummingTurnReport({
-      ...first, understanding: { melodyStyle: 'Folk' }, additionalTakes: [second],
-    })).toMatchObject({ takes: [
-      { take: 1, interpretation_reference: { melodyStyle: 'Folk' } },
-      { take: 2, interpretation_reference: null, notes: expect.arrayContaining([expect.objectContaining({ pitch: 'G4' })]) },
-    ] });
+    expect(buildHummingTakeReport({ ...first, understanding: { melodyStyle: 'Folk' } }))
+      .toMatchObject({ interpretation_reference: { melodyStyle: 'Folk' } });
+    expect(buildHummingTakeReport(second)).toMatchObject({
+      interpretation_reference: null, notes: expect.arrayContaining([expect.objectContaining({ pitch: 'G4' })]),
+    });
     expect(isSafeChatMessageTransfer({
       ...message, humming: { ...first, additionalTakes: [{ ...second, blob: new Blob() }] },
     })).toBe(false);
@@ -35,10 +32,7 @@ describe('humming melody and transfer', () => {
     const message = { id: 'user-1', role: 'user' as const, content: 'play it', timestamp: 1, humming: recording };
     expect(projectChatMessageForTransfer(message).humming).toEqual(recording);
     expect(isSafeChatMessageTransfer({ ...message, humming: { ...recording, trimStartSeconds: 0 } })).toBe(false);
-    expect(formatHummingContext('play it', recording)).toBe('play it\n\n[hummed recording, one take, melody not read yet]');
-    expect(buildHummingTurnReport(recording)).toEqual({ read: false, recording_duration_seconds: 5 });
-    expect(formatHummingContext('', { ...hummingAttachment(), additionalTakes: [{ ...recording, id: '22222222-2222-4222-8222-222222222222' }] }))
-      .toMatch(/\[Humming take 1\]\n\{[\s\S]+\[Humming take 2\]\n\(melody not read\)/);
+    expect(buildHummingTakeReport(recording)).toBeNull();
   });
 
   it('keeps every SDK note, including simultaneous pitches and repeated attacks', () => {
@@ -57,39 +51,6 @@ describe('humming melody and transfer', () => {
       expect(result.trimStartSeconds + note.startSeconds).toBeCloseTo(expected[index].startTimeSeconds, 12);
       expect(note.durationSeconds).toBe(expected[index].durationSeconds);
     }
-  });
-
-  it('estimates the grid from repeated onsets when short articulation makes durations misleading', () => {
-    const attachment = hummingAttachment();
-    attachment.transcription.notes = [0, 0.4, 0.8].map(startSeconds => ({
-      pitchMidi: 60, startSeconds, durationSeconds: 0.22,
-    }));
-    const context = formatHummingContext('', attachment);
-    const data = JSON.parse(context.split('\n').find(line => line.startsWith('{'))!);
-    expect(data.grid_seconds_estimate).toBe(0.2);
-    expect(data.notes.map((value: { start_tick: number }) => value.start_tick)).toEqual([0, 2, 4]);
-  });
-
-  it('supplies estimated positions and asks for compact weights on the score’s beat grid', () => {
-    const attachment = hummingAttachment();
-    attachment.transcription.notes = [
-      { pitchMidi: 60, startSeconds: 0, durationSeconds: 0.48 },
-      { pitchMidi: 62, startSeconds: 0.73, durationSeconds: 0.25 },
-    ];
-    attachment.melodyDurationSeconds = 1;
-    const context = formatHummingContext('', attachment);
-    expect(context).toContain('Create one Strudel melody layer from this hummed phrase.');
-    expect(context).toContain('single monophonic humming layer with one instrument');
-    expect(context).toContain('"start_tick":3');
-    expect(context).toContain('"duration_ticks":2');
-    expect(context).toContain('integer @ weights only');
-    expect(context).toContain('Quantize the hummed notes and meaningful rests');
-    expect(context).toContain('the weights add up to 16');
-    expect(context).toContain('instead of milliseconds, centiseconds, or scaled raw duration ratios');
-    expect(context).toContain('"pitch":"C4"');
-    expect(context).toContain('"pitch":"D4"');
-    expect(context).not.toContain('pitch_bends_cents');
-    expect(context).not.toContain('.s("piano")');
   });
 
   it('keeps the style from legacy understanding metadata across transfer and later history', () => {

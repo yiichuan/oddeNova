@@ -266,8 +266,6 @@ export function toolProgressFacts(name: string, args: Record<string, unknown>,
     case 'searchSamples':
       return { ...base, queries: args.queries, searchEvidence: evidence(result.data, 1800),
         evidenceSource: 'text annotations of the sample library; the sounds were not played or listened to' };
-    case 'analyzeHummingWaveform':
-      return { ...base, analysisEvidence: evidence(result.data, 1600) };
     case 'readScoreImage':
       return { ...base, ...(typeof args.url === 'string' && { images: [{ url: args.url }] }), transcriptionEvidence: evidence((result.data as { transcription?: unknown } | undefined)?.transcription, 1600),
         evidenceSource: 'a vision model\'s reading of a score image found on the web' };

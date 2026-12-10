@@ -68,12 +68,16 @@ Scale verification to the risk of the change:
 
 oddeNova is a browser-only (no backend except a thin Vercel proxy) AI agent
 that writes and plays [Strudel](https://strudel.cc/) live-coding music
-patterns. One user instruction = one run of the agent loop, which ends by
-emitting a complete Strudel script that gets executed via WebAudio.
+patterns. Each user message goes to the Router, which reads the piece and
+any material (web pages, images, humming), then replies or hands a brief to
+the Session Agent; a Session run ends by committing a complete Strudel script
+that gets executed via WebAudio. Full design:
+`docs/design/router-session-architecture.zh.md`.
 
 ```
-ChatInput → App.tsx handleInstruction()
-  → services/llm.ts runAgent()
+ChatInput → App.tsx handleInstruction() → hooks/useAgentRunner.ts
+  → services/llm.ts runConversationTurn() → agent/router.ts   // reply, inspect, or executeSession
+  → services/llm.ts executeMusic()   // the Session run for an executeSession brief
     → agent/loop.ts runAgentLoop()        // up to 30 iterations
         → LLMCaller.chatWithTools()       // Anthropic or OpenAI-protocol call
         → agent/executor.ts dispatchToolCall()
@@ -86,10 +90,17 @@ ChatInput → App.tsx handleInstruction()
 Key modules:
 
 - **`src/agent/`** — the agent itself, independent of any specific LLM SDK.
-  - `tools.ts` — the 3 tools the model can call: `setCode` (write/replace the
-    full Strudel script), `validate` (syntax + sandbox dry-run, catches
-    hallucinated APIs like `by`/`sometimesBy`), `commit` (terminal — throws
-    `CommitSignal`).
+  - `tools.ts` — the Session's tools: look-ups (`styleGuide`, `strudelDocs`,
+    `searchSamples`, `readScoreImage`), writing (`writeScore` for pitched
+    voices in ABC and drums as a grid, translated note by note into tracks;
+    `setCode` / `editCode` for the rest), `validate` (syntax + sandbox
+    dry-run, catches hallucinated APIs like `by`/`sometimesBy`), and `commit`
+    (terminal — throws `CommitSignal`).
+  - `router.ts` — the Router's decision (`inspectSession` /
+    `executeSession`) and its read tools (`piece*`, `webSearch`,
+    `readWebPage`, `readImage`, `readHumming`).
+  - `score-source.ts` and neighbours — the score kept beside each version
+    and synced with hand edits to the code (`docs/design/score-code-sync.zh.md`).
   - `loop.ts` — `runAgentLoop()`, the LLM-agnostic iteration loop. Accepts an
     injected `LLMCaller` so this module never imports the OpenAI/Anthropic
     SDKs directly. Handles both OpenAI tool-call format and Anthropic
@@ -145,8 +156,8 @@ Key modules:
   knowledge change; create or reuse the requirement's working `v{N+1}` only
   for the generic part or the module set. `active.ts` is the pointer;
   `system-prompt.ts` is a forwarding shim and must never be edited directly.
-  Follow `docs/ai/edit-system-prompt.md`. Router, session-execution, intent
-  classifier, sample-search and persona prompts sit beside it.
+  Follow `docs/ai/edit-system-prompt.md`. Router, session-execution,
+  sample-search and persona prompts sit beside it.
 
 - **`src/hooks/useSessions.ts`** + **`src/lib/session-storage.ts`** — multi-
   session state, persisted to IndexedDB (falls back to in-memory if

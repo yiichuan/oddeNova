@@ -71,7 +71,7 @@ v26 中英文提示词指导创作模型在需要比较音色时查询候选，�
 
 固定顺序为「检索系统提示词 → 全库导览 → 本批查询」。指令、工具 schema、目录顺序和行号确定；查询 id、听感条件及 limit 只放在最后一个消息，不添加时间戳或随机前缀。DeepSeek/OpenAI 路径使用供应商的自动前缀缓存；Anthropic 在全库导览文本块末尾设置 ephemeral 缓存断点。缓存不减少上下文长度，也不保证必然命中。目录或提示词变化会改变前缀。
 
-模型调用的 usage 会保留 cachedInputTokens 和 cacheCreationInputTokens；runAgent 返回的 retrievalUsage 单独累计检索输入、输出、缓存读取/写入和已收到用量的调用次数，不计入主上下文占用 tokenUsage。Anthropic 总输入包含普通输入、缓存读取和缓存创建，避免缓存命中时低估实际上下文。
+模型调用的 usage 会保留 cachedInputTokens 和 cacheCreationInputTokens；Session 运行返回的 retrievalUsage 单独累计检索输入、输出、缓存读取/写入和已收到用量的调用次数，不计入主上下文占用 tokenUsage。Anthropic 总输入包含普通输入、缓存读取和缓存创建，避免缓存命中时低估实际上下文。
 
 每批检索最多等待180秒，包含目录加载和所有展开轮次，用户取消会传到模型请求。主 Agent 可保留有效组，仅调整失败需求或使用现有合法音源继续创作。`retrievalUsage` 累计每一轮实际模型请求的用量。首轮导览在 DeepSeek Flash 实验中约 4.3 万输入 token，后续轮次还携带检索历史。
 

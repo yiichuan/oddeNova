@@ -7,14 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  * real runtime. resetClient is sync and must not trigger the import; the
  * loader must merge concurrent first calls; a failed import must leave the
  * loader free to retry; and a request aborted while the module was loading
- * must not reach the real runAgent.
+ * must not reach the real runConversationTurn.
  */
-const runAgentMock = vi.hoisted(() => vi.fn());
+const runTurnMock = vi.hoisted(() => vi.fn());
 const chatOnceMock = vi.hoisted(() => vi.fn());
 const resetClientMock = vi.hoisted(() => vi.fn());
 
 vi.mock('../llm', () => ({
-  runAgent: runAgentMock,
+  runConversationTurn: runTurnMock,
   chatOnce: chatOnceMock,
   resetClient: resetClientMock,
 }));
@@ -22,9 +22,17 @@ vi.mock('../llm', () => ({
 import {
   loadLlmRuntime,
   resetClient,
-  runAgent,
+  runConversationTurn,
   chatOnce,
 } from '../llm-loader';
+
+/** A minimal turn request; the loader only forwards it. */
+function request(text: string, signal = new AbortController().signal): Parameters<typeof runConversationTurn>[0] {
+  return {
+    ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+    text, entryPoint: 'chat', current: { code: '' }, signal,
+  } as Parameters<typeof runConversationTurn>[0];
+}
 
 const dynamicImportSpy = vi.spyOn(
   await import('../llm-loader'),
@@ -36,7 +44,7 @@ const dynamicImportSpy = vi.spyOn(
 
 describe('llm-loader', () => {
   beforeEach(() => {
-    runAgentMock.mockReset();
+    runTurnMock.mockReset();
     chatOnceMock.mockReset();
     resetClientMock.mockReset();
     dynamicImportSpy.mockClear();
@@ -61,29 +69,19 @@ describe('llm-loader', () => {
   });
 
   it('merges concurrent first loads into one runtime acquisition', async () => {
-    runAgentMock.mockResolvedValue({ code: 's("bd")', explanation: 'x', iterations: 1, committed: false });
-    const first = runAgent('a', '');
-    const second = runAgent('b', '');
+    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'x' });
+    const first = runConversationTurn(request('a'));
+    const second = runConversationTurn(request('b'));
     await Promise.all([first, second]);
     // Both calls forwarded once the single import resolved.
-    expect(runAgentMock).toHaveBeenCalledTimes(2);
+    expect(runTurnMock).toHaveBeenCalledTimes(2);
   });
 
-  it('forwards the full original signature to runAgent', async () => {
-    runAgentMock.mockResolvedValue({ code: null, explanation: 'ok', iterations: 1, committed: false });
-    const onProgress = vi.fn();
-    const controller = new AbortController();
-    const history = [{ role: 'user' as const, content: 'hi' }];
-    const result = await runAgent('instruction', 's("hh")', onProgress, 'mood', controller.signal, history);
-    expect(result).toEqual({ code: null, explanation: 'ok', iterations: 1, committed: false });
-    expect(runAgentMock).toHaveBeenCalledWith(
-      'instruction',
-      's("hh")',
-      onProgress,
-      'mood',
-      controller.signal,
-      history,
-    );
+  it('forwards the request to runConversationTurn as given', async () => {
+    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    const turn = request('instruction');
+    await expect(runConversationTurn(turn)).resolves.toEqual({ kind: 'reply', route: 'reply', text: 'ok' });
+    expect(runTurnMock).toHaveBeenCalledWith(turn);
   });
 
   it('keeps chatOnce call shape (system, user, opts)', async () => {
@@ -93,34 +91,26 @@ describe('llm-loader', () => {
   });
 
   it('aborts between module load and runtime call without sending a request', async () => {
-    runAgentMock.mockResolvedValue({ code: 'x', explanation: '', iterations: 1, committed: true });
+    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'x' });
     const controller = new AbortController();
-    const pending = runAgent('a', 'code', undefined, undefined, controller.signal);
+    const pending = runConversationTurn(request('a', controller.signal));
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-    expect(runAgentMock).not.toHaveBeenCalled();
+    expect(runTurnMock).not.toHaveBeenCalled();
   });
 
   it('does not forward to the runtime after a failure until a later call retries', async () => {
-    runAgentMock.mockRejectedValueOnce(new Error('network down'));
-    await expect(runAgent('a', '')).rejects.toThrow('network down');
+    runTurnMock.mockRejectedValueOnce(new Error('network down'));
+    await expect(runConversationTurn(request('a'))).rejects.toThrow('network down');
     // A subsequent call reaches the runtime again (module-load retries are
     // allowed; without it a cached module-eval failure would brick turns).
-    runAgentMock.mockResolvedValue({ code: null, explanation: 'ok', iterations: 1, committed: true });
-    await expect(runAgent('a', '')).resolves.toMatchObject({ explanation: 'ok' });
+    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    await expect(runConversationTurn(request('a'))).resolves.toMatchObject({ text: 'ok' });
   });
 
   it('exposes loadLlmRuntime for eager acquisition without starting a turn', async () => {
     const runtime = await loadLlmRuntime();
     expect(runtime).toBeDefined();
-    expect(typeof runtime.runAgent).toBe('function');
+    expect(typeof runtime.runConversationTurn).toBe('function');
   });
-});
-
-it('forwards humming through the lazy runtime alongside images', async () => {
-  const { hummingAttachment } = await import('../../lib/__tests__/fixtures/humming');
-  const { runAgent } = await import('../llm-loader');
-  const attachment = hummingAttachment();
-  await runAgent('arrange', '', undefined, undefined, undefined, [], [], attachment);
-  expect(runAgentMock).toHaveBeenCalledWith('arrange', '', undefined, undefined, undefined, [], [], attachment);
 });

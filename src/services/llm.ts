@@ -1,7 +1,7 @@
 import type { ImageAttachment } from '../lib/image-attachments';
 import { PIECE_READ_TOOLS, pieceFacts, readPiece, type PieceFacts, type PieceReadTool } from '../agent/piece-query';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
-import { describeImages, prepareUserText } from './image-understanding';
+import { describeImages } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { createSampleRetriever } from '../agent/sample-retriever';
 import { getAccessToken } from './auth-service';
@@ -61,8 +61,7 @@ import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
 import { describeJianpuReading, readJianpuText } from '../lib/jianpu-text';
-import { INTENT_CLASSIFIER_PROMPT } from '../prompts/intent-classifier';
-import { appendNextSteps, parseNextSteps, visibleReplyText } from './suggestions';
+import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
   aliasHistoryCandidateSounds,
@@ -310,7 +309,7 @@ function convertTools(
  * The part a call plays, sent to the official proxy (?role=session), which picks
  * the model for it (server/official-model-route.ts). Other providers ignore it.
  */
-export type CallerRole = 'router' | 'session' | 'samples' | 'intent' | 'humming';
+export type CallerRole = 'router' | 'session' | 'samples' | 'humming';
 
 /**
  * Per-request options for the official proxy: the role, and the signed-in
@@ -538,25 +537,6 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
   };
 }
 
-async function prepareConversationHistory(
-  turns: ConversationTurn[] | undefined,
-  signal?: AbortSignal,
-): Promise<ChatMsg[]> {
-  return Promise.all((turns ?? []).map(async turn => {
-    const content = [turn.content, summarizeHumming(turn.humming)].filter(Boolean).join('\n\n');
-    if (turn.role !== 'user' || !turn.images?.length) {
-      return { role: turn.role, content };
-    }
-    try {
-      return { role: turn.role, content: await prepareUserText(content, turn.images, signal) };
-    } catch {
-      signal?.throwIfAborted();
-      const notice = isZh() ? '此前附带的图片暂时无法读取。' : 'The earlier image attachments are temporarily unavailable.';
-      return { role: turn.role, content: [content, notice].filter(Boolean).join('\n\n') };
-    }
-  }));
-}
-
 /** Most images Router can be offered for one turn, the latest kept. */
 const MAX_ROUTER_IMAGES = 10;
 
@@ -631,95 +611,10 @@ const ROUTER_OPENING_NOTES = 64;
 /** The most of an image reading Router sees; the full reading goes to Session with the brief. */
 const ROUTER_IMAGE_READING_CHARS = 4000;
 
-type Intent = 'compose' | 'chat';
-
-// Lightweight, thinking-disabled classification call. Decides whether this turn
-// should stream a reasoning chain (compose) or stay silent (chat). Runs before
-// the main agent loop; fails open to `compose` so a misfire never hides a real
-// composition's reasoning.
-export async function classifyIntent(
-  llm: LLMCaller,
-  opts: {
-    instruction: string;
-    images?: ImageAttachment[];
-    currentCode: string;
-    conversationHistory?: ConversationTurn[];
-    signal?: AbortSignal;
-    preparedHistory?: ChatMsg[];
-    preparedUserContent?: ChatMsg["content"];
-  },
-): Promise<Intent> {
-  const { instruction, currentCode, conversationHistory, signal } = opts;
-  const hasCode = currentCode.trim().length > 0;
-  const codeNote = hasCode
-    ? '(a track is currently playing / 当前已有一首曲子在播放)'
-    : '(no track yet / 当前还没有曲子)';
-  const latest = opts.preparedUserContent;
-  const preparedLatest = Array.isArray(latest)
-    ? latest.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: `${codeNote}\nuser latest message / 用户最新消息: ${block.text}` } : block)
-    : typeof latest === 'string' ? `${codeNote}\nuser latest message / 用户最新消息: ${latest}` : undefined;
-  const messages: ChatMsg[] = [
-    { role: 'system', content: INTENT_CLASSIFIER_PROMPT },
-    ...(opts.preparedHistory ?? await prepareConversationHistory(conversationHistory, signal)),
-    { role: 'user', content: preparedLatest ?? await prepareUserText(`${codeNote}\nuser latest message / 用户最新消息: ${instruction}`, opts.images, signal) },
-  ];
-  try {
-    const resp = await llm.chatWithTools(messages, [], undefined, undefined, signal, false);
-    const out = (resp.content ?? '').toLowerCase();
-    if (out.includes('chat') && !out.includes('compose')) return 'chat';
-    return 'compose';
-  } catch {
-    return 'compose';
-  }
-}
-
-export async function runAgent(
-  instruction: string,
-  currentCode: string,
-  onProgress?: (e: ProgressEvent) => void,
-  moodContext?: string,
-  signal?: AbortSignal,
-  conversationHistory?: ConversationTurn[],
-  images?: ImageAttachment[],
-  humming?: HummingAttachment,
-  trace?: AgentTraceSink,
-): Promise<RunAgentResult> {
-  const preparedUserContent = await prepareUserText(instruction, images, signal);
-  const preparedHistory: ChatMsg[] = await prepareConversationHistory(conversationHistory, signal);
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  trace?.({ from: 'client', to: 'session', label: '准备直接执行的输入', data: { preparedUserContent, preparedHistory, humming, moodContext } });
-  // Classify intent up front (thinking-disabled) so we only stream a reasoning
-  // chain for composition turns. Demo/mood-generation flows are always
-  // compositions — skip the extra call for them.
-  const isMoodGeneration = instruction === getDemoMoodInstruction();
-  const skipClassification = isDemoMode() || isMoodGeneration;
-  let intent: Intent = 'compose';
-  if (!skipClassification) {
-    const classifier = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'intent' });
-    intent = await classifyIntent(
-      trace ? traceModel(classifier, trace, 'session', '旧入口意图分类', getActiveModelConfig()) : classifier,
-      { instruction, currentCode, conversationHistory, signal, images, preparedUserContent, preparedHistory },
-    );
-  }
-
-  const result = await executeMusic({
-    instruction, currentCode, onProgress, moodContext, signal, conversationHistory, humming,
-    preparedUserContent, preparedHistory, enableThinking: intent === 'compose', trace,
-  });
-  // Without Router the commit explanation is the reply: any departure from the request follows it,
-  // and its next-steps lines become suggestion chips.
-  const reply = result.deviation ? { ...result, explanation: `${result.explanation}\n\n${result.deviation}` } : result;
-  return reply.suggestions?.length && parseNextSteps(reply.explanation).length === 0
-    ? { ...reply, explanation: appendNextSteps(reply.explanation, reply.suggestions) }
-    : reply;
-}
-
 interface MusicRequest {
   selectedSound?: CandidateSound;
   /** Reads score images Router found on the web. */
   readScoreImage?: (input: { url: string; page?: string; focus?: string }) => Promise<string>;
-  /** Running a Router task: neutral execution prompt and structured progress. */
-  delegated?: boolean;
   demoInstruction?: string;
   trace?: AgentTraceSink;
   instruction: string;
@@ -733,20 +628,19 @@ interface MusicRequest {
   moodContext?: string;
   signal?: AbortSignal;
   conversationHistory?: ConversationTurn[];
-  humming?: HummingAttachment;
 }
 
+/** Runs the Session Agent on a Router task: neutral execution prompt and structured progress. */
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
-  onProgress, moodContext, signal, conversationHistory, humming, trace, delegated, demoInstruction, selectedSound, readScoreImage,
+  onProgress, moodContext, signal, conversationHistory, trace, demoInstruction, selectedSound, readScoreImage,
   scoreSource,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
   const locale = isZh() ? 'zh' : 'en';
   const musicPrompt = buildSystemPrompt({
     moodContext,
-    persona: delegated ? undefined : getActivePersonaSync(),
-    executionOnly: Boolean(delegated),
+    executionOnly: true,
     locale,
   });
 
@@ -792,19 +686,18 @@ async function executeMusic({
     initialCode: currentCode,
     scoreSource,
     locale,
-    systemPrompt: delegated ? musicPrompt + '\n' + SESSION_EXECUTION_PROMPT : musicPrompt,
+    systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT,
     planShape: PLAN_SHAPE,
-    delegated,
+    delegated: true,
     llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
     trace,
     onProgress,
     signal,
     conversationHistory,
-    humming,
     enableThinking,
     // A Router task's reasoning is never shown or passed to Router, so Session
-    // thinks only in the rounds that write or repair the score, at any depth.
-    ...(delegated && { thinkingRounds: 'writing' as const }),
+    // thinks only in the rounds that write or repair the score.
+    thinkingRounds: 'writing',
     thinkingLevel: getSelectedThinkingLevel(),
   });
   return { ...result, retrievalUsage };
@@ -1158,7 +1051,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     } : undefined;
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision & { readings?: PieceReading[] } = isDemoMode()
-      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false, depth: 'full' } }
+      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
       : await routeConversation(router, routerHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
         ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
@@ -1275,7 +1168,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
 
     const brief = JSON.stringify({
       task: task.instruction,
-      depth: task.depth,
       ...(candidate && { selectedSound: {
         variantId: resolvedCandidateId,
         playback: candidate.playback,
@@ -1325,7 +1217,6 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       moodContext: request.moodContext,
       signal,
       enableThinking: true,
-      delegated: true,
       onProgress: event => {
         if (event.kind === 'session_progress') {
           // Keep repair status in the indicator and still retain tool titles
@@ -1364,7 +1255,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           if (event.name === 'validate' || event.name === 'commit') {
             repairingCode = !event.ok;
             if (repairingCode) stage('repair');
-          } else if (event.name === 'analyzeHummingWaveform' || event.name === 'searchSamples') {
+          } else if (event.name === 'searchSamples') {
             stage('analysis');
           }
         }

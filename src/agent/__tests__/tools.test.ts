@@ -405,7 +405,7 @@ describe('writeScore with a form plan', () => {
   it('offers each prompt version only the fields of the plan shape it teaches', () => {
     for (const zh of [true, false]) {
       const plan = (shape?: 'sections' | 'form') => {
-        const schema = getOpenAIToolSchemas(zh, false, true, shape).find(tool => tool.function.name === 'writeScore')!;
+        const schema = getOpenAIToolSchemas(zh, true, shape).find(tool => tool.function.name === 'writeScore')!;
         return { schema, plan: (schema.function.parameters as { properties: { plan: { properties: Record<string, unknown>; required?: string[] } } }).properties.plan };
       };
       expect(plan().schema).toEqual(plan('sections').schema);
@@ -668,7 +668,7 @@ describe('editCode', () => {
 
   it('is offered on every turn, since writeScore can create the draft mid-turn', () => {
     for (const delegated of [false, true]) {
-      expect(getOpenAIToolSchemas(false, false, delegated).map(tool => tool.function.name))
+      expect(getOpenAIToolSchemas(false, delegated).map(tool => tool.function.name))
         .toEqual(expect.arrayContaining(['writeScore', 'setCode', 'editCode']));
     }
   });

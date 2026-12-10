@@ -1,6 +1,3 @@
-import type { AgentTraceSink } from '../lib/agent-trace';
-import type { HummingAttachment } from '../types/humming';
-import type { ImageAttachment } from '../lib/image-attachments';
 // ===========================================================================
 // Lazy entry point for the heavy LLM runtime (services/llm.ts).
 //
@@ -13,12 +10,6 @@ import type { ImageAttachment } from '../lib/image-attachments';
 // Signatures are the originals (verified against services/llm.ts by the
 // `satisfies` guards below); callers keep their typing unchanged.
 // ===========================================================================
-
-import type {
-  ProgressEvent,
-  RunAgentResult,
-  ConversationTurn,
-} from '../agent/loop';
 
 type Runtime = typeof import('./llm');
 
@@ -60,31 +51,6 @@ export function loadLlmRuntime(): Promise<Runtime> {
   return loadRuntime();
 }
 
-export async function runAgent(
-  instruction: string,
-  currentCode: string,
-  onProgress?: (e: ProgressEvent) => void,
-  moodContext?: string,
-  signal?: AbortSignal,
-  conversationHistory?: ConversationTurn[],
-  images?: ImageAttachment[],
-  humming?: HummingAttachment,
-  trace?: AgentTraceSink,
-): Promise<RunAgentResult> {
-  const module = await loadRuntime();
-  // The import itself cannot be aborted; make sure a request cancelled while
-  // the module was downloading stays cancelled once the real runtime is here.
-  if (signal?.aborted) {
-    throw new DOMException('Aborted', 'AbortError');
-  }
-  if (trace) return module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images, humming, trace);
-  return humming
-    ? module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images, humming)
-    : images?.length
-    ? module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory, images)
-    : module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory);
-}
-
 export async function runConversationTurn(
   request: Parameters<Runtime['runConversationTurn']>[0],
 ): ReturnType<Runtime['runConversationTurn']> {
@@ -102,23 +68,14 @@ export async function chatOnce(
   return module.chatOnce(system, userContent, opts);
 }
 
-export async function classifyIntent(
-  ...args: Parameters<Runtime['classifyIntent']>
-): Promise<ReturnType<Runtime['classifyIntent']>> {
-  const module = await loadRuntime();
-  return module.classifyIntent(...args);
-}
-
 // Compile-time guards: the loader's public surface must match the original
 // module's. Written as a function type comparison so the build fails when a
 // signature drifts from services/llm.ts.
 type RuntimeSurface = Runtime;
 type LoaderSurface = {
-  runAgent: typeof runAgent;
   runConversationTurn: typeof runConversationTurn;
   chatOnce: typeof chatOnce;
   resetClient: typeof resetClient;
-  classifyIntent: typeof classifyIntent;
 };
 type RuntimeHasLoader = {
   [K in keyof LoaderSurface]: LoaderSurface[K] extends RuntimeSurface[K] ? never : K;
