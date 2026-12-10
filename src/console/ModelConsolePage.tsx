@@ -1,8 +1,7 @@
 // The model console (/console): which model each role of the official
 // experience uses in this deployment, and the limits on OpenRouter calls.
 // A model is tested live from the server before it can be saved; a save takes
-// effect within about 30 seconds, with no redeploy. Preview and Production
-// keep separate settings, because each has its own Supabase project.
+// effect within about 30 seconds, with no redeploy.
 
 import { useEffect, useState } from 'react';
 import { zh } from '../lib/i18n';
@@ -14,10 +13,11 @@ const ROLE_INFO: Record<ConsoleRole, { name: string; note: string }> = {
   session: { name: text('Session（作曲）', 'Session (composing)'), note: text('写谱、编曲、改代码，决定作曲质量', 'Writes the score and the code; sets the music\'s quality') },
   router: { name: 'Router', note: text('理解用户、回复、读资料；每句话都经过它，宜快', 'Reads each message, replies, gathers material; keep it fast') },
   samples: { name: text('选音色', 'Sample search'), note: text('从采样库里挑音色', 'Picks sounds from the sample library') },
+  image: { name: text('用户识图', 'User image analysis'), note: text('读取用户上传的图片', 'Reads uploaded images') },
+  score: { name: text('乐谱转写', 'Score transcription'), note: text('逐小节读取谱图', 'Transcribes score images measure by measure') },
   humming: { name: text('哼唱转音符', 'Humming'), note: text('把哼唱分析整理成音符', 'Turns a hummed take into notes') },
-  intent: { name: text('意图分类（旧入口）', 'Intent (legacy entry)'), note: text('线上基本不用', 'Rarely used') },
 };
-const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'intent'];
+const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'image', 'score'];
 
 const SOURCE: Record<SettingSource, string> = {
   console: text('控制台', 'console'),
@@ -42,8 +42,9 @@ function ProbeView({ result }: { result: ProbeResult }) {
     <div className={`mt-2 rounded border p-2 text-xs ${result.ok ? 'border-emerald-300 dark:border-emerald-800' : 'border-red-300 dark:border-red-800'}`}>
       <div className="font-medium">
         {result.ok ? text('测试通过', 'Test passed') : text('测试未通过', 'Test failed')}
-        {' · '}{(result.durationMs / 1000).toFixed(1)} s · {result.rounds.length} {text('轮', 'rounds')}
+        {' · '}{(result.durationMs / 1000).toFixed(1)} s{result.rounds.length > 0 && ` · ${result.rounds.length} ${text('轮', 'rounds')}`}
       </div>
+      {result.answer && result.rounds.length === 0 && <div className="mt-1">{result.answer}</div>}
       {result.error && <div className="mt-1 text-red-700 dark:text-red-400">{result.error}</div>}
       {result.rounds.length > 0 && (
         <ol className="mt-1 list-decimal pl-5 text-neutral-600 dark:text-neutral-400">
@@ -82,8 +83,8 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
     setBusy(kind);
     setError(undefined);
     try {
-      if (kind === 'test') setProbe({ key, result: await consoleApi.test(model, viaOpenRouter ? providerList : []) });
-      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : []));
+      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaOpenRouter ? providerList : [], entry.fallback) });
+      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : [], entry.fallback));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -94,7 +95,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
   return (
     <div className="border-b border-neutral-200 py-4 last:border-0 dark:border-neutral-800">
       <div className="flex flex-wrap items-baseline gap-2">
-        <span className="font-medium">{ROLE_INFO[entry.role].name}</span>
+        <span className="font-medium">{ROLE_INFO[entry.role].name}{entry.fallback && text(' · 官方备用', ' · Official fallback')}</span>
         <span className="text-xs text-neutral-500">{ROLE_INFO[entry.role].note}</span>
       </div>
       <div className="mt-1 text-sm">
@@ -174,8 +175,8 @@ function LimitsForm({ state, canSave, onSaved }: { state: ConsoleState; canSave:
     <section className="mt-8">
       <h2 className="text-base font-semibold">{text('OpenRouter 调用上限', 'OpenRouter limits')}</h2>
       <p className="mt-1 text-xs text-neutral-500">
-        {text('超过每日次数后，该用户当天改用 DeepSeek。留空则用环境变量或默认值。另请在 OpenRouter 后台给这个 key 设花费上限。',
-          'Past the daily count a user falls back to DeepSeek for the day. Leave blank for the environment or default. Also set a spending limit on the key in OpenRouter.')}
+        {text('每日额度用完后，文本任务改用 DeepSeek，视觉任务暂停到次日。留空则用环境变量或默认值。',
+          'At the daily limit, text calls use DeepSeek and vision calls pause until the next day. Leave blank for the environment or default.')}
       </p>
       <div className="mt-3 space-y-2">
         {field(text('每位用户每天的调用次数', 'Calls per user per day'), daily, setDaily, state.limits.dailyRequests, state.limits.dailyRequestsSource)}
@@ -216,11 +217,13 @@ export default function ModelConsolePage() {
   } else if (!state) {
     body = <p className="text-neutral-500">{text('读取中…', 'Loading…')}</p>;
   } else {
-    const roles = ROLE_ORDER.map(role => state.roles.find(entry => entry.role === role)!).filter(Boolean);
+    const roles = ROLE_ORDER.flatMap(role => state.roles.filter(entry => entry.role === role));
     body = (
       <>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           {text('环境', 'Environment')}: <Badge tone={state.environment === 'production' ? 'bad' : 'warn'}>{state.environment}</Badge>
+          <Badge>{state.environmentGroup === 'production' ? text('生产配置', 'Production group') : text('非生产配置', 'Nonproduction group')}</Badge>
+          {!state.officialVisionConfigured && <Badge tone="warn">{text('官方视觉备用未配置', 'Official vision fallback unavailable')}</Badge>}
           {!state.storeConfigured && <Badge tone="bad">{text('未配置 SUPABASE_SERVICE_ROLE_KEY，无法保存', 'SUPABASE_SERVICE_ROLE_KEY missing: cannot save')}</Badge>}
           {!state.openRouterConfigured && <Badge tone="warn">{text('未配置 OPENROUTER_API_KEY', 'OPENROUTER_API_KEY missing')}</Badge>}
         </div>
@@ -230,7 +233,7 @@ export default function ModelConsolePage() {
         </p>
         <section className="mt-4">
           {roles.map(entry => (
-            <RoleRow key={`${entry.role}:${entry.source}:${entry.model}`} entry={entry} choices={state.choices} canSave={state.storeConfigured} onSaved={setState} />
+            <RoleRow key={`${entry.role}:${entry.fallback}:${entry.source}:${entry.model}`} entry={entry} choices={entry.fallback ? state.visionFallbackChoices : entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
           ))}
         </section>
         <LimitsForm key={JSON.stringify(state.limits)} state={state} canSave={state.storeConfigured} onSaved={setState} />

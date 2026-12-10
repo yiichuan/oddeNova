@@ -77,10 +77,10 @@ describe('/api/official/v1/chat/completions', () => {
     await handler(makeReq('POST', { stream: false }), res as unknown as VercelResponse);
 
     expect(res.statusCodeValue).toBe(500);
-    expect(res.jsonBody).toEqual({ error: 'OFFICIAL_API_KEY or VITE_API_KEY is not configured' });
+    expect(res.jsonBody).toEqual({ error: 'OFFICIAL_API_KEY is not configured' });
   });
 
-  it('prefers OFFICIAL_API_KEY over VITE_API_KEY', async () => {
+  it('uses the server-only OFFICIAL_API_KEY', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
     process.env.VITE_API_KEY = 'sk-vite';
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
@@ -100,23 +100,16 @@ describe('/api/official/v1/chat/completions', () => {
     );
   });
 
-  it('falls back to VITE_API_KEY when OFFICIAL_API_KEY is unavailable', async () => {
-    process.env.VITE_API_KEY = 'sk-vite';
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-type': 'application/json' }),
-      text: () => Promise.resolve('{"ok":true}'),
-    }));
+  it('ignores the legacy VITE_API_KEY', async () => {
+    vi.stubEnv('VITE_API_KEY', 'sk-vite');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
 
-    await handler(makeReq('POST', { stream: false }), makeRes() as unknown as VercelResponse);
+    await handler(makeReq('POST', { stream: false }), res as unknown as VercelResponse);
 
-    expect(fetch).toHaveBeenCalledWith(
-      'https://api.deepseek.com/v1/chat/completions',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer sk-vite' }),
-      }),
-    );
+    expect(res.statusCodeValue).toBe(500);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   const imageRequest = {
@@ -162,20 +155,23 @@ describe('/api/official/v1/chat/completions', () => {
       max_tokens: 16384,
       stream: false,
     });
-    expect(res.chunks.join('')).toBe(upstream);
+    expect(res.jsonBody).toMatchObject({ choices: [{ message: { content: 'A sheet score' } }] });
   });
 
   it.each([
-    { primary: 'openai/gpt-6.2-sol', status: 403, fallbackStatus: 200, expectedStatus: 200 },
-    { primary: 'openai/gpt-6.2-sol', status: 403, fallbackStatus: 403, expectedStatus: 403 },
-    { primary: 'openai/gpt-6.2-sol', status: 429, fallbackStatus: null, expectedStatus: 429 },
-    { primary: 'qwen/qwen4-max', status: 403, fallbackStatus: null, expectedStatus: 403 },
-  ])('handles $status from $primary with fallback status $fallbackStatus', async ({ primary, status, fallbackStatus, expectedStatus }) => {
+    { status: 503, fallbackStatus: 200, expectedStatus: 200 },
+    { status: 429, fallbackStatus: 503, expectedStatus: 502 },
+    { status: 403, fallbackStatus: null, expectedStatus: 502 },
+    { status: 400, fallbackStatus: null, expectedStatus: 502 },
+  ])('handles $status from OpenRouter with direct fallback $fallbackStatus', async ({ status, fallbackStatus, expectedStatus }) => {
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
-    vi.stubEnv('OPENROUTER_VISION_MODEL', primary);
+    vi.stubEnv('OFFICIAL_IMAGE_MODEL', 'openrouter:qwen/primary');
+    vi.stubEnv('OFFICIAL_IMAGE_FALLBACK_MODEL', 'qwen:backup');
+    vi.stubEnv('OFFICIAL_VISION_API_KEY', 'sk-direct-vision');
+    vi.stubEnv('OFFICIAL_VISION_BASE_URL', 'https://vision.test/compatible-mode/v1');
+    vi.stubEnv('QWEN_OMNI_API_KEY', 'sk-audio');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
-    vi.spyOn(console, 'error').mockImplementation(() => {});
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
       .mockResolvedValueOnce(Response.json({ error: { code: status } }, { status }));
@@ -194,23 +190,24 @@ describe('/api/official/v1/chat/completions', () => {
     expect(res.statusCodeValue).toBe(expectedStatus);
     expect(fetchMock).toHaveBeenCalledTimes(fallbackStatus === null ? 2 : 3);
     const primaryBody = JSON.parse(fetchMock.mock.calls[1][1].body);
-    expect(primaryBody.model).toBe(primary);
+    expect(primaryBody.model).toBe('qwen/primary');
     if (fallbackStatus !== null) {
       const [url, request] = fetchMock.mock.calls[2];
-      expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
-      expect(JSON.parse(request.body)).toEqual({ ...primaryBody, model: 'qwen/qwen4-max' });
+      expect(url).toBe('https://vision.test/compatible-mode/v1/chat/completions');
+      expect(request.headers.Authorization).toBe('Bearer sk-direct-vision');
+      expect(JSON.parse(request.body)).toEqual({ ...primaryBody, model: 'backup', enable_thinking: false });
     }
-    if (expectedStatus === 200) expect(res.chunks.join('')).toContain('A sheet score');
+    if (expectedStatus === 200) expect(res.jsonBody).toMatchObject({ choices: [{ message: { content: 'A sheet score' } }] });
   });
 
-  it('reports the OpenRouter failure stage without logging signed image URLs', async () => {
+  it('reports both routes unavailable without logging signed image URLs', async () => {
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
-      .mockRejectedValueOnce(new Error('https://storage.test/signed', { cause: { code: 'ECONNRESET' } })));
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      .mockRejectedValueOnce(new Error('https://storage.test/signed')));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const res = makeRes();
 
     await handler(makeReq('POST', imageRequest, {}, { authorization: 'Bearer user-token' }),
@@ -218,10 +215,8 @@ describe('/api/official/v1/chat/completions', () => {
 
     expect(res.statusCodeValue).toBe(502);
     expect(res.jsonBody).toMatchObject({ code: 'VISION_UPSTREAM_UNAVAILABLE' });
-    expect(consoleError).toHaveBeenCalledTimes(1);
-    expect(consoleError).toHaveBeenCalledWith('[openrouter-proxy] Vision request failed', {
-      stage: 'request', code: 'ECONNRESET',
-    });
+    expect(warn).toHaveBeenCalledWith('[official-vision] primary failed', expect.objectContaining({ reason: 'connection_failed' }));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('storage.test');
   });
 
   it('does not spend the OpenRouter key on unsigned requests', async () => {
