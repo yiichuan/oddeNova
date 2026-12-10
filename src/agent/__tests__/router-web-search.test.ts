@@ -52,6 +52,30 @@ describe('routeConversation web search', () => {
     expect(calls[1][0].at(-1)).toMatchObject({ role: 'tool', content: 'Read failed: timeout' });
     expect(decision.kind).toBe('reply');
   });
+
+  const search = (id: string) => ({ content: null, toolCalls: [{ id, name: 'webSearch', arguments: '{"query":"bad guy"}' }] });
+  const eightReads = Array.from({ length: 8 }, (_, i) => search(`r${i}`));
+
+  it('stops offering reads after eight, and answers a read past them with no reading', async () => {
+    const { llm, calls } = scriptedLLM([...eightReads, search('over'), { content: '按你记的旋律先搭一版。', toolCalls: [] }]);
+    const searchWeb = vi.fn().mockResolvedValue('{"answer":"","sources":[]}');
+
+    const decision = await routeConversation(llm, [], '做 bad guy 的开头', { hasCode: false, hasHumming: false }, { searchWeb });
+
+    expect(searchWeb).toHaveBeenCalledTimes(8);
+    expect(toolNames(calls[7][1])).toContain('webSearch');
+    expect(toolNames(calls[8][1])).not.toContain('webSearch');
+    expect(calls[9][0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'over', content: expect.stringMatching(/No reads are left/) });
+    expect(decision).toMatchObject({ kind: 'reply', text: '按你记的旋律先搭一版。' });
+    expect((decision as { readings?: unknown[] }).readings).toHaveLength(8);
+  });
+
+  it('fails the turn when the model keeps reading after being told none are left', async () => {
+    const { llm } = scriptedLLM([...eightReads, search('over'), search('again'), search('retry')]);
+    await expect(routeConversation(llm, [], 'x', { hasCode: false, hasHumming: false }, {
+      searchWeb: vi.fn().mockResolvedValue('{}'),
+    })).rejects.toThrow('Invalid delegation');
+  });
 });
 
 describe('routeConversation readImage', () => {

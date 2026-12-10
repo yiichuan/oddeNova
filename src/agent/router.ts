@@ -236,7 +236,11 @@ export interface PieceReading {
 export type PieceReader = (tool: string, args: Record<string, unknown>) => Promise<string>;
 
 /** Reads Router may make in one turn before it must answer or delegate. */
-const MAX_READS = 6;
+const MAX_READS = 8;
+
+// Sent back for a read asked for after the reads of this turn ran out, so the
+// model can still answer or delegate instead of the turn failing.
+const NO_READS_LEFT = 'No reads are left in this turn. Answer, or call executeSession or inspectSession, with what you have read.';
 
 const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
@@ -354,12 +358,16 @@ function stepFrom(response: RouterResponse): RouterStep {
   return { kind: 'decide', decision: decisionFrom(response) };
 }
 
-async function readAll(response: RouterResponse, read: PieceReader): Promise<{ messages: ChatMsg[]; readings: PieceReading[] }> {
+async function readAll(response: RouterResponse, read: PieceReader | undefined): Promise<{ messages: ChatMsg[]; readings: PieceReading[] }> {
   const readings: PieceReading[] = [];
   const results: ChatMsg[] = [];
   for (const call of response.toolCalls) {
     let args: Record<string, unknown> = {};
     let result: string;
+    if (!read) {
+      results.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: NO_READS_LEFT });
+      continue;
+    }
     try {
       const parsed: unknown = call.arguments.trim() ? JSON.parse(call.arguments) : {};
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
@@ -447,16 +455,19 @@ export async function routeConversation(
   };
   const readings: PieceReading[] = [];
   let decision: RouterDecision | undefined;
+  // One read asked for past the budget is answered with NO_READS_LEFT; a second fails the turn.
+  let refusedRead = false;
   while (!decision) {
     const canRead = reading.length > tools.length && readings.length < MAX_READS;
-    const step = await requestRouter(llm, messages, canRead ? reading : tools, canRead ? stepFrom : response => ({
-      kind: 'decide' as const, decision: decisionFrom(response),
-    }), options.signal, options.onRetry);
+    const step = await requestRouter(llm, messages, canRead ? reading : tools,
+      canRead || !refusedRead ? stepFrom : response => ({ kind: 'decide' as const, decision: decisionFrom(response) }),
+      options.signal, options.onRetry);
     if (step.kind === 'decide') {
       decision = step.decision;
       break;
     }
-    const done = await readAll(step.response, read);
+    if (!canRead) refusedRead = true;
+    const done = await readAll(step.response, canRead ? read : undefined);
     messages.push(...done.messages);
     readings.push(...done.readings);
   }

@@ -104,14 +104,14 @@ describe('Router reading the piece', () => {
   });
 
   it('offers no reads without a score, and stops offering them after enough reads', async () => {
-    const reads = Array.from({ length: 6 }, (_, index) => ({ content: null, toolCalls: [{ id: `r${index}`, name: 'pieceTime', arguments: '{"bars":[1]}' }] }));
+    const reads = Array.from({ length: 8 }, (_, index) => ({ content: null, toolCalls: [{ id: `r${index}`, name: 'pieceTime', arguments: '{"bars":[1]}' }] }));
     const chatWithTools = vi.fn<LLMCaller['chatWithTools']>();
     for (const read of reads) chatWithTools.mockResolvedValueOnce(read);
     chatWithTools.mockResolvedValueOnce({ content: 'Bar 1 starts at 0:00.', toolCalls: [] });
     await routeConversation({ chatWithTools }, [], 'When is bar 1?', { hasCode: true, hasHumming: false }, { readPiece: async () => 'x' });
     const offered = chatWithTools.mock.calls.map(call => call[1].map(tool => tool.function.name));
     expect(offered[0]).toContain('pieceTime');
-    expect(offered[6]).not.toContain('pieceTime');
+    expect(offered[8]).not.toContain('pieceTime');
 
     const empty = vi.fn<LLMCaller['chatWithTools']>().mockResolvedValueOnce({ content: 'Hi', toolCalls: [] });
     await routeConversation({ chatWithTools: empty }, [], 'Hi', { hasCode: false, hasHumming: false }, { readPiece: async () => 'x' });
