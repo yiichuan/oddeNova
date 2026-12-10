@@ -6,7 +6,7 @@
 // individually addressable layers. Layers may be tagged with an inline
 // `/* @layer NAME */` marker; otherwise they get auto-names like `layer_0`.
 
-import { analyzeScore, dedentSource, type ScoreShape } from './score-model';
+import { analyzeScore, dedentSource, type ScoreShape } from './score-model.js';
 
 export interface ParsedLayer {
   name: string;

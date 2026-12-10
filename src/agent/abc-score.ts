@@ -17,8 +17,8 @@
 // get the attack and release their instrument family needs. The notes and their
 // timing stay exactly as written.
 
-import { MINI_LINE_WIDTH, pack } from '../lib/mini-string-format';
-import { codeTopComment } from './parser';
+import { MINI_LINE_WIDTH, pack } from '../lib/mini-string-format.js';
+import { codeTopComment } from './parser.js';
 
 // One L unit. Divisible by every tuplet size up to 9 and by the halves and
 // quarters of a unit inside them, so `(5`, `(7` and `(9` groups add up exactly.

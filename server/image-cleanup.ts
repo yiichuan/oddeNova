@@ -45,7 +45,8 @@ export async function cleanupPrivateImages(now: Date): Promise<number> {
     if (folder.id) continue;
     for (const object of await list(folder.name)) {
       const path = `${folder.name}/${object.name}`;
-      const age = now.getTime() - Date.parse(object.created_at);
+      // An object without a creation time parses to NaN, so it never counts as stale.
+      const age = now.getTime() - Date.parse(object.created_at ?? '');
       if (object.id && !kept.has(path) && (age >= 30 * DAY_MS || (!referenced.has(path) && age >= 7 * DAY_MS))) stale.push(path);
     }
   }

@@ -1,14 +1,14 @@
-import type { RouterProgress } from '../agent/progress';
-import type { PieceIntent } from '../agent/piece-form';
-import type { ScoreSource } from '../agent/score-source';
-import type { ImageAttachment } from '../lib/image-types';
+import type { RouterProgress } from '../agent/progress.js';
+import type { PieceIntent } from '../agent/piece-form.js';
+import type { ScoreSource } from '../agent/score-source.js';
+import type { ImageAttachment } from '../lib/image-types.js';
 // Type definitions for chat messages — shared by useSessions and the
 // conversation/sidebar components. The legacy useChat() hook was removed in
 // favour of useSessions(), which owns the persisted, multi-session message
 // store.
-import type { HummingAttachment } from '../types/humming';
-import type { WebResearch } from '../lib/web-research';
-import type { ImageReading } from '../lib/image-readings';
+import type { HummingAttachment } from '../types/humming.js';
+import type { WebResearch } from '../lib/web-research.js';
+import type { ImageReading } from '../lib/image-readings.js';
 
 export type ChatRole = 'user' | 'assistant' | 'progress';
 export type InputMode = 'normal' | 'choice';

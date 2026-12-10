@@ -1,4 +1,9 @@
 {
+  // Vercel type-checks each api/ function with this file's compilerOptions;
+  // tsc -b builds the referenced projects with their own. lib changes no emit.
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
   "files": [],
   "references": [
     { "path": "./tsconfig.app.json" },

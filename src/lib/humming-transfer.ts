@@ -1,7 +1,7 @@
 import { isImageAttachments } from './image-types.js';
 import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
-import type { ChatMessage } from '../hooks/useChat';
+import type { ChatMessage } from '../hooks/useChat.js';
 import { isPieceIntent } from '../agent/piece-form.js';
 import { isScoreSource } from '../agent/score-source-schema.js';
 import { isWebImages, isWebResearchList, isWebSources } from './web-research.js';
@@ -128,7 +128,7 @@ function normalizeNote(value: unknown, melodyDurationSeconds: number): HummingNo
     startSeconds,
     durationSeconds,
     ...(bends ? { pitchBendsCents: bends } : {}),
-    ...(levelDb !== undefined ? { levelDb } : {}),
+    ...(finite(levelDb) ? { levelDb } : {}),
     ...(uncertain === true ? { uncertain: true } : {}),
   };
 }

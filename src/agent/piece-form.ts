@@ -4,7 +4,7 @@
 // reader sees only music. Router reads it back when the user asks about the
 // piece. It states intent, so a reader checks it against what the code plays.
 
-import type { ScorePlan } from './score-plan';
+import type { ScorePlan } from './score-plan.js';
 
 export interface FormSection {
   name: string;
