@@ -2,6 +2,7 @@
 import { act, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { LiveRouterProgress } from '../../agent/progress';
 import type { ChatMessage } from '../../hooks/useChat';
 import type { Session, SessionImportPayload } from '../../hooks/useSessions';
 import { creationTurn as turnIn, readerCreationLang } from '../first-creation-case';
@@ -24,6 +25,7 @@ function makeStudio() {
     sessions: [] as Session[],
     currentId: null as string | null,
     loading: new Set<string>(),
+    live: new Map<string, LiveRouterProgress>(),
     played: [] as string[],
     stops: 0,
   };
@@ -38,14 +40,8 @@ function makeStudio() {
 
   const writer: CreationTurnWriter = {
     addUserMessage: (text, id) => push(id, { role: 'user', content: text }),
-    appendReasoning: (delta, id) => update(id, (s) => {
-      const last = s.messages[s.messages.length - 1];
-      if (last?.role === 'progress' && last.progressKind === 'reasoning') {
-        return { ...s, messages: [...s.messages.slice(0, -1), { ...last, content: last.content + delta }] };
-      }
-      return { ...s, messages: [...s.messages, { id: `m${++nextId}`, role: 'progress', progressKind: 'reasoning', content: delta, timestamp: nextId }] };
-    }),
-    addProgress: (kind, content, opts) => push(opts.sessionId, { role: 'progress', progressKind: kind, content, toolName: opts.toolName }),
+    addRouterProgress: (entry, id) => push(id, { role: 'progress', progressKind: 'router_progress', content: entry.title, routerProgress: entry }),
+    updateLive: (id, fn) => { state.live.set(id, fn(state.live.get(id) ?? {})); },
     addAssistantMessage: (text, code, id) => push(id, { role: 'assistant', content: text, code }),
     setCurrentCode: (code, id) => update(id, (s) => ({ ...s, code })),
     checkpoint: async () => {},
@@ -53,7 +49,7 @@ function makeStudio() {
       state.loading.add(id);
       return new AbortController();
     },
-    endGenerating: (id) => { state.loading.delete(id); },
+    endGenerating: (id) => { state.loading.delete(id); state.live.delete(id); },
   };
 
   const importSession = async (payload: SessionImportPayload) => {
@@ -154,18 +150,31 @@ describe('useFirstCreation', () => {
     expect(studio.practice()?.code).toBe('');
   });
 
-  it('plays a turn out as a real one: instruction, thinking, reply, code played', async () => {
+  it('plays a turn out as a Router turn: plan, ideation, steps over the live draft, checks, reply', async () => {
     await act(async () => { await guide.start(); });
     await act(async () => { void guide.sendTurn(); });
     expect(guide.sending).toBe(true);
     expect(studio.state.loading.size).toBe(1);
+    const id = studio.state.currentId!;
+    expect(studio.state.live.get(id)?.stage).toBe('routing');
+    await advance(2_500);
+    const turn = creationTurn(1);
+    // Mid-arrangement: the draft is in the code panel, a new piece with nothing to diff against.
+    expect(studio.state.live.get(id)).toMatchObject({ stage: 'composition', codeDraft: { code: turn.code, phase: 'writing' } });
+    expect(studio.state.live.get(id)?.codeDraft?.baseline).toBeUndefined();
     await advance(10_000);
 
-    const turn = creationTurn(1);
     const messages = studio.practice()!.messages;
-    expect(messages.map((m) => m.progressKind ?? m.role)).toEqual(['assistant', 'user', 'reasoning', 'tool_call', 'commit', 'assistant']);
-    expect(messages[2].content).toBe(turn.reasoning);
-    expect(messages[5]).toMatchObject({ content: turn.reply, code: turn.code });
+    const rows = messages.flatMap((m) => m.routerProgress ? [m.routerProgress] : []);
+    expect(messages.map((m) => m.role)).toEqual(['assistant', 'user', ...rows.map(() => 'progress'), 'assistant']);
+    expect(rows.map((r) => r.kind)).toEqual([
+      'plan', 'strategy', ...turn.operations.map(() => 'operation'), ...turn.completion.map(() => 'tool'),
+    ]);
+    expect(rows[0].title).toBe(turn.plan);
+    expect(rows[1]).toMatchObject({ detail: turn.strategy.detail, summary: turn.strategy.summary });
+    expect(rows.at(-1)?.toolAction).toBe('commit');
+    expect(messages.at(-1)).toMatchObject({ content: turn.reply, code: turn.code });
+    expect(studio.state.live.has(id)).toBe(false);
     expect(studio.practice()!.code).toBe(turn.code);
     expect(studio.state.played).toEqual([turn.code]);
     expect(studio.state.loading.size).toBe(0);
@@ -216,7 +225,7 @@ describe('useFirstCreation', () => {
     await act(async () => { await guide.start(); });
     expect(guide.stepCount).toBe(5);
     await act(async () => { void guide.sendTurn(); });
-    await advance(5_000);
+    await advance(8_000);
     // Delivered and playing, but the guide holds off a moment over the reply.
     expect(guide.step).toBe('compose-2');
     expect(studio.state.played).toEqual([creationTurn(1).code]);

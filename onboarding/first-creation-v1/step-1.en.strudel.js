@@ -1,24 +1,44 @@
-// LO-FI BEAT | BPM: 108
-setcps(0.45)
+// BPM: 108 | 4/4
+setcpm(27)
 
 stack(
   /* @layer KICK */
-  // Kick: a steady four-beat skeleton, its level drifting gently on perlin noise
-  s("bd ~ ~ bd ~ ~ bd ~")
-    .gain(perlin.range(0.85, 1))
-    .lpf(2500),
+  // Kick: lands on beat one, with answers on the back half of two and on three
+  s(`<
+    [[bd ~ ~ ~] [~ ~ bd ~] [~ ~ bd ~] ~]
+    [[bd ~ ~ ~] [~ ~ bd ~] [~ ~ bd ~] [~ ~ bd ~]]
+    [[bd ~ ~ ~] [~ ~ bd ~] [~ ~ bd ~] ~]
+    [[bd ~ ~ ~] [~ ~ bd ~] [~ ~ bd ~] [~ ~ bd ~]]
+  >`)
+    .velocity(`<
+    [[1 0 0 0] [0 0 0.75 0] [0 0 1 0] 0]
+    [[1 0 0 0] [0 0 0.75 0] [0 0 1 0] [0 0 0.75 0]]
+    [[1 0 0 0] [0 0 0.75 0] [0 0 1 0] 0]
+    [[1 0 0 0] [0 0 0.75 0] [0 0 1 0] [0 0 0.75 0]]
+  >`)
+    .gain(0.9),
 
   /* @layer SNARE */
-  // Snare lands on beats two and four, a hair late so it never sits on the grid mechanically
-  s("~ ~ sd ~ ~ ~ sd ~")
-    .gain("<0.9 1 0.85 1>")
-    .late(0.008)
+  // Snare on beats two and four, with a ghost note closing bar 4
+  s(`<
+    [~ [sd ~ ~ ~] ~ [sd ~ ~ ~]]!3
+    [~ [sd ~ ~ ~] ~ [sd ~ ~ sd]]
+  >`)
+    .velocity(`<
+    [0 [1 0 0 0] 0 [1 0 0 0]]!3
+    [0 [1 0 0 0] 0 [1 0 0 0.3]]
+  >`)
+    .gain(0.8)
     .room(0.2),
 
   /* @layer HAT */
-  // Eighth-note hats whose level breathes cycle by cycle, with an occasional double hit for feel
-  s("hh*8")
-    .gain("<0.35 0.5 0.42 0.6>")
-    .pan(sine.range(0.55, 0.7).slow(4))
-    .sometimes(x => x.ply(2))
+  // Eighth-note hats, light on the offbeats and a touch behind the grid
+  s(`<
+    [[hh ~ hh ~] [hh ~ hh ~] [hh ~ hh ~] [hh ~ hh ~]]!4
+  >`)
+    .velocity(`<
+    [[0.75 0 0.3 0] [0.75 0 0.3 0] [0.75 0 0.3 0] [0.75 0 0.3 0]]!4
+  >`)
+    .gain(0.45)
+    .nudge(0.01)
 )

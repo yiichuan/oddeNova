@@ -65,6 +65,17 @@ describe('first-creation-v1 case', () => {
     }
   });
 
+  it('tags only layers the turn\'s own version has, so every key in the reply plays', () => {
+    for (const lang of CREATION_LANGS) {
+      for (const turn of turns) {
+        const { code, reply } = creationTurn(turn, lang);
+        const tagged = [...reply.matchAll(/\{[^{}@]+@([^{}@\s]+)\}/g)].map((match) => match[1]);
+        expect(tagged.length).toBeGreaterThan(0);
+        expect(tagged.filter((layer) => !layerNames(code).includes(layer))).toEqual([]);
+      }
+    }
+  });
+
   it('starts from an empty piece and chains each turn on the one before', () => {
     expect(creationTurn(1, 'zh').beforeCode).toBe('');
     for (const turn of [2, 3, 4]) {
