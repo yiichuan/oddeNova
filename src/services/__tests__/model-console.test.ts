@@ -148,6 +148,64 @@ describe('console API', () => {
     expect(body.choices.length).toBeGreaterThan(0);
   });
 
+  it('reports the raw-audio model and offers only visual catalog entries for vision roles', async () => {
+    authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
+    vi.stubEnv('QWEN_OMNI_API_KEY', 'audio-secret');
+    vi.stubEnv('QWEN_OMNI_BASE_URL', 'https://qwen.test/compatible-mode/v1');
+    setConsoleClientForTests(fakeStore().client);
+    const res = makeRes();
+    await handleConsoleRequest(req('GET'), res as unknown as VercelResponse);
+    expect(res.body).toMatchObject({
+      hummingAudio: { model: 'qwen3.8-omni-flash', configured: true },
+      visionChoices: expect.arrayContaining([
+        expect.objectContaining({ model: 'openrouter:google/gemini-3.8-flash' }),
+        expect.objectContaining({ model: 'openrouter:anthropic/claude-haiku-5.5' }),
+        expect.objectContaining({ model: 'openrouter:moonshotai/kimi-k3.1-pro' }),
+        expect.objectContaining({ model: 'openrouter:z-ai/glm-5.3-flash' }),
+      ]),
+    });
+    const body = res.body as { roles: { role: string }[]; visionChoices: { model: string }[] };
+    expect(body.roles.map(role => role.role)).not.toContain('intent');
+    expect(body.visionChoices.every(choice => choice.model.startsWith('openrouter:'))).toBe(true);
+    expect(JSON.stringify(body)).not.toContain('audio-secret');
+
+    const update = async (role: string, model: string) => {
+      const response = makeRes();
+      await handleConsoleRequest(req('PUT', { kind: 'model', role, model }), response as unknown as VercelResponse);
+      return response.statusCode;
+    };
+    expect(await update('image', 'openrouter:google/gemini-3.8-flash')).toBe(200);
+    expect(await update('image', 'deepseek:deepseek-flash')).toBe(400);
+    expect(await update('intent', 'deepseek:deepseek-flash')).toBe(400);
+  });
+
+  it('reports the effective fallback models without offering fallback edits or probes', async () => {
+    authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
+    vi.stubEnv('OFFICIAL_SCORE_FALLBACK_MODEL', 'qwen:score-from-env');
+    const store = fakeStore([{ key: 'nonproduction.fallback.image', value: { model: 'qwen:previously-saved' } }]);
+    setConsoleClientForTests(store.client);
+    const state = makeRes();
+    await handleConsoleRequest(req('GET'), state as unknown as VercelResponse);
+    expect(state.body).toMatchObject({
+      roles: expect.arrayContaining([
+        expect.objectContaining({ role: 'image', fallback: true, model: 'qwen:previously-saved' }),
+        expect.objectContaining({ role: 'score', fallback: true, model: 'qwen:score-from-env' }),
+      ]),
+    });
+    expect(state.body).not.toHaveProperty('visionFallbackChoices');
+
+    for (const [method, options] of [
+      ['PUT', { kind: 'model', model: null }],
+      ['PUT', { kind: 'model', model: 'qwen:qwen4-max' }],
+      ['POST', { action: 'test', model: 'qwen:qwen4-max' }],
+    ] as const) {
+      const response = makeRes();
+      await handleConsoleRequest(req(method, { ...options, role: 'image', fallback: true }), response as unknown as VercelResponse);
+      expect(response.statusCode).toBe(400);
+    }
+    expect(store.calls).toEqual([]);
+  });
+
   it('saves only offered models, valid upstream names and whole-number limits', async () => {
     authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
     const store = fakeStore();

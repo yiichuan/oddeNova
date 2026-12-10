@@ -11,12 +11,14 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { authenticateUser } from './session-utils.js';
 import { consoleClient, modelEnvironmentGroup, readConsoleSettings, SETTING_KEYS, writeConsoleSetting } from './console-store.js';
-import { modelChoices } from './console-models.js';
+import { modelChoices, OPENROUTER_VISION_CHOICES } from './console-models.js';
 import { probeModel } from './model-probe.js';
 import { OFFICIAL_ROLES, officialRole, openRouterLimits, resolveOfficialRoute, routeOf } from './official-model-route.js';
 import { resolveOfficialApiKey } from './official-api-key.js';
 import { officialVisionConfigured, resolveVisionRoute, visionRole, VISION_ROLES, type VisionRole } from './official-vision.js';
 import { probeVision } from './vision-probe.js';
+import { hummingAudioConfigured } from './humming-audio-config.js';
+import { HUMMING_LLM_MODEL_VERSION } from '../src/types/humming.js';
 
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_LIMIT = 1_000_000;
@@ -48,14 +50,16 @@ function limitOf(value: unknown): number | null | undefined | false {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_LIMIT ? value : false;
 }
 
-function visionChoices(fallback: boolean) {
-  const prefix = fallback ? 'qwen:' : 'openrouter:';
-  const extra = process.env[fallback ? 'CONSOLE_VISION_FALLBACK_MODELS' : 'CONSOLE_VISION_OPENROUTER_MODELS'];
-  const models = new Set(VISION_ROLES.map(role => prefix + resolveVisionRoute(role, undefined, fallback).model));
+function visionChoices() {
+  const prefix = 'openrouter:';
+  const extra = process.env.CONSOLE_VISION_OPENROUTER_MODELS;
+  const models = new Set(VISION_ROLES.map(role => prefix + resolveVisionRoute(role).model));
   for (const model of extra?.split(',').map(value => value.trim()) ?? []) {
     if (model.startsWith(prefix) && /^[a-z0-9][a-z0-9./_-]*$/i.test(model.slice(prefix.length))) models.add(model);
   }
-  return Array.from(models, model => ({ model, label: model.slice(prefix.length) }));
+  const additional = Array.from(models, model => ({ model, label: model.slice(prefix.length) }))
+    .filter(choice => !OPENROUTER_VISION_CHOICES.some(entry => entry.model === choice.model));
+  return [...OPENROUTER_VISION_CHOICES, ...additional];
 }
 
 async function state() {
@@ -72,6 +76,7 @@ async function state() {
     };
   });
   return {
+    hummingAudio: { model: HUMMING_LLM_MODEL_VERSION, configured: hummingAudioConfigured() },
     environmentGroup: modelEnvironmentGroup(),
     officialVisionConfigured: officialVisionConfigured(),
     environment: process.env.VERCEL_ENV ?? 'development',
@@ -87,8 +92,7 @@ async function state() {
         changed: settings.changes[SETTING_KEYS.model(role)],
       };
     }), ...VISION_ROLES.flatMap(visionEntries)],
-    visionChoices: visionChoices(false),
-    visionFallbackChoices: visionChoices(true),
+    visionChoices: visionChoices(),
     limits: {
       ...limits,
       dailyRequestsSource: settings.dailyRequests !== undefined ? 'console' : process.env.OFFICIAL_OPENROUTER_DAILY_REQUESTS ? 'environment' : 'default',
@@ -109,9 +113,8 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const vision = visionRole(body.role);
-    const fallback = body.fallback === true;
-    if (fallback && !vision) return void res.status(400).json({ error: 'Fallback requires a vision role' });
-    const offered = new Set((vision ? visionChoices(fallback) : modelChoices()).map(choice => choice.model));
+    if (body.fallback === true) return void res.status(400).json({ error: 'Official fallback models are read-only' });
+    const offered = new Set((vision ? visionChoices() : modelChoices()).map(choice => choice.model));
 
     if (req.method === 'POST' && body.action === 'test') {
       const providers = providersOf(body.providers);
@@ -120,7 +123,7 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
           return void res.status(400).json({ error: 'Choose one of the offered vision models' });
         }
         const model = body.model.slice(body.model.indexOf(':') + 1);
-        return void res.status(200).json(await probeVision(vision, model, fallback, providers));
+        return void res.status(200).json(await probeVision(vision, model, providers));
       }
       const route = typeof body.model === 'string' && offered.has(body.model) && providers !== false ? routeOf(body.model, providers) : undefined;
       if (!route) return void res.status(400).json({ error: 'Choose one of the offered models' });
@@ -132,7 +135,7 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
       const role = vision ?? officialRole(body.role);
       const providers = providersOf(body.providers);
       if (!role || providers === false) return void res.status(400).json({ error: 'Invalid role or providers' });
-      const settingKey = fallback && vision ? SETTING_KEYS.fallback(vision) : SETTING_KEYS.model(role);
+      const settingKey = SETTING_KEYS.model(role);
       if (body.model === null) {
         await writeConsoleSetting(settingKey, null, user.id);
       } else {

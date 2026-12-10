@@ -72,7 +72,7 @@ import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
 import { withSessionTurnLock } from './lib/session-turn-lock';
-import { useVisualViewport } from './hooks/useVisualViewport';
+import { useVisualViewportSync } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
 import { useFeaturedPreview } from './hooks/useFeaturedPreview';
 import { featuredPlayer } from './services/featured-player';
@@ -400,7 +400,6 @@ export default function App() {
 
   const {
     isMobile,
-    keyboardHeight,
     sidebarWidth,
     sidebarCollapsed,
     vizHeight,
@@ -414,9 +413,6 @@ export default function App() {
     setCodeSheetOpen,
     navDrawerOpen,
     setNavDrawerOpen,
-    shouldLiftBottomBar,
-    handleChatFocusChange,
-    handleCodeFocusChange,
   } = useLayout();
   useLayoutEffect(() => {
     currentIdRef.current = sessions.currentId;
@@ -843,7 +839,9 @@ export default function App() {
 
   const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
-  const syncViewport = useVisualViewport(isMobile && Boolean(guestImportSessions));
+  const mobileStudioRef = useRef<HTMLDivElement>(null);
+  const guestImportOverlayRef = useRef<HTMLDivElement>(null);
+  useVisualViewportSync(guestImportOverlayRef, isMobile && Boolean(guestImportSessions));
 
   const accountOverlays = (
     <>
@@ -871,8 +869,9 @@ export default function App() {
       {guestImportSessions && (
         // The editor's bottom fade uses z-index 240/250, so this app-level
         // progress dialog must sit above those masks.
-        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px]"
-          style={isMobile ? { top: syncViewport?.top ?? 0, height: syncViewport?.height ?? '100dvh', bottom: 'auto' } : undefined}
+        <div
+          ref={guestImportOverlayRef}
+          className={`fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px] ${isMobile ? 'top-0 h-[100dvh] bottom-auto' : ''}`}
         >
           <div className={`bg-bg-secondary border border-border rounded-dialog w-[420px] max-w-[90vw] shadow-dialog-overlay ${isMobile ? 'p-4' : 'p-6'}`}>
             <h2 className="text-lg font-semibold text-text-primary mb-2">
@@ -2501,6 +2500,7 @@ export default function App() {
      than in place of any of them: it holds the editor the audio engine is
      bound to. */
   const onStudioPage = !onFavoritesPage && !onFeaturedPage && !onAuditionPage;
+  useVisualViewportSync(mobileStudioRef, isMobile && onStudioPage);
   /* Which conversation the history list draws as open — a question about the
      page in front of the reader, not about which session is loaded.
      `sessions.currentId` is the second of those and stays set while a gallery is
@@ -2684,13 +2684,13 @@ export default function App() {
       <div className="flex flex-col bg-conversation-surface overflow-hidden" style={{ height: '100%', width: '100%' }}>
 
         {/* ── Studio ── */}
-        {/* Hidden rather than unmounted when another page is up. The window
-            below holds the editor the audio engine is bound to, so a shell
-            that swapped its pages out would stop the music every time you
-            went to look at something. `display: contents` while it is up, so
-            wrapping the three parts of the studio does not change how the
-            column lays them out. */}
-        <div className={onStudioPage ? 'contents' : 'hidden'}>
+        {/* The keyboard can pan and shrink the visible viewport independently.
+            Size the whole column to it so only the conversation loses space. */}
+        <div
+          ref={mobileStudioRef}
+          data-mobile-studio-viewport={onStudioPage ? 'active' : undefined}
+          className={onStudioPage ? 'fixed inset-x-0 top-0 h-[100dvh] flex flex-col overflow-hidden' : 'hidden'}
+        >
           {/* ── Top Nav ── */}
           {/* Two doors and the mark between them: the navigation drawer on the
               left, the code window on the right. Everything either of them used
@@ -2807,11 +2807,7 @@ export default function App() {
           <div
             data-mobile-bottom-bar
             className="relative shrink-0 px-3 pt-3"
-            style={{
-              paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
-              transform: shouldLiftBottomBar ? `translateY(-${keyboardHeight}px)` : undefined,
-              transition: 'transform 0.3s ease-out',
-            }}
+            style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
           >
             {/* No rule between the reading and the field. It was drawn for the
                 row of controls that used to straddle it; with those gone the
@@ -2835,7 +2831,6 @@ export default function App() {
               prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
               prefillImages={rollbackImageDraft?.scope === imageScopeRef.current ? rollbackImageDraft.images : undefined}
               focusTrigger={inputFocusTrigger}
-              onFocusChange={handleChatFocusChange}
               inputMode={composerInputMode}
               suggestions={isVideoMode ? [] : visibleSuggestions}
               starterSuggestions={suggestionsAreStarters}
@@ -3010,7 +3005,6 @@ export default function App() {
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
                 onUpdate={() => { void handleUpdate(); }}
-                onEditorFocusChange={handleCodeFocusChange}
                 vizEnabled={studioAnimationVisible}
                 vizCollapsed={vizCollapsed}
                 onToggleViz={toggleVizCollapsed}

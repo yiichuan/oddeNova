@@ -1,4 +1,5 @@
 import { HUMMING_RECORDING_LIMIT_SECONDS } from '../types/humming';
+import { acquireRecordingAudioSession } from './audio-session';
 
 export interface HummingRecording {
   blob: Blob;
@@ -38,6 +39,8 @@ export async function startHummingRecording(
   if (typeof MediaRecorder === 'undefined') throw new Error('recorder_unavailable');
   if (signal?.aborted) throw new Error('cancelled');
 
+  const releaseAudioSession = acquireRecordingAudioSession();
+  signal?.addEventListener('abort', releaseAudioSession, { once: true });
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -49,11 +52,14 @@ export async function startHummingRecording(
       },
     });
   } catch (error) {
+    releaseAudioSession();
     if (signal?.aborted) throw new Error('cancelled');
     if (error instanceof DOMException && error.name === 'NotAllowedError') {
       throw new Error('microphone_denied');
     }
     throw new Error('microphone_failed');
+  } finally {
+    signal?.removeEventListener('abort', releaseAudioSession);
   }
 
   if (signal?.aborted) {
@@ -67,6 +73,7 @@ export async function startHummingRecording(
     recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
   } catch {
     stopTracks(stream);
+    releaseAudioSession();
     throw new Error('recorder_unavailable');
   }
 
@@ -92,6 +99,7 @@ export async function startHummingRecording(
     if (timer.id !== undefined) window.clearTimeout(timer.id);
     removeLifecycleListeners();
     stopTracks(stream);
+    releaseAudioSession();
   };
   const finish = () => {
     if (completed) return;
@@ -115,13 +123,21 @@ export async function startHummingRecording(
       ),
     });
   };
+  const failRecording = () => {
+    if (completed) return;
+    completed = true;
+    cleanup();
+    rejectRecording(new Error(cancelled ? 'cancelled' : 'recording_interrupted'));
+  };
   const stop = () => {
-    if (recorder.state === 'inactive') return;
-    if (!stopping) {
-      stopping = true;
-      options.onStopping?.();
+    if (completed || stopping || recorder.state === 'inactive') return;
+    stopping = true;
+    options.onStopping?.();
+    try {
+      recorder.stop();
+    } catch {
+      failRecording();
     }
-    recorder.stop();
   };
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') stop();
@@ -131,12 +147,7 @@ export async function startHummingRecording(
     if (event.data.size > 0) chunks.push(event.data);
   });
   recorder.addEventListener('stop', finish, { once: true });
-  recorder.addEventListener('error', () => {
-    if (completed) return;
-    completed = true;
-    cleanup();
-    rejectRecording(new Error('recording_interrupted'));
-  }, { once: true });
+  recorder.addEventListener('error', failRecording, { once: true });
 
   window.addEventListener('pagehide', stop, { once: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -144,7 +155,7 @@ export async function startHummingRecording(
   timer.id = window.setTimeout(stop, HUMMING_RECORDING_LIMIT_SECONDS * 1000);
 
   try {
-    recorder.start(250);
+    recorder.start();
   } catch {
     cleanup();
     throw new Error('recorder_failed');
