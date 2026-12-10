@@ -66,8 +66,11 @@ export async function describeImages(
     if (status === 401 && result?.error === 'Unauthorized') {
       throw new Error(isZh() ? '登录已失效，请重新登录后重试。' : 'Sign in again to analyze your image.');
     }
+    if (result?.code === 'VISION_LIMIT_REACHED') {
+      throw new Error(isZh() ? '今日图片分析额度已用完。' : 'Your daily image analysis limit has been reached.');
+    }
     if (result?.code === 'VISION_UPSTREAM_UNAVAILABLE') {
-      throw new Error(isZh() ? '连接 OpenRouter 识图服务失败，请稍后重试。' : 'Could not reach OpenRouter. Please try again.');
+      throw new Error(isZh() ? '图片分析服务暂不可用，请稍后重试。' : 'Image analysis is temporarily unavailable. Please try again.');
     }
     throw new Error(errorMessage);
   }

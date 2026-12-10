@@ -581,8 +581,8 @@ export default defineConfig(({ command, isPreview, mode }) => {
     useEnvProxyForDevFetch(env.ODDENOVA_DEV_PROXY?.trim())
   }
   // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_OPENROUTER_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
-  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS)$|^OFFICIAL_OPENROUTER_|^CONSOLE_/.test(key))
-  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'VITE_API_KEY', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
+  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS|FALLBACK_MODEL)$|^OFFICIAL_OPENROUTER_|^CONSOLE_/.test(key))
+  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 

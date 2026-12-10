@@ -2,12 +2,12 @@
 // LLM configuration file — centralised management of switchable models and API credentials.
 //
 // Provider routing rules：
-//   anthropic  → api.anthropic.com + model catalog + VITE_API_KEY takes priority
+//   anthropic  → api.anthropic.com + model catalog
 //   deepseek   → api.deepseek.com + built-in model + localStorage vibe_api_key
 //   kimi       → VITE_BASE_URL override or same-origin /api/kimi/v1 proxy → api.moonshot.cn
 //                 + built-in model + localStorage vibe_api_key
 //   openai     → api.openai.com   + built-in model + localStorage vibe_api_key
-//   official   → /api/official/v1 + built-in model + server OFFICIAL_API_KEY / VITE_API_KEY
+//   official   → /api/official/v1 + built-in model + server OFFICIAL_API_KEY
 //   glm        → open.bigmodel.cn + built-in model + localStorage vibe_api_key
 //   not set     → official
 // ===========================================================================
@@ -210,14 +210,8 @@ export function normalizeProvider(raw: string | null): ProviderType {
 export function getActiveModelConfig(): ModelConfig {
   const provider = normalizeProvider(localStorage.getItem('vibe_provider'));
 
-  // Anthropic always uses the legacy proxy; VITE_API_KEY takes priority (convenient for local development)
-  const anthropicKey =
-    import.meta.env.VITE_API_KEY ||
-    localStorage.getItem('vibe_api_key') ||
-    '';
-
   if (provider === 'anthropic') {
-    return resolveAnthropicConfig(anthropicKey);
+    return resolveAnthropicConfig(localStorage.getItem('vibe_api_key') || '');
   }
 
   if (provider === 'official') {
@@ -236,8 +230,5 @@ export function hasApiKeyConfigured(): boolean {
   const provider = normalizeProvider(localStorage.getItem('vibe_provider'));
   if (provider === 'official') return true;
 
-  return !!(
-    import.meta.env.VITE_API_KEY ||
-    localStorage.getItem('vibe_api_key')
-  );
+  return Boolean(localStorage.getItem('vibe_api_key'));
 }

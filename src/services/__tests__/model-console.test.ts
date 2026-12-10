@@ -43,6 +43,7 @@ const req = (method: string, body?: unknown, query: Record<string, string> = { r
 beforeEach(() => {
   authenticateUser.mockReset();
   requireAuthUser.mockReset();
+  vi.stubEnv('VERCEL_ENV', 'preview');
   vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'admin-id, other-admin');
 });
 afterEach(() => {
@@ -54,10 +55,10 @@ afterEach(() => {
 describe('console store', () => {
   it('reads models and limits, passes over what it does not understand, and caches', async () => {
     const store = fakeStore([
-      { key: 'model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro', providers: ['moonshotai', 3] }, updated_by: 'admin-id' },
-      { key: 'model.router', value: { model: 'gpt-anything' } },
-      { key: 'limit.openrouter_daily_requests', value: 40 },
-      { key: 'limit.openrouter_max_tokens', value: -1 },
+      { key: 'nonproduction.model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro', providers: ['moonshotai', 3] }, updated_by: 'admin-id' },
+      { key: 'nonproduction.model.router', value: { model: 'gpt-anything' } },
+      { key: 'nonproduction.limit.openrouter_daily_requests', value: 40 },
+      { key: 'nonproduction.limit.openrouter_max_tokens', value: -1 },
     ]);
     setConsoleClientForTests(store.client);
     const settings = await readConsoleSettings();
@@ -66,6 +67,26 @@ describe('console store', () => {
     expect(settings.maxTokens).toBeUndefined();
     expect(settings.changes['model.session']).toEqual({ at: '2026-12-09T00:00:00Z', by: 'admin-id' });
     expect(await readConsoleSettings()).toBe(settings);
+  });
+
+  it('isolates production settings, cache and usage from Preview and Development', async () => {
+    const store = fakeStore([
+      { key: 'production.model.image', value: { model: 'openrouter:qwen/production' } },
+      { key: 'nonproduction.model.image', value: { model: 'openrouter:qwen/preview' } },
+      { key: 'model.image', value: { model: 'openrouter:qwen/legacy' } },
+    ]);
+    setConsoleClientForTests(store.client);
+    expect((await readConsoleSettings()).models.image?.model).toBe('openrouter:qwen/preview');
+    await takeOpenRouterRequest('user', 10);
+    vi.stubEnv('VERCEL_ENV', 'development');
+    expect((await readConsoleSettings()).models.image?.model).toBe('openrouter:qwen/preview');
+    vi.stubEnv('VERCEL_ENV', 'production');
+    expect((await readConsoleSettings()).models.image?.model).toBe('openrouter:qwen/production');
+    await takeOpenRouterRequest('user', 10);
+    expect(store.calls.map(call => call.args[1])).toEqual([
+      { p_environment: 'nonproduction', p_user_id: 'user', p_limit: 10 },
+      { p_environment: 'production', p_user_id: 'user', p_limit: 10 },
+    ]);
   });
 
   it('reads as empty and counts nothing without a store', async () => {
@@ -82,8 +103,8 @@ describe('console store', () => {
     await writeConsoleSetting('model.session', null, 'admin-id');
     expect(await takeOpenRouterRequest('user', 5)).toBe(false);
     expect(store.calls.map(call => call.op)).toEqual(['upsert', 'delete', 'rpc']);
-    expect(store.calls[0].args[0]).toMatchObject({ key: 'model.session', value: { model: 'deepseek:x' }, updated_by: 'admin-id' });
-    expect(store.calls[2].args).toEqual(['take_openrouter_request', { p_user_id: 'user', p_limit: 5 }]);
+    expect(store.calls[0].args[0]).toMatchObject({ key: 'nonproduction.model.session', value: { model: 'deepseek:x' }, updated_by: 'admin-id' });
+    expect(store.calls[2].args).toEqual(['take_scoped_model_request', { p_environment: 'nonproduction', p_user_id: 'user', p_limit: 5 }]);
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     setConsoleClientForTests(fakeStore([], () => ({ error: { code: '42883' } })).client);
@@ -113,7 +134,7 @@ describe('console API', () => {
   it('shows an administrator what each role uses and where it comes from', async () => {
     authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
     vi.stubEnv('OFFICIAL_ROUTER_MODEL', 'deepseek:deepseek-v4-pro');
-    setConsoleClientForTests(fakeStore([{ key: 'model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } }]).client);
+    setConsoleClientForTests(fakeStore([{ key: 'nonproduction.model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } }]).client);
     const res = makeRes();
     await handleConsoleRequest(req('GET'), res as unknown as VercelResponse);
     expect(res.statusCode).toBe(200);
@@ -147,10 +168,10 @@ describe('console API', () => {
     expect(await put({ kind: 'model', role: 'session', model: null })).toBe(200);
     expect(await put({ kind: 'limits', dailyRequests: 50, maxTokens: null })).toBe(200);
     expect(store.calls.map(call => [call.op, call.args[0]])).toEqual([
-      ['upsert', expect.objectContaining({ key: 'model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro', providers: ['moonshotai'] } })],
-      ['upsert', expect.objectContaining({ key: 'model.router', value: { model: 'deepseek:deepseek-v4-pro' } })],
+      ['upsert', expect.objectContaining({ key: 'nonproduction.model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro', providers: ['moonshotai'] } })],
+      ['upsert', expect.objectContaining({ key: 'nonproduction.model.router', value: { model: 'deepseek:deepseek-v4-pro' } })],
       ['delete', 'key'],
-      ['upsert', expect.objectContaining({ key: 'limit.openrouter_daily_requests', value: 50 })],
+      ['upsert', expect.objectContaining({ key: 'nonproduction.limit.openrouter_daily_requests', value: 50 })],
       ['delete', 'key'],
     ]);
   });
@@ -205,7 +226,7 @@ describe('daily limit on OpenRouter calls', () => {
   it('sends a user past today\'s limit to DeepSeek as the client wrote the request', async () => {
     vi.stubEnv('OFFICIAL_API_KEY', 'sk-official');
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
-    setConsoleClientForTests(fakeStore([{ key: 'model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } }], () => ({ data: false })).client);
+    setConsoleClientForTests(fakeStore([{ key: 'nonproduction.model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } }], () => ({ data: false })).client);
     requireAuthUser.mockResolvedValue({ id: 'user-id' });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true })));
     const body = { model: 'deepseek-flash', stream: false, messages: [{ role: 'user', content: 'write' }] };
@@ -219,8 +240,8 @@ describe('daily limit on OpenRouter calls', () => {
   it('sends a user within the limit to the console\'s model', async () => {
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
     setConsoleClientForTests(fakeStore([
-      { key: 'model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } },
-      { key: 'limit.openrouter_max_tokens', value: 20000 },
+      { key: 'nonproduction.model.session', value: { model: 'openrouter:moonshotai/kimi-k3.1-pro' } },
+      { key: 'nonproduction.limit.openrouter_max_tokens', value: 20000 },
     ]).client);
     requireAuthUser.mockResolvedValue({ id: 'user-id' });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true })));

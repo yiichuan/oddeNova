@@ -8,15 +8,23 @@
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { OFFICIAL_ROLES, type OfficialRole } from './official-model-route.js';
+import { VISION_ROLES, type VisionRole } from './official-vision.js';
+
+export type ConsoleRole = OfficialRole | VisionRole;
+
+export function modelEnvironmentGroup(): 'production' | 'nonproduction' {
+  return process.env.VERCEL_ENV === 'production' ? 'production' : 'nonproduction';
+}
 
 export interface RoleSetting {
-  /** `openrouter:<model>` or `deepseek:<model>`. */
+  /** Provider-prefixed model ID. */
   model: string;
   providers?: string[];
 }
 
 export interface ConsoleSettings {
-  models: Partial<Record<OfficialRole, RoleSetting>>;
+  models: Partial<Record<ConsoleRole, RoleSetting>>;
+  visionFallbacks?: Partial<Record<VisionRole, RoleSetting>>;
   /** OpenRouter calls one user may make in a UTC day. */
   dailyRequests?: number;
   /** The most output tokens one OpenRouter call may ask for. */
@@ -28,11 +36,12 @@ export interface ConsoleSettings {
 export const SETTING_KEYS = {
   dailyRequests: 'limit.openrouter_daily_requests',
   maxTokens: 'limit.openrouter_max_tokens',
-  model: (role: OfficialRole) => `model.${role}`,
+  model: (role: ConsoleRole) => `model.${role}`,
+  fallback: (role: VisionRole) => `fallback.${role}`,
 } as const;
 
 const CACHE_MS = 30_000;
-let cache: { at: number; settings: ConsoleSettings } | undefined;
+const cache = new Map<ReturnType<typeof modelEnvironmentGroup>, { at: number; settings: ConsoleSettings }>();
 let client: SupabaseClient | null | undefined;
 let warned = false;
 
@@ -47,7 +56,7 @@ export function consoleClient(): SupabaseClient | null {
 
 export function setConsoleClientForTests(next: SupabaseClient | null | undefined): void {
   client = next;
-  cache = undefined;
+  cache.clear();
   warned = false;
 }
 
@@ -57,38 +66,47 @@ function positive(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
-function roleSetting(value: unknown): RoleSetting | undefined {
+function roleSetting(value: unknown, allowed: RegExp): RoleSetting | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { model, providers } = value as Record<string, unknown>;
-  if (typeof model !== 'string' || !/^(openrouter|deepseek):\S+$/.test(model)) return undefined;
+  if (typeof model !== 'string' || !allowed.test(model)) return undefined;
   const list = Array.isArray(providers) ? providers.filter((item): item is string => typeof item === 'string' && item.length > 0) : [];
   return { model, ...(list.length && { providers: list }) };
 }
 
 /** The settings as stored, read at most every 30 seconds; empty when they cannot be read. */
 export async function readConsoleSettings({ fresh = false } = {}): Promise<ConsoleSettings> {
-  if (!fresh && cache && Date.now() - cache.at < CACHE_MS) return cache.settings;
+  const group = modelEnvironmentGroup();
+  const previous = cache.get(group);
+  if (!fresh && previous && Date.now() - previous.at < CACHE_MS) return previous.settings;
+  const prefix = `${group}.`;
   const supabase = consoleClient();
   if (!supabase) return EMPTY;
   const { data, error } = await supabase.from('console_settings').select('key, value, updated_at, updated_by');
   if (error) {
     if (!warned) console.warn('[console] settings could not be read; using environment variables', { code: error.code });
     warned = true;
-    return cache?.settings ?? EMPTY;
+    return previous?.settings ?? EMPTY;
   }
   const settings: ConsoleSettings = { models: {}, changes: {} };
   for (const row of data ?? []) {
-    const key = String(row.key);
+    const storedKey = String(row.key);
+    if (!storedKey.startsWith(prefix)) continue;
+    const key = storedKey.slice(prefix.length);
     settings.changes[key] = { at: String(row.updated_at), ...(row.updated_by && { by: String(row.updated_by) }) };
     if (key === SETTING_KEYS.dailyRequests) settings.dailyRequests = positive(row.value);
     else if (key === SETTING_KEYS.maxTokens) settings.maxTokens = positive(row.value);
-    else {
-      const role = OFFICIAL_ROLES.find(item => SETTING_KEYS.model(item) === key);
-      const setting = role && roleSetting(row.value);
+    else if (key.startsWith('fallback.')) {
+      const role = VISION_ROLES.find(item => SETTING_KEYS.fallback(item) === key);
+      const setting = roleSetting(row.value, /^qwen:\S+$/);
+      if (role && setting) (settings.visionFallbacks ??= {})[role] = setting;
+    } else {
+      const role = [...OFFICIAL_ROLES, ...VISION_ROLES].find(item => SETTING_KEYS.model(item) === key);
+      const setting = role && roleSetting(row.value, role === 'image' || role === 'score' ? /^openrouter:\S+$/ : /^(openrouter|deepseek):\S+$/);
       if (role && setting) settings.models[role] = setting;
     }
   }
-  cache = { at: Date.now(), settings };
+  cache.set(group, { at: Date.now(), settings });
   return settings;
 }
 
@@ -96,11 +114,12 @@ export async function readConsoleSettings({ fresh = false } = {}): Promise<Conso
 export async function writeConsoleSetting(key: string, value: unknown, userId: string): Promise<void> {
   const supabase = consoleClient();
   if (!supabase) throw new Error('The console store is not configured (SUPABASE_SERVICE_ROLE_KEY)');
+  const scopedKey = `${modelEnvironmentGroup()}.${key}`;
   const { error } = value === null
-    ? await supabase.from('console_settings').delete().eq('key', key)
-    : await supabase.from('console_settings').upsert({ key, value, updated_at: new Date().toISOString(), updated_by: userId });
+    ? await supabase.from('console_settings').delete().eq('key', scopedKey)
+    : await supabase.from('console_settings').upsert({ key: scopedKey, value, updated_at: new Date().toISOString(), updated_by: userId });
   if (error) throw new Error(`The setting could not be saved (${error.code ?? 'unknown'})`);
-  cache = undefined;
+  cache.clear();
 }
 
 /**
@@ -109,9 +128,12 @@ export async function writeConsoleSetting(key: string, value: unknown, userId: s
  * the call goes ahead; when the store fails, it does not.
  */
 export async function takeOpenRouterRequest(userId: string, limit: number): Promise<boolean> {
+  if (limit <= 0) return false;
   const supabase = consoleClient();
   if (!supabase) return true;
-  const { data, error } = await supabase.rpc('take_openrouter_request', { p_user_id: userId, p_limit: limit });
+  const { data, error } = await supabase.rpc('take_scoped_model_request', {
+    p_environment: modelEnvironmentGroup(), p_user_id: userId, p_limit: limit,
+  });
   // A store that is there but fails says nothing about the limit: the call goes to DeepSeek instead.
   if (error) {
     console.warn('[console] OpenRouter usage could not be counted', { code: error.code });

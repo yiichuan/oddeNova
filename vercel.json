@@ -1,5 +1,9 @@
 {
   "buildCommand": "vite build",
+  "functions": {
+    "api/official/v1/chat/completions.ts": { "maxDuration": 180 },
+    "api/official/v1/tools/score-reader.ts": { "maxDuration": 120 }
+  },
   "rewrites": [
     {"source": "/privacy", "destination": "/privacy.html"},
     {"source": "/privacy/", "destination": "/privacy.html"},

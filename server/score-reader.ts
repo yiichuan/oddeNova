@@ -2,6 +2,8 @@ import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { isIP, type LookupFunction } from 'node:net';
 import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici';
+import { runOfficialVision } from './official-vision.js';
+import type { ConsoleSettings } from './console-store.js';
 import type { ScoreImage, ScorePage } from '../shared/score-reader.js';
 
 // Reads score pages found on the web: the page's notation text and the images
@@ -533,11 +535,11 @@ async function fetchImage(url: string, referer: string, signal: AbortSignal, max
   return type ? { type, bytes, ...imageSize(bytes) } : undefined;
 }
 
-/** A vision model to call: OpenRouter unless another OpenAI-compatible endpoint is named. */
+/** The DeepSeek connection used to identify score pages. */
 export interface VisionModel {
   apiKey: string;
-  model?: string;
-  endpoint?: string;
+  model: string;
+  endpoint: string;
   /** Extra request fields the endpoint understands, such as DeepSeek's `thinking`. */
   extra?: Record<string, unknown>;
 }
@@ -549,22 +551,15 @@ export function officialGlanceModel(apiKey: string): VisionModel {
 
 async function visionCall(input: VisionModel & { signal: AbortSignal; maxTokens: number;
   system: string; content: unknown[] }): Promise<string> {
-  const openRouter = !input.endpoint;
-  const request = (model: string) => fetch(input.endpoint ?? OPENROUTER_CHAT_COMPLETIONS_URL, {
+  const upstream = await fetch(input.endpoint, {
     method: 'POST',
     signal: input.signal,
     headers: { Authorization: `Bearer ${input.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model, stream: false, max_tokens: input.maxTokens, ...input.extra,
+      model: input.model, stream: false, max_tokens: input.maxTokens, ...input.extra,
       messages: [{ role: 'system', content: input.system }, { role: 'user', content: input.content }],
     }),
   });
-  const model = input.model?.trim() || FALLBACK_VISION_MODEL;
-  let upstream = await request(model);
-  if (openRouter && upstream.status === 403 && model !== FALLBACK_VISION_MODEL) {
-    await upstream.body?.cancel().catch(() => undefined);
-    upstream = await request(FALLBACK_VISION_MODEL);
-  }
   if (!upstream.ok) {
     await upstream.body?.cancel().catch(() => undefined);
     throw new ScoreReaderError('vision_failed', `Vision HTTP ${upstream.status}`);
@@ -681,8 +676,6 @@ export async function readScorePage(raw: string, signal: AbortSignal,
 
 // ----- Vision ---------------------------------------------------------------
 
-const OPENROUTER_CHAT_COMPLETIONS_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const FALLBACK_VISION_MODEL = 'qwen/qwen4-max';
 const DEEPSEEK_CHAT_COMPLETIONS_URL = 'https://api.deepseek.com/v1/chat/completions';
 
 export const SCORE_READING_PROMPT = `Transcribe the score in the image so that a musician who cannot see it can play it exactly as printed.
@@ -708,8 +701,7 @@ export async function readScoreImage(input: {
   url: string;
   page?: string;
   focus?: string;
-  apiKey: string;
-  model?: string;
+  settings?: ConsoleSettings;
   signal: AbortSignal;
 }): Promise<string> {
   let referer: string | undefined;
@@ -722,9 +714,14 @@ export async function readScoreImage(input: {
   }
   const found = await fetchImage(input.url, referer ?? '', input.signal);
   if (!found) throw new ScoreReaderError('not_image');
-  return visionCall({ apiKey: input.apiKey, model: input.model, signal: input.signal, maxTokens: 8192,
-    system: SCORE_READING_PROMPT, content: [
-      { type: 'image_url', image_url: { url: `data:${found.type};base64,${Buffer.from(found.bytes).toString('base64')}` } },
-      { type: 'text', text: input.focus?.trim() || 'Transcribe this score.' },
-    ] });
+  return runOfficialVision({
+    role: 'score', settings: input.settings, signal: input.signal, maxTokens: 8192,
+    messages: [
+      { role: 'system', content: SCORE_READING_PROMPT },
+      { role: 'user', content: [
+        { type: 'image_url', image_url: { url: `data:${found.type};base64,${Buffer.from(found.bytes).toString('base64')}` } },
+        { type: 'text', text: input.focus?.trim() || 'Transcribe this score.' },
+      ] },
+    ],
+  });
 }
