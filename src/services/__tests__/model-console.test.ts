@@ -148,6 +148,37 @@ describe('console API', () => {
     expect(body.choices.length).toBeGreaterThan(0);
   });
 
+  it('reports the raw-audio model and offers only visual catalog entries for vision roles', async () => {
+    authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
+    vi.stubEnv('QWEN_OMNI_API_KEY', 'audio-secret');
+    vi.stubEnv('QWEN_OMNI_BASE_URL', 'https://qwen.test/compatible-mode/v1');
+    setConsoleClientForTests(fakeStore().client);
+    const res = makeRes();
+    await handleConsoleRequest(req('GET'), res as unknown as VercelResponse);
+    expect(res.body).toMatchObject({
+      hummingAudio: { model: 'qwen3.8-omni-flash', configured: true },
+      visionChoices: expect.arrayContaining([
+        expect.objectContaining({ model: 'openrouter:google/gemini-3.8-flash' }),
+        expect.objectContaining({ model: 'openrouter:anthropic/claude-haiku-5.5' }),
+        expect.objectContaining({ model: 'openrouter:moonshotai/kimi-k3.1-pro' }),
+        expect.objectContaining({ model: 'openrouter:z-ai/glm-5.3-flash' }),
+      ]),
+    });
+    const body = res.body as { roles: { role: string }[]; visionChoices: { model: string }[] };
+    expect(body.roles.map(role => role.role)).not.toContain('intent');
+    expect(body.visionChoices.every(choice => choice.model.startsWith('openrouter:'))).toBe(true);
+    expect(JSON.stringify(body)).not.toContain('audio-secret');
+
+    const update = async (role: string, model: string) => {
+      const response = makeRes();
+      await handleConsoleRequest(req('PUT', { kind: 'model', role, model }), response as unknown as VercelResponse);
+      return response.statusCode;
+    };
+    expect(await update('image', 'openrouter:google/gemini-3.8-flash')).toBe(200);
+    expect(await update('image', 'deepseek:deepseek-flash')).toBe(400);
+    expect(await update('intent', 'deepseek:deepseek-flash')).toBe(400);
+  });
+
   it('saves only offered models, valid upstream names and whole-number limits', async () => {
     authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
     const store = fakeStore();

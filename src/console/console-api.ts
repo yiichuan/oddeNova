@@ -3,13 +3,14 @@
 
 import { getAccessToken } from '../services/auth-service';
 
-export type ConsoleRole = 'router' | 'session' | 'samples' | 'intent' | 'humming' | 'image' | 'score';
+export type ConsoleRole = 'router' | 'session' | 'samples' | 'humming' | 'image' | 'score';
 export type SettingSource = 'console' | 'environment' | 'default';
 
 export interface ConsoleState {
   environment: string;
   environmentGroup: 'production' | 'nonproduction';
   officialVisionConfigured: boolean;
+  hummingAudio: { model: string; configured: boolean };
   storeConfigured: boolean;
   openRouterConfigured: boolean;
   roles: {

@@ -1,24 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticateUser } from '../../../../server/session-utils.js';
+import { resolveHummingAudioEndpoint } from '../../../../server/humming-audio-config.js';
 import { HUMMING_LLM_MODEL_VERSION, HUMMING_RECORDING_LIMIT_SECONDS } from '../../../../src/types/humming.js';
 import { MUSIC_ANALYSIS_SAMPLE_RATE, parseMusicUnderstanding } from '../../../../shared/music-understanding.js';
 
 
 export const config = { api: { bodyParser: false }, maxDuration: 45 };
 const MAX_AUDIO_BYTES = 44 + MUSIC_ANALYSIS_SAMPLE_RATE * 2 * (HUMMING_RECORDING_LIMIT_SECONDS + 1);
-
-function resolveEndpoint(baseUrl: string): URL | null {
-  try {
-    const url = new URL(baseUrl);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
-    const path = url.pathname.replace(/\/+$/, '');
-    if (!/\/compatible-mode\/v1(?:\/chat\/completions)?$/.test(path)) return null;
-    url.pathname = path.endsWith('/chat/completions') ? path : path + '/chat/completions';
-    return url;
-  } catch {
-    return null;
-  }
-}
 
 function parseCompletion(content: unknown) {
   if (typeof content !== 'string') return null;
@@ -66,7 +54,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const apiKey = process.env.QWEN_OMNI_API_KEY?.trim();
   const baseUrl = process.env.QWEN_OMNI_BASE_URL?.trim();
   if (!apiKey || !baseUrl) return send(503, { code: 'not_configured' });
-  const endpoint = resolveEndpoint(baseUrl);
+  const endpoint = resolveHummingAudioEndpoint(baseUrl);
   if (!endpoint) return send(503, { code: 'invalid_provider_url' });
 
   const cancel = new AbortController();
