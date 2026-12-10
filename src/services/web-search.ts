@@ -24,7 +24,7 @@ const SEARCH_TIMEOUT_MS = 60_000;
 const MAX_ANSWER_CHARS = 6000;
 const MAX_SOURCES = 8;
 
-const SEARCH_PROMPT = `Search the web to answer the question. Report what the sources say: names, dates, numbers and other facts, with what is uncertain or disputed marked as such. When the sources do not settle the question, say what you could not confirm. Answer in the question's language.`;
+const SEARCH_PROMPT = `Search the web to answer the question. The question comes from an assistant researching for someone else, so the answer reports on the subject rather than addressing the asker. Report what the sources say: names, dates, numbers and other facts, with what is uncertain or disputed marked as such. When the sources do not settle the question, say what you could not confirm. Answer in the question's language.`;
 
 /** Providers whose own API can search the web. */
 export function supportsWebSearch(cfg: Pick<ModelConfig, 'provider'>): boolean {

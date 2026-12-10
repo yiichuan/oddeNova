@@ -54,24 +54,24 @@ describe('routeConversation web search', () => {
   });
 
   const search = (id: string) => ({ content: null, toolCalls: [{ id, name: 'webSearch', arguments: '{"query":"bad guy"}' }] });
-  const eightReads = Array.from({ length: 8 }, (_, i) => search(`r${i}`));
+  const sixReads = Array.from({ length: 6 }, (_, i) => search(`r${i}`));
 
-  it('stops offering reads after eight, and answers a read past them with no reading', async () => {
-    const { llm, calls } = scriptedLLM([...eightReads, search('over'), { content: '按你记的旋律先搭一版。', toolCalls: [] }]);
+  it('stops offering reads after six, and answers a read past them with no reading', async () => {
+    const { llm, calls } = scriptedLLM([...sixReads, search('over'), { content: '按你记的旋律先搭一版。', toolCalls: [] }]);
     const searchWeb = vi.fn().mockResolvedValue('{"answer":"","sources":[]}');
 
     const decision = await routeConversation(llm, [], '做 bad guy 的开头', { hasCode: false, hasHumming: false }, { searchWeb });
 
-    expect(searchWeb).toHaveBeenCalledTimes(8);
-    expect(toolNames(calls[7][1])).toContain('webSearch');
-    expect(toolNames(calls[8][1])).not.toContain('webSearch');
-    expect(calls[9][0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'over', content: expect.stringMatching(/No reads are left/) });
+    expect(searchWeb).toHaveBeenCalledTimes(6);
+    expect(toolNames(calls[5][1])).toContain('webSearch');
+    expect(toolNames(calls[6][1])).not.toContain('webSearch');
+    expect(calls[7][0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'over', content: expect.stringMatching(/No reads are left/) });
     expect(decision).toMatchObject({ kind: 'reply', text: '按你记的旋律先搭一版。' });
-    expect((decision as { readings?: unknown[] }).readings).toHaveLength(8);
+    expect((decision as { readings?: unknown[] }).readings).toHaveLength(6);
   });
 
   it('fails the turn when the model keeps reading after being told none are left', async () => {
-    const { llm } = scriptedLLM([...eightReads, search('over'), search('again'), search('retry')]);
+    const { llm } = scriptedLLM([...sixReads, search('over'), search('again'), search('retry')]);
     await expect(routeConversation(llm, [], 'x', { hasCode: false, hasHumming: false }, {
       searchWeb: vi.fn().mockResolvedValue('{}'),
     })).rejects.toThrow('Invalid delegation');

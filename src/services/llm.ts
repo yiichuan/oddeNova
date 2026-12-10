@@ -10,7 +10,7 @@ import { answerWithSessionResult, routeConversation, type PieceReading, type Rou
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
-import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
+import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage, type SessionProgress } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
 import { buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
@@ -766,6 +766,16 @@ function routerScorePage(page: ScorePage) {
 }
 
 /** The score images a look at the page confirmed, as the progress row shows them. */
+/** A score reading's progress, with the page it was read from named by its title. */
+function withScorePage(entry: SessionProgress, titleOf: (url: string) => string | undefined): SessionProgress {
+  if (entry.kind !== 'tool' || !entry.facts || typeof entry.facts !== 'object') return entry;
+  const facts = entry.facts as Record<string, unknown>;
+  const url = typeof facts.page === 'string' ? facts.page : undefined;
+  if (facts.action !== 'readScoreImage' || !url) return entry;
+  const title = titleOf(url);
+  return { ...entry, facts: { ...facts, ...(title && { page: title }), sources: [{ title: title ?? url, url }] } };
+}
+
 function scoreImageFacts(page: ScorePage) {
   return page.images.map(image => ({ url: image.url, ...((image.about ?? image.alt) && { title: image.about ?? image.alt }) }));
 }
@@ -952,7 +962,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           request.onFindings?.({ webResearch: [...webSearches] });
         }
         progress?.add({ kind: 'tool', facts: { action: 'read a web page', page: page.title,
-          observation: page.notation || page.images.length ? scorePageObservation(page) : (pageText ?? '').slice(0, 600),
+          observation: page.notation || page.images.length ? scorePageObservation(page)
+            : ['no score found on this page', page.imageNote, (pageText ?? '').slice(0, 600)].filter(Boolean).join('\n'),
           sources: [{ title: page.title, url: page.url }], images: scoreImageFacts(page) } });
         return JSON.stringify({ ...routerScorePage(page), text: (pageText ?? '').slice(0, 6000) });
       } catch (error) {
@@ -1194,12 +1205,20 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
     const scoreImagesFound = briefResearch.some(found => found.scorePages?.some(page => page.images.length));
+    // The pages whose images the Session read notes from, by title, for its progress and the reply.
+    const briefPageTitle = (url: string) => briefResearch.flatMap(found => found.scorePages ?? [])
+      .find(page => page.url === url || page.images.some(image => image.url === url))?.title;
+    const scoresRead: { title: string; url: string }[] = [];
     const { explanation, ...result } = await executeMusic({
       selectedSound: candidate,
       ...(scoreImagesFound && { readScoreImage: async (input: { url: string; page?: string; focus?: string }) => {
         const started = performance.now();
         try {
           const transcription = await readScoreImage(input, signal);
+          const pageUrl = input.page ?? input.url;
+          if (!scoresRead.some(page => page.url === pageUrl)) {
+            scoresRead.push({ title: briefPageTitle(pageUrl) ?? briefPageTitle(input.url) ?? pageUrl, url: pageUrl });
+          }
           trace?.({ from: 'session', label: '读谱图片', data: { ...input, transcription }, durationMs: performance.now() - started });
           return transcription;
         } catch (error) {
@@ -1223,7 +1242,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           // for the completed turn. Repairs are internal, not musical edits.
           if (repairingCode && event.entry.kind !== 'tool') return;
           if (event.entry.kind === 'strategy') arrangingDetails = true;
-          progress?.add(event.entry);
+          progress?.add(withScorePage(event.entry, briefPageTitle));
           return;
         }
         if (event.kind === 'iteration' && event.index > 1 && !repairingCode) {
@@ -1288,6 +1307,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           // Session's account of where the result departs from the brief or its initial plan.
           ...(result.deviation && { deviation: result.deviation }),
           ...(imageReadings.length && { imageReadings: imageFacts.imageReadings }),
+          ...(scoresRead.length && { scoresRead }),
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })
         : undefined,
