@@ -81,6 +81,18 @@ export function openRouterLimits(
   };
 }
 
+/**
+ * The same OpenRouter request with reasoning turned on at the lowest effort,
+ * for a model that refused it turned off (some, such as Claude Opus 5.5,
+ * always reason); undefined when the request did not turn reasoning off or the
+ * refusal was something else.
+ */
+export function withMandatoryReasoning(payload: Record<string, unknown>, status: number, errorBody: string): Record<string, unknown> | undefined {
+  const off = (payload.reasoning as { enabled?: unknown } | undefined)?.enabled === false;
+  if (!off || status !== 400 || !/reasoning is mandatory/i.test(errorBody)) return undefined;
+  return { ...payload, reasoning: { effort: 'low' } };
+}
+
 // DeepSeek's effort values (low, high, max) on OpenRouter's scale.
 const EFFORT: Record<string, string> = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'high', xhigh: 'high' };
 

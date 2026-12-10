@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
 import { requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
-import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody } from '../../../../server/official-model-route.js';
+import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../../server/official-model-route.js';
 import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
 import { handleConsoleRequest } from '../../../../server/model-console.js';
 
@@ -167,7 +167,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (route?.upstream === 'openrouter') {
       if (routerKey) {
         try {
-          upstream = await sendOpenRouter(toOpenRouterBody(body, route, limits.maxTokens), routerKey);
+          const payload = toOpenRouterBody(body, route, limits.maxTokens);
+          upstream = await sendOpenRouter(payload, routerKey);
+          if (upstream.status === 400) {
+            const errorBody = await upstream.text();
+            const retry = withMandatoryReasoning(payload, upstream.status, errorBody);
+            upstream = retry
+              ? await sendOpenRouter(retry, routerKey)
+              : new Response(errorBody, { status: upstream.status, headers: upstream.headers });
+          }
         } catch (error) {
           if (!officialKey) throw error;
         }

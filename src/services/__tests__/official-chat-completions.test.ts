@@ -306,6 +306,29 @@ describe('/api/official/v1/chat/completions', () => {
     expect(res.chunks.join('')).toContain('data: {"ok":true}');
   });
 
+  it('resends with low reasoning when the routed model refuses reasoning off', async () => {
+    process.env.OFFICIAL_API_KEY = 'sk-official';
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+    vi.stubEnv('SUPABASE_URL', 'https://auth.test');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Reasoning is mandatory for this endpoint and cannot be disabled.' } }, { status: 400 }))
+      .mockResolvedValueOnce(new Response('data: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const res = makeRes();
+
+    await handler(makeReq('POST', {
+      stream: true, thinking: { type: 'disabled' }, messages: [{ role: 'user', content: 'write' }],
+    }, { role: 'session' }, { authorization: 'Bearer user-token' }), res as unknown as VercelResponse);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).reasoning).toEqual({ enabled: false });
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body).reasoning).toEqual({ effort: 'low' });
+    expect(res.chunks.join('')).toContain('data: {"ok":true}');
+  });
+
   it('does not spend the OpenRouter key on a routed request without a signed-in user', async () => {
     vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
     vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');

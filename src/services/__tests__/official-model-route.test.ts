@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody } from '../../../server/official-model-route';
+import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../server/official-model-route';
 
 describe('official model routes', () => {
   it('reads only the roles it knows', () => {
@@ -77,5 +77,14 @@ describe('official model routes', () => {
     expect(toOpenRouterBody({ thinking: { type: 'enabled' } }, route)).toEqual({ model: 'm', reasoning: { effort: 'medium' } });
     expect(toOpenRouterBody({ reasoning_effort: 'low' }, route)).toEqual({ model: 'm', reasoning: { effort: 'low' } });
     expect(toOpenRouterBody({}, route)).toEqual({ model: 'm' });
+  });
+
+  it('turns reasoning back on at low effort only for a model that refused it off', () => {
+    const off = { model: 'm', reasoning: { enabled: false } };
+    const refusal = '{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}';
+    expect(withMandatoryReasoning(off, 400, refusal)).toEqual({ model: 'm', reasoning: { effort: 'low' } });
+    expect(withMandatoryReasoning(off, 400, '{"error":{"message":"bad tools"}}')).toBeUndefined();
+    expect(withMandatoryReasoning({ model: 'm', reasoning: { effort: 'high' } }, 400, refusal)).toBeUndefined();
+    expect(withMandatoryReasoning(off, 402, refusal)).toBeUndefined();
   });
 });
