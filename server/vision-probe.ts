@@ -2,11 +2,11 @@ import { callVision, VisionError, type VisionRole } from './official-vision.js';
 import type { ProbeResult } from './model-probe.js';
 import { visionProbeImage } from './vision-probe-image.js';
 
-export async function probeVision(role: VisionRole, model: string, fallback: boolean, providers?: string[]): Promise<ProbeResult> {
+export async function probeVision(role: VisionRole, model: string, providers?: string[]): Promise<ProbeResult> {
   const started = Date.now();
   try {
     const answer = await callVision({
-      fallback, model, providers, maxTokens: 512, timeoutMs: 35_000,
+      fallback: false, model, providers, maxTokens: 512, timeoutMs: 35_000,
       messages: [{ role: 'user', content: [
         { type: 'image_url', image_url: { url: visionProbeImage } },
         { type: 'text', text: role === 'score'

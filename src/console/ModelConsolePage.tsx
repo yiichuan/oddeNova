@@ -101,8 +101,8 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
     setBusy(kind);
     setError(undefined);
     try {
-      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaOpenRouter ? providerList : [], entry.fallback) });
-      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : [], entry.fallback));
+      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaOpenRouter ? providerList : []) });
+      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : []));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -113,7 +113,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
   return (
     <div className="border-b border-neutral-200 py-4 last:border-0 dark:border-neutral-800">
       <div className="flex flex-wrap items-baseline gap-2">
-        <span className="font-medium">{ROLE_INFO[entry.role].name}{entry.fallback && text(' · 官方备用', ' · Official fallback')}</span>
+        <span className="font-medium">{ROLE_INFO[entry.role].name}</span>
         <span className="text-xs text-neutral-500">{ROLE_INFO[entry.role].note}</span>
       </div>
       <div className="mt-1 text-sm">
@@ -253,7 +253,14 @@ export default function ModelConsolePage() {
           {roles.map(entry => (
             <Fragment key={`${entry.role}:${entry.fallback}:${entry.source}:${entry.model}`}>
               {entry.role === 'humming' && <HummingAudioRow audio={state.hummingAudio} />}
-              <RoleRow entry={entry} choices={entry.fallback ? state.visionFallbackChoices : entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
+              {entry.fallback ? (
+                <div className="border-b border-neutral-200 py-4 last:border-0 dark:border-neutral-800">
+                  <div className="font-medium">{ROLE_INFO[entry.role].name}{text(' · 官方备用', ' · Official fallback')}</div>
+                  <code className="mt-1 block text-sm">{entry.model}</code>
+                </div>
+              ) : (
+                <RoleRow entry={entry} choices={entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
+              )}
             </Fragment>
           ))}
         </section>
