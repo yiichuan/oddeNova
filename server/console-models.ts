@@ -4,7 +4,7 @@
 // change through CONSOLE_EXTRA_MODELS (comma-separated, same `upstream:model` form).
 
 export interface ModelChoice {
-  /** `openrouter:<OpenRouter model ID>` or `deepseek:<DeepSeek model name>`. */
+  /** Provider-prefixed model ID. */
   model: string;
   label: string;
   note?: string;
@@ -28,3 +28,15 @@ export function modelChoices(env: Record<string, string | undefined> = process.e
     .map(model => ({ model, label: model.replace(/^[^:]+:/, ''), note: 'CONSOLE_EXTRA_MODELS' }));
   return [...CONSOLE_MODEL_CHOICES, ...extra];
 }
+
+// These OpenRouter models accept images as input and return text.
+export const OPENROUTER_VISION_CHOICES: readonly ModelChoice[] = [
+  { model: 'openrouter:openai/gpt-6.2-sol', label: 'GPT-6.2 Sol', note: 'OpenAI' },
+  { model: 'openrouter:qwen/qwen4-max', label: 'Qwen4 Max', note: 'Qwen' },
+  { model: 'openrouter:google/gemini-3.8-flash', label: 'Gemini 3.8 Flash', note: 'Google' },
+  { model: 'openrouter:google/gemini-4-carbon', label: 'Gemini 4 Carbon', note: 'Google' },
+  { model: 'openrouter:anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5', note: 'Anthropic' },
+  { model: 'openrouter:anthropic/claude-opus-5.5', label: 'Claude Opus 5.5', note: 'Anthropic' },
+  { model: 'openrouter:moonshotai/kimi-k3.1-pro', label: 'Kimi K3.1 Pro', note: 'Moonshot AI' },
+  { model: 'openrouter:z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash', note: 'Z.ai' },
+];

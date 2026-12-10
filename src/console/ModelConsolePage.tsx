@@ -3,7 +3,7 @@
 // A model is tested live from the server before it can be saved; a save takes
 // effect within about 30 seconds, with no redeploy.
 
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { zh } from '../lib/i18n';
 import { consoleApi, ConsoleError, type ConsoleRole, type ConsoleState, type ProbeResult, type SettingSource } from './console-api';
 
@@ -15,10 +15,9 @@ const ROLE_INFO: Record<ConsoleRole, { name: string; note: string }> = {
   samples: { name: text('选音色', 'Sample search'), note: text('从采样库里挑音色', 'Picks sounds from the sample library') },
   image: { name: text('用户识图', 'User image analysis'), note: text('读取用户上传的图片', 'Reads uploaded images') },
   score: { name: text('乐谱转写', 'Score transcription'), note: text('逐小节读取谱图', 'Transcribes score images measure by measure') },
-  intent: { name: text('意图分类（旧入口）', 'Intent (legacy entry)'), note: text('线上基本不用', 'Rarely used') },
-  humming: { name: text('哼唱转音符', 'Humming'), note: text('把哼唱分析整理成音符', 'Turns a hummed take into notes') },
+  humming: { name: text('哼唱转音符', 'Humming transcription'), note: text('根据波形测量估计音高和时值', 'Estimates pitches and durations from waveform measurements') },
 };
-const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'intent', 'image', 'score'];
+const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'image', 'score'];
 
 const SOURCE: Record<SettingSource, string> = {
   console: text('控制台', 'console'),
@@ -36,6 +35,24 @@ function Badge({ children, tone = 'neutral' }: { children: React.ReactNode; tone
     bad: 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300',
   };
   return <span className={`inline-block rounded px-1.5 py-0.5 text-xs ${tones[tone]}`}>{children}</span>;
+}
+
+function HummingAudioRow({ audio }: { audio: ConsoleState['hummingAudio'] }) {
+  return (
+    <div className="border-b border-neutral-200 py-4 dark:border-neutral-800">
+      <div className="flex flex-wrap items-baseline gap-2">
+        <span className="font-medium">{text('哼唱风格识别', 'Humming style analysis')}</span>
+        <span className="text-xs text-neutral-500">{text('直接听录音，提取旋律风格', 'Listens to the recording to describe the melody style')}</span>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-2 text-sm">
+        <code>{audio.model}</code>
+        <Badge>{text('百炼直连', 'Alibaba Cloud direct')}</Badge>
+        <Badge tone={audio.configured ? 'good' : 'warn'}>
+          {audio.configured ? text('音频服务已配置', 'Audio service configured') : text('音频服务未配置', 'Audio service unconfigured')}
+        </Badge>
+      </div>
+    </div>
+  );
 }
 
 function ProbeView({ result }: { result: ProbeResult }) {
@@ -234,7 +251,10 @@ export default function ModelConsolePage() {
         </p>
         <section className="mt-4">
           {roles.map(entry => (
-            <RoleRow key={`${entry.role}:${entry.fallback}:${entry.source}:${entry.model}`} entry={entry} choices={entry.fallback ? state.visionFallbackChoices : entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
+            <Fragment key={`${entry.role}:${entry.fallback}:${entry.source}:${entry.model}`}>
+              {entry.role === 'humming' && <HummingAudioRow audio={state.hummingAudio} />}
+              <RoleRow entry={entry} choices={entry.fallback ? state.visionFallbackChoices : entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
+            </Fragment>
           ))}
         </section>
         <LimitsForm key={JSON.stringify(state.limits)} state={state} canSave={state.storeConfigured} onSaved={setState} />

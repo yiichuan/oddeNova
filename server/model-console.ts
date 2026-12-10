@@ -11,12 +11,14 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { authenticateUser } from './session-utils.js';
 import { consoleClient, modelEnvironmentGroup, readConsoleSettings, SETTING_KEYS, writeConsoleSetting } from './console-store.js';
-import { modelChoices } from './console-models.js';
+import { modelChoices, OPENROUTER_VISION_CHOICES } from './console-models.js';
 import { probeModel } from './model-probe.js';
 import { OFFICIAL_ROLES, officialRole, openRouterLimits, resolveOfficialRoute, routeOf } from './official-model-route.js';
 import { resolveOfficialApiKey } from './official-api-key.js';
 import { officialVisionConfigured, resolveVisionRoute, visionRole, VISION_ROLES, type VisionRole } from './official-vision.js';
 import { probeVision } from './vision-probe.js';
+import { hummingAudioConfigured } from './humming-audio-config.js';
+import { HUMMING_LLM_MODEL_VERSION } from '../src/types/humming.js';
 
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_LIMIT = 1_000_000;
@@ -55,7 +57,10 @@ function visionChoices(fallback: boolean) {
   for (const model of extra?.split(',').map(value => value.trim()) ?? []) {
     if (model.startsWith(prefix) && /^[a-z0-9][a-z0-9./_-]*$/i.test(model.slice(prefix.length))) models.add(model);
   }
-  return Array.from(models, model => ({ model, label: model.slice(prefix.length) }));
+  const catalog = fallback ? [] : OPENROUTER_VISION_CHOICES;
+  const additional = Array.from(models, model => ({ model, label: model.slice(prefix.length) }))
+    .filter(choice => !catalog.some(entry => entry.model === choice.model));
+  return [...catalog, ...additional];
 }
 
 async function state() {
@@ -72,12 +77,13 @@ async function state() {
     };
   });
   return {
+    hummingAudio: { model: HUMMING_LLM_MODEL_VERSION, configured: hummingAudioConfigured() },
     environmentGroup: modelEnvironmentGroup(),
     officialVisionConfigured: officialVisionConfigured(),
     environment: process.env.VERCEL_ENV ?? 'development',
     storeConfigured: Boolean(consoleClient()),
     openRouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
-    roles: [...OFFICIAL_ROLES.map(role => {
+    roles: [...OFFICIAL_ROLES.filter(role => role !== 'intent').map(role => {
       const route = resolveOfficialRoute(role, process.env, settings.models);
       return {
         role,
@@ -131,7 +137,7 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
     if (req.method === 'PUT' && body.kind === 'model') {
       const role = vision ?? officialRole(body.role);
       const providers = providersOf(body.providers);
-      if (!role || providers === false) return void res.status(400).json({ error: 'Invalid role or providers' });
+      if (!role || role === 'intent' || providers === false) return void res.status(400).json({ error: 'Invalid role or providers' });
       const settingKey = fallback && vision ? SETTING_KEYS.fallback(vision) : SETTING_KEYS.model(role);
       if (body.model === null) {
         await writeConsoleSetting(settingKey, null, user.id);
