@@ -1773,17 +1773,34 @@ export default function ConversationView({
                 type="button"
                 aria-label={isPlaying && playingCode === draftCode ? t('pause') : t('play')}
                 title={isPlaying && playingCode === draftCode ? t('pause') : t('play')}
-                disabled={!engineReady || isStarting}
+                // Not disabled while the opening loads: the key stays at full
+                // colour and turns into the loading ring instead, as the
+                // control bar's play key does.
+                disabled={!engineReady}
+                aria-busy={isStarting || undefined}
+                aria-disabled={isStarting || undefined}
                 onClick={() => {
                   if (isPlaying && playingCode === draftCode) onPauseCode?.();
-                  else onPlayCode?.(draftCode);
+                  else if (!isStarting) onPlayCode?.(draftCode);
                 }}
                 className="inline-flex h-11 w-11 items-center justify-center rounded-full transition-opacity duration-[1500ms] ease-out disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-accent"
               >
-                <span aria-hidden="true" className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-brand-accent text-on-accent transition-colors hover:bg-brand-accent-hover">
+                <span aria-hidden="true" className="grid h-9 w-9 place-items-center rounded-full bg-brand-accent text-on-accent transition-colors hover:bg-brand-accent-hover">
                   {isPlaying && playingCode === draftCode
                     ? <PauseIcon size={16} />
-                    : <PlayIcon size={16} />}
+                    : (
+                      <>
+                        <PlayIcon
+                          size={16}
+                          className={`col-start-1 row-start-1${isStarting ? ' code-panel-play-glyph-loading' : ''}`}
+                        />
+                        {isStarting && (
+                          <span className="code-panel-play-spinner col-start-1 row-start-1">
+                            <PlayStartingMark size={14} />
+                          </span>
+                        )}
+                      </>
+                    )}
                 </span>
               </button>
             )}

@@ -33,7 +33,10 @@ const isZhLocale = (): boolean => {
   return Boolean(languages[0]?.toLowerCase().startsWith('zh'));
 };
 
-/** Spinner on the page's own ground, so the handoff to App has no flash. */
+/**
+ * The boot bar from index.html on the page's own ground, so the handoff to App
+ * has no flash. Its `entry-bar` keyframes live in index.html, outside #root.
+ */
 export function entryLoadingView(): ReactNode {
   return (
     <div
@@ -43,8 +46,10 @@ export function entryLoadingView(): ReactNode {
     >
       <span
         aria-hidden="true"
-        className="size-9 animate-spin rounded-full border-2 border-[var(--color-border,#262626)] border-t-[var(--color-border-accent,#88b4ab)]"
-      />
+        className="relative h-1 w-30 overflow-hidden rounded-full bg-[var(--color-border,#262626)]"
+      >
+        <span className="absolute inset-y-0 left-0 w-2/5 animate-[entry-bar_1.2s_ease-in-out_infinite] rounded-full bg-[var(--color-brand-accent,#D9542B)]" />
+      </span>
     </div>
   );
 }

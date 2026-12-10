@@ -614,7 +614,10 @@ describe('CodePanel editor focus reporting', () => {
     const transport = container.querySelector('[data-testid="code-panel-play-control"]');
     const labels = [...(transport?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
-    expect(labels).toEqual([t('pause'), t('playbackLoop'), t('updatePattern')]);
+    expect(labels).toEqual([t('pause'), t('updatePattern')]);
+    // Loop/once leads the right-hand group, just left of volume.
+    const rightActions = container.querySelector('[data-testid="code-panel-right-actions"]');
+    expect(rightActions?.querySelector('button')?.getAttribute('aria-label')).toBe(t('playbackLoop'));
 
     const updateButton = container.querySelector<HTMLButtonElement>(updateSelector);
     expect(updateButton?.disabled).toBe(false);
@@ -810,7 +813,7 @@ describe('CodePanel editor focus reporting', () => {
     const labels = [...(actions?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
 
-    expect(labels).toEqual([t('mute'), t('share'), t('download'), t('collapseViz')]);
+    expect(labels).toEqual([t('playbackLoop'), t('mute'), t('share'), t('download'), t('collapseViz')]);
     expect(actions?.querySelector('.lucide-volume-2')).not.toBeNull();
     expect(actions?.querySelector('.lucide-share-2')).not.toBeNull();
     expect(actions?.querySelector('.lucide-download')).not.toBeNull();
@@ -819,12 +822,13 @@ describe('CodePanel editor focus reporting', () => {
     const exportButton = actions?.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
     const capsule = actions?.querySelector('[data-testid="code-panel-share-export-capsule"]');
     expect(volumeButton?.classList.contains('rounded-full')).toBe(true);
-    expect(volumeButton?.classList.contains('control-button-surface')).toBe(true);
+    // Its disc is drawn by the goo field behind the group, not by the button.
+    expect(volumeButton?.classList.contains('control-button-surface')).toBe(false);
+    expect(container.querySelector('[data-testid="code-panel-goo-field"]')?.children).toHaveLength(3);
     expect(volumeButton?.classList.contains('cursor-pointer')).toBe(true);
     expect(shareButton?.classList.contains('cursor-pointer')).toBe(true);
     expect(exportButton?.classList.contains('cursor-pointer')).toBe(true);
-    expect(capsule?.classList.contains('rounded-full')).toBe(true);
-    expect(capsule?.classList.contains('control-button-surface')).toBe(true);
+    expect(container.querySelector('[data-testid="code-panel-capsule-ground"]')?.classList.contains('control-button-surface')).toBe(true);
     expect(capsule?.querySelectorAll('button')).toHaveLength(3);
     expect(volumeButton?.hasAttribute('title')).toBe(false);
     expect(shareButton?.hasAttribute('title')).toBe(false);
@@ -868,21 +872,86 @@ describe('CodePanel editor focus reporting', () => {
     const labels = [...(actions?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
 
-    expect(labels).toEqual([t('mute'), t('share'), t('download')]);
+    expect(labels).toEqual([t('playbackLoop'), t('mute'), t('share'), t('download')]);
 
     // The capsule is re-cut for two buttons — 36px narrower, which is the
     // toggle plus the gap that sat beside it — so the pair keeps the trio's
     // spacing and the volume button slides right with the capsule's edge.
     const capsule = actions?.querySelector('[data-testid="code-panel-share-export-capsule"]');
     expect(capsule?.querySelectorAll('button')).toHaveLength(2);
-    expect(capsule?.classList.contains('w-[76px]')).toBe(true);
-    expect(capsule?.classList.contains('control-button-capsule-pair')).toBe(true);
-    expect(capsule?.classList.contains('w-28')).toBe(false);
+    expect((capsule as HTMLElement | null)?.style.width).toBe('76px');
+    const ground = container.querySelector<HTMLElement>('[data-testid="code-panel-capsule-ground"]');
+    expect(ground?.style.width).toBe('76px');
+    expect(ground?.style.clipPath).toContain('H 60 C 70.8 0 76 5.2');
 
     // Collapsed, but with no pane to stand in for: the motes stay still.
     expect(
       container.querySelector('[data-testid="code-panel-particle-field"]')?.getAttribute('data-active'),
     ).toBe('false');
+  });
+
+  it('gives the timeline room back in stages as the bar narrows, and takes it back as it widens', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const observers: Array<() => void> = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { observers.push(callback); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const { container, root } = renderCodePanel({ vizEnabled: false });
+      roots.push(root);
+      const track = container.querySelector<HTMLElement>('[data-testid="code-panel-playback-room"]')!;
+      const actions = container.querySelector<HTMLElement>('[data-testid="code-panel-right-actions"]')!;
+      const ground = container.querySelector<HTMLElement>('[data-testid="code-panel-capsule-ground"]')!;
+      const time = () => container.querySelector<HTMLElement>('[data-testid="code-panel-playback-time"]');
+      Object.defineProperty(time()!, 'clientWidth', { configurable: true, value: 60 });
+      const setRoom = (width: number) => Object.defineProperty(track, 'clientWidth', { configurable: true, value: width });
+      // The bar resizes to leave `width`; once the stage's transition is over
+      // layout has handed the room `after` (what the stage freed or took).
+      const resize = (width: number, after = width) => {
+        setRoom(width);
+        act(() => observers.forEach((callback) => callback()));
+        setRoom(after);
+        act(() => { vi.advanceTimersByTime(400); });
+      };
+      const stage = () => Number(actions.dataset.foldStage);
+
+      resize(200);
+      expect(stage()).toBe(0);
+      expect(ground.style.width).toBe('76px');
+
+      // 90px: volume merging frees 16px, which is enough.
+      resize(90, 106);
+      expect(stage()).toBe(1);
+      expect(ground.style.width).toBe('112px');
+
+      // 40px: loop/once merges and the gap after the time closes up, together.
+      resize(40, 104);
+      expect(stage()).toBe(3);
+      expect(ground.style.width).toBe('148px');
+      expect(time()).not.toBeNull();
+
+      // Nothing left but the readout itself: it goes, so nothing can sit on it.
+      resize(10, 94);
+      expect(stage()).toBe(4);
+      expect(time()).toBeNull();
+      expect(container.querySelector('input[type="range"]')?.getAttribute('aria-valuetext')).toMatch(/\//);
+
+      // Widening undoes every stage the room now affords, in reverse.
+      resize(300);
+      expect(stage()).toBe(0);
+      expect(time()).not.toBeNull();
+      expect(ground.style.width).toBe('76px');
+      // The order of the keys never changes: they merge by moving, not by moving house.
+      expect([...actions.querySelectorAll('button')].slice(0, 2).map((b) => b.getAttribute('aria-label')))
+        .toEqual([t('playbackLoop'), t('mute')]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('runs the particle layer only while the visualizer is collapsed', () => {

@@ -16,20 +16,19 @@ const remote = { referrerPolicy: 'no-referrer' as const, decoding: 'async' as co
 const thumbFrame = 'h-8 w-8 shrink-0 overflow-hidden rounded-[5px] border bg-white';
 const focusRing = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current';
 
-/** One thumbnail: a click shows its image under the row, a second click puts it away. */
-function Thumbnail({ image, index, selected, onSelect, onBroken, style }: {
+/** One thumbnail: a click opens its image full screen. */
+function Thumbnail({ image, index, onOpen, onBroken, style }: {
   image: ToolImage;
   index: number;
-  selected: boolean;
-  onSelect: (index: number) => void;
+  onOpen: (index: number) => void;
   onBroken: (url: string) => void;
   style?: React.CSSProperties;
 }) {
   return (
-    <button type="button" onClick={() => onSelect(index)} style={style}
-      aria-label={`${zh ? '查看图片' : 'View image'} ${image.title ?? index + 1}`} aria-pressed={selected}
+    <button type="button" onClick={() => onOpen(index)} style={style}
+      aria-label={`${zh ? '全屏查看' : 'View full screen'} ${image.title ?? index + 1}`} aria-haspopup="dialog"
       title={image.title}
-      className={`relative cursor-zoom-in transition-transform duration-150 ease-out hover:z-10 hover:scale-110 focus-visible:scale-110 ${thumbFrame} ${focusRing} ${selected ? 'border-text-secondary' : 'border-border/70'}`}>
+      className={`relative cursor-zoom-in transition-transform duration-150 ease-out hover:z-10 hover:scale-110 focus-visible:scale-110 ${thumbFrame} ${focusRing} border-border/70`}>
       <img src={image.url} alt="" loading="lazy" {...remote} onError={() => onBroken(image.url)}
         className="h-full w-full object-cover object-top" />
     </button>
@@ -41,19 +40,18 @@ function Thumbnail({ image, index, selected, onSelect, onBroken, style }: {
  * its thumbnail, several as a stack that fans a little under the pointer and, clicked,
  * lays every thumbnail out under the row (see ToolThumbnailList).
  */
-export function ToolThumbnails({ images, expanded, selected, onToggle, onSelect, onBroken }: {
+export function ToolThumbnails({ images, expanded, onToggle, onOpen, onBroken }: {
   images: ToolImage[];
   expanded: boolean;
-  selected: number | null;
   onToggle: () => void;
-  onSelect: (index: number) => void;
+  onOpen: (index: number) => void;
   /** An image the site would not serve; the row leaves it out. */
   onBroken: (url: string) => void;
 }) {
   if (images.length === 1) {
     return (
       <span data-router-tool-images className="ml-auto flex shrink-0 pl-2">
-        <Thumbnail image={images[0]} index={0} selected={selected === 0} onSelect={onSelect} onBroken={onBroken} />
+        <Thumbnail image={images[0]} index={0} onOpen={onOpen} onBroken={onBroken} />
       </span>
     );
   }
@@ -92,31 +90,18 @@ export function ToolThumbnails({ images, expanded, selected, onToggle, onSelect,
 }
 
 /** Every thumbnail of an opened stack, laid out under the title row from the left. */
-export function ToolThumbnailList({ images, selected, onSelect, onBroken }: {
+export function ToolThumbnailList({ images, onOpen, onBroken }: {
   images: ToolImage[];
-  selected: number | null;
-  onSelect: (index: number) => void;
+  onOpen: (index: number) => void;
   onBroken: (url: string) => void;
 }) {
   return (
     <div data-router-tool-image-list className="mt-1.5 flex flex-wrap gap-1">
       {images.map((image, index) => (
-        <Thumbnail key={image.url} image={image} index={index} selected={selected === index}
-          onSelect={onSelect} onBroken={onBroken}
+        <Thumbnail key={image.url} image={image} index={index} onOpen={onOpen} onBroken={onBroken}
           style={{ animation: `toolThumbIn 0.22s ease-out ${index * 30}ms backwards` }} />
       ))}
     </div>
-  );
-}
-
-/** One image at the width of the text, under the row; a click opens it full screen. */
-export function ToolImagePreview({ image, onOpen }: { image: ToolImage; onOpen: () => void }) {
-  return (
-    <button type="button" data-router-tool-image-preview onClick={onOpen}
-      aria-label={`${zh ? '全屏查看' : 'View full screen'} ${image.title ?? ''}`.trim()} aria-haspopup="dialog"
-      className="mt-2 block w-full cursor-zoom-in overflow-hidden rounded-md border border-border/70 bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current">
-      <img src={image.url} alt={image.title ?? ''} {...remote} className="block h-auto w-full" />
-    </button>
   );
 }
 

@@ -81,16 +81,19 @@
     <title>oddeNova | Vibe Your Music, Live</title>
   </head>
   <body>
-    <!-- Painted by main.tsx: the inline boot spinner is replaced (mountEntryRoot
+    <!-- Painted by main.tsx: the inline boot bar is replaced (mountEntryRoot
          clears #root) as soon as the entry module runs, and again by the app
-         itself when its dynamic chunk has landed. Deliberately minimal: two
-         inline rules, no app CSS. -->
+         itself when its dynamic chunk has landed. Deliberately minimal: inline
+         rules, no app CSS. The entry-bar keyframes below sit outside #root, so
+         entryLoadingView (src/lib/entry-view.tsx) keeps using them. -->
     <div id="root">
       <div data-entry-boot data-nosnippet style="height:100dvh;display:grid;place-items:center;background:#0D0D0D">
-        <span aria-hidden="true" style="width:36px;height:36px;border-radius:9999px;border:2px solid #262626;border-top-color:#88b4ab;animation:entry-spin 1s linear infinite"></span>
+        <span aria-hidden="true" style="position:relative;width:120px;height:4px;border-radius:9999px;background:#262626;overflow:hidden">
+          <span style="position:absolute;top:0;left:0;width:40%;height:100%;border-radius:9999px;background:#D9542B;animation:entry-bar 1.2s ease-in-out infinite"></span>
+        </span>
       </div>
     </div>
-    <style>@keyframes entry-spin{to{transform:rotate(360deg)}}</style>
+    <style>@keyframes entry-bar{from{transform:translateX(-100%)}to{transform:translateX(250%)}}</style>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
