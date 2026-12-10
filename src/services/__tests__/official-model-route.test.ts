@@ -66,8 +66,29 @@ describe('official model routes', () => {
         { role: 'user', content: 'hi' },
         { role: 'assistant', content: '', reasoning_details: [{ type: 'reasoning.text' }] },
       ],
+      cache_control: { type: 'ephemeral' },
       reasoning: { effort: 'high' },
       provider: { order: ['anthropic'], allow_fallbacks: false },
+    });
+  });
+
+  it('marks a Claude request for caching at the first system message and at the end, and only a Claude request', () => {
+    const messages = [
+      { role: 'system', content: 'Session prompt' },
+      { role: 'user', content: 'hi' },
+      { role: 'system', content: 'later note' },
+    ];
+    expect(toOpenRouterBody({ messages }, { upstream: 'openrouter', model: 'anthropic/claude-opus-5.5' })).toEqual({
+      model: 'anthropic/claude-opus-5.5',
+      cache_control: { type: 'ephemeral' },
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'Session prompt', cache_control: { type: 'ephemeral' } }] },
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: 'later note' },
+      ],
+    });
+    expect(toOpenRouterBody({ messages }, { upstream: 'openrouter', model: 'openai/gpt-6.2-sol' })).toEqual({
+      model: 'openai/gpt-6.2-sol', messages,
     });
   });
 

@@ -93,6 +93,8 @@ export function withMandatoryReasoning(payload: Record<string, unknown>, status:
   return { ...payload, reasoning: { effort: 'low' } };
 }
 
+const CACHE = { type: 'ephemeral' } as const;
+
 // DeepSeek's effort values (low, high, max) on OpenRouter's scale.
 const EFFORT: Record<string, string> = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'high', xhigh: 'high' };
 
@@ -103,6 +105,11 @@ const EFFORT: Record<string, string> = { minimal: 'minimal', low: 'low', medium:
  * DeepSeek `reasoning_content` on earlier messages, and output tokens held to
  * `maxTokens`. Everything else, including `reasoning_details` the client echoes
  * back, passes through.
+ *
+ * Claude caches a prompt only where the request marks it, and DeepSeek, which
+ * the client writes for, caches without marks. So a Claude request marks the
+ * first system message, reused by every turn, and asks OpenRouter to mark the
+ * end of the conversation too, reused by the next round of the same turn.
  */
 export function toOpenRouterBody(
   body: Record<string, unknown>,
@@ -121,16 +128,23 @@ export function toOpenRouterBody(
     : type === 'enabled' || effort !== undefined
       ? { effort: EFFORT[String(effort)] ?? 'medium' }
       : undefined;
+  const claude = route.model.startsWith('anthropic/');
+  let systemMarked = false;
   return {
     ...rest,
     model: route.model,
     ...(Array.isArray(messages) && {
       messages: messages.map(message => {
-        if (!message || typeof message !== 'object' || !('reasoning_content' in message)) return message;
+        if (!message || typeof message !== 'object') return message;
         const { reasoning_content: _dropped, ...kept } = message as Record<string, unknown>;
-        return kept;
+        if (claude && !systemMarked && kept.role === 'system' && typeof kept.content === 'string') {
+          systemMarked = true;
+          return { ...kept, content: [{ type: 'text', text: kept.content, cache_control: CACHE }] };
+        }
+        return 'reasoning_content' in message ? kept : message;
       }),
     }),
+    ...(claude && { cache_control: CACHE }),
     ...(reasoning && { reasoning }),
     ...(route.providers && { provider: { order: route.providers, allow_fallbacks: false } }),
   };
