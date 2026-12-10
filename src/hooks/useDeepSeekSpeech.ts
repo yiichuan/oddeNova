@@ -1,20 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getAudioRecorderOptions, supportsAudioRecording, transcribeWithDeepSeek } from '../services/deepseek-asr';
+import { acquireRecordingAudioSession } from '../services/audio-session';
 
 export type DeepSeekSpeechMode = 'idle' | 'recording' | 'transcribing';
 
 const MAX_RECORDING_SECONDS = 119;
-
-function stopTracks(stream: MediaStream | null): void {
-  stream?.getTracks().forEach((track) => track.stop());
-}
 
 function recordingError(error: unknown): string {
   if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')) {
     return 'MIC_PERMISSION_DENIED';
   }
   if (error instanceof DOMException && error.name === 'NotFoundError') return 'MIC_NOT_FOUND';
-  return error instanceof Error ? error.message : 'RECORDING_FAILED';
+  return 'RECORDING_FAILED';
 }
 
 export function useDeepSeekSpeech(onResult: (text: string) => void) {
@@ -27,6 +24,7 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
   const resultCallbackRef = useRef(onResult);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const releaseCaptureRef = useRef<(() => void) | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const sessionRef = useRef(0);
   const startingRef = useRef(false);
@@ -37,22 +35,18 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
   });
 
   const stop = useCallback(() => {
-    if (mode !== 'recording') return;
+    const recorder = recorderRef.current;
+    if (mode !== 'recording' || !recorder || recorder.state === 'inactive') return;
     setStartedAt(null);
     setMode('transcribing');
-    const recorder = recorderRef.current;
-    if (!recorder || recorder.state !== 'recording') {
-      setError('RECORDER_NOT_ACTIVE');
-      setMode('idle');
-      return;
-    }
     try {
       recorder.stop();
     } catch (caught) {
+      sessionRef.current += 1;
       setError(recordingError(caught));
       setMode('idle');
-      stopTracks(streamRef.current);
-      streamRef.current = null;
+      recorderRef.current = null;
+      releaseCaptureRef.current?.();
     }
   }, [mode]);
   stopRef.current = stop;
@@ -74,12 +68,21 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
     setIsStarting(true);
     setError(null);
     const sessionId = ++sessionRef.current;
+    const releaseAudioSession = acquireRecordingAudioSession();
     let stream: MediaStream | null = null;
+    const releaseCapture = () => {
+      stream?.getTracks().forEach((track) => track.stop());
+      if (streamRef.current === stream) streamRef.current = null;
+      stream = null;
+      if (releaseCaptureRef.current === releaseCapture) releaseCaptureRef.current = null;
+      releaseAudioSession();
+    };
+    releaseCaptureRef.current = releaseCapture;
 
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (sessionId !== sessionRef.current) {
-        stopTracks(stream);
+        releaseCapture();
         return;
       }
 
@@ -96,25 +99,24 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
         setError('RECORDING_FAILED');
         setMode('idle');
         setStartedAt(null);
-        stopTracks(stream);
-        if (streamRef.current === stream) streamRef.current = null;
+        releaseCapture();
         if (recorderRef.current === recorder) recorderRef.current = null;
       };
       recorder.onstop = () => {
-        stopTracks(stream);
-        if (streamRef.current === stream) streamRef.current = null;
+        releaseCapture();
         if (recorderRef.current === recorder) recorderRef.current = null;
         if (sessionId !== sessionRef.current) return;
 
         if (chunks.length === 0) {
-          setError('EMPTY_RECORDING');
           setMode('idle');
           setStartedAt(null);
           setElapsedSeconds(0);
           return;
         }
 
-        const audio = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        setMode('transcribing');
+        setStartedAt(null);
+        const audio = new Blob(chunks, { type: chunks[0].type || recorder.mimeType });
         const controller = new AbortController();
         abortControllerRef.current = controller;
         void transcribeWithDeepSeek(audio, apiKey, controller.signal)
@@ -136,7 +138,7 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
           });
       };
 
-      recorder.start(250);
+      recorder.start();
       setElapsedSeconds(0);
       setStartedAt(Date.now());
       setMode('recording');
@@ -145,10 +147,9 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
         setError(recordingError(caught));
         setMode('idle');
         setStartedAt(null);
+        recorderRef.current = null;
       }
-      stopTracks(stream);
-      if (streamRef.current === stream) streamRef.current = null;
-      recorderRef.current = null;
+      releaseCapture();
     } finally {
       if (sessionId === sessionRef.current) {
         startingRef.current = false;
@@ -174,8 +175,7 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
       }
     }
     recorderRef.current = null;
-    stopTracks(streamRef.current);
-    streamRef.current = null;
+    releaseCaptureRef.current?.();
     setMode('idle');
     setStartedAt(null);
     setElapsedSeconds(0);
@@ -194,7 +194,7 @@ export function useDeepSeekSpeech(onResult: (text: string) => void) {
         try { recorder.stop(); } catch { /* The stream is stopped below either way. */ }
       }
     }
-    stopTracks(streamRef.current);
+    releaseCaptureRef.current?.();
   }, []);
 
   return { mode, isStarting, elapsedSeconds, error, supported, streamRef, start, stop, cancel, clearError: () => setError(null) };

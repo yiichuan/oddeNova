@@ -36,6 +36,7 @@ import { analyzeScore, trackExpressions } from '../agent/score-model';
 import { TRACK_MARK } from './printing/receipt-tracks';
 import type { SoundingLayers } from '../agent/groove';
 import { claimTransport } from './transport';
+import { preferPlaybackAudioSession } from './audio-session';
 
 type SafariAudioContextState = AudioContextState | 'interrupted';
 
@@ -260,20 +261,6 @@ function safeDisconnect(node: AudioNode, dest?: AudioNode): void {
     if (dest) node.disconnect(dest);
     else node.disconnect();
   } catch { /* not connected */ }
-}
-
-/**
- * Play as a music app does. iOS gives a page's Web Audio the "ambient"
- * session by default, which the ring/silent switch mutes — and no page can
- * tell that the switch is on, so a reader in silent mode just hears nothing.
- * The "playback" session sounds through it (Safari 16.4+; elsewhere a no-op).
- */
-function preferPlaybackAudioSession(): void {
-  const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
-  if (!session) return;
-  try {
-    session.type = 'playback';
-  } catch { /* not settable here */ }
 }
 
 /** Resolve once `ctx.currentTime` has advanced, or after CLOCK_START_TIMEOUT_MS. */
