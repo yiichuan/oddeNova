@@ -236,7 +236,7 @@ export interface PieceReading {
 export type PieceReader = (tool: string, args: Record<string, unknown>) => Promise<string>;
 
 /** Reads Router may make in one turn before it must answer or delegate. */
-const MAX_READS = 8;
+const MAX_READS = 6;
 
 // Sent back for a read asked for after the reads of this turn ran out, so the
 // model can still answer or delegate instead of the turn failing.

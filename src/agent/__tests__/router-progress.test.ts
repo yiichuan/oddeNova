@@ -158,4 +158,8 @@ it('keeps the score images a step found or read, http(s) only', () => {
     .toMatchObject({ images: [{ url: 'https://a.example.com/1.png' }] });
   expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png' }, { ok: false, error: 'not_image' }))
     .not.toHaveProperty('images');
+  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png', page: 'https://a.example.com/canon' },
+    { ok: true, data: { transcription: 'Bar 1' } })).toMatchObject({ page: 'https://a.example.com/canon' });
+  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png', page: 'https://a.example.com/canon' }))
+    .toMatchObject({ phase: 'started', page: 'https://a.example.com/canon' });
 });
