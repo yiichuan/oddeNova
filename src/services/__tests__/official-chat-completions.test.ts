@@ -301,7 +301,7 @@ describe('/api/official/v1/chat/completions', () => {
     expect(request.headers.Authorization).toBe('Bearer sk-router');
     expect(JSON.parse(request.body)).toEqual({
       model: 'anthropic/claude-x', stream: true, reasoning: { effort: 'high' }, messages: [{ role: 'user', content: 'write' }],
-      max_tokens: 65536,
+      max_tokens: 65536, cache_control: { type: 'ephemeral' },
     });
     expect(res.chunks.join('')).toContain('data: {"ok":true}');
   });
