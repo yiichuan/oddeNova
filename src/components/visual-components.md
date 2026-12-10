@@ -42,9 +42,7 @@ components/
 ├── audition/       试听页（一级菜单进入后占满整个内容区，无左栏）
 │   └── AuditionPage        壳：标题（试听 · 分类 数量）/ 右上搜索 / 左缘分类 / 采样键 / 右下刚刚试听（仅桌面端，手机端不提供）
 ├── settings/       设置页（一级菜单进入后替换左栏与右栏）
-│   ├── SettingsSidebar     左栏：设置分区（模型 / 外观）
-│   ├── ModelSettingsPanel  右栏：模型
-│   │   └── ProviderTabs    顶部服务商标签栏
+│   ├── SettingsSidebar     左栏：设置分区（外观）
 │   └── AppearanceSettingsPanel  右栏：外观
 │       └── settings-previews    主题 / 动画预览线框图
 ├── overlays/       浮层：模态与全局提示

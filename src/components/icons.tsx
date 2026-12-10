@@ -59,8 +59,7 @@ export function LogoIcon({ size = 16, className }: IconProps) {
 
 // Brand marks come from their real asset files in public/logo rather than a
 // traced copy, and are painted as a `bg-current` mask — both files are solid
-// black, and a mask lets them take the colour of the text they sit beside. Same
-// treatment the provider logos get in ProviderTabs.
+// black, and a mask lets them take the colour of the text they sit beside.
 function MaskedLogo({ src, size, className }: IconProps & { src: string }) {
   return (
     <span

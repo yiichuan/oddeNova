@@ -4,6 +4,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ThinkingLevelControl from '../ThinkingLevelControl';
+import { allowProviderChoice } from '../../../services/llm-config';
+
+// The control follows the provider a local tool selects.
+allowProviderChoice();
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 

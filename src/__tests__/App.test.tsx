@@ -242,20 +242,6 @@ vi.mock('../hooks/useAgentRunner', () => ({
   },
 }));
 vi.mock('../hooks/useVideoDemo', () => ({ useVideoDemo: () => ({ isVideoMode: false, videoDemoMsgs: [], videoConvScrollBottom: false, videoTitle: '' }) }));
-vi.mock('../hooks/useModelSettingsDraft', () => ({
-  useModelSettingsDraft: () => ({
-    activeProvider: 'official',
-    dirtyProviders: new Set(),
-    draft: { apiKey: '', model: 'deepseek-v4-flash' },
-    drafts: {},
-    saveSelectedProvider: vi.fn(() => true),
-    saveStatus: 'idle',
-    selectedIsDirty: false,
-    selectProvider: vi.fn(),
-    selectedProvider: 'official',
-    updateDraft: vi.fn(),
-  }),
-}));
 vi.mock('../hooks/useLayout', () => ({
   VIZ_DIVIDER_HEIGHT: 6,
   useLayout: () => ({
@@ -288,7 +274,6 @@ vi.mock('../components/studio/CodePanel', () => ({
   },
 }));
 vi.mock('../components/settings/SettingsSidebar', () => ({ default: () => null }));
-vi.mock('../components/settings/ModelSettingsPanel', () => ({ default: () => null }));
 vi.mock('../components/settings/AppearanceSettingsPanel', () => ({ default: () => null }));
 vi.mock('../components/conversation/Sidebar', () => ({
   default: (props: Record<string, unknown>) => {

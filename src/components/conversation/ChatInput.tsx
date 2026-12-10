@@ -11,6 +11,7 @@ import HummingAudioPlayer from './HummingAudioPlayer';
 import RecordingDots from './RecordingDots';
 import { t } from '../../lib/i18n';
 import { checkAirJellyAvailable } from '../../services/airjelly';
+import { getActiveProvider } from '../../services/llm-config';
 import type { ChatEntryPoint, InputMode } from '../../hooks/useChat';
 import type { HummingInputController } from '../../hooks/useHummingInput';
 import type { HummingAttachment } from '../../types/humming';
@@ -623,10 +624,10 @@ export default function ChatInput({
     setRecordingMenuOpen(false);
     let key = '';
     try {
-      key = localStorage.getItem('vibe_api_key_deepseek')?.trim()
-        || (localStorage.getItem('vibe_provider') === 'deepseek'
-          ? localStorage.getItem('vibe_api_key')?.trim() ?? ''
-          : '');
+      if (getActiveProvider() === 'deepseek') {
+        key = localStorage.getItem('vibe_api_key_deepseek')?.trim()
+          || localStorage.getItem('vibe_api_key')?.trim() || '';
+      }
     } catch { /* use official proxy */ }
     void voiceSpeech.start(key);
   };
@@ -966,9 +967,7 @@ export default function ChatInput({
               {!captureActive && (
                 <div className={`flex min-w-0 flex-1 items-center justify-between gap-2 ${showCaptureControl ? 'pr-11' : ''}`}>
                   <div className={`min-w-0 ${waitingDim}`}>
-                    {presetLock ? (
-                      <div className="truncate text-[12px] text-text-muted">{t('onboardingPresetBadge')}</div>
-                    ) : engineStatus !== 'ready' ? (
+                    {presetLock ? null : engineStatus !== 'ready' ? (
                       <div className="flex items-center gap-2 text-[12px] text-text-muted">
                         <span className={`inline-flex h-2 w-2 rounded-full ${engineStatus === 'failed' ? 'bg-error' : 'bg-text-muted'}`} />
                         <span>{engineStatus === 'failed' ? t('engineFailed') : t('engineInitializing')}</span>

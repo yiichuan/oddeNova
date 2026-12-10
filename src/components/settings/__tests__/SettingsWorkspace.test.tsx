@@ -47,22 +47,21 @@ describe('settings workspace', () => {
     const onSelect = vi.fn();
     const { container, root } = render(
       <SettingsSidebar
-        hints={{ model: 'DeepSeek', appearance: '深色 · Galaxy' }}
+        hints={{ appearance: '深色 · Galaxy' }}
         onSelect={onSelect}
-        selectedSection="model"
+        selectedSection="appearance"
       />,
     );
     roots.push(root);
 
     const entries = container.querySelectorAll('nav button');
     expect(container.querySelector('h2')?.textContent).toBe(t('navSettings'));
-    expect(entries).toHaveLength(2);
-    expect(entries[0].textContent).toContain(t('settingsModel'));
+    expect(entries).toHaveLength(1);
+    expect(entries[0].textContent).toContain(t('settingsAppearance'));
     expect(entries[0].getAttribute('aria-current')).toBe('page');
-    expect(entries[1].textContent).toContain(t('settingsAppearance'));
     expect(container.textContent).toContain('深色 · Galaxy');
 
-    act(() => (entries[1] as HTMLButtonElement).click());
+    act(() => (entries[0] as HTMLButtonElement).click());
     expect(onSelect).toHaveBeenCalledWith('appearance');
   });
 

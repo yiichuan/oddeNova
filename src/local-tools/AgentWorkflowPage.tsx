@@ -21,7 +21,10 @@ import { deleteHummingDataForSession } from '../lib/humming-storage';
 import type { ImageAttachment } from '../lib/image-attachments';
 import { t, zh } from '../lib/i18n';
 import { fetchMoodContext } from '../services/airjelly';
-import { getActiveModelConfig, hasApiKeyConfigured } from '../services/llm-config';
+import { allowProviderChoice, getActiveModelConfig, hasApiKeyConfigured } from '../services/llm-config';
+
+// This developer page compares models, so it keeps the provider picked in its settings.
+allowProviderChoice();
 import { resetClient } from '../services/llm-loader';
 import { parseStepwiseChoice } from '../services/suggestions';
 import type { HummingAttachment } from '../types/humming';
@@ -93,7 +96,6 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     analyticsOwnerKey: ownerKey,
     strudel,
     sessions,
-    currentCode: code,
     getLiveEditorCode: () => code,
     abortControllersRef,
     currentIdRef,

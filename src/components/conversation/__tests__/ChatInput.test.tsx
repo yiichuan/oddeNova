@@ -827,7 +827,7 @@ describe('ChatInput humming recording controls', () => {
     expect(getSubmitButton(container).disabled).toBe(true);
   });
 
-  it('keeps voice input available in choice mode and transcribes with the saved DeepSeek key', async () => {
+  it('keeps voice input available in choice mode and transcribes through the official service', async () => {
     const stopTrack = vi.fn();
     const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }));
     let finishRecording = () => {};
@@ -882,9 +882,9 @@ describe('ChatInput humming recording controls', () => {
 
       await act(async () => finishRecording());
       expect(stopTrack).toHaveBeenCalledOnce();
-      expect(fetchMock).toHaveBeenCalledWith('https://api.deepseek.com/v1/tools/asr', expect.objectContaining({
-        headers: { Authorization: 'Bearer saved-deepseek-key' },
-      }));
+      // A key and provider saved before models were closed to users are not used.
+      expect(fetchMock).toHaveBeenCalledWith('/api/official/v1/tools/asr', expect.anything());
+      expect(JSON.stringify(fetchMock.mock.calls[0][1])).not.toContain('saved-deepseek-key');
       expect(field.value).toBe('Voice prompt add drums');
       expect(field.readOnly).toBe(false);
       expect(document.activeElement).toBe(field);

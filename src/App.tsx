@@ -37,7 +37,7 @@ import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/dem
 import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
 import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
 import { isLoopbackHost } from './lib/routes';
-import { chatOnce, resetClient } from './services/llm-loader';
+import { chatOnce } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
 import { DownloadIcon, EllipsisIcon, SquareTerminalIcon, XIcon } from './components/icons';
@@ -85,7 +85,6 @@ import { isOnboardingEligible, markOnboardingEligible } from './onboarding/first
 import { ODDENOVA_BRIDGE_BOOTSTRAP_KEY } from './lib/oddenova-bridge';
 import { ODDENOVA_IMPORT_HASH_PREFIX } from './lib/oddenova-import';
 import { featuredSessionDraft } from './lib/featured-session';
-import { useModelSettingsDraft } from './hooks/useModelSettingsDraft';
 import { FEATURED_PIECES, findFeaturedPiece, type FeaturedPiece } from './lib/featured-pieces';
 import { requestDeviceTilt } from './components/featured/featured-device-tilt';
 import { useCoverAccent } from './components/featured/featured-accent';
@@ -96,7 +95,6 @@ import {
   useThemePreference,
 } from './hooks/useAppearance';
 import { ANIMATION_LABEL_KEYS, THEME_LABEL_KEYS } from './lib/appearance-preferences';
-import { providerLabel } from './lib/model-settings';
 import { useAuth } from './hooks/useAuth';
 import { accountInitials } from './lib/account-identity';
 import {
@@ -140,9 +138,7 @@ const LazyFeaturedPage = retryableLazy(() => import('./components/featured/Featu
 const LazyFavoritesPage = retryableLazy(() => import('./components/favorites/FavoritesPage'), 'FavoritesPage');
 const LazyAuditionPage = retryableLazy(() => import('./components/audition/AuditionPage'), 'AuditionPage');
 const LazySettingsSidebar = retryableLazy(() => import('./components/settings/SettingsSidebar'), 'SettingsSidebar');
-const LazyModelSettingsPanel = retryableLazy(() => import('./components/settings/ModelSettingsPanel'), 'ModelSettingsPanel');
 const LazyAppearanceSettingsPanel = retryableLazy(() => import('./components/settings/AppearanceSettingsPanel'), 'AppearanceSettingsPanel');
-const LazyApiKeyModal = retryableLazy(() => import('./components/overlays/ApiKeyModal'), 'ApiKeyModal');
 const LazyAccountModal = retryableLazy(() => import('./components/overlays/AccountModal'), 'AccountModal');
 const LazyFavoriteActionDialog = retryableLazy(() => import('./components/overlays/FavoriteActionDialog'), 'FavoriteActionDialog');
 
@@ -235,7 +231,14 @@ export default function App() {
     startNewSessionToken: accountStartToken,
   });
   const dailySuggestionDefaults = useDailySuggestions(zh);
-  const importStatus = useImportShare(sessions.importSession, !sessions.isLoading);
+  // Wait for the sign-in state too. Until it resolves the store is the guest's,
+  // so a shared piece imported then lands in guest history: after sign-in the
+  // guest-history sync carries it up without opening it, and the account opens
+  // on a fresh session instead of the piece the link was for.
+  const importStatus = useImportShare(
+    sessions.importSession,
+    !auth.loading && sessions.isReadyForOwner,
+  );
   const [loadingSessions, setLoadingSessions] = useState<Set<string>>(new Set());
   const [commitSuggestions, setCommitSuggestions] = useState<string[] | null>(null);
   const [demoStep, setDemoStep] = useState(0);
@@ -256,7 +259,7 @@ export default function App() {
   const [auditionVisited, setAuditionVisited] = useState(false);
   const [settingsVisited, setSettingsVisited] = useState(false);
   const mobileNavigationRef = useRef(0);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('model');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('appearance');
   // The Featured page opens on a piece rather than on an empty panel; there is
   // no browsing state worth preserving in an unpicked list.
   const [featuredId, setFeaturedId] = useState<string | null>(
@@ -274,7 +277,6 @@ export default function App() {
   // Mobile only: the code window standing over the Favorites page — see
   // MobileFavoritesPage's onCodeWindowChange and useBrowserChromeColor.
   const [favoritesCodeOpen, setFavoritesCodeOpen] = useState(false);
-  const modelSettings = useModelSettingsDraft(resetClient);
   const themePreference = useThemePreference();
   const animationPreference = useResolvedAnimation();
   const studioAnimationVisible = useStudioAnimationVisible();
@@ -485,7 +487,6 @@ export default function App() {
      lost by not going through CodePanel's volume-aware wrapper. */
   const mobileExport = useExportPopoverController(strudel.exportAudio, strudel.resetExportState);
 
-  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
   // Read once, before the auth session has had a chance to resolve: this is the
   // very first paint of a first visit, and the flag is what decides it. Waiting
   // for `auth.loading` would let the studio show through first and then have the
@@ -522,10 +523,6 @@ export default function App() {
   });
   const [importErrorDismissed, setImportErrorDismissed] = useState(false);
 
-  const closeApiKeyModal = useCallback(() => {
-    setApiKeyModalOpen(false);
-  }, []);
-
   const closeWelcomeModal = useCallback(() => setWelcomeOpen(false), []);
 
   // Seen means shown, not dismissed. Continuing with Google hands the page over
@@ -540,11 +537,10 @@ export default function App() {
   // Each settings entry carries the value it is currently set to, so the column
   // still answers "what am I on?" without opening the section.
   const settingsHints = useMemo(() => ({
-    model: providerLabel(modelSettings.activeProvider),
     appearance: `${t(THEME_LABEL_KEYS[themePreference])} · ${
       studioAnimationVisible ? t(ANIMATION_LABEL_KEYS[animationPreference]) : t('studioAnimationOff')
     }`,
-  }), [animationPreference, modelSettings.activeProvider, studioAnimationVisible, themePreference]);
+  }), [animationPreference, studioAnimationVisible, themePreference]);
 
   // Auditioning a featured piece borrows the studio's engine; `borrowed` is
   // what tells the rest of this file that the code in the editor is on loan
@@ -1166,7 +1162,6 @@ export default function App() {
       : undefined,
     strudel,
     sessions,
-    currentCode: preview ? (current?.code ?? '') : currentCode,
     getLiveEditorCode: () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode?.()
       ?? (strudelRef.current.code || sessions.currentSession?.code || ''),
     isPreviewing: () => previewDraftRef.current !== null,
@@ -2118,22 +2113,23 @@ export default function App() {
     && !welcomeVisible
     && !auth.oauthErrorKey
     && !accountOpen
-    && !apiKeyModalOpen
     && !guestImportSessions
     && !importingGuestHistory;
 
-  /* A preset turn of the desktop guide plays out through the same session
-     writers and the same thinking indicator as a real agent turn; its stop
+  /* A preset turn of the guide plays out through the same session writers,
+     live Router state and thinking indicator as a real agent turn; its stop
      key aborts the controller registered here. */
   const creationWriter = useMemo((): CreationTurnWriter => ({
     addUserMessage: (text, sessionId) => sessions.addUserMessage(text, { sessionId }),
-    appendReasoning: (delta, sessionId) => sessions.appendToLastReasoning(delta, sessionId),
-    addProgress: (kind, content, opts) => sessions.addProgress(kind, content, opts),
+    addRouterProgress: (entry, sessionId) =>
+      sessions.addProgress('router_progress', entry.title, { sessionId, routerProgress: entry }),
+    updateLive: (sessionId, update) => sessions.updateLiveRouterProgress(sessionId, update),
     addAssistantMessage: (text, code, sessionId, revision) =>
       sessions.addAssistantMessage(text, code, sessionId, revision, 'normal'),
     setCurrentCode: (code, sessionId) => sessions.setCurrentCode(code, sessionId),
     checkpoint: (sessionId) => sessions.checkpointSession(sessionId),
     beginGenerating: (sessionId) => {
+      sessions.updateLiveRouterProgress(sessionId);
       setLoadingSessions((prev) => new Set(prev).add(sessionId));
       const controller = new AbortController();
       abortControllersRef.current.set(sessionId, controller);
@@ -2141,6 +2137,7 @@ export default function App() {
     },
     endGenerating: (sessionId, controller) => {
       if (abortControllersRef.current.get(sessionId) !== controller) return;
+      sessions.updateLiveRouterProgress(sessionId);
       abortControllersRef.current.delete(sessionId);
       setLoadingSessions((prev) => {
         const next = new Set(prev);
@@ -2685,15 +2682,6 @@ export default function App() {
          a lighter slab laid on a darker page instead of as part of the
          reading. */
       <div className="flex flex-col bg-conversation-surface overflow-hidden" style={{ height: '100%', width: '100%' }}>
-        {apiKeyModalOpen && (
-          <FeatureLoadBoundary fallback={null}>
-            <LazyApiKeyModal
-              onClose={closeApiKeyModal}
-              onSaved={resetClient}
-              required={!hasApiKeyConfigured()}
-            />
-          </FeatureLoadBoundary>
-        )}
 
         {/* ── Studio ── */}
         {/* Hidden rather than unmounted when another page is up. The window
@@ -3158,15 +3146,6 @@ export default function App() {
       className="relative z-0 flex h-full w-full overflow-hidden bg-bg-primary p-region"
       style={{ cursor: isDragging === 'h' ? 'col-resize' : isDragging === 'v' ? 'row-resize' : undefined, userSelect: isDragging ? 'none' : undefined }}
     >
-      {apiKeyModalOpen && (
-        <FeatureLoadBoundary fallback={null}>
-          <LazyApiKeyModal
-            onClose={closeApiKeyModal}
-            onSaved={resetClient}
-            required={!hasApiKeyConfigured()}
-          />
-        </FeatureLoadBoundary>
-      )}
       {accountOverlays}
       {localTools}
       <PrimaryNav
@@ -3392,20 +3371,7 @@ export default function App() {
           <div className={primaryNavItem === 'settings' ? 'flex h-full min-h-0' : 'hidden'}>
             {settingsVisited && (
               <FeatureLoadBoundary fallback={<LazyOverlayFallback />}>
-                {settingsSection === 'model' ? (
-                  <LazyModelSettingsPanel
-                    activeProvider={modelSettings.activeProvider}
-                    draft={modelSettings.draft}
-                    isDirty={modelSettings.selectedIsDirty}
-                    onSave={modelSettings.saveSelectedProvider}
-                    onSelectProvider={modelSettings.selectProvider}
-                    onUpdate={(patch) => modelSettings.updateDraft(modelSettings.selectedProvider, patch)}
-                    provider={modelSettings.selectedProvider}
-                    saveStatus={modelSettings.saveStatus}
-                  />
-                ) : (
-                  <LazyAppearanceSettingsPanel />
-                )}
+                <LazyAppearanceSettingsPanel />
               </FeatureLoadBoundary>
             )}
           </div>
