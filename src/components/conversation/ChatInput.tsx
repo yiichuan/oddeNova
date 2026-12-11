@@ -1081,9 +1081,10 @@ export default function ChatInput({
                         if (document.activeElement === textareaRef.current) event.preventDefault();
                       }}
                       onClick={() => setWebSearchEnabled(!isWebSearchEnabled())}
-                      className={`relative grid h-11 w-8 shrink-0 place-items-center rounded-full before:pointer-events-none before:absolute before:left-0 before:top-1/2 before:size-8 before:-translate-y-1/2 before:rounded-full before:transition-colors enabled:hover:before:bg-text-primary/10 focus-visible:outline-2 focus-visible:outline-brand-accent disabled:cursor-not-allowed disabled:opacity-40 ${webSearchEnabled ? 'text-brand-accent' : 'text-text-secondary'}`}
+                      className={`chat-footer-hover-trigger relative isolate grid h-11 w-8 shrink-0 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-brand-accent disabled:cursor-not-allowed disabled:opacity-40 ${webSearchEnabled ? 'text-brand-accent' : 'text-text-secondary'}`}
                     >
-                      <Globe size={17} aria-hidden="true" className="relative" />
+                      <span aria-hidden="true" className="chat-footer-hover-background inset-x-0 rounded-full" />
+                      <Globe size={17} aria-hidden="true" />
                     </ControlHoverButton>
                   )}
                 </div>
@@ -1138,8 +1139,9 @@ export default function ChatInput({
                     onClick={captureActive
                       ? (activeHumming ? activeHumming.stopRecording : voiceSpeech.stop)
                       : () => setRecordingMenuOpen(open => !open)}
-                    className={`chat-recording-pill-action absolute right-0 top-1/2 grid h-11 w-8 -translate-y-1/2 place-items-center rounded-full${captureActive ? '' : ' before:pointer-events-none before:absolute before:-inset-x-1 before:top-1/2 before:h-8 before:-translate-y-1/2 before:rounded-lg before:transition-colors enabled:hover:before:bg-text-primary/10'}`}
+                    className="chat-footer-hover-trigger chat-recording-pill-action absolute right-0 top-1/2 isolate grid h-11 w-8 -translate-y-1/2 place-items-center rounded-full"
                   >
+                    {!captureActive && <span aria-hidden="true" className="chat-footer-hover-background -inset-x-1 rounded-lg" />}
                     <span aria-hidden="true" className="chat-recording-pill-mic absolute left-1/2 top-1/2">
                       <Mic size={17} />
                     </span>

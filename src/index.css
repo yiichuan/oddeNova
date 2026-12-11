@@ -795,6 +795,21 @@ body {
   .chat-suggestion-key[data-motion] :is(.chat-suggestion-key-cap, .chat-suggestion-key-impact) { animation: none; }
 }
 
+.chat-footer-hover-background {
+  position: absolute;
+  z-index: -1;
+  inset-block: 6px;
+  background: color-mix(in srgb, var(--color-text-primary) 10%, transparent);
+  pointer-events: none;
+  opacity: 0;
+}
+
+@media (hover: hover) {
+  .chat-footer-hover-trigger:enabled:hover > .chat-footer-hover-background {
+    opacity: 1;
+  }
+}
+
 .chat-recording-pill {
   width: 2rem;
   transition: width 240ms cubic-bezier(0.55, 0, 0.8, 0.2);
