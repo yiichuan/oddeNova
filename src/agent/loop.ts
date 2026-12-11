@@ -90,8 +90,6 @@ export interface LLMCaller {
     /** How deep to think when enabled; ignored when enableThinking is false (default 'medium'). */
     thinkingLevel?: ThinkingLevel,
     onToolArguments?: (name: string, args: string) => void,
-    /** 'required' asks for a tool call on every response where the provider supports forcing one (default 'auto'). */
-    toolChoice?: 'auto' | 'required',
   ): Promise<{
     content: string | null;
     /** DeepSeek thinking mode: pass through so the loop can echo it back. */
@@ -568,6 +566,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     state, isZh, sampleSearch: opts.sampleSearch, sounding: opts.sounding, readScoreImage: opts.readScoreImage, reportSession,
   };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
+  // A delegated run carries Router's brief; a direct run carries the user's own words.
+  const requestLabel = opts.delegated ? (isZh ? '任务简报' : 'Brief') : (isZh ? '用户指令' : 'User instruction');
   let userTurn: string;
   if (initialCode) {
     const score = parseScore(initialCode);
@@ -585,10 +585,10 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     const source = describeSource(state.scoreSource, initialCode, isZh, synced.layers);
     const scored = source ? `\n\n${source}` : '';
     userTurn = isZh
-      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\n用户指令: ${userText}`
-      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\nUser instruction: ${userText}`;
+      ? `当前正在播放的代码（${meta}）:\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\n${requestLabel}: ${userText}`
+      : `Current playing code (${meta}):\n\`\`\`\n${initialCode}\n\`\`\`${scored}${heard}\n\n${requestLabel}: ${userText}`;
   } else {
-    userTurn = isZh ? `用户指令: ${userText}` : `User instruction: ${userText}`;
+    userTurn = `${requestLabel}: ${userText}`;
   }
 
   const messages: ChatMsg[] = [

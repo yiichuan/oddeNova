@@ -67,7 +67,7 @@ describe('music understanding route', () => {
       stream: false,
       messages: [{ content: expect.arrayContaining([{
         type: 'input_audio', input_audio: { data: `data:audio/wav;base64,${audio.toString('base64')}`, format: 'wav' },
-      }, { type: 'text', text: expect.stringContaining('one field named melody_style') }]) }],
+      }, { type: 'text', text: expect.stringContaining('one field, melody_style') }]) }],
     });
   });
 

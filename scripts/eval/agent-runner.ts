@@ -42,7 +42,7 @@ const client = new Anthropic({
 });
 
 export const routerEvalCaller: LLMCaller = {
-  async chatWithTools(messages, tools, _onTextDelta, _onReasoningDelta, signal, _thinking, _level, _onArgs, toolChoice) {
+  async chatWithTools(messages, tools, _onTextDelta, _onReasoningDelta, signal) {
     const system = messages.filter(message => message.role === 'system').map(message => String(message.content)).join('\n');
     const conversation = messages.flatMap(message => message.role === 'user' || message.role === 'assistant'
       ? [{ role: message.role, content: String(message.content) }]
@@ -57,7 +57,6 @@ export const routerEvalCaller: LLMCaller = {
         description: tool.description,
         input_schema: tool.parameters as Anthropic.Tool.InputSchema,
       })),
-      ...(toolChoice === 'required' && tools.length ? { tool_choice: { type: 'any' as const } } : {}),
     }, { signal });
     return {
       content: response.content.flatMap(block => block.type === 'text' ? [block.text] : []).join(''),

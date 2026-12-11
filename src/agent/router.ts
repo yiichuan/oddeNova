@@ -73,12 +73,12 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'inspectSession',
-      description: 'Read composition facts or request playable catalog candidates for the user to compare.',
+      description: 'Answer from a read-only inspection and end the turn: a comparison of the current and previous versions, or, with includeSoundCandidates, playable catalog sounds for the user to audition. The piece stays as it is. Auditioning a sound is listening to it, not choosing it.',
       parameters: {
         type: 'object',
         properties: {
-          question: { type: 'string' },
-          includeSoundCandidates: { type: 'boolean', description: 'Include playable catalog candidates when the user asks to compare sounds.' },
+          question: { type: 'string', description: 'What to inspect, or which sounds the user wants to hear, in one sentence.' },
+          includeSoundCandidates: { type: 'boolean', description: 'True to return playable catalog sounds for the user to audition and compare.' },
         },
         required: ['question'],
         additionalProperties: false,
@@ -88,29 +88,14 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
   {
     type: 'function',
     function: {
-      name: 'reply',
-      description: 'Answer the user in words. The score stays as it is.',
-      parameters: {
-        type: 'object',
-        properties: {
-          text: { type: 'string', description: 'The reply to the user.' },
-        },
-        required: ['text'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'executeSession',
-      description: 'Hand a concrete music task to the Session Agent, which decides how to change the code.',
+      description: 'Hand a music task to the Session Agent as a brief and end the turn; the Session Agent decides how to write it and changes the code. Readings of images, humming and pages made this turn travel with the brief.',
       parameters: {
         type: 'object',
         properties: {
-          instruction: { type: 'string', description: 'Resolved implementation brief: the musical outcome, what must stay as it is, and for a stepwise step, the step (sketch, development or finish) and what it develops (a role, or a stretch of form).' },
-          needsSynthesis: { type: 'boolean', description: 'True when the execution result needs additional synthesis to answer the user.' },
-          sampleCandidateId: { type: 'string', description: 'Exact variant ID from an earlier {label@sample:ID} in this conversation, when the user has chosen it.' },
+          instruction: { type: 'string', description: 'The brief: the audible outcome, what stays as it is, and the request in the user\'s words. For a stepwise step, also the step (sketch, development or finish), what it develops (a role, or a stretch of form) and whether it is a checkpoint.' },
+          needsSynthesis: { type: 'boolean', description: 'True to write the reply from the Session\'s result, so it can say what was heard and changed. False leaves the reply to the app\'s receipt of the saved music.' },
+          sampleCandidateId: { type: 'string', description: 'The exact ID from an earlier {label@sample:ID} in this conversation, when the user has chosen that candidate.' },
         },
         required: ['instruction', 'needsSynthesis'],
         additionalProperties: false,
@@ -128,7 +113,7 @@ const PIECE_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'pieceOverview',
-      description: 'Read the current piece: tempo, seconds per bar, number of bars and length; each layer\'s sound, range and the bars where it sounds; the sections planned when it was composed, with their bars and times; the lead voice and motif.',
+      description: 'Read the current piece: tempo, seconds per bar, number of bars and length; each layer\'s sound, range and the bars where it sounds; the sections planned when it was composed, with their bars and times (the composer\'s intent); the lead voice and motif.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     },
   },
@@ -136,7 +121,7 @@ const PIECE_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'pieceContour',
-      description: 'Read how the piece develops bar by bar (a few bars per row over long stretches): time, the layers sounding, onsets, range and loudness. Shows where the music builds, peaks, thins out, and where a layer enters or leaves.',
+      description: 'Read how the piece develops bar by bar (a few bars per row over long stretches): time, the layers sounding, onsets, range and loudness, as the code actually plays. Shows where the music builds, peaks, thins out, and where a layer enters or leaves.',
       parameters: { type: 'object', properties: { from: BAR, to: BAR, layers: LAYERS }, additionalProperties: false },
     },
   },
@@ -152,7 +137,7 @@ const PIECE_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
     type: 'function',
     function: {
       name: 'pieceTime',
-      description: 'Convert bars to times and times to bars.',
+      description: 'Convert bars to times and times to bars, so no counting or arithmetic is needed.',
       parameters: {
         type: 'object',
         properties: {
@@ -170,11 +155,11 @@ const WEB_SEARCH_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
   function: {
     name: 'webSearch',
-    description: 'Search the web and get a sourced answer: facts about songs, artists, albums, genres, instruments, music history, events, or anything else outside this session.',
+    description: 'Search the web and get a sourced answer: facts about songs, artists, albums, genres, instruments, music history, events, or anything else outside this session. Use it when you cannot answer or are unsure. A search that returns no results means the answer is unknown.',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'The question to look up, self-contained, in the language most likely to find good sources.' },
+        query: { type: 'string', description: 'A standalone question with the context needed to answer it, since the search model sees only the query; in the language most likely to find good sources.' },
       },
       required: ['query'],
       additionalProperties: false,
@@ -187,7 +172,7 @@ const WEB_PAGE_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
   function: {
     name: 'readWebPage',
-    description: 'Open a web page and read it: its text, any notation written as text, and the images on it that are pages of a score, picked by looking at them.',
+    description: 'Open a web page and read it, including links the user gives: its text, any notation written as text, and the images on it that are pages of a score, picked by looking at them. What it finds goes to the Session Agent with the brief.',
     parameters: {
       type: 'object',
       properties: {
@@ -204,11 +189,11 @@ const IMAGE_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
   function: {
     name: 'readImage',
-    description: 'Have a vision model look at images the user attached (listed in session.images) and report what it sees for a focus.',
+    description: 'Have a vision model look at images the user attached (listed in session.images; you do not see them) for a focus, and return what it saw. That reading is all you and the Session Agent know of the images; it goes to the Session Agent with the brief.',
     parameters: {
       type: 'object',
       properties: {
-        focus: { type: 'string', description: 'What to look for or read out, self-contained: e.g. "transcribe the score exactly, bar by bar" or "describe the mood, colours and setting".' },
+        focus: { type: 'string', description: 'What to look for or read out, self-contained, since it decides what the model looks at: e.g. "transcribe the score exactly, bar by bar" or "describe the mood, colours and setting".' },
         images: { type: 'array', items: { type: 'integer' }, description: 'Numbers from session.images; omit to read the images attached to this message.' },
       },
       required: ['focus'],
@@ -225,7 +210,7 @@ const HUMMING_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
   function: {
     name: 'readHumming',
-    description: 'Transcribe hummed takes the user recorded (listed in session.hummingTakes): the notes with their timing and rests, estimated tempo and meter, and a description of the melody style.',
+    description: 'Transcribe hummed takes the user recorded (listed in session.hummingTakes; you do not hear them) and return a summary of each: estimated tempo and meter, the number of notes and their range, the opening pitches, and the melody\'s style. The full transcription goes to the Session Agent with the brief and is all that is known of a take; only takes read this turn reach it. A take already read (read: true) returns at once.',
     parameters: {
       type: 'object',
       properties: {
@@ -256,18 +241,18 @@ const MAX_READS = 6;
 
 // Sent back for a read asked for after the reads of this turn ran out, so the
 // model can still answer or delegate instead of the turn failing.
-const NO_READS_LEFT = 'No reads are left in this turn. Call reply, executeSession or inspectSession with what you have read.';
+const NO_READS_LEFT = 'This turn has no reads left. End it now with what you have read: answer the user, or call executeSession or inspectSession.';
 
 const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
   function: {
     name: 'inspectSession',
-    description: 'Request playable catalog sound candidates for the user to audition and compare. No score exists yet, so use this only with includeSoundCandidates: true when the user asks to hear or compare sounds.',
+    description: 'Return playable catalog sounds for the user to audition and compare, and end the turn. No score exists yet, so this is only for hearing or comparing sounds. Auditioning a sound is listening to it, not choosing it.',
     parameters: {
       type: 'object',
       properties: {
-        question: { type: 'string' },
-        includeSoundCandidates: { type: 'boolean', description: 'Must be true on an empty score to request playable catalog sound candidates.' },
+        question: { type: 'string', description: 'Which sounds the user wants to hear, in one sentence.' },
+        includeSoundCandidates: { type: 'boolean', description: 'Always true while the score is empty.' },
       },
       required: ['question', 'includeSoundCandidates'],
       additionalProperties: false,
@@ -284,7 +269,7 @@ class InvalidRouterResponse extends Error {}
 
 function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
-  // Plain text comes only from providers that cannot be required to call a tool (Kimi, GLM).
+  // A response without a tool call is Router's answer to the user.
   if (response.toolCalls.length === 0 && text) return { kind: 'reply', text };
   if (response.toolCalls.length !== 1) throw new InvalidRouterResponse('Expected one answer or delegation');
 
@@ -299,11 +284,6 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     throw new InvalidRouterResponse('Expected a delegation object');
   }
   const properties = args as Record<string, unknown>;
-  if (name === 'reply'
-    && Object.keys(properties).every(key => key === 'text')
-    && typeof properties.text === 'string' && properties.text.trim()) {
-    return { kind: 'reply', text: properties.text.trim() };
-  }
   if (name === 'inspectSession'
     && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates')
     && (properties.includeSoundCandidates === undefined || typeof properties.includeSoundCandidates === 'boolean')
@@ -341,7 +321,7 @@ async function requestRouter<T>(
     const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     try {
-      const response = await llm.chatWithTools(messages, tools, undefined, undefined, requestSignal, false, undefined, undefined, 'required');
+      const response = await llm.chatWithTools(messages, tools, undefined, undefined, requestSignal, false);
       requestSignal.throwIfAborted();
       return parse(response);
     } catch (error) {
@@ -359,8 +339,8 @@ async function requestRouter<T>(
 export type RouterVoice = { name: string; prompt?: string };
 
 const VOICE_NOTE: Record<PromptLanguage, string> = {
-  zh: '面向用户的语气使用所选人格。遵循上面的说明。',
-  en: 'Use the selected persona for user-facing tone. Follow the instructions above.',
+  zh: '所选人格（下面的 JSON）只决定面向用户的语气和用词；写什么、怎样写，仍按上面的说明。',
+  en: 'The selected persona (the JSON below) sets only the user-facing tone and wording; what to write, and how, still follows the instructions above.',
 };
 
 /** Appends the persona to a Router prompt, in the prompt's own language. */
@@ -375,9 +355,9 @@ ${JSON.stringify({ name: voice.name, prompt: voice.prompt })}`;
 // Sent back when Router answers a picked option in words. Answering in words is
 // right for an option that is a question; for a music change it leaves the user
 // confirming a choice they already made, and nothing gets written.
-const SELECTED_OPTION_CHECK = 'The user picked this option from the ones offered earlier; they have already chosen it, '
-  + 'so asking them to confirm it again repeats the question. If it adds, extends or changes music, call executeSession now. '
-  + 'If the option is itself a question or discussion, give your answer again.';
+const SELECTED_OPTION_CHECK = 'The message you answered is an option the user picked from the ones offered earlier, so the choice is already made '
+  + 'and asking them to confirm it repeats the question. If the option adds, extends or changes music, call executeSession now. '
+  + 'If it is a question or a topic for discussion, give your answer again.';
 
 type RouterStep = { kind: 'read'; response: RouterResponse } | { kind: 'decide'; decision: RouterDecision };
 

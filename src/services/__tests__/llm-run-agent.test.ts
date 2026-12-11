@@ -801,7 +801,7 @@ describe('Router and Session integration', () => {
     expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
     const recheck = anthropicStreamMock.mock.calls[1][0].messages;
     expect(JSON.stringify(recheck.at(-2))).toContain('确认一下');
-    expect(JSON.stringify(recheck.at(-1))).toContain('already chosen');
+    expect(JSON.stringify(recheck.at(-1))).toContain('choice is already made');
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
   });
 
@@ -820,7 +820,7 @@ describe('Router and Session integration', () => {
       .mockReturnValueOnce(respond('It would feel lighter.'));
     await runConversationTurn(request('What if the drums were quieter?', { entryPoint: 'text' }));
     expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('already chosen');
+    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('choice is already made');
   });
 
   it('passes only the Router brief to Session and keeps the conversation with Router', async () => {
@@ -974,7 +974,7 @@ describe('Router and Session integration', () => {
         name: string;
         input_schema: { required?: string[] };
       }>;
-      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'reply', 'executeSession', 'readWebPage']);
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession', 'readWebPage']);
       expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
       expect(result).toEqual({
         kind: 'reply',
@@ -1335,17 +1335,19 @@ describe('Router and Session integration', () => {
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
       // official proxies DeepSeek, whose own web search Router can call.
-      .toEqual(['inspectSession', 'reply', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage']);
+      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
-    expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('required');
+    expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('auto');
   });
 
-  it('takes a reply call as the answer, so words never stand in for a delegation', async () => {
+  it('takes plain text without a tool call as the answer, with no reply tool offered or call forced', async () => {
     anthropicStreamMock
-      .mockReturnValueOnce(respond('', 'reply', { text: 'Hi there.' }))
+      .mockReturnValueOnce(respond('Hi there.'))
       .mockReturnValueOnce(respond('Hi there.'));
     await expect(runConversationTurn(request('Hello'))).resolves.toMatchObject({ kind: 'reply' });
-    expect(anthropicStreamMock.mock.calls[0][0].tool_choice).toEqual({ type: 'any' });
+    const routerRequest = anthropicStreamMock.mock.calls[0][0];
+    expect(routerRequest.tool_choice).toBeUndefined();
+    expect(routerRequest.tools.map((tool: { name: string }) => tool.name)).not.toContain('reply');
     expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 });

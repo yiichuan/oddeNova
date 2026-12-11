@@ -7,7 +7,7 @@ oddeNova 每个模型调用的系统提示词都在这里。修改 Session 系�
 
 ```
 src/prompts/
-├── active.ts                 Session 系统提示词的版本指针（当前 v35）
+├── active.ts                 Session 系统提示词的版本指针（当前 v36）
 ├── system-prompt.ts          转发 shim，消费方从这里 import，禁止编辑
 ├── build-system-prompt.ts    选语言、注入人格块和心情上下文
 ├── versions/                 Session 系统提示词的基础版本
@@ -29,17 +29,26 @@ src/prompts/
 
 ## Session 系统提示词怎样拼起来
 
-`versions/v35.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
+`versions/v36.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
 
-1. `SAMPLE_SELECTION` 依据声音特征选择采样
-2. 人格块（`persona/oddenova.ts` 或用户自定义人格）
-3. 基础：身份与 Router 契约、语言、工作流程、迭代预算
+1. 人格块（若有；`persona/oddenova.ts` 或用户自定义人格）
+2. 基础：身份与职责边界、输入、语言、工作方式（查资料、写入、校验、提交、报告、轮次）
+3. `SAMPLE_SELECTION` 依据声音特征选择采样
 4. `COMPOSITION` 作曲与编曲（`writeScore` 的 plan 用 form 结构，见 `PLAN_SHAPE`）
 5. `SOUND_DESIGN` 音色设计
 6. `STRUDEL_CHEATSHEET` Strudel 速查表
 7. 提交前检查：`CODE_CONVENTIONS` + 基础里的 Commit 规则
 
-Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.ts`）。
+Router 派来的任务再追加 `session-execution.ts`（来源材料、分步创作；见 `src/services/llm.ts`）。
+
+## 写在哪里：提示词与工具说明的分工
+
+一条信息只写一处，写在它生效的地方：
+
+- 只关于一个工具的用法（做什么、返回什么、有什么副作用、参数的单位/默认值/条件）写在工具 schema 里：Session 工具在 `src/agent/tools.ts` 的 `TOOL_SCHEMAS_ZH/EN`，Router 工具在 `src/agent/router.ts`。
+- 跨工具、跨阶段的规则（一次运行怎样进行、分步创作、提交规则）写在系统提示词的具名小节里，说明何时适用、先做什么、有什么限制、怎样结束。
+- 音乐与 Strudel 知识写在 `modules/`。
+- 专用模板（标题、进度播报、选样、看图、读谱、哼唱转写、每日建议等）按“收到什么 → 谁用结果 → 输出格式”写，格式以解析它的代码为准。
 
 ## 该改哪里
 
@@ -49,6 +58,7 @@ Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.t
 | 通用部分（身份、语言、工作流程、迭代预算、Commit 规则），或增删、调换模块 | 新建 `versions/v{N+1}.ts`，改 `active.ts` |
 | 人格的语气 | `persona/oddenova.ts` |
 | Router 的对话、派单、进度播报 | `router.ts` |
+| 某个工具的用法 | 该工具的 schema（`src/agent/tools.ts`、`src/agent/router.ts`） |
 
 除 v31 及以前的历史版本外，这里每份提示词都是中英文并排的 `{ zh, en }`（`PromptModule`），调用方按界面语言只取其中一种发给模型：Session 系统提示词和 `session-execution.ts` 由 `src/services/llm.ts` 按 `isZh()` 选择；Router 的三份提示词和 `sample-search.ts` 的选样提示词由调用方传入 `locale`（未传时 Router 默认英文、选样默认中文；离线评测脚本固定用中文）。修改任何一种语言都要同步修改另一种。
 

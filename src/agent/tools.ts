@@ -110,20 +110,20 @@ export interface ToolDef {
 }
 
 const LAYER_NOTES_ZH =
-  '为最终代码中的每个音层写一句简短说明（约 12 字以内），讲这一层用什么乐器实现什么功能，乐器写中文常用名而不是照抄音色名（gm_piano → 钢琴），如 "温暖pad铺出天空和声"。只印在分享小票上，不写进代码注释。';
+  '最终代码中每个音层一条，即使本次只改了其中一层：这一层用什么乐器、起什么作用，约 12 字，如 "温暖pad铺出天空和声"。读者是普通听众，乐器写常用名（gm_piano 写成钢琴），作用写听感而不是参数。只印在分享小票上，不进代码。';
 const LAYER_NOTES_EN =
-  'One short note (about 6 words) for every layer in the final code: which instrument does what, in plain words rather than the raw sound name (gm_piano → piano), e.g. "warm pad spreads sky harmony". Printed only on the share card, never written into code comments.';
+  'One entry for every layer in the final code, even when this run changed only one: which instrument does what, about six words, e.g. "warm pad spreads sky harmony". The reader is an ordinary listener, so instruments get plain names (gm_piano is piano) and the role is told by its sound, not its parameters. Printed only on the share card, never in the code.';
 
 const LAYER_NOTE_MAX_CHARS = 40;
 
 const SUGGESTIONS_ZH =
-  '接下来最值得做的 2–3 步（最多 3 条），按推荐程度排列：分步创作的检查点上它们会变成可点选的选项，其余时候显示为输入栏里的下一步提示。每条一句短话、用户点一下就能直接执行：先写动作，再接上听感会变成什么样，如“开头的鼓再多铺两小节，让独奏先悬一会儿”。按用户对作曲编曲的了解程度选择用语（从简报和其中转述的用户原话判断）：用户说话像懂行的人，就用专业说法；用户按感受和画面描述音乐，就用日常说法描述听感。音高、和弦、乐器名这类大众熟知的词不算术语。不写编号、不写成问题。在你最推荐的那一条末尾加上“（推荐）”，只标一条。';
+  '接下来最值得做的 2–3 步，最推荐的在前，只在那一条末尾加“（推荐）”。每条是一句用户点一下就能执行的短话：先写动作，再写听感会怎样变，如“开头的鼓再多铺两小节，让独奏先悬一会儿”。不写编号、问题或二选一。用语按用户对作曲编曲的熟悉程度定，从简报转述的用户原话判断：像懂行的人就用专业说法，按感受和画面描述音乐就用日常说法；音高、和弦、乐器名不算术语。分步创作的检查点上它们成为可点选的选项，其余时候显示为输入栏的下一步提示。';
 const SUGGESTIONS_EN =
-  'The two or three most worthwhile next steps (three at most), most recommended first: at a stepwise checkpoint they become options the user can click, otherwise they are shown as next-step hints in the input field. Each is one short sentence the user can act on with one click: the action, then how it will sound, e.g. "Let the drums play two more bars before the solo comes in". Word them for the user\'s familiarity with composition and arrangement, judged from the brief and the user\'s words it quotes: technical terms for a user who writes like a musician, everyday descriptions of the sound for one who describes music by feeling or scene. Widely known words such as pitch, chord or instrument names are not jargon. No numbers, no questions. Append " (recommended)" to the one you recommend most, and only to that one.';
+  'The two or three most worthwhile next steps, most recommended first, with " (recommended)" appended to that one only. Each is one short sentence the user can act on with a click: the action, then how it will sound, e.g. "Let the drums play two more bars before the solo comes in". No numbers, questions or either-or choices. Word them for the user\'s familiarity with composition and arrangement, judged from the user\'s words the brief quotes: technical terms for someone who writes like a musician, everyday descriptions of the sound for someone who describes music by feeling or scene; pitch, chord and instrument names are not jargon. At a stepwise checkpoint they become options the user can click; otherwise they show as next-step hints in the input field.';
 const DEVIATION_ZH =
-  '结果与任务简报的要求或你开始的计划不一致时填写：遇到了什么问题，最终怎么做的，与要求相比有什么不同。用户给的曲子改了音，也是不一致。完全按简报完成时省略。Router 据此告诉用户。';
+  '结果与简报的要求或你开始时的计划不一致时填写：遇到了什么问题，最终怎么做的，与要求相比有什么不同。用户给定的曲子改了音、已知曲子有段落没有谱子确认，都算不一致，写明对应小节。完全按简报完成时省略。Router 据此告诉用户。';
 const DEVIATION_EN =
-  'Fill in when the result differs from what the brief asked or from your initial plan: what problem came up, what you did in the end, and how that differs from what was asked. A changed note in a tune the user gave is a difference. Omit when the brief was carried out as asked. Router relays it to the user.';
+  'Fill in when the result differs from what the brief asked or from your initial plan: the problem that came up, what you did in the end, and how that differs from what was asked. A changed note in a tune the user gave, or a passage of a known tune no score confirmed, is a difference; name its bars. Omit when the brief was carried out as asked. Router tells the user from it.';
 const SUGGESTION_MAX = 3;
 const SUGGESTION_MAX_CHARS = 80;
 
@@ -382,8 +382,8 @@ function editCodeParameters(isZh: boolean) {
     type: 'object', additionalProperties: false, required: ['explanation'],
     properties: {
       layers: pieceSchema(isZh
-        ? '要改写的音层：每项给出音层 ID（如 layer-2）和这一层改写后的完整代码，即 /* @layer NAME */ 标记、说明注释，然后是 pattern。只写这一层，不写其他音层、分隔逗号或 stack(...)。'
-        : "Layers to rewrite: each item gives a layer ID (such as layer-2) and that layer's complete new code: its /* @layer NAME */ marker, its comment, then its pattern. Write only that layer: no other layers, separating commas or stack(...)."),
+        ? '要改写的音层：每项给出音层 ID（如 layer-2）和这一层的完整新代码：/* @layer NAME */ 标记、说明注释，然后是 pattern。只写这一层，不写其他音层、分隔逗号或 stack(...)。注释所描述的音乐变了时一并改注释。'
+        : "Layers to rewrite: each item gives a layer ID (such as layer-2) and that layer's complete new code: its /* @layer NAME */ marker, its comment, then its pattern. Write only that layer, with no other layers, separating commas or stack(...). Update the comment when the music it describes changes."),
       sections: pieceSchema(isZh
         ? '要改写的 arrange 段落：每项给出段落 ID 和该段 [时长, pattern] 中 pattern 的新代码，时长保持不变。'
         : 'Arrange sections to rewrite: each item gives a section ID and new code for the pattern in its [duration, pattern] slot; the duration stays.'),
@@ -400,8 +400,8 @@ function editCodeParameters(isZh: boolean) {
       definitions: {
         type: 'string',
         description: isZh
-          ? '新的共享 let/const 声明（例如几层共用的和弦进行），放在音层之前。只能新增，名字不能和已有声明重复。'
-          : 'New shared let/const declarations (such as a chord progression several layers use), placed before the layers. New names only.',
+          ? '新的共享 let/const 声明，放在音层之前，用于几层共用的素材（如和弦进行），这样素材只写一次。只能新增，名字不能与已有声明重复。'
+          : 'New shared let/const declarations, placed before the layers, for material several layers share (such as a chord progression) so it is written once. New names only.',
       },
       tempo: {
         type: 'string',
@@ -409,14 +409,17 @@ function editCodeParameters(isZh: boolean) {
       },
       explanation: {
         type: 'string',
-        description: isZh ? '一句话说明这一步改了什么。' : 'One sentence on what this step changes.',
+        description: isZh ? STEP_NOTE_ZH : STEP_NOTE_EN,
       },
     },
   };
 }
 
-const EDIT_CODE_DESCRIPTION_ZH = '定向修改当前代码：只提交要改的部分（改写某几层或段落、追加或删除音层、新增共享声明、改速度，可在一次调用里组合），程序把它拼进当前草稿，没提到的音层逐字保留。音层和段落按当前草稿的 ID 指定；每次调用后会返回最新的 ID。适合只动局部的修改；要重新组织整首时用 setCode。之后用 validate 校验，通过后 commit。';
-const EDIT_CODE_DESCRIPTION_EN = 'Edit the current draft in place: send only the parts you change (rewrite some layers or sections, append or delete layers, add shared definitions, change the tempo; combine them in one call) and the runtime splices them in, keeping every layer you do not name byte-for-byte. Address layers and sections by their IDs in the current draft; each call returns the updated IDs. Use it when most of the score stays; use setCode to reorganize the whole piece. Then validate, and commit once it passes.';
+const EDIT_CODE_DESCRIPTION_ZH = '就地修改当前草稿：只发送改动的部分（改写某几层或段落、追加或删除音层、新增共享声明、改速度，可在一次调用里组合），程序把它拼进草稿，没有点名的音层逐字保留。音层和段落按当前草稿的 ID 指定，每次调用返回更新后的 ID。草稿已经播放过时，结果带 changes：与改动前相比听起来不同的小节，只是挪了位置的小节与原位置对齐比较；简报没有要求改动却出现在 changes 中的小节，是这次编辑的副作用。改的是谱子翻译出的音层的音符时，重交 writeScore 的声部，而不是在这里改。';
+const EDIT_CODE_DESCRIPTION_EN = 'Edit the current draft in place: send only the parts that change (rewrite some layers or sections, append or delete layers, add shared definitions, change the tempo; combine them in one call) and the runtime splices them in, keeping every layer you do not name byte for byte. Address layers and sections by their IDs in the current draft; each call returns the updated IDs. When the draft has already played, the result carries changes: the bars that now sound different from before, with bars that only moved lined up against where they were; a bar listed there that the brief did not ask to change is a side effect of the edit. The notes of a layer translated from the score change by resending its writeScore voice, not here.';
+
+const STEP_NOTE_ZH = '一句话写明这一步写了什么（哪个声部、音色或结构），留在本次运行的记录里供 Router 核对。';
+const STEP_NOTE_EN = 'One sentence on what this step writes (which part, sound or structure), kept in the run\'s record for Router to check.';
 
 /** Reads editCode arguments, or returns a message saying which field is malformed. */
 function parseScoreEdits(args: ToolArgs): ScoreEdits | string {
@@ -681,28 +684,28 @@ function sampleSearchParameters(isZh: boolean) {
       queries: {
         type: 'array', minItems: 1,
         description: isZh
-          ? `已确定的声部需求可合并搜索；每组默认期望${DEFAULT_SAMPLE_LIMIT}个候选，不设组数、候选数或整批预算的硬上限。支持单组及后续补查。`
-          : `Batch known role requirements, targeting ${DEFAULT_SAMPLE_LIMIT} candidates per query by default. No hard caps on queries, candidates or total budget. A single query and follow-up searches are supported.`,
+          ? '本次要检索的声部需求，每项一组。已经确定的需求放进同一次调用；依赖前次结果的需求可以之后单独再查。'
+          : 'The role requirements to search, one group per item. Requirements already settled go in one call; one that depends on earlier results can be searched on its own later.',
         items: {
           type: 'object', additionalProperties: false, required: ['id', 'query'],
           properties: {
-            id: { type: 'string', minLength: 1, maxLength: 100, description: isZh ? '本批唯一的需求标识，结果按此 id 分组。' : 'Unique query id within this batch; results use this id.' },
-            query: { type: 'string', minLength: 1, maxLength: 500, description: isZh ? '该声部的听感需求，例如短尾干声军鼓。' : 'Audible needs for this role, e.g. a dry snare with a short tail.' },
-            category: { type: 'string', maxLength: 100, description: isZh ? '可选乐器类别，例如军鼓 snare、钢琴 piano。' : 'Optional instrument category, e.g. snare or piano.' },
+            id: { type: 'string', minLength: 1, maxLength: 100, description: isZh ? '这组需求在本次调用中唯一的标识，返回的候选按它分组。' : 'This group\'s id, unique within the call; the candidates come back grouped by it.' },
+            query: { type: 'string', minLength: 1, maxLength: 500, description: isZh ? '这个声部要怎样的声音，只写真正相关的听感，例如短尾干声军鼓。' : 'What this role should sound like, only the qualities that matter, e.g. a dry snare with a short tail.' },
+            category: { type: 'string', maxLength: 100, description: isZh ? '乐器类别，例如 snare、piano；需求不限定类别时省略。' : 'Instrument category, e.g. snare or piano; leave out when the role does not fix one.' },
             styles: {
               type: 'array', items: { type: 'string', enum: STYLE_IDS },
               description: isZh
-                ? '填写适用于这个声部的曲风 ID，例如指弹低音的 city-pop。未收录的曲风写进 query。曲风推荐辅助选择。'
-                : 'Include the known style IDs relevant to this voice, such as city-pop for a bass line. Describe unlisted styles in query. Style recommendations inform selection.',
+                ? '这个声部所属曲风的 ID，例如 city-pop 的贝斯；目录按曲风推荐音色。未收录的曲风写进 query。'
+                : 'IDs of the styles this part belongs to, such as city-pop for its bass line; the catalog recommends sounds by style. Describe an unlisted style in query.',
             },
             features: {
               type: 'object', additionalProperties: false,
-              description: isZh ? '该需求的可选结构化听感条件。' : 'Optional structured listening preferences for this query.',
+              description: isZh ? '结构化的听感偏好，只填与这个声部相关的维度。' : 'Structured listening preferences; fill only the dimensions that matter for this role.',
               properties: Object.fromEntries(Object.entries(FEATURE_OPTIONS).map(([key, values]) => [
                 key, key === 'texture_tags' ? { type: 'array', items: { type: 'string', enum: values } } : { type: 'string', enum: values },
               ])),
             },
-            limit: { type: 'integer', minimum: 1, description: isZh ? '期望候选数量，默认3；实际按相关性返回，不设硬上限。' : 'Target candidate count, default 3; actual count follows relevance without a hard cap.' },
+            limit: { type: 'integer', minimum: 1, description: isZh ? `期望的候选数量，默认 ${DEFAULT_SAMPLE_LIMIT}；实际数量按相关性决定。` : `Desired number of candidates, default ${DEFAULT_SAMPLE_LIMIT}; the actual number follows relevance.` },
           },
         },
       },
@@ -737,12 +740,12 @@ async function soundingChanges(before: string, after: string, ctx: ToolContext):
 export const TOOLS: ToolDef[] = [
   {
     name: 'reportArrangement',
-    description: 'Report an actual next step or a concise summary of musical decisions to Router.',
+    description: 'Report the next step or a musical decision to Router.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        plan: { type: 'string', description: 'What you are about to do.' },
-        strategy: { type: 'string', description: 'Chosen instrumentation, tonality, form or structural trade-offs. Summarize decisions and reasons.' },
+        plan: { type: 'string', description: 'The next step.' },
+        strategy: { type: 'string', description: 'A musical decision and its reason.' },
       },
     },
     handler: (args, ctx) => {
@@ -900,7 +903,7 @@ export const TOOLS: ToolDef[] = [
         explanation: {
           type: 'string',
           description:
-            '【必填】用你的人格口吻、一句话现在进行时说明这一步 setCode 在做什么，会作为进度消息展示给用户。如 "加上完整 mask 编排，intro→drop 结构" / "给 bass 加一层低通滤波"。',
+            'One sentence on what this step writes.',
         },
       },
       required: ['code', 'explanation'],
@@ -1129,34 +1132,44 @@ const STYLE_INDEX = GUIDE_STYLE_CATALOG.map(style => `${style.id}（${style.name
 const STYLE_INDEX_EN = GUIDE_STYLE_CATALOG.map(style => `${style.id} (${style.name}; ${style.aliases.join(', ')})`).join('; ');
 
 const TOOL_SCHEMAS_ZH = {
+  reportArrangement: {
+    description: '向 Router 报告接下来具体的一步，或 plan 中没有的音乐决定；Router 据此给用户写进度。每个音层的编辑由运行时另行报告。',
+    params: {
+      plan: '接下来要做的具体一步。查资料时写在查什么；准备检索音色时写需要哪个声部或织体、它要贡献什么；规划曲式时写要塑造作品的哪一部分、它怎样发展。',
+      strategy: 'plan 中没有的决定及理由：意图、记忆点、为何选这个音色，配器、调性或曲式上的取舍。写决定，不写推敲过程；计划有实质变化时再报。',
+    },
+  },
   styleGuide: {
-    description: `读取风格卡：这个风格的从业者知道的东西——律动、和声、旋律、低音与伴奏、鼓、配器、曲式、标志手法和反模式；风格有范例谱子时一并返回。卡片是起点，不是模板。只在简报有明确的风格需求、且该风格在下列可用风格中时使用；画面、情绪或场景式的请求不要为了凑风格而读卡。可用风格：${STYLE_INDEX}。`,
+    description: `读取风格卡：这个风格的从业者知道的东西——律动、和声、旋律、低音与伴奏、鼓、配器、曲式、标志手法和反模式；风格有范例谱子时一并返回。卡片记录常规做法，是参照而不是模板。简报点名了风格，或描述明显指向某个风格，且该风格在下列目录中时读卡；画面、情绪或场景式的请求本身不是风格需求。可用风格：${STYLE_INDEX}。`,
     params: {
       styles: `要读的风格 id，1–${MAX_STYLES_PER_LOOKUP} 个；融合风格一次读齐`,
     },
   },
   strudelDocs: {
-    description: '查阅 Strudel 参考：按函数名查签名、含义、经过验证的示例和陷阱，或读取主题章节。不确定参数含义、或要用本轮还没用过的函数时先查再写；把要查的一次列全。不存在的名字会标为 absent/unknown 并给出相近的真实函数。',
+    description: `查阅 Strudel 参考：按函数名返回签名、含义、经过验证的示例和陷阱，按主题返回章节。一次调用可查多个函数和主题（最多 ${MAX_FUNCTIONS_PER_LOOKUP} 个函数、${MAX_TOPICS_PER_LOOKUP} 个主题），要查的一次列全。不存在的名字标为 absent 或 unknown，并给出相近的真实函数。`,
     params: {
       functions: '要查的函数名，如 ["arrange", "duckorbit", "voicing"]',
       topics: '要读的主题章节',
     },
   },
-  searchSamples: { description: "新增或替换已标注库音色前，批量检索已确定的声部和听感需求，按 id 返回每组候选、合法播放方式及标注。目录类别优先，模型初标是软参考。同需求结果可复用，支持单组与补查。", params: {} },
+  searchSamples: {
+    description: '按声部需求检索内置音色目录（采样文件、GM 预设、内置合成器与噪声、示例曲目采样），按 id 分组返回候选、合法的 playback 写法和标注。目录类别说明声源；听感标注来自对单个音区和设置的试听，未知字段表示没有依据。某组没有匹配或检索失败时，其他组的结果仍然有效。新音色的名称和调用方式以 playback 为准，其中区分数组变体与音高映射。相同需求已有结果时直接复用。',
+    params: {},
+  },
   validate: {
     description:
-      '对一段 strudel 代码做校验（不会播放）：先做 JS 语法检查，再在沙箱里 dry-run 一次以捕捉未定义函数（如 by 等幻觉 API）和类型错误。在 commit 前应该至少 validate 一次最终代码；若失败请按错误信息修代码后再 validate 一次。',
+      '校验当前草稿，不播放：语法检查后在沙箱里试运行，捕捉不存在的函数（如 by 这类臆造的 API）、类型错误、随机手段、被手改的谱子轨道和直接手写的鼓。失败时返回错误信息；通过时返回 valid，可能附带 warnings：不报错但听感多半不对的写法，如音阶名中的空格、没有音高的音、同一 orbit 上冲突的混响设置、始终不发声的轨道。',
     params: {
-      code: '要校验的 strudel 代码；不传则校验当前编辑中的代码',
-      inspect: '为 true 时额外返回每条轨道第一个发声 cycle 的事件预览（如 lead: c4 e4 g4），对某个函数的效果没把握时用来看实际结果',
+      code: '省略时校验当前草稿。只接受与当前草稿相同的代码；修正后的代码先用 setCode 或 editCode 写入。',
+      inspect: '为 true 时附带每条轨道第一个发声 cycle 的事件（如 lead: c4 e4 g4），用于确认某个函数实际发出了什么',
     },
   },
   setCode: {
     description:
-      '设置完整的 Strudel 代码，适用于从头创作，或需要重新组织整首的修改（如改曲式、改时长、整体换风格）。只改其中几层、加减音层或改速度时，用 editCode 只提交改动的部分。若已有现存代码，代码已通过系统消息传入（含 BPM 和音层摘要），直接心算读取即可。设置后请用 validate 校验，通过后再 commit。',
+      '用一份完整脚本替换当前草稿。适合不经谱子写成的新作品，或重新组织整首（曲式、长度、整体风格）的改动；只动局部时用 editCode。返回音层数和 BPM。',
     params: {
-      code: '完整的 Strudel 代码（轨道写法）：第一行写顶部注释 `// STYLE | BPM: N`，接着写速度（setcpm(BPM/4) 或 setcps(N)）和需要共享的 let/const，然后是全部轨道——默认一个 stack(...)、每个参数一条轨道；很简单的曲子也可以每条轨道一句 `$: ...`。每条轨道前写 `/* @layer NAME */`，后另起一行写 `// 简短中文说明`',
-      explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步 setCode 在做什么，会作为进度消息展示给用户。如 "加上完整 mask 编排，intro→drop 结构" / "给 bass 加一层低通滤波"。',
+      code: '完整的 Strudel 代码（轨道写法）：第一行顶部注释 `// STYLE | BPM: N`，接着写速度（setcpm(BPM/4) 或 setcps(N)）和共享的 let/const，然后是全部轨道——默认一个 stack(...)、每个参数一条轨道；很简单的曲子也可以每条轨道一句 `$: ...`。每条轨道前写 `/* @layer NAME */`，下一行写 `// 简短中文说明`',
+      explanation: STEP_NOTE_ZH,
     },
   },
   writeScore: {
@@ -1164,25 +1177,25 @@ const TOOL_SCHEMAS_ZH = {
       '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，并把鼓组和打击乐写成鼓谱（drums），程序把它们逐音、逐格翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子写出的速度即整首的速度；重交时未写的 M:、L:、Q:、K: 沿用本曲当前值。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音；翻译出的轨道不手改，要改就只重交要改的声部。从零创作或整首重写时同时交 plan（动机、段落表、逐小节和声、旋律骨干音），程序会核对谱子与它是否一致；之后只重交个别声部时，仍按这份 plan 核对。返回各声部的音层、小节数、实际秒数和每小节秒数；readout 回读每个声部实际发出的音（带八度的音名、以拍计的时值、音域、结束音；plan.melody 所指声部另报最高音所在小节与出现次数，以及大跳），用于核对写下的音是否符合意图；以及小节长度对不上、谱子与 plan 不一致、旋律没经过骨干音、调外音、强拍上前后无级进的非和弦长音、鼓谱与谱子小节数不同之类的 warnings。之后 validate，通过后 commit。',
     params: {
       plan: '动笔前的构思，自上而下写：motif（contour 音程轮廓、rhythm 节奏型、character 性格）；sections 段落表（每段 name、bars 小节数、energy 能量 0–10、development 这段拿动机做什么：repeat 原样重复、sequence 模进、extend 扩充、contract 减缩、fragment 裁截、vary 变奏、augment 宽放或紧收、counterpoint 对位模仿、new 新材料、recap 再现；可加 note）；harmony 逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"；melody 有主导旋律时写：voice 承担旋律的 V: 声部，outline 旋律的骨干音，每小节一格、带八度，如 "| E5 | D5 C5 | B4 | C5 |"，没有骨干音的小节写 "-"。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对段落总小节数、和声格数、每小节强拍最低音是否属于计划和弦、旋律是否经过骨干音',
-      abc: 'ABC 谱子：头部 T/M/L/Q/K，然后每个声部一行 `V:音层名 sound=音色 gain=0到1 name="中文说明"`（可加 room=0.3 这类数值效果），接着写这个声部从头到尾的音符。写法见《作曲与编曲》中的记谱格式。只改鼓时可省略',
-      drums: '鼓谱：第一行 `M:` 拍号（与 abc 相同），每件鼓一行 `V:音层名 sound=采样名`（可加 bank=、gain=、name=、nudge= 和数值效果），接着写它从头到尾的小节：每小节按拍分组、组间空格隔开，格子平分这一拍，X 重音、x 普通、g 鬼音、. 不响，% 重复上一小节，Z 整小节不响。与 abc 逐小节对齐。写法见《作曲与编曲》中的鼓谱',
-      explanation: '【必填】用你的人格口吻、一句话现在进行时说明这一步在写什么，会作为进度消息展示给用户。如 "写下钢琴的主题和左手伴奏"。',
+      abc: 'ABC 谱子：头部 T/M/L/Q/K，然后每个声部一行 `V:音层名 sound=音色 gain=0到1 name="中文说明"`（可加 room=0.3 这类数值效果），接着是这个声部从头到尾的音符。记谱写法见《作曲与编曲》。只改鼓时省略',
+      drums: '鼓谱：第一行 `M:` 拍号（与 abc 相同），每件鼓一行 `V:音层名 sound=采样名`（可加 bank=、gain=、name=、nudge= 和数值效果），接着是它从头到尾的小节：每小节按拍分组、组间空格隔开，格子平分这一拍，X 重音、x 普通、g 鬼音、. 不响，% 重复上一小节，Z 整小节不响。与 abc 逐小节对齐。写法见《作曲与编曲》中的鼓谱。只改有音高的声部时省略',
+      explanation: STEP_NOTE_ZH,
     },
   },
   readScoreImage: {
-    description: '用视觉模型把一张谱子图片逐小节转写成文字：调（简谱的 1= ）、拍号、速度，每小节每个音写成 音高:拍数（简谱高八度点写 \'、低八度点写 ,），读不清的音标 ?。图片来自简报 webResearch.scorePages 的 images。多页谱子逐页读，按页序拼接；只需要某段时用 focus 说明。转写是视觉模型读出来的，可能有错：与页面上的文字谱或你确知的旋律对不上时，以可核实的为准。',
+    description: '用视觉模型把简报 webResearch.scorePages 中的一张谱图逐小节转写成文字：调（简谱的 1= ）、拍号、速度，每小节每个音写成 音高:拍数（简谱高八度点写 \'、低八度点写 ,），读不清的音标 ?。转写可能有错：同一小节两次读取一致、各小节拍数符合拍号，说明读对了；与页面上以文字写出的谱不一致时，以文字谱为准。多页谱子逐页读，按页序拼接。',
     params: {
-      url: '谱子图片地址，照抄 scorePages 中 images 的 url',
-      page: '图片所在网页的地址（scorePages 的 url），用于取图',
-      focus: '可选：要重点读的部分，如“只读主旋律”“第 9–24 小节”',
+      url: '谱图地址，照抄 scorePages 中 images 的 url',
+      page: '谱图所在网页的地址（scorePages 的 url），用于取图',
+      focus: '要重点读的部分，如“只读主旋律”“第 9–24 小节”；整页都要时省略',
     },
   },
   commit: {
     description:
-      '终止本次 agent 循环，把最终代码交给播放器 hot-reload 播放。必须在所有编辑完成且 validate 通过后调用。一次会话内只能调用一次。',
+      '结束本次运行：把当前草稿作为最终代码交给播放器，并把 explanation、layerNotes、suggestions 和 deviation 交给 Router。草稿要先通过 validate。每次运行只调用一次，之后不再有任何调用或文字。',
     params: {
       explanation:
-        '【必填】一句话中文向用户解释这次改动，会作为聊天回复展示。如 "加了一层 lo-fi 鼓点" / "把 pad 调小声" / "切到 house 风格 128 BPM"。',
+        '一句话说明这次结果在听感上带来的变化，如“鼓组换成了刷子，整段松弛下来”，不列建议。描述最终代码实际做到的音乐和实际用到的声音；谈低频和音色时讲它们在编曲中的听感和作用。',
       layerNotes: LAYER_NOTES_ZH,
       suggestions: SUGGESTIONS_ZH,
       deviation: DEVIATION_ZH,
@@ -1191,34 +1204,44 @@ const TOOL_SCHEMAS_ZH = {
 };
 
 const TOOL_SCHEMAS_EN = {
+  reportArrangement: {
+    description: 'Report to Router the concrete next step, or a musical decision the plan does not hold; Router writes the user\'s progress from it. Each layer edit is reported separately by the runtime.',
+    params: {
+      plan: 'The concrete next step. In a lookup, what you are looking up; before a sound search, which part or texture you need and what it should contribute; when planning form, which part of the piece you will shape and how it develops.',
+      strategy: 'Decisions the plan does not hold, with their reasons: the intent, the memorable element, why a sound was chosen, trade-offs of instrumentation, key or form. State decisions, not deliberation; report again when the plan changes in substance.',
+    },
+  },
   styleGuide: {
-    description: `Read style cards: what a practitioner of each style knows — groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices and anti-patterns — with exemplar scores when the style has them. A card is a starting point, not a template; cards are written in Chinese. Use it only when the brief carries a clear style requirement for one of the styles below; do not read a card to fit an image, mood or scene request to the nearest style. Available styles: ${STYLE_INDEX_EN}.`,
+    description: `Read style cards: what a practitioner of each style knows — groove, harmony, melody, bass and accompaniment, drums, instrumentation, form, signature devices and anti-patterns — with exemplar scores when the style has them. A card records common practice; it is a reference, not a template, and cards are written in Chinese. Read one when the brief names a style, or its description plainly points to one, and that style is listed below; a request built on an image, mood or scene is not by itself a style requirement. Available styles: ${STYLE_INDEX_EN}.`,
     params: {
       styles: `Style ids to read, 1–${MAX_STYLES_PER_LOOKUP}; read a fusion's styles together`,
     },
   },
   strudelDocs: {
-    description: 'Look up the Strudel reference: functions by name (signature, meaning, verified examples, pitfalls) or topic chapters. Look things up before writing when unsure about a parameter or using a function not yet used this turn; batch everything into one call. Names that do not exist come back as absent/unknown with the nearest real functions.',
+    description: `Look up the Strudel reference: functions by name (signature, meaning, verified examples, pitfalls) and topic chapters. One call takes several functions and topics (at most ${MAX_FUNCTIONS_PER_LOOKUP} functions and ${MAX_TOPICS_PER_LOOKUP} topics), so list everything you need at once. Names that do not exist come back as absent or unknown, with the nearest real functions.`,
     params: {
       functions: 'Function names to look up, e.g. ["arrange", "duckorbit", "voicing"]',
       topics: 'Topic chapters to read',
     },
   },
-  searchSamples: { description: "Before adding or replacing annotated timbres, batch known role and listening requirements. Returns candidates, legal playback and annotations grouped by id. Catalog identity takes precedence; model observations are soft guidance. Reuse unchanged results; single-query and follow-up searches are supported.", params: {} },
+  searchSamples: {
+    description: 'Search the built-in sound catalog (sample files, GM presets, built-in synths and noise, featured-track samples) by role requirement; returns candidates, their legal playback and their annotations, grouped by id. The catalog category establishes the source; listening annotations come from auditioning one register and setting, and an unknown field means no evidence. A group with no match or a failed search leaves the other groups\' results valid. A new sound\'s name and how it is played come from its playback, which distinguishes indexed variants from pitch maps. Reuse results when a requirement is unchanged.',
+    params: {},
+  },
   validate: {
     description:
-      'Validate a snippet of Strudel code (no playback): runs a JS syntax check then dry-runs in a sandbox to catch undefined functions (e.g. hallucinated APIs like by) and type errors. Call validate at least once before commit; if it fails, fix the code per the error message and validate again.',
+      'Check the current draft without playing it: a syntax check, then a sandbox dry run that catches functions that do not exist (invented APIs such as by), type errors, randomness, hand-edited score tracks and drums written directly. A failure returns the error; a pass returns valid and may carry warnings: writings that do not error but likely sound wrong, such as a space in a scale name, notes without pitch, conflicting reverb settings on one orbit, or a track that never sounds.',
     params: {
-      code: 'The Strudel code to validate; omit to validate the code currently being edited',
-      inspect: 'When true, also return a preview of each track\'s first sounding cycle (e.g. lead: c4 e4 g4) — use it to see what a function really did when unsure',
+      code: 'Leave out to check the current draft. Only code identical to the current draft is accepted; write corrected code with setCode or editCode first.',
+      inspect: 'When true, also return each track\'s first sounding cycle (e.g. lead: c4 e4 g4), to see what a function actually produced',
     },
   },
   setCode: {
     description:
-      'Write the complete Strudel code, for brand-new compositions or changes that reorganize the whole piece (form, length, overall style). To change a few layers, add or remove layers, or change the tempo, use editCode and send only the changed parts. If existing code was provided, it was already injected via the system message (with BPM and layer summary) — read it mentally without calling any tool. After setting, call validate, then commit once it passes.',
+      'Replace the current draft with a complete script. Suits a new piece written without a score, or a change that reorganizes the whole piece (form, length, overall style); use editCode for local changes. Returns the layer count and BPM.',
     params: {
       code: 'Full Strudel code (track view): a top comment `// STYLE | BPM: N`, then the tempo (setcpm(BPM/4) or setcps(N)) and any shared let/const, then every track — by default one stack(...) with a track per argument; a very simple piece may instead write each track as `$: ...`. Put `/* @layer NAME */` before each track and a short English comment on the next line',
-      explanation: '[Required] In your persona voice, one present-tense sentence describing what this setCode step is doing; shown to the user as a progress message. E.g. "Adding the full mask arrangement, intro→drop structure" / "Adding a low-pass filter to the bass".',
+      explanation: STEP_NOTE_EN,
     },
   },
   writeScore: {
@@ -1226,25 +1249,25 @@ const TOOL_SCHEMAS_EN = {
       'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and a tempo written in the score becomes the piece\'s tempo; M:, L:, Q: or K: left out of a resend keep the piece\'s current values. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays; never hand-edit the translated tracks, resend just the voices that change. When composing from scratch or rewriting the whole piece, hand in the plan too (motif, section table, harmony bar by bar, the melody outline); the runtime checks the score against it, and keeps checking later resends of single voices against it. Returns each voice\'s layer, the bar count, the actual seconds and seconds per bar; a readout of what each voice actually plays (pitch names with octave, lengths in beats, range, last note; for the plan.melody voice also the bars and number of times its highest note occurs, and its wide leaps) to check the written notes against the intent; and warnings such as bars whose length does not match the meter, a score that disagrees with its plan, a melody that misses its outline, notes outside the key, long strong-beat notes outside the planned chord with no step to the notes around them, or a drum grid whose bar count differs from the score. Then validate, and commit once it passes.',
     params: {
       plan: 'The composition plan, written top down before the notes: motif (contour, rhythm, character); sections (each with name, bars, energy 0–10 and development — what the section does with the motif: repeat, sequence, extend, contract, fragment, vary, augment (augmentation or diminution), counterpoint (imitation), new, recap — plus an optional note); harmony, the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |"; melody, when there is a leading line: voice, the V: voice that carries it, and outline, its structural notes one cell per bar with octave, e.g. "| E5 | D5 C5 | B4 | C5 |", "-" for a bar without one. Required when composing from scratch or rewriting the whole piece; may be left out when changing a single voice. After translation the runtime checks the section total, the harmony cell count, whether each downbeat\'s lowest note belongs to the planned chord, and whether the melody passes through its outline',
-      abc: 'The ABC score: headers T/M/L/Q/K, then for each voice a line `V:ID sound=SOUND gain=0-1 name="short description"` (numeric effects such as room=0.3 may follow), then that voice\'s notes from start to end. See the notation section in Composition and arrangement. May be left out when only the drums change',
-      drums: 'The drum grid: an `M:` line (the abc score\'s meter), then for each drum a line `V:ID sound=SAMPLE` (bank=, gain=, name=, nudge= and numeric effects may follow) and its bars from start to end: one group per beat separated by spaces, the cells dividing the beat evenly, X accent, x hit, g ghost, . silence, % repeats the previous bar, Z rests a whole bar. Lines up bar for bar with the abc score. See the drum grid in Composition and arrangement',
-      explanation: '[Required] In your persona voice, one present-tense sentence on what this step writes; shown to the user as a progress message. E.g. "Writing the piano theme and the left-hand accompaniment".',
+      abc: 'The ABC score: headers T/M/L/Q/K, then for each voice a line `V:ID sound=SOUND gain=0-1 name="short description"` (numeric effects such as room=0.3 may follow), then that voice\'s notes from start to end. Notation as in Composition and arrangement. Leave out when only the drums change',
+      drums: 'The drum grid: an `M:` line (the abc score\'s meter), then for each drum a line `V:ID sound=SAMPLE` (bank=, gain=, name=, nudge= and numeric effects may follow) and its bars from start to end: one group per beat separated by spaces, the cells dividing the beat evenly, X accent, x hit, g ghost, . silence, % repeats the previous bar, Z rests a whole bar. Lines up bar for bar with the abc score. See the drum grid in Composition and arrangement. Leave out when only pitched parts change',
+      explanation: STEP_NOTE_EN,
     },
   },
   readScoreImage: {
-    description: 'Transcribe one score image into text with a vision model: the key (jianpu\'s 1= line), meter and tempo, then every bar with each note as pitch:beats (in jianpu, \' for each dot above, , for each dot below), unreadable notes marked ?. The images come from the brief\'s webResearch.scorePages. Read a multi-page score page by page and join the pages in order; use focus when you need only part of it. The transcription is a vision model\'s reading and can be wrong: where it disagrees with notation text on the page or a melody you know for certain, go by what can be checked.',
+    description: 'Transcribe one score image from the brief\'s webResearch.scorePages into text with a vision model: the key (jianpu\'s 1= line), meter and tempo, then every bar with each note as pitch:beats (in jianpu, \' for each dot above, , for each dot below), unreadable notes marked ?. A transcription can be wrong: two readings of a bar that agree, and bars that add up to the meter, mean it is right; where it disagrees with notation written as text on the page, the text wins. Read a multi-page score page by page and join the pages in order.',
     params: {
       url: 'The score image\'s address, copied from an images entry in scorePages',
       page: 'The address of the page the image is on (the scorePages url), used to fetch the image',
-      focus: 'Optional: the part to read closely, e.g. "the melody only" or "bars 9–24"',
+      focus: 'The part to read closely, e.g. "the melody only" or "bars 9–24"; leave out to read the whole page',
     },
   },
   commit: {
     description:
-      'Terminate the agent loop and hand the final code to the player for hot-reload playback. Must be called after all edits are complete and validate has passed. Can only be called once per session.',
+      'End the run: hand the current draft to the player as the final code, and explanation, layerNotes, suggestions and deviation to Router. The draft must pass validate first. Call it once per run; nothing follows it.',
     params: {
       explanation:
-        '[Required] One short sentence in English explaining this change, shown as a chat reply. E.g. "Added a lo-fi drum layer" / "Turned the pad down" / "Switched to house style at 128 BPM".',
+        'One sentence on what this result changes in the sound, e.g. "Swapped the kit for brushes, and the whole thing loosened up", without suggestions. Describe the music the final code actually makes and the sounds it actually uses; bass and timbre are told by their sound and role in the arrangement.',
       layerNotes: LAYER_NOTES_EN,
       suggestions: SUGGESTIONS_EN,
       deviation: DEVIATION_EN,
@@ -1305,14 +1328,14 @@ const FORM_PLAN_PARAMETER = {
 
 const WRITE_SCORE_FORM_ZH = {
   description:
-    '用 ABC 记谱法交出有音高的声部（旋律、和声、低音、对位等）的谱子，并把鼓组和打击乐写成鼓谱（drums），程序把它们逐音、逐格翻译成 Strudel 轨道：每个 V: 声部一条，按音层名替换同名音层或追加新音层，谱子写出的速度即整首的速度；重交时未写的 M:、L:、Q:、K: 沿用本曲当前值。草稿为空时它直接写成整首。翻译是确定的，谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音；翻译出的轨道不手改，要改就只重交要改的声部。从零创作或整首重写时同时交 plan（段落与小节数，可选的逐小节和声，可选的动机位置，可选的主旋律声部与要核对的音），程序会核对谱子与它是否一致；之后只重交个别声部时，仍按这份 plan 核对。返回各声部的音层、小节数、实际秒数和每小节秒数；写了 plan.motif 时，motif 回报动机每次出现与首次出现相比是原样、移位、只保留节奏还是不同；曲中还有其他音层时，groove 回报主旋律（plan.lead 所指声部，否则动机所在声部）的起音落在拍点、八分反拍还是十六分位置，以及与各音层同时起音的次数；readout 回读每个声部实际发出的音（带八度的音名、以拍计的时值、音域、结束音；plan.lead 所指声部另报最高音所在小节与出现次数，以及大跳），用于核对写下的音是否符合意图；以及小节长度对不上、谱子与 plan 不一致、主旋律没发出 plan.lead 指定的音、调外音、强拍上前后无级进的非和弦长音、鼓谱与谱子小节数不同之类的 warnings。之后 validate，通过后 commit。',
-  plan: '这首曲子的结构和要核对的音：form 段落或乐句（每项 name、bars 小节数，可加 about 用你的话写这段在做什么）；harmony（可选）逐小节和弦，每小节一格，如 "| Am | F | C G | E7 |"；motif（可选）作品记忆点所在的 V: 声部 voice、它开始出现的小节 bars（第一项是首次出现）、长度 length 小节（默认 1），about 用你的话写它是什么；lead（可选，有主旋律时）voice 承担主旋律的 V: 声部，anchors 要核对的音，每项 { bar, note }，小节从 1 数（弱起算第 1 小节），音带八度，如 { "bar": 6, "note": "A5" }。从零创作或整首重写时必填；只改个别声部时可省略。翻译后会核对 form 总小节数，写了和声时核对和声格数与每小节强拍最低音，写了 anchors 时核对主旋律是否在该小节发出这些音',
+    '把有音高的声部（旋律、和声、低音、对位）写成 ABC 谱子，把鼓和打击乐写成鼓谱（drums），程序逐音、逐格翻译成 Strudel 轨道。每个 V: 声部成为一条轨道：替换同名音层，或作为新音层追加；谱子里的速度就是整首的速度，重交时省略的 M:、L:、Q:、K: 沿用当前值。草稿为空时它写出整首。翻译是确定的：谱上的音高、时值、休止、力度和鼓谱的每一格就是播放出来的声音，所以这些轨道的音乐只在谱上改——重交要改的声部，其余声部保留；手改翻译出的轨道会让 validate 失败。返回各声部的音层、小节数、实际秒数和每小节秒数；readout：每个声部实际发出的音（带八度的音名、以拍计的时值、音域、结束音；plan.lead 的声部另报最高音所在小节与次数，以及大跳）；写了 plan.motif 时的 motif：动机每次出现与首次相比是原样、移位、只保留节奏还是不同；有其他音层时的 groove：主旋律（plan.lead 的声部，否则动机所在声部）的起音落在拍点、八分反拍还是十六分，以及与各音层同时起音的次数；草稿播放过时的 changes，同 editCode；以及 warnings：小节长度不符拍号、谱子与 plan 不一致、主旋律没有发出 plan.lead 的音、调外音、强拍上前后无级进的非和弦长音、鼓谱与谱子小节数不同。',
+  plan: '这首曲子的结构和要程序核对的音。从零创作或整首重写时必填；只重交个别声部（包括修复）时省略，沿用已有的 plan。Router 把它当作你的音乐决定转述给用户。form：段落或乐句，每项 name、bars 小节数，可加 about 用你的话写这段在做什么；各项小节数之和等于谱子。harmony（可选）：逐小节和弦，每小节一格，一小节两个和弦写在同一格，转位写成分数和弦，无和弦写 -，如 "| Am | F | C G | E7/G# |"；写了就核对每小节强拍最低音是否属于该格和弦，并据此区分和弦色彩与调外音。motif（可选）：记忆点所在的 V: 声部 voice、开始出现的小节 bars（第一项是首次出现）、长度 length 小节（默认 1），about 用你的话写它是什么。lead（可选，有要核对的旋律时）：voice 是那个 V: 声部，anchors 是要核对的音，每项 { bar, note }，小节从 1 数（弱起算第 1 小节），音带八度，如 { "bar": 6, "note": "A5" }；程序核对该声部在该小节是否发出这个音。',
 };
 
 const WRITE_SCORE_FORM_EN = {
   description:
-    'Hand in the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks: one per V: voice, replacing the layer with the same name or appending a new one, and a tempo written in the score becomes the piece\'s tempo; M:, L:, Q: or K: left out of a resend keep the piece\'s current values. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays; never hand-edit the translated tracks, resend just the voices that change. When composing from scratch or rewriting the whole piece, hand in the plan too (the form with its lengths, optionally the harmony bar by bar, optionally where the motif sounds, optionally the lead voice and the notes to check); the runtime checks the score against it, and keeps checking later resends of single voices against it. Returns each voice\'s layer, the bar count, the actual seconds and seconds per bar; with plan.motif, a motif report saying how each appearance compares with the first (the same, moved, the same rhythm only, or different); when other layers sound with it, a groove report saying where the lead\'s onsets fall (on the beat, off-beat eighths, sixteenths) and how many land together with each layer\'s (the plan.lead voice, else the motif\'s voice); a readout of what each voice actually plays (pitch names with octave, lengths in beats, range, last note; for the plan.lead voice also the bars and number of times its highest note occurs, and its wide leaps) to check the written notes against the intent; and warnings such as bars whose length does not match the meter, a score that disagrees with its plan, a lead voice that misses a note plan.lead names, notes outside the key, long strong-beat notes outside the planned chord with no step to the notes around them, or a drum grid whose bar count differs from the score. Then validate, and commit once it passes.',
-  plan: 'The piece\'s structure and the notes to check: form, the sections or phrases (each with name, bars and an optional about saying in your words what it does); harmony (optional), the chords bar by bar, one cell per bar, e.g. "| Am | F | C G | E7 |"; motif (optional), where the piece\'s memorable idea sounds: voice, the V: voice; bars, the bars where it starts, its first statement first; length in bars (default 1); about, what it is in your words; lead (optional, when there is a tune): voice, the V: voice that carries it, and anchors, the notes to check, each { bar, note } with bars counted from 1 (a pickup is bar 1) and the note with its octave, e.g. { "bar": 6, "note": "A5" }. Required when composing from scratch or rewriting the whole piece; may be left out when changing single voices. After translation the runtime checks the form total, the harmony cell count and each downbeat\'s lowest note when harmony is given, and whether the lead voice sounds the anchors in their bars',
+    'Write the pitched parts (melody, harmony, bass, counter-lines) as an ABC score and the drums and percussion as a drum grid (drums); the runtime translates them note for note and cell for cell into Strudel tracks. Each V: voice becomes a track, replacing the layer of the same name or appended as a new one; a tempo written in the score is the piece\'s tempo, and M:, L:, Q: or K: left out of a resend keep their current values. On an empty draft it writes the whole piece. The translation is exact: the pitches, lengths, rests and dynamics on the score and every cell of the drum grid are what plays, so the music of these tracks changes only on the score — resend the voices that change and the others stay; hand-editing a translated track makes validate fail. Returns each voice\'s layer, the bar count, the actual seconds and seconds per bar; readout: what each voice actually plays (pitch names with octave, lengths in beats, range, last note; for the plan.lead voice also the bars and number of times its highest note occurs, and its wide leaps); with plan.motif, motif: how each appearance compares with the first (the same, moved, the same rhythm only, or different); when other layers sound with it, groove: where the lead\'s onsets fall (on the beat, off-beat eighths, sixteenths) and how many land together with each layer\'s (the plan.lead voice, else the motif\'s voice); when the draft has already played, changes, as in editCode; and warnings: bars that do not fit the meter, a score that disagrees with its plan, a lead voice that misses a note plan.lead names, notes outside the key, long strong-beat notes outside the planned chord with no step to the notes around them, a drum grid whose bar count differs from the score.',
+  plan: 'The piece\'s structure and the notes for the runtime to check. Required when composing from scratch or rewriting the whole piece; leave it out when resending single voices (fixes included), and the existing plan stands. Router relays it to the user as your musical decisions. form: the sections or phrases, each with name and bars, plus an optional about saying in your words what it does; their bars add up to the score. harmony (optional): the chords bar by bar, one cell per bar; two chords in a bar share a cell, an inversion is a slash chord, - for none, e.g. "| Am | F | C G | E7/G# |"; when given, each downbeat\'s lowest note is checked against its cell, and the chords tell colour from outside notes. motif (optional): voice, the V: voice of the memorable idea; bars, the bars where it starts, its first statement first; length in bars (default 1); about, what it is in your words. lead (optional, when there is a melody to check): voice, the V: voice, and anchors, the notes to check, each { bar, note } with bars counted from 1 (a pickup is bar 1) and the note with its octave, e.g. { "bar": 6, "note": "A5" }; the runtime checks that the voice sounds that note in that bar.',
 };
 
 // OpenAI ChatCompletion `tools` array.
@@ -1324,7 +1347,6 @@ export function getOpenAIToolSchemas(isZh = true, delegatedExecution = false, pl
   // editCode is offered even on an empty draft: writeScore can create the
   // draft mid-turn, and drums are then appended with editCode.
   return TOOLS.filter(tool => delegatedExecution || tool.name !== 'reportArrangement').map((t) => {
-    if (t.name === 'reportArrangement') return { type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } };
     if (t.name === 'editCode') return { type: 'function', function: {
       name: t.name, description: isZh ? EDIT_CODE_DESCRIPTION_ZH : EDIT_CODE_DESCRIPTION_EN, parameters: editCodeParameters(isZh),
     } };
@@ -1340,10 +1362,7 @@ export function getOpenAIToolSchemas(isZh = true, delegatedExecution = false, pl
     const parameters = {
       ...baseParameters,
       properties: Object.fromEntries(Object.entries(properties).map(([key, val]) => {
-        const internal = delegatedExecution && key === 'explanation' && (t.name === 'setCode' || t.name === 'writeScore' || t.name === 'commit');
-        const description = internal
-          ? isZh ? '简要记录实际实施细节，供 Router 核对。' : 'Brief factual implementation notes for Router.'
-          : s.params[key as keyof typeof s.params] ?? val.description;
+        const description = s.params[key as keyof typeof s.params] ?? val.description;
         return [key, { ...val, description }];
       })),
     };

@@ -82,10 +82,10 @@ export async function fetchMoodContext(): Promise<string | null> {
   })
 
   return [
-    "## User's current mood context (from AirJelly)",
-    'The user has been active for the past 2 hours. Recent app usage:',
+    '## Mood context (from AirJelly)',
+    'The apps the user has spent the most time in over the past two hours, read from AirJelly when this run started:',
     ...lines,
     '',
-    "Based on this activity, infer the user's current emotional state and choose a matching musical style and tempo. Do not mention AirJelly or this context to the user.",
+    'This activity suggests the state the user is in. Where the brief leaves the mood, style or tempo open, choose them to match it. What you hand in does not mention AirJelly or this activity.',
   ].join('\n')
 }

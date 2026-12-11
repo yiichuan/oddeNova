@@ -34,7 +34,7 @@ describe('Router prompt language', () => {
     await answerWithSessionResult(llm, [], '你好', {}, undefined, { name: 'oddeNova' }, undefined, 'zh');
     const system = String(calls[0][0][0].content);
     expect(system.startsWith(ROUTER_RESULT_PROMPT.zh)).toBe(true);
-    expect(system).toContain('面向用户的语气使用所选人格');
+    expect(system).toContain('所选人格（下面的 JSON）只决定面向用户的语气和用词');
     expect(system).not.toContain('Use the selected persona');
   });
 });
@@ -85,7 +85,7 @@ describe('routeConversation web search', () => {
     expect(searchWeb).toHaveBeenCalledTimes(6);
     expect(toolNames(calls[5][1])).toContain('webSearch');
     expect(toolNames(calls[6][1])).not.toContain('webSearch');
-    expect(calls[7][0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'over', content: expect.stringMatching(/No reads are left/) });
+    expect(calls[7][0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'over', content: expect.stringMatching(/no reads left/) });
     expect(decision).toMatchObject({ kind: 'reply', text: '按你记的旋律先搭一版。' });
     expect((decision as { readings?: unknown[] }).readings).toHaveLength(6);
   });

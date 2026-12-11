@@ -86,7 +86,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       type: 'input_audio',
       input_audio: { data: `data:audio/wav;base64,${audio.toString('base64')}`, format: 'wav' },
     };
-    const task = `Describe the style of this hummed melody in ${language}, based on the recording. Use 1–2 short sentences. Return a JSON object with one field named melody_style, a non-empty string.`;
+    const task = `Describe the style of this hummed melody in ${language}, from what the recording itself sounds like. A music agent reads the description beside the melody's transcribed notes, so it covers what the notes do not show: mood, feel, phrasing and the style it suggests, in 1–2 short sentences. Return a JSON object with one field, melody_style, a non-empty string.`;
     for (const structured of [true, false]) {
       signal.throwIfAborted();
       phase = 'call_qwen';

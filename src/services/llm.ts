@@ -333,7 +333,7 @@ export function getActiveLLMCaller(options?: { disableDeepSeekThinking?: boolean
 // ===========================================================================
 
 const anthropicLLMCaller: LLMCaller = {
-  async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments, toolChoice = 'auto') {
+  async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
     const anthropic = getAnthropicClient();
     const model = getModel();
     const { system, messages: amsgs } = convertChatHistory(messages);
@@ -343,8 +343,6 @@ const anthropicLLMCaller: LLMCaller = {
       system,
       messages: amsgs,
       ...(tools.length > 0 ? { tools: convertTools(tools) } : {}),
-      // Anthropic cannot force a tool call while thinking.
-      ...(tools.length > 0 && toolChoice === 'required' && !enableThinking ? { tool_choice: { type: 'any' } } : {}),
       // Adaptive-thinking models reject a caller-set temperature.
       ...(!isAnthropicAdaptiveModel(model) ? { temperature: 1 } : {}),
       max_tokens: anthropicMaxOutputTokens(model),
@@ -414,12 +412,9 @@ const anthropicLLMCaller: LLMCaller = {
 // LLMCaller implementation — OpenAI / OpenAI-compat path
 // ===========================================================================
 
-/** OpenAI-protocol providers that accept tool_choice 'required'. */
-const FORCED_TOOL_PROVIDERS = new Set(['openai', 'deepseek', 'official']);
-
 function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disableDeepSeekThinking?: boolean; role?: CallerRole } = {}): LLMCaller {
   return {
-    async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments, toolChoice = 'auto') {
+    async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
       const oai = getOpenAIClient();
       const cfg = getActiveModelConfig();
       // OpenAI's GPT-5 reasoning models and Kimi's thinking models fix
@@ -446,8 +441,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
         ...(tools.length > 0
           ? {
               tools: tools as OpenAI.ChatCompletionTool[],
-              // Kimi and GLM accept only 'auto'.
-              tool_choice: toolChoice === 'required' && FORCED_TOOL_PROVIDERS.has(cfg.provider) ? 'required' as const : 'auto' as const,
+              tool_choice: 'auto' as const,
             }
           : {}),
         ...(!fixedTemperature ? { temperature: 0.7 } : {}),

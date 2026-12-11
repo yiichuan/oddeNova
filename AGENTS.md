@@ -4,13 +4,19 @@ This file provides guidance to coding agents working in this repository.
 
 ## Agent instruction design
 
-When editing prompts or agent-facing instructions, follow
-`docs/ai/agent-instruction-design.md`.
+Every change to a prompt, tool schema, prompt module, style card, function
+note or other agent-facing text goes through `docs/ai/agent-instruction-design.md`,
+however small: read the current guide before writing, then check the finished
+text against its "审查清单" and run its "提交前验证" steps. When reporting the
+change, say which checklist items it touched and anything it does not yet meet.
 
-Use the sequence `Goal -> Principles -> Knowledge -> Guidance -> Constraints -> Review`.
-Prefer goals, principles, examples, and self-review over procedural workflows or
-over-specific rules. Trust the model's reasoning; add hard constraints only when
-they prevent concrete failures or define non-negotiable boundaries.
+Decide first who supplies a piece of information and where it takes effect,
+then write it there once: the persona holds the voice, a named system-prompt
+section holds rules that span tools or stages, a tool's schema holds how to use
+that tool, `src/prompts/modules/` holds music knowledge (written as effect and
+precondition), the code that owns a fact supplies it, and a special-purpose
+template states its input, its consumer and an output contract that matches
+its parser.
 
 ## Skill usage
 

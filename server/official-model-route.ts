@@ -90,8 +90,7 @@ export function openRouterLimits(
 export function withMandatoryReasoning(payload: Record<string, unknown>, status: number, errorBody: string): Record<string, unknown> | undefined {
   const off = (payload.reasoning as { enabled?: unknown } | undefined)?.enabled === false;
   if (!off || status !== 400 || !/reasoning is mandatory/i.test(errorBody)) return undefined;
-  // Claude cannot be forced to call a tool while it reasons.
-  return { ...payload, reasoning: { effort: 'low' }, ...(payload.tool_choice === 'required' && { tool_choice: 'auto' }) };
+  return { ...payload, reasoning: { effort: 'low' } };
 }
 
 const CACHE = { type: 'ephemeral' } as const;

@@ -346,7 +346,7 @@ describe('runAgentLoop — conversationHistory message ordering', () => {
     });
 
     expect(userTurn).toContain('用户指令: 1');
-    expect(commitDescription).toContain('终止本次 agent 循环');
+    expect(commitDescription).toContain('结束本次运行');
   });
 
   it('inserts history between system prompt and user turn', async () => {

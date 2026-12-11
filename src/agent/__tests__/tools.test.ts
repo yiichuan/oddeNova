@@ -116,7 +116,7 @@ describe('searchSamples', () => {
       expect(properties.queries.items.properties).toHaveProperty('styles.items.enum', expect.arrayContaining(['city-pop']));
       expect(properties.queries.items.properties.limit).not.toHaveProperty('maximum');
       expect(properties.queries.items.required).toEqual(['id', 'query']);
-      expect(properties.queries.items.properties.id.description).toContain(isZh ? '唯一' : 'Unique');
+      expect(properties.queries.items.properties.id.description).toContain(isZh ? '唯一' : 'unique');
     }
   });
 });
