@@ -6,18 +6,21 @@ description: 修改 oddeNova 系统提示词的完整操作规程
 
 ## 背景
 
+写什么、写在哪里，见 [`agent-instruction-design.md`](agent-instruction-design.md)。本文只讲 Session 系统提示词的版本流程。
+
 Session 系统提示词由**基础版本**和**模块**组装而成（目录说明见 `src/prompts/README.md`）：
 
 | 文件 | 职责 |
 |---|---|
-| `src/prompts/versions/v{N}.ts` | 基础版本：通用部分（身份与 Router 契约、语言、工作流程、迭代预算、Commit 规则）和各模块的组装顺序。v31 及以前是完整提示词，只读 |
-| `src/prompts/modules/*.ts` | 模块：选样、作曲与编曲、Strudel 速查表、代码约定，每个模块中英文并排 |
+| `src/prompts/versions/v{N}.ts` | 基础版本：通用部分（身份与职责边界、输入、语言、工作方式、提交前检查与 Commit 规则）和各模块的组装顺序。v31 及以前是完整提示词，只读 |
+| `src/prompts/modules/*.ts` | 模块：选样、作曲与编曲、音色设计、Strudel 速查表、代码约定，每个模块中英文并排 |
 | `src/prompts/active.ts` | 版本指针，修改此文件切换版本 |
 | `src/prompts/system-prompt.ts` | 转发 shim，消费方 import 路径，**禁止直接编辑** |
 
 ## 先判断改哪里
 
-- **只改某一块知识**（选样原则、作曲与编曲、速查表、代码约定）：直接修改 `modules/` 中对应模块，不建新版本，跳到 Step 4。
+- **只改某个工具的用法**：改工具 schema（`src/agent/tools.ts` 的 `TOOL_SCHEMAS_ZH/EN`），不动系统提示词。
+- **只改某一块知识**（选样原则、作曲与编曲、音色设计、速查表、代码约定）：直接修改 `modules/` 中对应模块，不建新版本，跳到 Step 4。
 - **改通用部分，或增删、调换模块**：按下面的版本流程处理基础版本。
 - 新知识放进已有模块不合适时，新建一个模块文件，再在新的基础版本里把它组装进去。
 
@@ -71,19 +74,17 @@ cp src/prompts/versions/v{N}.ts src/prompts/versions/v{N+1}.ts
 ### 4. 修改提示词内容
 
 - 模块：编辑 `src/prompts/modules/` 中对应文件的 `zh` 和 `en`。
-- 基础版本：编辑工作版本里的 `BASE`（通用文本）或 `buildAgentSystemPrompt`（组装顺序）。它导出 `AGENT_SYSTEM_PROMPT_OPENAI`（中文）和 `AGENT_SYSTEM_PROMPT_EN`（英文）两个函数。
+- 基础版本：编辑工作版本里的 `BASE`（通用文本）或 `buildAgentSystemPrompt`（组装顺序）。它导出 `AGENT_SYSTEM_PROMPT_OPENAI`（中文）和 `AGENT_SYSTEM_PROMPT_EN`（英文）两个函数，以及 `PLAN_SHAPE`（`writeScore` 的 plan 结构）。
 
-`skill-references.ts` 按 `## 作曲与编曲`、`## Strudel 速查表`、`## 提交前检查` 这些标题抽取 skill 参考文件，改动标题时同步修改它。
+`skill-references.ts` 按 `## 作曲与编曲`、`## 音色设计`、`## Strudel 速查表`、`## 提交前检查` 这些标题抽取 skill 参考文件，改动标题时同步修改它。
 
 ### 5. 切换 active.ts 指向新版本
 
-只在新建了基础版本时需要。编辑 `src/prompts/active.ts`，将路径从旧版本改为新版本：
+只在新建了基础版本时需要。编辑 `src/prompts/active.ts` 的 import 行，将路径从旧版本改为新版本：
 
 ```ts
-export { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from './versions/v{N+1}';
+import * as version from './versions/v{N+1}';
 ```
-
-> **注意**：若新版本新增或删除了导出名，需同步更新 `{}` 列表。
 
 ### 6. 验证
 
@@ -122,7 +123,7 @@ git commit -m "prompts: strengthen music style guidance"  # 根据实际改动�
 
 ```ts
 // 改回
-export { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } from './versions/v{N}';
+import * as version from './versions/v{N}';
 ```
 
 然后重新验证并提交：
@@ -133,9 +134,11 @@ git add src/prompts/active.ts
 git commit -m "prompts: revert to v{N}"  # v{N} 为回滚后的目标版本号
 ```
 
-## 查看版本差异
+## 本地提示词工具与版本差异
 
-运行 `npm run dev` 后访问 `/local-tools`，可进入提示词版本比较或采样库。提示词比较也可直接访问 `/local-tools/prompt-compare`。这些入口只在 Vite 本地开发服务中启用，并校验本机请求。
+运行 `npm run dev` 后访问 `/local-tools`，可进入提示词编辑、提示词版本比较或采样库。提示词比较也可直接访问 `/local-tools/prompt-compare`。这些入口只在 Vite 本地开发服务中启用，并校验本机请求。
+
+提示词编辑可直接访问 `/local-tools/prompt-editor`。它按文件显示中英文原文，Session 基础版本只列出当前启用的版本。`src/prompts/` 下的 Router、执行职责和选样提示词已是中英文并排，直接编辑两种语言；其余英文单语段落显示预先写好的只读译文。英文有变动时，中文栏会提示译文对应旧版。保存模块时同步生成 skill 参考文件。保存已提交的当前 Session 基础版本时创建并启用下一版本，再次保存该工作版本会直接更新它。
 
 运行 `npm run prompt:diff -- --from v25 --to v26`，生成 `.local/prompt-diffs/v25-v26.html`。直接打开 HTML 可切换中文、英文，查看差异上下文、完整文本并排和源码并排，也可下载 diff。用其他版本号替换参数即可复用。
 

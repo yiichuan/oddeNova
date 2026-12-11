@@ -586,12 +586,6 @@ body {
     #0D0D0D;
 }
 
-/* Preserve input focus/keyboard while the thinking popover is visible. */
-.chat-input-surface:has([data-thinking-level-popover])
-  [data-chat-input-textarea] {
-  caret-color: transparent;
-}
-
 .chat-suggestion-key {
   --tab-key-inactive: color-mix(in srgb, var(--color-brand-accent) 50%, transparent);
   --tab-key-hover-cycle: 2000ms;

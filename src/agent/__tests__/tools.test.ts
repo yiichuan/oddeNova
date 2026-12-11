@@ -116,7 +116,7 @@ describe('searchSamples', () => {
       expect(properties.queries.items.properties).toHaveProperty('styles.items.enum', expect.arrayContaining(['city-pop']));
       expect(properties.queries.items.properties.limit).not.toHaveProperty('maximum');
       expect(properties.queries.items.required).toEqual(['id', 'query']);
-      expect(properties.queries.items.properties.id.description).toContain(isZh ? '唯一' : 'Unique');
+      expect(properties.queries.items.properties.id.description).toContain(isZh ? '唯一' : 'unique');
     }
   });
 });
@@ -774,26 +774,5 @@ describe('strudelDocs', () => {
 
   it('什么都没给时报错', async () => {
     expect((await docs({}, makeCtx(''))).ok).toBe(false);
-  });
-});
-
-describe('readScoreImage', () => {
-  it('returns the transcription for an http(s) image', async () => {
-    const calls: unknown[] = [];
-    const ctx = { ...makeCtx(''), readScoreImage: async (input: { url: string; page?: string; focus?: string }) => {
-      calls.push(input);
-      return '1=D 4/4\nbar 9: 3:0.5 5:0.5';
-    } };
-    const result = await getHandler('readScoreImage')({ url: 'https://a.example.com/1.jpg', page: 'https://a.example.com/1.html', focus: ' ' }, ctx);
-    expect(result).toEqual({ ok: true, data: { url: 'https://a.example.com/1.jpg', transcription: '1=D 4/4\nbar 9: 3:0.5 5:0.5' } });
-    expect(calls).toEqual([{ url: 'https://a.example.com/1.jpg', page: 'https://a.example.com/1.html', focus: undefined }]);
-  });
-
-  it('fails without a reader, with a non-http url, and when reading fails', async () => {
-    const handler = getHandler('readScoreImage');
-    expect((await handler({ url: 'https://a.example.com/1.jpg' }, makeCtx(''))).ok).toBe(false);
-    const ctx = { ...makeCtx(''), isZh: false, readScoreImage: async () => { throw new Error('not_image'); } };
-    expect((await handler({ url: 'file:///x.jpg' }, ctx)).ok).toBe(false);
-    expect(await handler({ url: 'https://a.example.com/1.jpg' }, ctx)).toEqual({ ok: false, error: 'Could not read the score: not_image' });
   });
 });

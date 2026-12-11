@@ -10,7 +10,7 @@ import { answerWithSessionResult, routeConversation, type PieceReading, type Rou
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
-import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage, type SessionProgress } from '../agent/progress';
+import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
 import { buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
@@ -36,12 +36,14 @@ import {
   getOpenAIToolSchemas,
 } from '../agent/tools';
 import { getActiveModelConfig, getSelectedThinkingLevel } from './llm-config';
-import { readScoreImage, readScorePage, readScorePages } from './score-reader';
-import type { ScorePage } from '../../shared/score-reader';
+import { readWebPage as fetchWebPage, readWebImage as inspectWebImage, searchWeb as fetchWebSearch } from './web-reader';
+import { createReadTools, type ReadTools } from '../agent/read-tools';
+import { normalizeWebUrl, userWebUrls, type WebPage, type WebSearchAttempt, type WebSearchResponse } from '../../shared/web-reader';
 import { earlierWebResearch } from '../lib/web-research';
+import { isWebSearchEnabled } from '../lib/web-search-preference';
 import type { ScoreSource } from '../agent/score-source';
 import { earlierImageReadings, type ImageReading } from '../lib/image-readings';
-import { createDeepSeekWebSearcher, supportsWebSearch, type WebSearchResult } from './web-search';
+import type { WebSearchResult } from './web-search';
 import {
   isAnthropicAdaptiveModel,
   resolveAnthropicThinkingParam,
@@ -60,7 +62,6 @@ import {
 import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
-import { describeJianpuReading, readJianpuText } from '../lib/jianpu-text';
 import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
@@ -613,8 +614,7 @@ const ROUTER_IMAGE_READING_CHARS = 4000;
 
 interface MusicRequest {
   selectedSound?: CandidateSound;
-  /** Reads score images Router found on the web. */
-  readScoreImage?: (input: { url: string; page?: string; focus?: string }) => Promise<string>;
+  readers?: ReadTools;
   demoInstruction?: string;
   trace?: AgentTraceSink;
   instruction: string;
@@ -633,7 +633,7 @@ interface MusicRequest {
 /** Runs the Session Agent on a Router task: neutral execution prompt and structured progress. */
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
-  onProgress, moodContext, signal, conversationHistory, trace, demoInstruction, selectedSound, readScoreImage,
+  onProgress, moodContext, signal, conversationHistory, trace, demoInstruction, selectedSound, readers,
   scoreSource,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
@@ -667,7 +667,7 @@ async function executeMusic({
   const sampleSearch = sampleCaller && createSampleRetriever(
     model ? traceModel(sampleCaller, trace, 'session', '采样检索模型', model) : sampleCaller,
     {
-      signal, onUsage: usage => {
+      signal, locale, onUsage: usage => {
         retrievalUsage.inputTokens += usage.inputTokens;
         retrievalUsage.outputTokens += usage.outputTokens;
         retrievalUsage.cachedInputTokens += usage.cachedInputTokens ?? 0;
@@ -677,7 +677,7 @@ async function executeMusic({
     },
   );
   const result = await runAgentLoop({
-    sampleSearch, selectedSound, readScoreImage,
+    sampleSearch, selectedSound, readers,
     // Loaded on use: the audio service is heavy and only the query is needed here.
     sounding: async (code, cycles) => (await import('./strudel')).soundingEvents(code, cycles),
     preparedUserContent,
@@ -686,7 +686,7 @@ async function executeMusic({
     initialCode: currentCode,
     scoreSource,
     locale,
-    systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT,
+    systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT[locale],
     planShape: PLAN_SHAPE,
     delegated: true,
     llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
@@ -747,73 +747,40 @@ export type ConversationResult =
     };
 
 /** Longest program reading of a page's jianpu that Router sees. */
-const READING_LIMIT = 6000;
-
-/** The page's typed jianpu read bar by bar, when it has any that adds up. */
-function notationReading(notation: string | undefined, limit?: number): { notationReading: string } | undefined {
-  const reading = notation ? readJianpuText(notation) : undefined;
-  if (!reading) return undefined;
-  const text = describeJianpuReading(reading, isZh());
-  return { notationReading: limit && text.length > limit ? `${text.slice(0, limit)}…` : text };
-}
-
-/** A score page as Router sees it: what it offers toward the score, with what each score image was found to be. */
-function routerScorePage(page: ScorePage) {
-  return { url: page.url, title: page.title, ...(page.notation && { notation: page.notation.slice(0, 1500) }),
-    ...notationReading(page.notation, READING_LIMIT),
-    scoreImages: page.images.map(image => image.about ?? image.alt ?? 'score image'),
-    ...(page.imageNote && { imageNote: page.imageNote }) };
-}
-
-/** The score images a look at the page confirmed, as the progress row shows them. */
-/** A score reading's progress, with the page it was read from named by its title. */
-function withScorePage(entry: SessionProgress, titleOf: (url: string) => string | undefined): SessionProgress {
-  if (entry.kind !== 'tool' || !entry.facts || typeof entry.facts !== 'object') return entry;
-  const facts = entry.facts as Record<string, unknown>;
-  const url = typeof facts.page === 'string' ? facts.page : undefined;
-  if (facts.action !== 'readScoreImage' || !url) return entry;
-  const title = titleOf(url);
-  return { ...entry, facts: { ...facts, ...(title && { page: title }), sources: [{ title: title ?? url, url }] } };
-}
-
-function scoreImageFacts(page: ScorePage) {
-  return page.images.map(image => ({ url: image.url, ...((image.about ?? image.alt) && { title: image.about ?? image.alt }) }));
-}
-
-function scorePageObservation(page: ScorePage): string {
-  return [page.notation && `notation text: ${page.notation.slice(0, 600)}`,
-    `score images: ${page.images.length}`, ...page.images.map(image => image.about).filter(Boolean),
-    page.imageNote].filter(Boolean).join('\n');
-}
-
 /** An earlier image reading as Router sees it: the images by their number, the observation shortened. */
-function routerImageReading({ focus, images, observation }: ImageReading, numbered: NumberedImage[]) {
+function routerImageReading({ focus, images, observation }: ImageReading, numbered: NumberedImage[], limit = ROUTER_IMAGE_READING_CHARS) {
   const numbers = images.flatMap(id => numbered.filter(image => image.attachment.id === id).map(image => image.number));
   return { focus, ...(numbers.length && { images: numbers }),
-    observation: observation.length > 4000 ? `${observation.slice(0, 4000)}…` : observation };
+    observation: observation.length > limit ? `${observation.slice(0, limit)}…` : observation };
 }
 
-/** Longest notation text of one earlier score page that Router sees. */
-const EARLIER_NOTATION_LIMIT = 4000;
+function summarizeResearch({ query, answer, sources }: WebSearchResult) {
+  return { query, answer, sources };
+}
 
-/** Earlier research as Router sees it: the answer, and each score page's notation text and image count. */
-function summarizeResearch({ query, answer, sources, scorePages }: WebSearchResult) {
-  return { query, answer, sources, ...(scorePages?.length && { scorePages: scorePages.map(page => ({
-    url: page.url, title: page.title,
-    ...(page.notation && { notation: page.notation.length > EARLIER_NOTATION_LIMIT
-      ? `${page.notation.slice(0, EARLIER_NOTATION_LIMIT)}…` : page.notation }),
-    ...notationReading(page.notation, READING_LIMIT),
-    scoreImages: page.images.length,
-  })) }) };
+/** Shares successful and in-flight reads within this turn. Failed reads can be retried. */
+function readOnce<T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> {
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const pending = read().catch(error => {
+    cache.delete(key);
+    throw error;
+  });
+  cache.set(key, pending);
+  return pending;
 }
 
 export async function runConversationTurn(request: ConversationRequest): Promise<ConversationResult> {
   const { text, history, images, humming, current, previous, lastReceipt, signal, onProgress, trace } = request;
+  const webSearchEnabled = isWebSearchEnabled();
+  const allowedWebUrls = webSearchEnabled ? undefined : userWebUrls(text);
+  const webAccess = allowedWebUrls && { mode: 'user_links_only' as const, allowedUrls: allowedWebUrls };
   const startedAt = Date.now();
   trace?.({ from: 'client', label: '准备用户输入', data: {
     imageIds: images?.map(image => image.id), humming: Boolean(humming), historyTurns: history?.length ?? 0,
   } });
-  const persona = resolvePersonaBlock(getActivePersonaSync(), isZh() ? 'zh' : 'en');
+  const locale = isZh() ? 'zh' : 'en';
+  const persona = resolvePersonaBlock(getActivePersonaSync(), locale);
   const voice = { name: persona.name, prompt: persona.block };
   const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
   const caller = trace ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
@@ -833,7 +800,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   const progress = onProgress && !isDemoMode() ? createRouterProgress(router, text, voice, signal, entry => {
     trace?.({ from: 'router', to: 'client', label: '发布进度', data: entry });
     onProgress({ kind: 'router_progress', entry });
-  }) : undefined;
+  }, locale) : undefined;
   let activeStage: RouterStage | undefined;
   const stage = (value: RouterStage) => {
     if (activeStage === value) return;
@@ -850,7 +817,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     try {
       const auditionMode = options?.auditionSoundIds !== undefined;
       const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
-      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta);
+      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta, locale);
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
@@ -897,96 +864,141 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const editTargets = describeEditTargets(current.code);
     // Router reads the current piece itself, from what the code actually plays.
     let facts: Promise<PieceFacts> | undefined;
-    const readCurrentPiece = async (tool: string, args: Record<string, unknown>) => {
-      if (!(PIECE_READ_TOOLS as readonly string[]).includes(tool)) throw new Error(`Unknown read ${tool}`);
+    type ReaderRole = 'router' | 'session';
+    const readCurrentPiece = (role: ReaderRole) => async (tool: PieceReadTool, args: Record<string, unknown>) => {
       facts ??= (async () => {
         const { soundingEvents } = await import('./strudel');
         const bars = Math.max(1, Math.ceil(getStrudelLoopCycles(current.code)));
         return pieceFacts(current.code, await soundingEvents(current.code, bars), bars, current.intent);
-      })();
-      const result = readPiece(await facts, tool as PieceReadTool, args, isZh());
-      trace?.({ from: 'router', label: `读取作品 · ${tool}`, data: { args, result } });
+      })().catch(error => {
+        facts = undefined;
+        throw error;
+      });
+      const result = readPiece(await facts, tool, args, locale === 'zh');
+      signal.throwIfAborted();
+      trace?.({ from: role, label: `读取作品 · ${tool}`, data: { args, result } });
       progress?.add({ kind: 'tool', facts: { action: 'read the piece', view: tool, args, observation: result.slice(0, 1200) } });
       return result;
     };
-    // The provider's own web search, offered to Router as a read.
-    // Searches made for earlier messages, so a later turn can still write from what they found.
+
     const earlierResearch = earlierWebResearch(history);
-    const searcher = supportsWebSearch(getActiveModelConfig()) ? createDeepSeekWebSearcher(getOpenAIClient()) : undefined;
-    const webSearches: WebSearchResult[] = [];
-    const searchWeb = searcher && (async (query: string) => {
+    const webResearchByQuery = new Map<string, WebSearchResult>();
+    const searchCache = new Map<string, Promise<WebSearchResponse>>();
+    const pageCache = new Map<string, Promise<WebPage>>();
+    const webImageCache = new Map<string, Promise<string>>();
+    const webReads = new Map<string, { url: string; kind: 'page' | 'image'; outcome: 'read' | 'timeout' | 'failed' }>();
+    const webAccessEvidence = () => webAccess ? { webAccess: { ...webAccess, reads: [...webReads.values()] } } : {};
+    const canReadWeb = !isDemoMode() && (allowedWebUrls === undefined || allowedWebUrls.length > 0);
+
+    function authorizeWebUrl(raw: string): string {
+      if (!allowedWebUrls) return raw;
+      const url = normalizeWebUrl(raw);
+      if (!url || !allowedWebUrls.includes(url)) throw new Error(locale === 'zh'
+        ? '仅能读取本轮用户提供的链接' : 'Only links supplied in the current user message can be read');
+      return url;
+    }
+
+    async function readWithEvidence<T>(url: string, kind: 'page' | 'image', read: () => Promise<T>): Promise<T> {
+      const key = JSON.stringify([kind, url]);
+      try {
+        const result = await read();
+        signal.throwIfAborted();
+        webReads.set(key, { url, kind, outcome: 'read' });
+        return result;
+      } catch (error) {
+        signal.throwIfAborted();
+        const timeout = error instanceof Error
+          && (error.message === 'timeout' || /\b(?:UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|ETIMEDOUT)\b/.test(error.message));
+        webReads.set(key, { url, kind, outcome: timeout ? 'timeout' : 'failed' });
+        throw error;
+      }
+    }
+    // Source addresses actually returned by a page or image read this turn.
+    const readSourceUrls = new Map<string, { url: string; title: string }>();
+    const publicImageReadings: { url: string; page?: string; focus: string; observation: string }[] = [];
+    const recordResearch = (item: WebSearchResult) => {
+      webResearchByQuery.set(item.query, item);
+      request.onFindings?.({ webResearch: [...webResearchByQuery.values()].slice(-12) });
+    };
+    const searchWeb = (role: ReaderRole) => isDemoMode() || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
       stage('web');
       const started = performance.now();
       try {
-        const searched = await searcher(query, signal);
+        const key = JSON.stringify([query, allowedDomains]);
+        const { result: found, attempts } = await readOnce(searchCache, key, () => fetchWebSearch(query, allowedDomains, signal));
+        signal.throwIfAborted();
+        recordResearch(found);
         progress?.add({ kind: 'tool', facts: { action: 'search the web', query,
-          observation: searched.answer.slice(0, 1200), sources: searched.sources } });
-        // A summary is not the score: the score pages among the sources are read for their notation and images.
-        const scorePages = await readScorePages(searched.sources, signal, read => trace?.({
-          from: 'router',
-          label: read.error ? '读取谱子网页失败' : read.page?.notation || read.page?.images.length ? '读取谱子网页' : '谱子网页里没有找到谱子',
-          ...(read.error && { failed: true }),
-          data: { url: read.source.url, title: read.source.title, ...(read.error ? { error: read.error } : { page: read.page }) },
-          durationMs: read.durationMs,
-        }));
-        const found = scorePages.length ? { ...searched, scorePages } : searched;
-        webSearches.push(found);
-        request.onFindings?.({ webResearch: [...webSearches] });
-        trace?.({ from: 'router', label: '联网搜索', data: found, durationMs: performance.now() - started });
-        for (const page of scorePages) {
-          progress?.add({ kind: 'tool', facts: { action: 'read a score page', page: page.title,
-            observation: scorePageObservation(page), sources: [{ title: page.title, url: page.url }], images: scoreImageFacts(page) } });
-        }
-        return JSON.stringify({ answer: found.answer, sources: found.sources,
-          ...(scorePages.length && { scorePages: scorePages.map(routerScorePage) }) });
+          observation: found.answer.slice(0, 1200), sources: found.sources } });
+        trace?.({ from: role, label: '联网搜索', data: { ...found, attempts }, durationMs: performance.now() - started });
+        return JSON.stringify(summarizeResearch(found));
       } catch (error) {
         signal.throwIfAborted();
-        trace?.({ from: 'router', label: '联网搜索失败', failed: true, data: { query, error: String(error) } });
+        trace?.({ from: role, label: '联网搜索失败', failed: true, data: { query, error: String(error), attempts: (error as { attempts?: WebSearchAttempt[] } | undefined)?.attempts } });
         throw error;
       } finally {
-        stage('routing');
+        if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
       }
-    });
-    // A page Router opens itself, such as one the user linked. A score found on it
-    // is kept as research, so it reaches the Session Agent like a searched one.
-    const readWebPage = isDemoMode() ? undefined : async (url: string) => {
+    };
+    const readWebPage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string) => {
+      const url = authorizeWebUrl(raw);
       stage('webpage');
       const started = performance.now();
       try {
-        const { text: pageText, ...page } = await readScorePage(url, signal);
-        trace?.({ from: 'router', label: '读取网页', data: { url, page, text: pageText },
-          durationMs: performance.now() - started });
-        if (page.notation || page.images.length) {
-          webSearches.push({ query: page.url, answer: `The page "${page.title}", opened directly.`,
-            sources: [{ title: page.title, url: page.url }], scorePages: [page] });
-          request.onFindings?.({ webResearch: [...webSearches] });
-        }
-        progress?.add({ kind: 'tool', facts: { action: 'read a web page', page: page.title,
-          observation: page.notation || page.images.length ? scorePageObservation(page)
-            : ['no score found on this page', page.imageNote, (pageText ?? '').slice(0, 600)].filter(Boolean).join('\n'),
-          sources: [{ title: page.title, url: page.url }], images: scoreImageFacts(page) } });
-        return JSON.stringify({ ...routerScorePage(page), text: (pageText ?? '').slice(0, 6000) });
-      } catch (error) {
+        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => fetchWebPage(url, signal, allowedWebUrls)));
         signal.throwIfAborted();
-        trace?.({ from: 'router', label: '读取网页失败', failed: true, data: { url, error: String(error) },
-          durationMs: performance.now() - started });
-        throw error;
+        const source = { url: page.url, title: page.title || page.url.slice(0, 500) };
+        readSourceUrls.set(page.url, source);
+        readSourceUrls.set(url, source);
+        recordResearch({ query: page.url.slice(0, 1000), answer: page.text || source.title, sources: [source] });
+        trace?.({ from: role, label: '读取网页', data: page, durationMs: performance.now() - started });
+        progress?.add({ kind: 'tool', facts: { action: 'read a web page', page: source.title,
+          observation: page.text.slice(0, 600), sources: [source] } });
+        return JSON.stringify(page);
       } finally {
-        stage('routing');
+        if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
+      }
+    };
+    const readWebImage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string, focus: string, pageUrl?: string) => {
+      const url = authorizeWebUrl(raw);
+      const page = pageUrl && authorizeWebUrl(pageUrl);
+      stage('image');
+      const key = JSON.stringify([url, focus, page]);
+      try {
+        const observation = await readOnce(webImageCache, key, () => readWithEvidence(url, 'image',
+          () => inspectWebImage({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
+        signal.throwIfAborted();
+        const source = (page && readSourceUrls.get(page)) || { url, title: url.slice(0, 500) };
+        readSourceUrls.set(url, source);
+        if (!publicImageReadings.some(item => item.url === url && item.focus === focus && item.page === page)) {
+          publicImageReadings.push({ url, page, focus, observation });
+        }
+        trace?.({ from: role, label: '读取网页图片', data: { url, page, focus, observation } });
+        progress?.add({ kind: 'tool', facts: { action: 'read an image', focus, observation: observation.slice(0, 1200),
+          sources: [source], images: [{ url }] } });
+        return JSON.stringify({ url, ...(page && { page }), observation });
+      } finally {
+        if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
       }
     };
     // What a vision model saw in the images, read by Router for a focus.
     const earlierReadings = earlierImageReadings(history);
     const imageReadings: ImageReading[] = [];
-    const lookAtImages = async (focus: string, chosen: NumberedImage[], by: 'router' | 'client') => {
+    const imageCache = new Map<string, Promise<Awaited<ReturnType<typeof describeImages>>>>();
+    const lookAtImages = async (focus: string, chosen: NumberedImage[], by: ReaderRole) => {
       stage('image');
       const started = performance.now();
       try {
-        const { observation, missing } = await describeImages(chosen.map(image => image.attachment), focus, signal);
+        const key = JSON.stringify([focus, chosen.map(image => image.number)]);
+        const { observation, missing } = await readOnce(imageCache, key,
+          () => describeImages(chosen.map(image => image.attachment), focus, signal));
+        signal.throwIfAborted();
         if (!observation) throw new Error(isZh() ? '图片已过期或无法找到。' : 'The images have expired or could not be found.');
         const reading = { focus, images: chosen.map(image => image.attachment.id), observation };
-        imageReadings.push(reading);
-        request.onFindings?.({ imageReadings: [...imageReadings] });
+        if (!imageReadings.some(prior => prior.focus === focus && JSON.stringify(prior.images) === JSON.stringify(reading.images))) {
+          imageReadings.push(reading);
+          request.onFindings?.({ imageReadings: [...imageReadings].slice(-12) });
+        }
         trace?.({ from: by, label: by === 'router' ? '识别图片' : '自动识别图片', data: { ...reading, missing },
           durationMs: performance.now() - started });
         progress?.add({ kind: 'tool', facts: { action: 'inspect images', focus, imageCount: chosen.length,
@@ -999,18 +1011,18 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         trace?.({ from: by, label: '识别图片失败', failed: true, data: { focus, error: String(error) } });
         throw error;
       } finally {
-        stage('routing');
+        if (!signal.aborted) stage(by === 'router' ? 'routing' : 'structure');
       }
     };
-    const readImage = conversationImages.length ? async (focus: string, numbers?: number[]) => {
+    const readImage = (role: ReaderRole) => conversationImages.length ? async (focus: string, numbers?: number[]) => {
       const chosen = numbers
         ? conversationImages.filter(image => numbers.includes(image.number))
         : conversationImages.filter(image => image.from === 'this message');
       const unknown = numbers?.filter(n => !conversationImages.some(image => image.number === n)) ?? [];
       if (unknown.length) throw new Error(`No image ${unknown.map(n => `#${n}`).join(', ')}; the images are ${conversationImages.map(image => `#${image.number}`).join(', ')}`);
       if (!chosen.length) throw new Error('This message has no images; pass numbers from session.images');
-      const reading = await lookAtImages(focus, chosen, 'router');
-      return reading.length > ROUTER_IMAGE_READING_CHARS
+      const reading = await lookAtImages(focus, chosen, role);
+      return role === 'router' && reading.length > ROUTER_IMAGE_READING_CHARS
         ? `${reading.slice(0, ROUTER_IMAGE_READING_CHARS)}…\n\n(The reading continues; the full reading goes to the Session Agent with the brief.)`
         : reading;
     } : undefined;
@@ -1022,23 +1034,26 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const takeOf = (take: NumberedTake) => hummingTakes(hummingByMessage.get(take.messageId))[take.index];
     // Takes read this turn, by number: the readings the brief carries.
     const hummingReadings = new Map<number, TranscribedHumming>();
-    const readTakes = async (chosen: NumberedTake[], by: 'router' | 'client') => {
+    const hummingCache = new Map<string, Promise<TranscribedHumming>>();
+    const readTakes = async (chosen: NumberedTake[], by: ReaderRole) => {
       stage('humming');
       const started = performance.now();
       try {
-        const read = await Promise.all(chosen.map(take => readHummingTake(takeOf(take), request.ownerKey!, signal)));
+        const read = await Promise.all(chosen.map(take => readOnce(hummingCache, String(take.number), () => readHummingTake(takeOf(take), request.ownerKey!, signal))));
         signal.throwIfAborted();
         chosen.forEach((take, position) => {
+          if (hummingReadings.has(take.number)) return;
           hummingReadings.set(take.number, read[position]);
           const updated = withTake(hummingByMessage.get(take.messageId)!, take.index, read[position]);
           hummingByMessage.set(take.messageId, updated);
           request.onHummingRead?.(take.messageId, updated);
         });
         const reports = chosen.map((take, position) => ({ take: take.number, ...buildHummingTakeReport(read[position]) }));
-        trace?.({ from: by, label: by === 'router' ? '识别哼唱' : '自动识别哼唱', data: reports, durationMs: performance.now() - started });
+        trace?.({ from: by, label: '识别哼唱', data: reports, durationMs: performance.now() - started });
         progress?.add({ kind: 'tool', facts: { action: 'transcribe humming', takeCount: chosen.length,
           observation: read.map(take => summarizeHummingTake(take, 16)).join('\n\n').slice(0, 1200) } });
         // Router decides from a summary; the full transcriptions go to Session with the brief.
+        if (by === 'session') return JSON.stringify({ takes: reports, guidance: HUMMING_BRIEF_GUIDANCE });
         return [
           ...chosen.map((take, position) => `take #${take.number}: ${summarizeHummingTake(read[position], ROUTER_OPENING_NOTES)}`),
           '(The full transcriptions, with note timing, rests and pitch contours, go to the Session Agent with the brief.)',
@@ -1048,60 +1063,56 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         trace?.({ from: by, label: '识别哼唱失败', failed: true, data: { takes: chosen.map(take => take.number), error: String(error) } });
         throw error;
       } finally {
-        stage('routing');
+        if (!signal.aborted) stage(by === 'router' ? 'routing' : 'structure');
       }
     };
-    const readHumming = conversationTakes.length ? async (numbers?: number[]) => {
+    const readHumming = (role: ReaderRole) => conversationTakes.length ? async (numbers?: number[]) => {
       const chosen = numbers
         ? conversationTakes.filter(take => numbers.includes(take.number))
         : conversationTakes.filter(take => take.from === 'this message');
       const unknown = numbers?.filter(n => !conversationTakes.some(take => take.number === n)) ?? [];
       if (unknown.length) throw new Error(`No take ${unknown.map(n => `#${n}`).join(', ')}; the takes are ${conversationTakes.map(take => `#${take.number}`).join(', ')}`);
       if (!chosen.length) throw new Error('This message has no hummed takes; pass numbers from session.hummingTakes');
-      return readTakes(chosen, 'router');
+      return readTakes(chosen, role);
     } : undefined;
+    const readCallbacks = (role: ReaderRole) => ({
+      readPiece: hasCode ? readCurrentPiece(role) : undefined,
+      searchWeb: searchWeb(role),
+      readWebPage: readWebPage(role),
+      readWebImage: readWebImage(role),
+      readImage: readImage(role),
+      readHumming: readHumming(role),
+    });
+    const imageInventory = conversationImages.map(({ number, from, name }) => ({ number, from, name }));
+    const hummingInventory = () => conversationTakes.map(take => ({
+      number: take.number, from: take.from, durationSeconds: take.durationSeconds, read: isTranscribedHumming(takeOf(take)),
+    }));
     if (!isDemoMode()) stage('routing');
     const decision: RouterDecision & { readings?: PieceReading[] } = isDemoMode()
       ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
       : await routeConversation(router, routerHistory, preparedUserContent, {
         hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
+        ...(webAccess && { webAccess }),
         ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
-        ...(conversationImages.length && { images: conversationImages.map(({ number, from, name }) => ({ number, from, name })) }),
+        ...(imageInventory.length && { images: imageInventory }),
         ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
-        ...(conversationTakes.length && { hummingTakes: conversationTakes.map(take => ({
-          number: take.number, from: take.from, durationSeconds: take.durationSeconds, read: isTranscribedHumming(takeOf(take)) })) }),
-      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), readPiece: readCurrentPiece,
-        ...(searchWeb && { searchWeb }), ...(readWebPage && { readWebPage }), ...(readImage && { readImage }),
-        ...(readHumming && { readHumming }) });
-    // Work on this message's images rests on what they show: if Router never looked, look for the request.
-    const ownImages = conversationImages.filter(image => image.from === 'this message');
-    if (decision.kind !== 'reply' && ownImages.length
-      && !imageReadings.some(reading => ownImages.some(image => reading.images.includes(image.attachment.id)))) {
-      await lookAtImages(instruction, ownImages, 'client');
-    }
-    // Work on this message's humming rests on its melody: if Router never read it, read it.
-    const ownTakes = conversationTakes.filter(take => take.from === 'this message');
-    if (decision.kind !== 'reply' && ownTakes.some(take => !hummingReadings.has(take.number))) {
-      await readTakes(ownTakes.filter(take => !hummingReadings.has(take.number)), 'client');
-    }
-    // What Router read of the piece: the evidence behind its answer.
-    const pieceReadingList = decision.readings?.filter(reading => !['webSearch', 'readWebPage', 'readImage', 'readHumming'].includes(reading.tool)) ?? [];
-    const pieceReadings = pieceReadingList.length ? pieceReadingList : undefined;
-    // What Router found on the web, with the pages it came from.
-    const webResearch = webSearches.length ? webSearches : undefined;
-    // What the images showed, for this message and the earlier ones the work may rest on.
-    const briefImageReadings = [...earlierReadings, ...imageReadings].map(({ focus, observation }) => ({ focus, observation }));
-    // The melody of every take read this turn, in take order.
-    const readTakesInOrder = [...hummingReadings].sort(([a], [b]) => a - b);
-    const briefHummingReadings = readTakesInOrder.map(([number, take]) => ({ take: number, ...buildHummingTakeReport(take) }));
-    const imageFacts = {
-      ...(imageReadings.length && { imageReadings: imageReadings.map(({ focus, observation }) => ({ focus, observation })) }),
+        ...(conversationTakes.length && { hummingTakes: hummingInventory() }),
+      }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), ...readCallbacks('router'), locale });
+
+    const pieceReadings = decision.readings?.filter(reading => (PIECE_READ_TOOLS as readonly string[]).includes(reading.tool));
+    const webResearch = () => [...webResearchByQuery.values()];
+    const allImageReadings = () => [...earlierReadings, ...imageReadings].map(reading => routerImageReading(reading, conversationImages, 20_000));
+    const readTakesInOrder = () => [...hummingReadings].sort(([a], [b]) => a - b);
+    const imageFacts = () => ({
+      ...(imageReadings.length && { imageReadings: imageReadings.map(reading => routerImageReading(reading, conversationImages)) }),
       ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
-      ...(readTakesInOrder.length && { hummingReadings: readTakesInOrder.map(([number, take]) => ({
+      ...(hummingReadings.size && { hummingReadings: readTakesInOrder().map(([number, take]) => ({
         take: number, summary: summarizeHummingTake(take, ROUTER_OPENING_NOTES) })) }),
-    };
-    // The brief carries every search the work may rest on: earlier turns' and this one's.
-    const briefResearch = [...earlierResearch.filter(item => !webSearches.some(found => found.query === item.query)), ...webSearches];
+      ...(publicImageReadings.length && { publicImageReadings: publicImageReadings.map(reading => ({
+        ...reading, observation: reading.observation.slice(0, ROUTER_IMAGE_READING_CHARS),
+      })) }),
+    });
+    const briefResearch = [...earlierResearch.filter(item => !webResearchByQuery.has(item.query)), ...webResearch()];
     onProgress?.({ kind: 'route_decision', route: decision.kind, preparationMs });
 
     trace?.({ from: 'router', to: decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
@@ -1114,10 +1125,11 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         // No Session ran: state it so the persona pass cannot echo a draft
         // that claims an edit, playback or save.
         reply = await answerUser(routerHistory, preparedUserContent, {
-          conversationDraft: reply, scoreChanged: false, ...(pieceReadings && { pieceReadings }),
-          ...(webResearch && { webResearch }),
+          conversationDraft: reply, scoreChanged: false, ...(pieceReadings?.length && { pieceReadings }),
+          ...(webResearchByQuery.size && { webResearch: webResearch() }),
           ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
-          ...imageFacts,
+          ...imageFacts(),
+          ...webAccessEvidence(),
         });
       } catch {
         signal.throwIfAborted();
@@ -1130,16 +1142,17 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
       const soundCandidates = decision.includeSoundCandidates
-        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal }), isZh())
+        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), isZh())
         : undefined;
       signal.throwIfAborted();
       const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
-      const facts = { ...inspectSession(decision.question, current, previous),
-        ...(soundCandidates && { soundCandidates, scoreChanged: false }),
-        ...(pieceReadings && { pieceReadings }),
-        ...(webResearch && { webResearch }),
+      // An inspection changes nothing: the reply may not describe the score as changed.
+      const facts = { ...inspectSession(decision.question, current, previous), scoreChanged: false,
+        ...(soundCandidates && { soundCandidates }),
+        ...(pieceReadings?.length && { pieceReadings }),
+        ...(webResearchByQuery.size && { webResearch: webResearch() }),
         ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
-        ...imageFacts };
+        ...imageFacts(), ...webAccessEvidence() };
       const modelFacts = aliasedCandidates
         ? { ...facts, soundCandidates: aliasedCandidates.candidates }
         : facts;
@@ -1177,8 +1190,15 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     let arrangingDetails = false;
     stage('structure');
 
+    const briefsReadOnWeb = briefResearch.map(summarizeResearch);
     const brief = JSON.stringify({
+      userRequest: text,
       task: task.instruction,
+      ...(webAccess && { webAccess }),
+      ...(request.entryPoint && { entryPoint: request.entryPoint }),
+      ...(current.revisionId && { baselineRevision: current.revisionId }),
+      ...(imageInventory.length && { images: imageInventory }),
+      ...(conversationTakes.length && { hummingTakes: hummingInventory() }),
       ...(candidate && { selectedSound: {
         variantId: resolvedCandidateId,
         playback: candidate.playback,
@@ -1192,46 +1212,26 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           sections: editTargets.sections.map(({ id, label, duration }) => ({ id, label, duration })),
         }),
       }),
-      // What the user's images show, as Router had them read.
-      ...(briefImageReadings.length && { imageReadings: briefImageReadings }),
-      // Facts Router looked up on the web for this request, as reference.
-      ...(briefResearch.length && {
-        webResearch: briefResearch.map(({ query, answer, scorePages }) => ({ query, answer,
-          ...(scorePages && { scorePages: scorePages.map(page => ({ ...page, ...notationReading(page.notation) })) }) })),
+      ...(allImageReadings().length && { imageReadings: allImageReadings() }),
+      ...(publicImageReadings.length && { publicImageReadings }),
+      ...(briefsReadOnWeb.length && { webResearch: briefsReadOnWeb }),
+      ...(hummingReadings.size && {
+        hummingReadings: { takes: readTakesInOrder().map(([take, reading]) => ({ take, ...buildHummingTakeReport(reading) })),
+          guidance: HUMMING_BRIEF_GUIDANCE },
       }),
-      // The melody of the hummed takes read for this request.
-      ...(briefHummingReadings.length && { hummingReadings: { takes: briefHummingReadings, guidance: HUMMING_BRIEF_GUIDANCE } }),
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
-    const scoreImagesFound = briefResearch.some(found => found.scorePages?.some(page => page.images.length));
-    // The pages whose images the Session read notes from, by title, for its progress and the reply.
-    const briefPageTitle = (url: string) => briefResearch.flatMap(found => found.scorePages ?? [])
-      .find(page => page.url === url || page.images.some(image => image.url === url))?.title;
-    const scoresRead: { title: string; url: string }[] = [];
     const { explanation, ...result } = await executeMusic({
       selectedSound: candidate,
-      ...(scoreImagesFound && { readScoreImage: async (input: { url: string; page?: string; focus?: string }) => {
-        const started = performance.now();
-        try {
-          const transcription = await readScoreImage(input, signal);
-          const pageUrl = input.page ?? input.url;
-          if (!scoresRead.some(page => page.url === pageUrl)) {
-            scoresRead.push({ title: briefPageTitle(pageUrl) ?? briefPageTitle(input.url) ?? pageUrl, url: pageUrl });
-          }
-          trace?.({ from: 'session', label: '读谱图片', data: { ...input, transcription }, durationMs: performance.now() - started });
-          return transcription;
-        } catch (error) {
-          signal.throwIfAborted();
-          trace?.({ from: 'session', label: '读谱图片失败', failed: true, data: { ...input, error: String(error) } });
-          throw error;
-        }
-      } }),
+      readers: isDemoMode() ? undefined : createReadTools(readCallbacks('session'), locale),
       instruction: brief,
       currentCode: current.code,
       ...(current.scoreSource && { scoreSource: current.scoreSource }),
       preparedUserContent: brief,
-      preparedHistory: [],
+      preparedHistory: preparedHistory.slice(-6).map(({ role, content }) => ({
+        role, content: typeof content === 'string' ? content.slice(-2000) : '',
+      })),
       demoInstruction: text,
       moodContext: request.moodContext,
       signal,
@@ -1242,7 +1242,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           // for the completed turn. Repairs are internal, not musical edits.
           if (repairingCode && event.entry.kind !== 'tool') return;
           if (event.entry.kind === 'strategy') arrangingDetails = true;
-          progress?.add(withScorePage(event.entry, briefPageTitle));
+          progress?.add(event.entry);
           return;
         }
         if (event.kind === 'iteration' && event.index > 1 && !repairingCode) {
@@ -1283,7 +1283,11 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       trace,
     });
     await progress?.finish();
-    const changed = Boolean(result.code && result.code !== current.code);
+    const sourcesUsed = [...new Map((result.sourceUrls ?? []).flatMap(url => {
+      const source = readSourceUrls.get(url);
+      return source ? [[source.url, source] as const] : [];
+    })).values()];
+    const changed = Boolean(!result.clarification && result.code && result.code !== current.code);
     const status = result.committed && changed ? 'candidate'
       : changed || ['timeout', 'iteration_limit', 'validation_failed'].includes(result.terminationReason ?? '') ? 'failed'
       : 'no_change';
@@ -1297,7 +1301,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       result,
       // A new piece always gets a reply about the music; a bare "saved" receipt tells the user nothing.
       // So does a result that departs from the brief: the user hears what differs and why.
-      synthesize: task.needsSynthesis || Boolean(result.deviation) || !isDemoMode() && (Boolean(humming) || !hasCode)
+      synthesize: task.needsSynthesis || Boolean(result.deviation || result.clarification) || sourcesUsed.length > 0 || !isDemoMode() && (Boolean(humming) || !hasCode)
         ? receipt => answerUser(routerHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
@@ -1306,8 +1310,11 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           ...(receipt.status === 'saved' && result.suggestions?.length && { suggestions: result.suggestions }),
           // Session's account of where the result departs from the brief or its initial plan.
           ...(result.deviation && { deviation: result.deviation }),
-          ...(imageReadings.length && { imageReadings: imageFacts.imageReadings }),
-          ...(scoresRead.length && { scoresRead }),
+          ...(result.clarification && { clarification: result.clarification }),
+          ...(webResearchByQuery.size && { webResearch: webResearch() }),
+          ...imageFacts(),
+          ...webAccessEvidence(),
+          ...(receipt.status === 'saved' && sourcesUsed.length && { sourcesUsed }),
           ...(receipt.status === 'saved' && { evidence: inspectSession(task.instruction, { code: result.code }, current) }),
         })
         : undefined,

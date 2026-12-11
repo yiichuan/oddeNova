@@ -2,6 +2,7 @@ import type { SessionProgress, RouterProgress } from './progress';
 import type { LLMCaller } from './loop';
 import { withVoice, type RouterVoice } from './router';
 import { ROUTER_PROGRESS_PROMPT } from '../prompts/router';
+import type { PromptLanguage } from '../prompts/modules/types';
 
 const MAX_BATCH = 12;
 const MAX_PENDING = 36;
@@ -90,6 +91,7 @@ export function createRouterProgress(
   voice: RouterVoice,
   signal: AbortSignal,
   publish: (entry: RouterProgress) => void,
+  locale: PromptLanguage = 'en',
 ) {
   let pending: SessionProgress[] = [];
   /** The brief the Session is carrying out, once Router has delegated. */
@@ -153,7 +155,7 @@ export function createRouterProgress(
     });
     try {
       const result = await llm.chatWithTools([
-        { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT, voice) },
+        { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT[locale], voice, locale) },
         { role: 'user', content: JSON.stringify({ message, ...(task && { task }), events: batch }) },
       ], [], read, undefined, deadline, false);
       if (!deadline.aborted && !result.toolCalls.length) {
@@ -256,8 +258,6 @@ export function toolProgressFacts(name: string, args: Record<string, unknown>,
   if (name === 'reportArrangement' || name === 'commit') return null;
   if (!result) {
     if (name === 'searchSamples') return { action: name, phase: 'started', queries: args.queries };
-    if (name === 'readScoreImage') return { action: name, phase: 'started', image: args.url, focus: args.focus,
-      ...(typeof args.page === 'string' && { page: args.page }) };
     return null;
   }
   const base = { action: name, phase: 'finished', ok: result.ok };
@@ -267,10 +267,6 @@ export function toolProgressFacts(name: string, args: Record<string, unknown>,
     case 'searchSamples':
       return { ...base, queries: args.queries, searchEvidence: evidence(result.data, 1800),
         evidenceSource: 'text annotations of the sample library; the sounds were not played or listened to' };
-    case 'readScoreImage':
-      return { ...base, ...(typeof args.url === 'string' && { images: [{ url: args.url }] }),
-        ...(typeof args.page === 'string' && { page: args.page }), transcriptionEvidence: evidence((result.data as { transcription?: unknown } | undefined)?.transcription, 1600),
-        evidenceSource: 'a vision model\'s reading of a score image found on the web' };
     case 'validate':
     case 'validate final draft':
       return { ...base, result: 'the draft code passed the syntax check and a silent dry run',

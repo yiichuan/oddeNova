@@ -13,6 +13,7 @@ const getActivePersonaSyncMock = vi.hoisted(() => vi.fn((): { id: string; name: 
 const openAIChatCreateMock = vi.hoisted(() => vi.fn());
 const loadSampleCatalogMock = vi.hoisted(() => vi.fn());
 const readHummingTakeMock = vi.hoisted(() => vi.fn());
+const soundingEventsMock = vi.hoisted(() => vi.fn());
 
 vi.mock('../../lib/sample-search', async importOriginal => {
   const sampleSearch = await importOriginal<typeof import('../../lib/sample-search')>();
@@ -22,6 +23,7 @@ vi.mock('../../lib/sample-search', async importOriginal => {
 
 vi.mock('../auth-service', () => ({ getAccessToken: async () => 'signed-in-token' }));
 vi.mock('../humming-reader', () => ({ readHummingTake: readHummingTakeMock }));
+vi.mock('../strudel', () => ({ soundingEvents: soundingEventsMock }));
 
 vi.mock('../../agent/loop', () => ({
   runAgentLoop: runAgentLoopMock,
@@ -104,6 +106,7 @@ import { getActiveLLMCaller, runConversationTurn, type ConversationRequest } fro
 import type { ChatMsg } from '../../agent/loop';
 import { isZh } from '../../lib/i18n';
 import { buildPersonaBlock } from '../../prompts/persona/oddenova';
+import * as webSearchPreference from '../../lib/web-search-preference';
 
 describe('model callers', () => {
   beforeEach(() => {
@@ -700,14 +703,18 @@ describe('Router and Session integration', () => {
       expect(runAgentLoopMock).not.toHaveBeenCalled();
     });
 
-    it('reads this message\'s takes for the request when Router delegates without reading, and briefs Session with them', async () => {
+    it('lets Session read the full take when Router delegates without reading', async () => {
       anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
       runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
         const brief = JSON.parse(String(options.preparedUserContent));
-        expect(brief.hummingReadings.takes).toEqual([expect.objectContaining({
+        expect(brief.userRequest).toBe('Play what I hummed');
+        expect(brief.hummingTakes).toEqual([expect.objectContaining({ number: 1, from: 'this message' })]);
+        expect(readHummingTakeMock).not.toHaveBeenCalled();
+        const reading = JSON.parse(await options.readers!.read('readHumming', { takes: [1] }));
+        expect(reading.takes).toEqual([expect.objectContaining({
           take: 1, notes: [expect.objectContaining({ pitch: 'C#4', start_seconds: 0.25 })],
         })]);
-        expect(brief.hummingReadings.guidance).toContain('as counts of grid slots, and omit @1');
+        expect(reading.guidance).toContain('as counts of grid slots, and omit @1');
         return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
       });
       await runConversationTurn(request('Play what I hummed', { humming: recording, ownerKey: 'user:me' }));
@@ -801,7 +808,7 @@ describe('Router and Session integration', () => {
     expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
     const recheck = anthropicStreamMock.mock.calls[1][0].messages;
     expect(JSON.stringify(recheck.at(-2))).toContain('确认一下');
-    expect(JSON.stringify(recheck.at(-1))).toContain('already chosen');
+    expect(JSON.stringify(recheck.at(-1))).toContain('choice is already made');
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
   });
 
@@ -820,10 +827,10 @@ describe('Router and Session integration', () => {
       .mockReturnValueOnce(respond('It would feel lighter.'));
     await runConversationTurn(request('What if the drums were quieter?', { entryPoint: 'text' }));
     expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('already chosen');
+    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('choice is already made');
   });
 
-  it('passes only the Router brief to Session and keeps the conversation with Router', async () => {
+  it('passes the Router brief, original request and recent context to Session', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
     const text = '把鼓调轻一点';
     const history: ConversationTurn[] = [{ role: 'assistant', content: '鼓使用底鼓音色。' }];
@@ -834,8 +841,8 @@ describe('Router and Session integration', () => {
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
     expect(runAgentLoopMock).toHaveBeenCalledWith(expect.objectContaining({
       instruction: expect.stringContaining('Lower the kick gain only.'),
-      preparedUserContent: expect.not.stringContaining(text),
-      initialCode: 's("bd").gain(0.8)', preparedHistory: [], enableThinking: true,
+      preparedUserContent: expect.stringContaining(text),
+      initialCode: 's("bd").gain(0.8)', preparedHistory: history, enableThinking: true,
       systemPrompt: expect.not.stringContaining('Nocturne'),
     }));
   });
@@ -974,7 +981,7 @@ describe('Router and Session integration', () => {
         name: string;
         input_schema: { required?: string[] };
       }>;
-      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession', 'readWebPage']);
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession', 'webSearch', 'readWebPage', 'readImage']);
       expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
       expect(result).toEqual({
         kind: 'reply',
@@ -1009,6 +1016,7 @@ describe('Router and Session integration', () => {
     expect(answerRequest.tools).toBeUndefined();
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-previous');
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-current');
+    expect(JSON.stringify(answerRequest.messages)).toContain('\\"scoreChanged\\":false');
   });
 
   it('hands the Session suggestions to Router for the reply options', async () => {
@@ -1080,63 +1088,92 @@ describe('Router and Session integration', () => {
     }));
   });
 
-  it('carries an earlier turn\'s web research to Router and into the brief, with the score image reader', async () => {
-    // The typed jianpu as the program reads it, bar by bar.
-    const READING = '| 5:½ 5:½ 3:½ 2:½ 3:½ 6,:½ 1:1 | 1:4 |';
-    const research = {
-      query: '青花瓷 简谱', answer: 'A guzheng score in 1=D.',
-      sources: [{ title: '青花瓷古筝简谱', url: 'https://scores.example.com/1.html' }],
-      scorePages: [{ url: 'https://scores.example.com/1.html', title: '青花瓷古筝简谱',
-        notation: '1=D 4/4\n5_5_3_2_3_6,_1|1---|',
-        images: [{ url: 'https://scores.example.com/1.jpg', width: 900, height: 1272 }] }],
-    };
-    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
-    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
-      expect(JSON.parse(String(options.preparedUserContent)).webResearch).toEqual([
-        { query: research.query, answer: research.answer, scorePages: [{ ...research.scorePages[0], notationReading: expect.stringContaining(READING) }] },
-      ]);
-      expect(options.readScoreImage).toEqual(expect.any(Function));
-      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+  it('reads the same baseline for Router and Session after a contradictory brief', async () => {
+    const baseline = 'setcps(0.5)\nstack(/* @layer kick */ s("bd"), /* @layer melody */ note("c4"))';
+    soundingEventsMock.mockReset().mockResolvedValue({
+      kick: [{ begin: 0, end: 0.2, sound: 'bd' }],
+      melody: [{ begin: 0, end: 0.5, sound: 'piano', note: 'c4', midi: 60 }],
     });
-    await runConversationTurn(request('Now write the verse as the score has it.', { history: [
-      { role: 'user', content: 'Find the score of 青花瓷', webResearch: [research] },
-      { role: 'assistant', content: 'Found a guzheng score.' },
-    ] }));
-    const messages = anthropicStreamMock.mock.calls[0][0].messages;
-    expect(JSON.parse(messages.at(-1).content).session.earlierWebResearch).toEqual([{
-      query: research.query, answer: research.answer, sources: research.sources,
-      scorePages: [{ url: research.scorePages[0].url, title: research.scorePages[0].title,
-        notation: research.scorePages[0].notation, notationReading: expect.stringContaining(READING), scoreImages: 1 }],
-    }]);
-  });
-
-  it('opens a page the user links and carries its score to the brief and the user message', async () => {
-    const page = { url: 'https://everyonepiano.cn/Piano-5710.html', title: '江南-林俊杰',
-      images: [{ url: 'https://www.everyonepiano.cn/pianomusic/006/0005710/0005710-w-b-1.png', about: '江南, staff, page 1 of 4' }],
-      imageNote: 'Only page 1 is shown', text: '江南-林俊杰\n[image 2]\n五线谱 4张' };
-    const fetchMock = vi.fn(async () => Response.json(page));
-    vi.stubGlobal('fetch', fetchMock);
-    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url: page.url }))
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'pieceNotes', { from: 1, layers: ['melody'] }))
       .mockReturnValueOnce(respond('', 'executeSession', editTask()));
     runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
-      const { text: _text, ...kept } = page;
-      expect(JSON.parse(String(options.preparedUserContent)).webResearch).toEqual([
-        { query: page.url, answer: `The page "${page.title}", opened directly.`, scorePages: [kept] },
-      ]);
-      expect(options.readScoreImage).toEqual(expect.any(Function));
-      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+      expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+        userRequest: 'Keep the kick and change the melody.', task: 'Lower the kick gain only.', baselineRevision: 'test-rev',
+      });
+      const notes = await options.readers!.read('pieceNotes', { from: 1, layers: ['melody'] });
+      expect(notes).toBe(anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content);
+      expect(notes).toContain('C4');
+      return { code: baseline.replace('c4', 'd4'), explanation: '', iterations: 1, committed: true };
     });
-    const onFindings = vi.fn();
+    await expect(runConversationTurn(request('Keep the kick and change the melody.', {
+      current: { code: baseline, revisionId: 'test-rev' },
+    }))).resolves.toMatchObject({ kind: 'execute', status: 'candidate' });
+    expect(soundingEventsMock).toHaveBeenCalledOnce();
+  });
+
+  it('hands off original words, relevant history and earlier source references', async () => {
+    const research = {
+      query: 'Find the score', answer: 'A source.',
+      sources: [{ title: 'Score', url: 'https://example.com/music' }],
+    };
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    await runConversationTurn(request('Use that source and preserve the melody.', { history: [
+      { role: 'user', content: 'Find the score', webResearch: [research] },
+      { role: 'assistant', content: 'Found a source.' },
+    ] }));
+    const options: RunAgentOptions = runAgentLoopMock.mock.calls[0][0];
+    expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+      userRequest: 'Use that source and preserve the melody.',
+      task: 'Lower the kick gain only.',
+      webResearch: [research],
+    });
+    expect(options.preparedHistory).toContainEqual({ role: 'assistant', content: 'Found a source.' });
+  });
+
+  it('shares page reads, lets Session inspect a web image, and only reports read sources it used', async () => {
+    const imageUrl = 'https://example.com/music.png';
+    const page = { url: 'https://example.com/music', title: 'Sheet music',
+      images: [{ number: 1, url: imageUrl }], text: '[image 1]' };
+    const fetchMock = vi.fn(async (_path: string, init: RequestInit) =>
+      Response.json(JSON.parse(String(init.body)).action === 'image' ? { observation: 'Bar 1: G4' } : page));
+    vi.stubGlobal('fetch', fetchMock);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url: page.url }))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValueOnce(respond('Used the sheet music.'));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(JSON.parse(await options.readers!.read('readWebPage', { url: page.url }))).toEqual(page);
+      const image = await options.readers!.read('readImage', { url: imageUrl, page: page.url, focus: 'Read the melody' });
+      expect(JSON.parse(image)).toMatchObject({ observation: 'Bar 1: G4' });
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+        sourceUrls: [imageUrl, 'https://invented.example.com/'] };
+    });
     try {
-      await runConversationTurn(request(`${page.url}\n这里有`, { onFindings }));
+      const input = request(`Use ${page.url}`);
+      const result = await runConversationTurn(input);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      if (result.kind !== 'execute') throw new Error('Expected execution');
+      await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+      const final = JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages);
+      expect(final).toContain('sourcesUsed');
+      expect(final).toContain(page.url);
+      expect(final).not.toContain('invented.example.com');
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body))).toEqual({ action: 'page', url: page.url });
-    const toolResult = JSON.parse(anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content);
-    expect(toolResult).toMatchObject({ title: page.title, scoreImages: ['江南, staff, page 1 of 4'], imageNote: page.imageNote, text: page.text });
-    expect(onFindings).toHaveBeenCalledWith({ webResearch: [expect.objectContaining({ query: page.url })] });
-    expect(JSON.stringify(onFindings.mock.calls)).not.toContain('五线谱 4张');
+  });
+
+  it('synthesizes a clarification even when no revision was requested', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValueOnce(respond('Which melody should I keep?'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: '', explanation: '', committed: false, iterations: 1, clarification: 'Which melody should I keep?',
+    });
+    const input = request('Change that part.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    expect(result.status).toBe('no_change');
+    await expect(result.synthesize?.({ ref: input.ref, status: 'no_change', playback: 'not_attempted' }))
+      .resolves.toBe('Which melody should I keep?');
   });
 
   describe('images', () => {
@@ -1154,7 +1191,7 @@ describe('Router and Session integration', () => {
         .mockReturnValueOnce(respond('', 'executeSession', editTask()));
       runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
         const brief = JSON.parse(String(options.preparedUserContent));
-        expect(brief.imageReadings).toEqual([{ focus: 'Transcribe the melody bar by bar', observation: 'Bar 1: G4 A4 B4.' }]);
+        expect(brief.imageReadings).toEqual([{ focus: 'Transcribe the melody bar by bar', images: [1], observation: 'Bar 1: G4 A4 B4.' }]);
         expect(brief.imageReference).toBeUndefined();
         return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
       });
@@ -1188,13 +1225,17 @@ describe('Router and Session integration', () => {
       expect(JSON.parse(String(runAgentLoopMock.mock.calls[0][0].preparedUserContent)).imageReadings[0].observation).toBe(long);
     });
 
-    it('reads this message\'s images for the request when Router delegates without looking', async () => {
+    it('lets Session look at images for its own purpose when Router delegates without looking', async () => {
       const fetchMock = vision('A rainy street at night.');
       vi.stubGlobal('fetch', fetchMock);
       anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
       runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
-        expect(JSON.parse(String(options.preparedUserContent)).imageReadings)
-          .toEqual([{ focus: 'Music for this', observation: 'A rainy street at night.' }]);
+        expect(JSON.parse(String(options.preparedUserContent)).images)
+          .toEqual([{ number: 1, from: 'this message', name: 'score.jpg' }]);
+        expect(fetchMock).not.toHaveBeenCalled();
+        await expect(options.readers!.read('readImage', { focus: 'Mood for the arrangement', images: [1] }))
+          .resolves.toBe('A rainy street at night.');
+        await options.readers!.read('readImage', { focus: 'Mood for the arrangement', images: [1] });
         return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
       });
       await runConversationTurn(request('Music for this', { images: [image] }));
@@ -1208,7 +1249,7 @@ describe('Router and Session integration', () => {
       anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
       runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
         expect(JSON.parse(String(options.preparedUserContent)).imageReadings)
-          .toEqual([{ focus: reading.focus, observation: reading.observation }]);
+          .toEqual([{ focus: reading.focus, images: [1], observation: reading.observation }]);
         return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
       });
       await runConversationTurn(request('Now add a bass under it', { history: [
@@ -1333,8 +1374,163 @@ describe('Router and Session integration', () => {
     await expect(runConversationTurn(request('Lower the kick.'))).resolves.toMatchObject({ kind: 'execute' });
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
-      // official proxies DeepSeek, whose own web search Router can call.
-      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage']);
+      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage', 'readImage']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
+    expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('auto');
+  });
+
+  it('uses one official search request for Router and Session even with a different composing provider', async () => {
+    const trace = vi.fn();
+    const query = 'When did the Eiffel Tower open?';
+    const args = { query, allowedDomains: ['example.org'] };
+    const result = { query, answer: 'Opened in 1889.', sources: [{ url: 'https://example.org/tower', title: 'History' }] };
+    const attempts = [{ backend: 'openrouter', model: 'openai/gpt-5.2', durationMs: 15000, outcome: 'failed' },
+      { backend: 'deepseek', model: 'deepseek-flash', durationMs: 400, outcome: 'completed' }];
+    const send = vi.fn(async () => Response.json({ result, attempts }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'webSearch', args))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      await expect(options.readers!.read('webSearch', args)).resolves.toBe(JSON.stringify(result));
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+    });
+    try {
+      await expect(runConversationTurn(request('Make a piece based on this', { trace }))).resolves.toMatchObject({ kind: 'execute' });
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith('/api/official/v1/tools/web-reader', expect.objectContaining({
+        body: JSON.stringify({ action: 'search', ...args }),
+      }));
+      expect(trace).toHaveBeenCalledWith(expect.objectContaining({ label: '联网搜索', data: { ...result, attempts } }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('disables all public web tools in both roles when the current message has no links', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const send = vi.fn();
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+      .mockReturnValueOnce(respond('The notes are unverified.'));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(options.readers?.schemas.map(tool => tool.function.name))
+        .toEqual(['pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
+      const brief = JSON.parse(String(options.preparedUserContent));
+      expect(brief.webAccess).toEqual({ mode: 'user_links_only', allowedUrls: [] });
+      await expect(options.readers!.read('readWebPage', { url: 'https://example.org/earlier' })).rejects.toThrow();
+      await expect(options.readers!.read('readWebPage', { url: 'https://duckduckgo.com/html/?q=bad+guy' })).rejects.toThrow();
+      await expect(options.readers!.read('readImage', { url: 'https://example.org/score.png', focus: 'Read the notes' })).rejects.toThrow();
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true, deviation: 'The search timed out.' };
+    });
+    const input = request('Play the opening riff', {
+      history: [{ role: 'user', content: 'Earlier link: https://example.org/earlier' }],
+    });
+    try {
+      const result = await runConversationTurn(input);
+      expect(result.kind).toBe('execute');
+      if (result.kind !== 'execute') throw new Error('Expected an execution result');
+      expect(anthropicStreamMock.mock.calls[0][0].tools.map((tool: {name: string}) => tool.name))
+        .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
+      await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+      const replyRequest = anthropicStreamMock.mock.calls.at(-1)![0];
+      expect(JSON.parse(replyRequest.messages.at(-1).content).sessionResult.webAccess)
+        .toEqual({ mode: 'user_links_only', allowedUrls: [], reads: [] });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reads only the current user links and forwards the same list to the API with web search off', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const page = 'https://example.org/score?edition=1';
+    const image = 'https://images.example.net/score.png';
+    const other = 'https://example.org/score?edition=2';
+    const send = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.action === 'image') return Response.json({ observation: 'Printed music' });
+      return Response.json({ url: page, title: 'Score', text: 'Notes',
+        images: [{ url: 'https://example.org/derived.png' }] });
+    });
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url: other }))
+      .mockReturnValueOnce(respond('', 'readWebPage', { url: page + '#top' }))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      await expect(options.readers!.read('readWebPage', { url: page })).resolves.toContain('Notes');
+      await expect(options.readers!.read('readImage', { url: 'https://example.org/derived.png', focus: 'Read it' }))
+        .rejects.toThrow('Only links supplied in the current user message');
+      await expect(options.readers!.read('readImage', { url: image, page: other, focus: 'Read it' })).rejects.toThrow();
+      await expect(options.readers!.read('readImage', { url: image, focus: 'Read it' })).resolves.toContain('Printed music');
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+    });
+    try {
+      await expect(runConversationTurn(request(`Play [the score](${page}) and <${image}>`)))
+        .resolves.toMatchObject({ kind: 'execute' });
+      expect(send.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+        { action: 'page', url: page, allowedUrls: [page, image] },
+        { action: 'image', url: image, focus: 'Read it', allowedUrls: [page, image] },
+      ]);
+      const returned = anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content;
+      expect(returned).toContain('Only links supplied in the current user message');
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('gives the final reply the actual timeout for a user-provided link', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const url = 'https://example.org/score';
+    const send = vi.fn(async () => Response.json({ code: 'fetch_failed', error: 'UND_ERR_CONNECT_TIMEOUT' }, { status: 502 }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url }))
+      .mockReturnValueOnce(respond('I could not read the score.'))
+      .mockReturnValueOnce(respond('The link timed out.'));
+    try {
+      await expect(runConversationTurn(request(`Read ${url}`))).resolves.toMatchObject({ text: 'The link timed out.' });
+      const replyRequest = anthropicStreamMock.mock.calls.at(-1)![0];
+      expect(JSON.parse(replyRequest.messages.at(-1).content).sessionResult.webAccess)
+        .toEqual({ mode: 'user_links_only', allowedUrls: [url], reads: [{ url, kind: 'page', outcome: 'timeout' }] });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('continues to expose attachment analysis without exposing public image URLs', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const image = {
+      id: 'score', name: 'score.jpg', path: 'owner/score.jpg', mimeType: 'image/jpeg',
+      size: 100, width: 100, height: 100, publicUrl: 'https://storage.test/score.jpg',
+    };
+    const send = vi.fn(async () => Response.json({ choices: [{ message: { content: 'Printed music' } }] }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { images: [1], focus: 'Read it' }))
+      .mockReturnValueOnce(respond('Printed music'))
+      .mockReturnValueOnce(respond('Printed music'));
+    try {
+      await runConversationTurn(request('What is in this attachment?', { images: [image] }));
+      const schema = anthropicStreamMock.mock.calls[0][0].tools.find((tool: { name: string }) => tool.name === 'readImage');
+      expect(Object.keys(schema.input_schema.properties)).toEqual(['focus', 'images']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith('/api/official/v1/chat/completions', expect.anything());
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('takes plain text without a tool call as the answer, with no reply tool offered or call forced', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('Hi there.'))
+      .mockReturnValueOnce(respond('Hi there.'));
+    await expect(runConversationTurn(request('Hello'))).resolves.toMatchObject({ kind: 'reply' });
+    const routerRequest = anthropicStreamMock.mock.calls[0][0];
+    expect(routerRequest.tool_choice).toBeUndefined();
+    expect(routerRequest.tools.map((tool: { name: string }) => tool.name)).not.toContain('reply');
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 });

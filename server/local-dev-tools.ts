@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Plugin } from 'vite';
+import { PROMPT_EDITOR_API, PROMPT_EDITOR_PATH } from '../shared/prompt-editor';
+import { createPromptEditor } from './prompt-editor';
 
 const execFileAsync = promisify(execFile);
 
@@ -13,6 +15,7 @@ function logError(message: string, error: unknown) {
   console.error(`[local-dev-tools] ${message}`, cause);
 }
 const toolPaths = new Set([
+  PROMPT_EDITOR_PATH, PROMPT_EDITOR_PATH + '/',
   '/local-tools', '/local-tools/',
   '/local-tools/prompt-compare', '/local-tools/prompt-compare/',
   '/local-tools/conversation-preview', '/local-tools/conversation-preview/',
@@ -41,6 +44,18 @@ export function localDevTools(): Plugin {
     apply: 'serve',
     configureServer(server) {
       const root = server.config.root;
+      const promptEditor = createPromptEditor(root, path => {
+        if (!server.config.configFileDependencies.includes(path)) return undefined;
+        // Vite restarts and closes active sockets when a config dependency changes.
+        // Finish this save first, then reload the affected local handler.
+        server.watcher.unwatch(path);
+        return () => setTimeout(() => {
+          void server.restart().catch(error => {
+            server.watcher.add(path);
+            logError('Unable to reload the edited prompt handler', error);
+          });
+        }, 100);
+      });
       const versionsDir = resolve(root, 'src/prompts/versions');
       server.middlewares.use(async (req, res, next) => {
         const url = new URL(req.url ?? '/', 'http://localhost');
@@ -48,6 +63,7 @@ export function localDevTools(): Plugin {
         const isPromptApi = url.pathname.startsWith('/api/local/prompts/');
         if (!isToolsPage && !isPromptApi) return next();
         if (!isLocalRequest(req)) return respond(res, 403, 'text/plain; charset=utf-8', '仅允许本机访问本地调试工具。');
+        if (url.pathname === PROMPT_EDITOR_API) return promptEditor(req, res, url);
         if (req.method !== 'GET') return respond(res, 405, 'text/plain; charset=utf-8', '仅支持 GET。');
 
         if (url.pathname === '/api/local/prompts/versions') {

@@ -223,3 +223,14 @@ it('gives both models English categories, descriptions and associations',async()
  expect(JSON.stringify(messages.map(m=>m.slice(1)))).not.toMatch(/[㐀-鿿]/);
  expect(result.ok && result.candidates[0]).toMatchObject({category:'Piano',overview:'Soft keys',description:'Soft piano',associations:['felt']});
 });
+
+it('sends only the retrieval prompt for the requested locale',async()=>{
+ mockCatalog();
+ const {createSampleRetriever}=await import('../sample-retriever');
+ const {SAMPLE_GUIDE_SEARCH_PROMPT}=await import('../../prompts/sample-search');
+ const chat=vi.fn<LLMCaller['chatWithTools']>(async m=>m.length===3 ? expand() : reply());
+ await createSampleRetriever({chatWithTools:chat},{locale:'en'})({queries:[{id:'keys',query:'piano'}]});
+ await createSampleRetriever({chatWithTools:chat})({queries:[{id:'keys',query:'piano'}]});
+ expect(chat.mock.calls[0][0][0].content).toBe(SAMPLE_GUIDE_SEARCH_PROMPT.en);
+ expect(chat.mock.calls[2][0][0].content).toBe(SAMPLE_GUIDE_SEARCH_PROMPT.zh);
+});

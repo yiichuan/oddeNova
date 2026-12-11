@@ -3,6 +3,7 @@ import { loadSampleCatalog } from '../lib/sample-search';
 import { createSampleGuide, loadGenreEnglish, loadSampleEnglish, loadSampleGenres, loadSampleOverviews } from '../lib/sample-guide';
 import { SAMPLE_GUIDE_RESULT_TOOL, READ_SAMPLE_DETAILS_TOOL, resolveModelSearchResults } from '../lib/sample-model-candidates';
 import { SAMPLE_GUIDE_SEARCH_PROMPT } from '../prompts/sample-search';
+import type { PromptLanguage } from '../prompts/modules/types';
 import { parseSampleSearchInput, type SampleBatchQuery } from '../lib/sample-search-batch';
 
 /** A fresh, tool-scoped conversation per lookup; never shares the composition history. */
@@ -10,6 +11,8 @@ export function createSampleRetriever(llm: LLMCaller, options: {
   signal?: AbortSignal;
   onUsage?: (usage: LLMUsage) => void;
   timeoutMs?: number;
+  /** Language of the retrieval prompt sent; only that language's text reaches the model. */
+  locale?: PromptLanguage;
 } = {}) {
   let context: ReturnType<typeof createSampleGuide> | undefined;
   return async (input: SampleBatchQuery) => {
@@ -27,7 +30,7 @@ export function createSampleRetriever(llm: LLMCaller, options: {
     context ??= createSampleGuide(catalog, overviews, english);
     const lookup = context.startLookup(styles, genres, genreEnglish);
     const messages: ChatMsg[] = [
-      {role:'system',content:SAMPLE_GUIDE_SEARCH_PROMPT},
+      {role:'system',content:SAMPLE_GUIDE_SEARCH_PROMPT[options.locale ?? 'zh']},
       {role:'user',content:context.guide,cachePrefix:true},
       {role:'user',content:JSON.stringify({
         queries,

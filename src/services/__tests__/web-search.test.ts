@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type OpenAI from 'openai';
-import { createDeepSeekWebSearcher, sourcesFrom, supportsWebSearch } from '../web-search';
+import { createDeepSeekWebSearcher, sourcesFrom } from '../web-search';
 
 describe('sourcesFrom', () => {
   it('keeps cited pages in order without duplicates', () => {
@@ -18,15 +18,6 @@ describe('sourcesFrom', () => {
     expect(sourcesFrom({ server_tool_calls: [{ calls: [
       { sources: [{ url: 'https://c.example', title: 'C' }, { url: 'javascript:alert(1)', title: 'bad' }] },
     ] }] })).toEqual([{ url: 'https://c.example', title: 'C' }]);
-  });
-});
-
-describe('supportsWebSearch', () => {
-  it('is offered for DeepSeek and the official DeepSeek proxy only', () => {
-    expect(supportsWebSearch({ provider: 'deepseek' })).toBe(true);
-    expect(supportsWebSearch({ provider: 'official' })).toBe(true);
-    expect(supportsWebSearch({ provider: 'anthropic' })).toBe(false);
-    expect(supportsWebSearch({ provider: 'openai' })).toBe(false);
   });
 });
 

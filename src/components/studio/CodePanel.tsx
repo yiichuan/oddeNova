@@ -1,4 +1,4 @@
-import { type ComponentPropsWithoutRef, type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DownloadIcon,
@@ -31,6 +31,7 @@ import {
 import { useExportPopoverController, type ExportParams } from '../../hooks/useExportPopoverController';
 import type { Session } from '../../hooks/useSessions';
 import type { ChatMessage } from '../../hooks/useChat';
+import ControlHoverButton from './ControlHoverButton';
 import ControlHoverLabel from './ControlHoverLabel';
 import { anchorAbove, type ControlHoverLabelAnchor } from './control-hover-anchor';
 import ControlBarParticles from './ControlBarParticles';
@@ -311,58 +312,6 @@ function PlaybackKeyGlyph({ isPlaying, isStarting, size }: {
 
 const PLAY_KEY_TOOLTIP_DELAY_MS = 1000;
 
-function PlaybackControlButton({
-  label,
-  shortcutLabel,
-  hoverDelayMs = 0,
-  children,
-  ...buttonProps
-}: ComponentPropsWithoutRef<'button'> & { label: string; shortcutLabel?: string; hoverDelayMs?: number }) {
-  const [pointerAnchor, setPointerAnchor] = useState<ControlHoverLabelAnchor | null>(null);
-  const [focusAnchor, setFocusAnchor] = useState<ControlHoverLabelAnchor | null>(null);
-  const pointerTimer = useRef<number | undefined>(undefined);
-  const cancelPointerReveal = useCallback(() => {
-    window.clearTimeout(pointerTimer.current);
-    pointerTimer.current = undefined;
-  }, []);
-
-  useEffect(() => cancelPointerReveal, [cancelPointerReveal]);
-
-  return (
-    <>
-      <button
-        type="button"
-        {...buttonProps}
-        aria-label={label}
-        onPointerEnter={(event) => {
-          if (event.pointerType === 'touch') return;
-          const button = event.currentTarget;
-          cancelPointerReveal();
-          if (hoverDelayMs === 0) {
-            setPointerAnchor(anchorAbove(button));
-          } else {
-            pointerTimer.current = window.setTimeout(() => {
-              pointerTimer.current = undefined;
-              setPointerAnchor(anchorAbove(button));
-            }, hoverDelayMs);
-          }
-        }}
-        onPointerLeave={() => {
-          cancelPointerReveal();
-          setPointerAnchor(null);
-        }}
-        onFocus={(event) => {
-          if (event.currentTarget.matches(':focus-visible')) setFocusAnchor(anchorAbove(event.currentTarget));
-        }}
-        onBlur={() => setFocusAnchor(null)}
-      >
-        {children}
-      </button>
-      <ControlHoverLabel anchor={pointerAnchor ?? focusAnchor} label={label} shortcutLabel={shortcutLabel} />
-    </>
-  );
-}
-
 function PlaybackModeButton({
   mode,
   onToggle,
@@ -386,7 +335,7 @@ function PlaybackModeButton({
       : 'h-8 w-8 text-control-icon hover:text-control-icon-hover';
 
   return (
-    <PlaybackControlButton
+    <ControlHoverButton
       label={label}
       onClick={(event) => {
         // A pointer click should leave Space available to the studio transport.
@@ -397,7 +346,7 @@ function PlaybackModeButton({
       className={`flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${size}`}
     >
       <Icon size={mobile ? 13 : 16} />
-    </PlaybackControlButton>
+    </ControlHoverButton>
   );
 }
 
@@ -1131,7 +1080,7 @@ export default function CodePanel({
             className="code-panel-transport relative z-10 flex items-center justify-center py-[6px]"
             style={{ marginLeft: 'var(--code-panel-play-button-offset)' }}
           >
-            <PlaybackControlButton
+            <ControlHoverButton
               onClick={handlePlayClick}
               data-onboarding-target="play"
               disabled={playKeyDisabled}
@@ -1144,7 +1093,7 @@ export default function CodePanel({
               aria-disabled={isStarting || undefined}
             >
               <PlaybackKeyGlyph isPlaying={isPlaying} isStarting={isStarting} size={16} />
-            </PlaybackControlButton>
+            </ControlHoverButton>
 
             {/* Live update: re-evaluates the edited code into the pattern that
                 is already running, so a change lands on the next cycle instead
@@ -1396,7 +1345,7 @@ export default function CodePanel({
               play key's widened reach wins the few pixels it shares with the
               seek track's start. */}
           <div className={`relative ${guidePlay ? 'z-20' : 'z-10'} flex shrink-0 items-center`}>
-            <PlaybackControlButton
+            <ControlHoverButton
               onClick={handlePlayClick}
               data-onboarding-target="play"
               disabled={playKeyDisabled}
@@ -1411,7 +1360,7 @@ export default function CodePanel({
               aria-disabled={isStarting || undefined}
             >
               <PlaybackKeyGlyph isPlaying={isPlaying} isStarting={isStarting} size={13} />
-            </PlaybackControlButton>
+            </ControlHoverButton>
 
             {!guidePlay && (
               <PlaybackModeButton mode={playbackMode} onToggle={onTogglePlaybackMode} mobile />

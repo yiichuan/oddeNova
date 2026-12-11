@@ -116,7 +116,7 @@ async function runOnce(take: number) {
     instruction: brief,
     initialCode: '',
     locale: 'zh',
-    systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT,
+    systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT.zh,
     delegated: true,
     llm: music,
     sampleSearch: createSampleRetriever(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' } })),

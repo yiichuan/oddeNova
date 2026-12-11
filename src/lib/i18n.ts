@@ -600,11 +600,7 @@ const S: Record<string, readonly [string, string]> = {
     "This section hasn't been translated into Chinese yet — the content below links to the original page on strudel.cc.",
   ],
   openOriginalPage:  ['打开原文页面 ↗', 'Open original page ↗'],
-  // Thinking level
-  thinkingLevel:        ['思考强度', 'Thinking level'],
-  thinkingLevelLow:     ['轻', 'Low'],
-  thinkingLevelMedium:  ['中', 'Medium'],
-  thinkingLevelHigh:    ['高', 'High'],
+  webSearch:            ['联网搜索', 'Web search'],
   // First-run guide (src/onboarding/)
   navOnboarding:              ['新手指引', 'Getting started'],
   onboardingPracticeTitle:    ['我的第一次创作', 'My first creation'],

@@ -11,7 +11,7 @@ import Sidebar from '../Sidebar';
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 // Provide localStorage mock for happy-dom (Sidebar renders ChatInput, which
-// mounts ThinkingLevelControl and reads localStorage on mount)
+// reads the web search preference on mount)
 if (!globalThis.localStorage) {
   const store: Record<string, string> = {};
   Object.assign(globalThis, {

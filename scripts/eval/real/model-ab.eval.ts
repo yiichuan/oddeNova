@@ -144,7 +144,7 @@ async function runSession(brief: typeof BRIEFS[number], arm: Arm): Promise<Omit<
       instruction: JSON.stringify({ task: brief.task, waveformAvailable: false }),
       initialCode: '',
       locale: 'zh',
-      systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT,
+      systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT.zh,
       delegated: true,
       llm: music,
       sampleSearch: createSampleRetriever(createOpenAICaller({ ...deepseek, model: 'deepseek-flash', maxTokens: 8000, deepseekThinking: { effort: 'low' } })),

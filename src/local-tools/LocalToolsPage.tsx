@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AGENT_WORKFLOW_PATH, CONVERSATION_PREVIEW_PATH, isLoopbackHost } from '../lib/routes';
+import { AGENT_WORKFLOW_PATH, CONVERSATION_PREVIEW_PATH, PROMPT_EDITOR_PATH, isLoopbackHost } from '../lib/routes';
 import './local-tools.css';
 
 type PromptVersions = { versions: string[]; active: string | null };
@@ -13,6 +13,11 @@ const tools = [
     title: '采样库',
     description: '浏览、试听采样，管理类别与听感标注。',
     href: '/sample-library',
+  },
+  {
+    title: '提示词编辑',
+    description: '按分类浏览提示词，中英文对照编辑，保存到项目文件。',
+    href: PROMPT_EDITOR_PATH,
   },
   {
     title: '提示词版本比较',

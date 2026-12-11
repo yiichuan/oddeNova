@@ -31,7 +31,7 @@ This sheet holds the mental model, the notation and the writings that most often
 
 ### Harmony (a toolbox, use as needed)
 - `chord("<...>/N")` gives a progression, `.dict("ireal")` picks a voicing dictionary, `.voicing()` produces concrete notes, `.anchor("c5")`, `.mode("root:g2")` and `.offset(n)` shape register and inversion; store `chord(...).dict("ireal")` in `let chords` for layers to derive from. Chord content, count and harmonic rhythm all follow the musical goal.
-- When writing a score, harmony and accompaniment are written note by note in the score; these functions serve generative parts written directly in Strudel (see part 3 of "Composition and arrangement").
+- When writing a score, harmony and accompaniment are written note by note in the score; these functions serve generative parts written directly in Strudel (see part 5 of "Composition and arrangement").
 
 ### Tracks written directly (noise, effects, texture)
 - Pitched parts go in the score and drums and percussion in the drum grid, with their variation written out bar by bar. What is left to write directly in Strudel is sound that is neither pitched nor drummed (ambient noise, effects, risers), and its variation goes into the mini-notation: `<a b c>` advances one step per cycle; **nesting** `<a <b c>>` makes the inner step advance only when its turn comes, so the true period is the LCM of the layers.

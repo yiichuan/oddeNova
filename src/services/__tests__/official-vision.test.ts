@@ -6,7 +6,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('uses the score role settings when a connection failure switches to direct Qwen', async () => {
+it('uses the image role settings when a connection failure switches to direct Qwen', async () => {
   vi.stubEnv('OPENROUTER_API_KEY', 'router-secret');
   vi.stubEnv('OFFICIAL_VISION_API_KEY', 'vision-secret');
   vi.stubEnv('OFFICIAL_VISION_BASE_URL', 'https://vision.test/compatible-mode/v1/');
@@ -17,19 +17,19 @@ it('uses the score role settings when a connection failure switches to direct Qw
   vi.stubGlobal('fetch', send);
   const messages = [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,test' } }] }];
   await expect(runOfficialVision({
-    role: 'score', messages, maxTokens: 8192,
+    role: 'image', messages, maxTokens: 8192,
     settings: {
-      models: { score: { model: 'openrouter:qwen/score', providers: ['alibaba'] } },
-      visionFallbacks: { score: { model: 'qwen:qwen-score' } },
+      models: { image: { model: 'openrouter:qwen/vision', providers: ['alibaba'] } },
+      visionFallbacks: { image: { model: 'qwen:qwen-vision' } },
       changes: {}, maxTokens: 4000,
     },
   })).resolves.toBe('Bar 1: C4:1');
   expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject({
-    model: 'qwen/score', provider: { order: ['alibaba'], allow_fallbacks: false }, max_tokens: 4000,
+    model: 'qwen/vision', provider: { order: ['alibaba'], allow_fallbacks: false }, max_tokens: 4000,
   });
   expect(send.mock.calls[1][0]).toBe('https://vision.test/compatible-mode/v1/chat/completions');
   expect(send.mock.calls[1][1].headers.Authorization).toBe('Bearer vision-secret');
-  expect(JSON.parse(send.mock.calls[1][1].body)).toMatchObject({ model: 'qwen-score', messages, max_tokens: 4000 });
+  expect(JSON.parse(send.mock.calls[1][1].body)).toMatchObject({ model: 'qwen-vision', messages, max_tokens: 4000 });
 });
 
 it('stops if the caller cancels during the primary request', async () => {

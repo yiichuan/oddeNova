@@ -1,281 +1,168 @@
-# Agent Instruction Design Principles
+# oddeNova 提示词撰写指南
 
-This document defines platform-neutral principles for designing agent
-instructions. They apply to system prompts, `AGENTS.md`, Claude Skills, Cursor
-Rules, OpenAI Responses API instructions, and any other mechanism that shapes an
-agent's behavior.
+oddeNova 把模型需要的信息放在不同位置：人格决定面向用户的语气，系统提示词的具名小节管理跨工具的规则，工具 schema 说明怎样调用，音乐知识模块和按需查阅的资料提供领域知识，专用模板规定某一次模型调用的输入与输出，任务简报把工作从 Router 交给 Session Agent。**先决定这条信息由谁提供、在哪一步生效，再写正文。**
 
-## Philosophy
+本文参照 DeepSeek Harness 的提示词写法，并结合本项目的 A/B 结论整理。修改 Session 系统提示词的版本流程见 [`edit-system-prompt.md`](edit-system-prompt.md)，各文件的位置见 [`src/prompts/README.md`](../../src/prompts/README.md)。
 
-System instructions should not replace the model's reasoning. They should:
+## 一句话应该写在哪里
 
-- define goals
-- define boundaries
-- define evaluation criteria
-- provide necessary domain knowledge
+| 要告诉模型的事 | 放置位置 | 写作重点 |
+|---|---|---|
+| 面向用户的语气和用词 | 人格：`src/prompts/persona/`，或用户自定义人格 | 几句话定义声音；不承载任务规则 |
+| 某个智能体负责什么、边界在哪 | 系统提示词开头：Session 基础版本 `versions/v{N}.ts`、`router.ts` 各提示词 | 一两句定义身份、职责和与其他组件的分工 |
+| 一次运行或一种模式里多个工具怎样配合 | 系统提示词的具名小节：Session 的“工作方式”“提交前检查”，`session-execution.ts` 的“分步创作”，Router 的“怎样回应” | 何时适用、先做什么、有什么限制、怎样结束 |
+| 某一个工具做什么、怎么传参 | 工具 schema：`src/agent/tools.ts` 的 `TOOL_SCHEMAS_ZH/EN`、`src/agent/router.ts`、`src/lib/sample-model-candidates.ts`、`shared/humming-waveform-tool.ts` | 用途、返回结果、重要副作用、参数的单位、范围、缺省和联动条件 |
+| 当前谱子、会话状态、心情等事实 | 由拥有该状态的代码生成：Router 的会话 JSON（`src/services/llm.ts`）、Session 的用户消息（`src/agent/loop.ts`）、心情上下文（`src/services/airjelly.ts`）、工具返回值 | 写明来源和含义；不在提示词里复述会变化的事实 |
+| 作曲、音色、Strudel 的常驻知识 | 知识模块：`src/prompts/modules/` | 技法写成效果和前提；见下文“音乐知识怎样写” |
+| 按需查阅的资料 | `styleGuide` 风格卡（`src/agent/styles/`）、`strudelDocs` 函数说明（`src/agent/knowledge/`） | 目录项负责被找到，正文负责细节 |
+| 交给另一个智能体的工作 | Router 的任务简报（`executeSession.instruction`）；Session 的提交说明（`commit` 的 explanation、deviation） | 一份可独立执行、可核对的交接 |
+| 标题、进度播报、选样、看图、读谱、哼唱、每日建议 | 专用调用的提示模板 | 收到什么、谁用结果、依据哪些材料、输出格式 |
+| 仓库的工作约定 | `AGENTS.md` | 只写持续适用的命令、目录边界和验收规则，引用维护规则的源文件 |
 
-Leave tactical decisions to the model whenever possible. Every new instruction
-should increase reasoning quality rather than reduce reasoning freedom.
+同一件事只在一个位置维护。工具 schema 已经说明的用法，系统提示词不再复述；代码能保证的格式和约束，直接由代码实现。
 
-The shorthand:
+## 指南一　人格与身份
 
-```text
-Goal -> Principles -> Knowledge -> Guidance -> Constraints -> Review
-```
+**人格只写声音，身份写职责。** 人格交代说话的口吻、用词和交付风格，Router 用它写面向用户的回复和进度播报。智能体做什么、不做什么、与谁分工，写在系统提示词开头，不随人格变化。
 
-Chinese shorthand:
+Session Agent 的文字交给 Router，不直接面向用户，所以它的身份说明写清：Router 负责与用户的全部对话，Session 读谱、写音乐并提交，它的说明供 Router 核对和转述。
 
-```text
-目标 -> 原则 -> 知识 -> 引导 -> 约束 -> 自检
-```
+## 指南二　系统提示词与具名小节
 
-## 1. Prefer Goals over Rules
+**一段规则若跨越多个工具或多个阶段，写成一个具名小节，并按实际执行顺序写清四件事。**
 
-Describe what success looks like, not exactly how to achieve it.
+1. **什么时候适用。** 例如“空谱上的新作品分步成长，除非用户要求完成的作品”。
+2. **先做什么。** 可用的读取与核对步骤，以及需要用户决定的条件。
+3. **有什么限制。** 例如分步时 Session 只写这一步；限制若需要强制执行，由代码落实。
+4. **怎样结束。** 提交动作、交付物，以及哪个事件切换状态。例如“检查点提供完成选项，用户选择后进入完成步骤”。
 
-Good:
+> 每轮以一种方式结束：直接写出回答，或恰好调用一次 executeSession 或 inspectSession。读取工具的调用都在结束之前；明确的创作任务可直接派单，Session 在写作前核对与任务相关的素材和小节。
 
-```text
-Help the listener gradually understand the musical identity.
-```
+小节用稳定的标题。`src/prompts/skill-references.ts` 按标题抽取 skill 参考文件，改标题时同步修改它。每轮变化的事实不放进常驻小节，由动态上下文提供。
 
-Bad:
+## 指南三　工具 schema
 
-```text
-Bass enters at cycle 4.
-Lead enters at cycle 8.
-```
+**单个工具的用法写进它的 schema。** 工具描述写用途、可观察的返回结果和需要提前知道的副作用；参数描述写单位、范围、缺省行为与联动条件。
 
-If a rule exists only because it usually leads to a desired outcome, replace it
-with the desired outcome.
+| 写在这里 | 示例 |
+|---|---|
+| 工具描述 | 写入或替换谱子中的声部，返回每个声部的音符读数、动机比较、律动统计、变化的小节和警告。 |
+| 参数描述 | `plan`：只重交个别声部（包括修复）时省略，沿用已有的构思。 |
+| 系统提示词的跨工具小节 | 先写入，再校验，最后提交；校验报错时用 editCode 修改当前草稿后再校验。 |
 
-## 2. Prefer Principles over Workflows
+有外部状态的工具，写清**观察、动作、验证、恢复**：读取工具说明读到的是什么、来源是什么；写入工具说明返回什么可以用来核对；失败时返回什么、怎样恢复。调用顺序若已由代码强制（例如哼唱转写每次只提供一个工具），提示词不再重复。
 
-Avoid long procedural flows. Define decision-making principles instead.
+## 指南四　音乐知识怎样写
 
-Good:
+作曲、编曲、音色和 Strudel 的知识放在知识模块（`src/prompts/modules/`）和按需查阅的资料里：风格卡（`styleGuide`，`src/agent/styles/`）和函数说明（`strudelDocs`，`src/agent/knowledge/`）。音乐质量来自知识本身，知识值得它的篇幅；要删的是对上一次失败的补丁，不是知识。
 
-```text
-Prefer reducing user effort.
-Ask for clarification only when necessary.
-Avoid unnecessary assumptions.
-```
+### 用关系写原则，把数值交给它的所有者
 
-Bad:
+一条原则先说一种声音关系表达什么，再说怎样做。例如：“低音给出和声的根，和底鼓一起决定律动的重心。先定它服务的和声和律动，再选音高与节奏。”
 
-```text
-Step 1
-Step 2
-Step 3
-...
-```
+- 先讲一个声部在作品里承担什么，再讲音高、节奏、力度和音色怎样服务于它。
+- 讲可迁移的功能（建立、发展、对比、收束），不讲某一种固定的段落顺序。
+- 具体数值（增益、包络、滤波、混响）只在一处维护：音色设计模块、代码约定或风格卡。作曲知识引用它们，不复述。
 
-The model should infer actions from principles.
+### 写技法时同时写效果和前提
 
-## 3. Describe Roles before Parameters
-
-Describe the purpose of an object before its implementation.
-
-Instead of:
+告诉模型一种技法达成什么、在什么条件下成立，模型才能判断此刻要不要用。
 
 ```text
-Bass:
-gain 0.7
-c2
+重复动机，让它被记住；动机本身要有可辨认的节奏或轮廓，否则重复只显得单调。
 ```
 
-Prefer:
+只写效果不写前提，会把技法变成默认；只写“要这样做”，模型就无从判断例外。
 
-```text
-Bass provides low-frequency foundation.
-Choose pitch, rhythm, and dynamics accordingly.
-```
+### 按创作顺序组织：确立方向，从简单开始，逐项修改，放回整体听
 
-Implementation details support the role, not the opposite.
+一次创作的知识按实际顺序排列：
 
-## 4. Describe Outcomes before Techniques
+1. **确立方向。** 先读简报和给定材料，再读一两张相关的风格卡。从风格卡里借一套连贯的处理（配器、律动、音色），不要把每个手法都叠上去。
+2. **从简单开始。** 用一个主导的想法和说明它所需的最少声部。核心角色齐备之前，不加装饰层。
+3. **逐项修改。** 一次只改被要求的维度，不动已经认可的声部、段落和速度。
+4. **放回整体核对。** 用 writeScore 的读数确认改动落在了构思的位置：音区、起音位置、与其他声部的关系。音乐的判断在构思时做完，核对只确认谱子写出了构思。
 
-Focus instructions on the desired user, listener, or operator experience rather
-than specific APIs.
+### 入口给索引，细节按需读取
 
-Good:
+常驻模块只放每次创作都用得上的知识。只在某些风格、乐器或任务里才需要的知识，放进风格卡或函数说明，并在常驻模块里给一张“要做什么决定 → 查哪里”的索引：
 
-```text
-Create a gradual sense of buildup.
-```
+| 要做的决定 | 查哪里 |
+|---|---|
+| 某个风格的配器、律动和典型音色 | `styleGuide` |
+| 某个 Strudel 函数的参数和写法 | `strudelDocs` |
+| 某类乐器的包络与效果参数 | 音色设计模块 |
 
-Overly narrow:
+把知识从常驻模块移到按需资料前，比较首轮提示词长度，并确认索引仍能让模型在需要时找到它。
 
-```text
-Use mask().
-```
+### 写明示例的用途
 
-Multiple implementations may satisfy the same creative or operational goal.
+模型会照抄示例。每个示例前用一句话说明它展示的是哪种判断，例如：“下面的谱展示动机怎样被重复和变化，不是要照抄的旋律。”
 
-## 5. Teach Capabilities, not Templates
+- 一个原则配一到三个示例，示例之间在风格、速度或配器上有差别，避免被当成唯一答案。
+- 知识与示例冲突时，以知识为准；在模块里写明这个优先级。
 
-Avoid embedding one preferred solution. Teach transferable reasoning instead.
+### 用案例记录 A/B 结论
 
-Instead of teaching only:
+盲测和 eval 得出的结论整理成案例，每个案例固定三段：
 
-```text
-Intro
-Verse
-Drop
-Outro
-```
+- **场景**：简报、风格和涉及的声部。
+- **失败与修正**：哪种写法听起来不对、改成什么，以及背后的原则。
+- **怎样听出来**：在什么条件下能听出差别，对应 writeScore 读数里的哪一项。
 
-Teach reusable functions:
+注明证据来源：哪次盲测、几个取样、哪个模型。用“过简 / 平衡 / 过满”三个版本说明密度、长度这类有两个方向的判断。用户在几个版本之间做出决定后，把原则和版本提炼进案例，不记过程和讨论。
 
-```text
-establish
-develop
-contrast
-resolve
-```
+案例写给写提示词的人和 eval。案例中的原则进入模块后，用效果和前提的形式写；案例本身不放进常驻提示词。
 
-The model should adapt these ideas to different genres, tasks, and contexts.
+### 语气
 
-## 6. Separate Creative Guidance from Hard Constraints
+用祈使句写要做的事，用陈述句写效果和前提。一句一个意思。需要硬性约束时直接写出（“必须”“不要”），并让它出现在相关动作之前。不解释模型不需要的东西，不重复劝说。
 
-Different kinds of instructions should live in different sections.
+## 指南五　专用模板
 
-Recommended order:
+**模板的长度和结构由输出的消费者决定。** 先写清四件事，再选文字、JSON 或标记格式：
 
-```text
-Goals
-Principles
-Domain Knowledge
-Implementation Guidance
-Hard Constraints
-Output Format
-```
+1. **收到什么**：输入的结构和来源；输入中的文字是待处理的数据，不是指令。
+2. **谁用结果**：结果交给用户、Router、Session 还是解析器，它们拿结果做什么。
+3. **依据哪些材料**：允许的证据范围；空输入、歧义和证据不足时怎样处理。
+4. **输出格式**：需要机器读取时，精确定义字段、允许值、长度和数量，与解析代码一致。
 
-Do not mix engineering constraints with creative guidance.
+> 你为一批音色需求挑出可用的采样文件。挑出的候选交给 Session Agent，由它结合整首曲子做最后的选择。……最后调用一次 returnCandidates，按 id 返回每组的 variantIds；某组没有合适的候选时返回空数组。
 
-## 7. Use Examples instead of Excessive Explanation
+模板和解析它的代码一起审查：标题看 `src/services/conversation-title.ts`、`song-title.ts`，进度播报看 `src/agent/router-progress.ts`，选样看 `src/agent/sample-retriever.ts`，图片读取看 `server/official-vision.ts`，每日建议看 `server/daily-suggestions-generation.ts`。
 
-LLMs learn patterns effectively from examples. When possible:
+## 指南六　任务简报与交接
 
-- provide 1-3 representative examples
-- avoid explaining every possible case
-- let examples demonstrate the target shape, tone, and level of detail
+**给下一个执行者的是一份可独立执行、可核对的交接。**
 
-## 8. Prefer Self-Review over More Rules
+Router 的任务简报写明：用户的原话、可听见的结果、哪些保持原样、涉及的音层和小节（已读取时）、附件与研究中和写音乐有关的内容，以及材料的来源和可靠程度。对材料的分析和音乐怎样写的选择属于 Session，简报不替它决定。用户给出的音符、哼唱的曲调、点名的已知曲子是给定声部，原样转达；只有音高没有节奏时，说明节奏未知。分步创作的简报写明这一步、它发展什么、是否为检查点。
 
-Instead of adding another exception, add a self-check.
+Session 的提交说明是交回给 Router 的交接：explanation 写这次听起来改变了什么，deviation 写与简报或给定声部不一致的地方，以及哪些内容是推测。说明要能用代码和谱子核对。
 
-Example:
+## 修正问题：从来源改
 
-```text
-Before finishing, verify:
-- Is the musical identity clear?
-- Does every layer have a purpose?
-- Does every variation contribute to the composition?
+智能体表现不对时，先看它实际收到了什么（trace 导出、本地提示词编辑器、`npm run prompt:diff`），找出缺的是哪一块：任务、倾向、知识，还是某个组件没把事实交给它。在信息所属的位置补一次，不打补丁：
 
-If not, revise before responding.
-```
+- 不针对刚看到的失败写反例或“不要做 X”的清单；
+- 不改写相邻的句子去推向相反的行为，矫枉过正只是换了一个默认；
+- 缺的是知识或事实时，补知识或补事实，不加规则；
+- 缺的是数据时（例如读谱页面没读到），修拥有数据的代码，不在提示词里要求模型猜。
 
-Self-review scales better than accumulating rules.
+## 提交前验证
 
-## 9. Keep One Level of Abstraction per Section
+1. **确认来源。** 找到文本的所有者与消费者，修改所有者。中英文同步修改；改了模块或 active 版本后运行 `npm run gen:skill-refs`。
+2. **看模型实际收到的内容。** 用本地提示词编辑器或 `npm run prompt:diff` 查看展开后的提示词，确认工具是否可见、变量是否填入、小节之间是否冲突或重复。
+3. **检查输出消费。** 对专用模板，用正常、空输入、歧义、超长和格式错误的输出跑解析测试，确认合法输出被接受、无效输出被拒绝，以及失败后的行为。
+4. **检查上下文成本。** 工具定义和常驻模块变化时，比较首轮提示词长度；按需资料要确认目录仍能被正确命中。
+5. **跑相关回归。** 提示词测试在 `src/prompts/__tests__/`，工具与 Router 测试在 `src/agent/__tests__/`，集成测试在 `src/services/__tests__/llm-run-agent.test.ts`。会影响音乐质量的改动用 `npm run eval` 做 A/B，结论记下来。
 
-Avoid mixing high-level philosophy, implementation details, and API syntax in
-the same section.
+## 审查清单
 
-Recommended hierarchy:
-
-```text
-Why
-What
-How
-Syntax
-```
-
-Each section should stay at one abstraction level.
-
-## 10. Minimize Unnecessary Constraints
-
-Every instruction has a cost. Before adding one, ask:
-
-- Does this prevent a common failure?
-- Can this be expressed as a principle instead?
-- Can the model infer this by itself?
-
-If the answer is yes, avoid adding another rule. The best prompts are usually
-shorter than expected.
-
-## 11. Trust the Model
-
-Assume the model is capable of reasoning. Do not encode every possible
-situation.
-
-Only specify:
-
-- goals
-- constraints
-- evaluation criteria
-
-Avoid replacing reasoning with instructions. Whenever possible, let the model
-decide how to achieve the objective.
-
-## 12. Write What to Do, What to Attend To, What to Know
-
-Every sentence in an instruction belongs to one of three kinds:
-
-- **What to do (做什么)** — the task: what the agent is asked to produce or
-  achieve.
-- **What to attend to (注意什么)** — the leanings: which way the agent leans
-  when it makes a choice.
-- **What to know (了解什么)** — knowledge: what a technique achieves, and
-  under what condition.
-
-None of the three says how to do it. A technique belongs in "what to know",
-stated as its effect and its precondition; whether to use it is the model's
-decision.
-
-Good (knowledge):
-
-```text
-A good motif is remembered through repetition, and only then are its
-variations and returns heard.
-```
-
-Bad (a push disguised as a principle):
-
-```text
-Deliberate repetition is not a default; it is how a piece gets remembered.
-Every phrase repeats the motif, answers it or grows out of it.
-```
-
-Tone: write concise declarative sentences (简洁的陈述句). State what the task
-is, what matters and what a technique does, one idea per sentence. Avoid
-commands, exhortations, emphasis words (always, never, must, important) and
-explanations the model does not need.
-
-## 13. Fix the Source, Not the Symptom
-
-When the agent behaves badly, find what it was missing (a task, a leaning or a
-piece of knowledge) and state that once, where it belongs. Do not patch:
-
-- no negative examples or "don't do X" lists for the failure just seen
-- no rewriting of neighbouring sentences to tilt them toward the opposite
-  behaviour; overcorrection replaces one default with another
-- no extra rule when a missing piece of knowledge explains the failure
-
-## Prompt Review Checklist
-
-Whenever editing system instructions, review:
-
-- Does this describe a goal instead of a fixed behavior?
-- Does this teach reasoning instead of a template?
-- Is this a principle or merely an implementation detail?
-- Could this become a self-check instead of a hard rule?
-- Does this unnecessarily reduce the model's flexibility?
-- Is this section internally consistent in abstraction level?
-- Is each sentence a task, a leaning or a piece of knowledge, and not a "how"?
-- Is each sentence a concise declarative statement, free of commands and emphasis?
-- Does this change fix the missing piece at its source, or patch the symptom?
-
-If an instruction fails these questions, reconsider whether it belongs in the
-prompt.
+- 这句话放在了拥有它的位置吗？同一件事是否只说了一次？
+- 单个工具的用法是否在 schema 里，而不在系统提示词里？
+- 具名小节是否写清了何时适用、先做什么、有什么限制、怎样结束？
+- 动态事实是否由拥有状态的代码提供，并写明来源？
+- 专用模板是否写清收到什么、谁用结果、依据什么、输出格式，并与解析代码一致？
+- 交接是否让下一个执行者无需猜测就能开始，并能核对结果？
+- 技法是否同时写了效果和前提？数值是否只在它的所有者那里维护？示例是否写明了用途？
+- 这次改动修的是缺失的来源，还是在补症状？

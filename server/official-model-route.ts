@@ -12,8 +12,7 @@
 // The model console (/console, server/console-store.ts) can set a role's model
 // too; a console setting comes before the environment variable. A role with
 // neither, an unknown role or no role keeps today's behaviour: the request goes
-// to DeepSeek as the client wrote it. Web search sends no role, so it always
-// reaches DeepSeek's own search.
+// to DeepSeek as the client wrote it. Web search has its own server-side routing.
 
 export const OFFICIAL_ROLES = ['router', 'session', 'samples', 'humming'] as const;
 export type OfficialRole = typeof OFFICIAL_ROLES[number];

@@ -1,5 +1,5 @@
 import './index.css'
-import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isSampleLibraryPath } from './lib/routes';
+import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isPromptEditorPath, isSampleLibraryPath } from './lib/routes';
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
@@ -19,8 +19,9 @@ loadEditorPreferences()
 consumeOddeNovaBridgeBootstrapHash()
 const localAgentWorkflow = import.meta.env.DEV && isAgentWorkflowPath() && isLoopbackHost(window.location.hostname);
 const localConversationPreview = import.meta.env.DEV && isConversationPreviewPath() && isLoopbackHost(window.location.hostname);
+const localPromptEditor = import.meta.env.DEV && isPromptEditorPath() && isLoopbackHost(window.location.hostname);
 const modelConsole = isConsolePath();
-if (!localAgentWorkflow && !localConversationPreview && !modelConsole) {
+if (!localAgentWorkflow && !localConversationPreview && !localPromptEditor && !modelConsole) {
   initializeAnalytics(zh ? 'zh-CN' : 'en');
   installAppErrorTelemetry();
 }
@@ -45,6 +46,12 @@ if (modelConsole) {
     import('./local-tools/AgentWorkflowPage'),
     initPersonaCache().catch(() => undefined),
   ]).then(([module]) => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localPromptEditor) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./local-tools/PromptEditorPage')
+    .then(module => root.render(<module.default />))
     .catch(error => root.render(entryErrorView(error)));
 } else if (import.meta.env.DEV && (isLocalToolsPath() || isPromptComparePath())) {
   const root = mountEntryRoot();

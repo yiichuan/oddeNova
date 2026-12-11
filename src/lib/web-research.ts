@@ -1,4 +1,11 @@
-import type { ScorePage } from '../../shared/score-reader.js';
+// Saved findings from older turns can still carry their original page metadata.
+interface LegacyScorePage {
+  url: string;
+  title: string;
+  notation?: string;
+  images: { url: string; alt?: string; width?: number; height?: number; about?: string }[];
+  imageNote?: string;
+}
 
 // What Router looked up on the web for one user message. It is saved on that
 // message, so later turns can still build on it.
@@ -13,7 +20,7 @@ export interface WebResearch {
   answer: string;
   sources: WebSource[];
   /** Score pages among the sources, read for their notation text and score images. */
-  scorePages?: ScorePage[];
+  scorePages?: LegacyScorePage[];
 }
 
 /** Earlier research offered to a later turn: the most recent searches. */
@@ -51,7 +58,7 @@ export function isWebSources(value: unknown): value is WebSource[] {
     && keys(source, ['title', 'url']) && text(source.title, 500) && httpUrl(source.url));
 }
 
-function isScorePage(value: unknown): value is ScorePage {
+function isLegacyScorePage(value: unknown): value is LegacyScorePage {
   return isRecord(value) && keys(value, ['url', 'title', 'notation', 'images', 'imageNote'])
     && httpUrl(value.url) && text(value.title, 500) && optionalText(value.notation) && optionalText(value.imageNote, 1000)
     && Array.isArray(value.images) && value.images.length <= MAX_ITEMS
@@ -65,7 +72,7 @@ export function isWebResearchList(value: unknown): value is WebResearch[] {
     && keys(item, ['query', 'answer', 'sources', 'scorePages'])
     && text(item.query, 1000) && text(item.answer) && isWebSources(item.sources)
     && (item.scorePages === undefined || (Array.isArray(item.scorePages) && item.scorePages.length <= MAX_ITEMS
-      && item.scorePages.every(isScorePage))));
+      && item.scorePages.every(isLegacyScorePage))));
 }
 
 /** The research of earlier turns, oldest first, keeping the latest search of each query. */

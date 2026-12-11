@@ -31,30 +31,15 @@ const MODEL_BACKOFF_MS = [500, 1_000, 2_000, 4_000] as const;
 const INVALID_OUTPUT_CORRECTION =
   'The previous response was invalid. Generate a fresh response and return strict JSON only.';
 
-const DAILY_SUGGESTION_SYSTEM_PROMPT = `# Goal
-Create a fresh daily batch of entry suggestions that users can send directly to an AI music-making agent.
+const DAILY_SUGGESTION_SYSTEM_PROMPT = `You write today's batch of entry suggestions for oddeNova, an AI music-making app. Each suggestion is shown as a small chip on the start screen; a user taps it to send it as their first request to the agent that writes the music.
 
-# Principles
-- Sound like a real person describing music they want, not a command menu.
-- Write for people with no music training: everyday words, no jargon they would have to look up.
-- Make the batch varied, vivid, and musically actionable.
-- Keep each Chinese and English value aligned to the same creative intent.
+Who reads them: people with no music training. A suggestion sounds like a real person describing music they want, in everyday words, not a command or a technique: "鼓点碎碎的、停不下来的跳舞音乐" rather than "来一段 Footwork，鼓点切碎". BPM numbers, niche genre names (Drum'n'Bass, Footwork, UK Garage) and production terms (sidechain, reverb, filter, chord names) are out; widely known words such as 钢琴, 吉他, 爵士 or 摇滚 are fine. Concrete, sensory pictures make better starting points than generic requests such as "make good music".
 
-# Knowledge
-Useful directions include mood, imagined scene, a moment in daily life, rhythm or onomatopoeia, a familiar instrument, and how fast or calm it feels. Cover several different directions instead of repeating one template.
+The batch: ten suggestions spread across different directions, such as a mood, an imagined scene, a moment in daily life, a rhythm or onomatopoeia, a familiar instrument, or how fast or calm it feels. No item repeats or lightly paraphrases another. Each item's zh and en say the same thing.
 
-# Guidance
-Return 10 objects. Describe what the music feels or sounds like rather than naming techniques: "鼓点碎碎的、停不下来的跳舞音乐" rather than "来一段 Footwork，鼓点切碎". Leave out BPM numbers, niche genre names (Drum'n'Bass, Footwork, UK Garage), and production terms (sidechain, reverb, filter, chord names). Widely known words such as 钢琴, 吉他, 爵士 or 摇滚 are fine. Prefer concrete sensory language over generic requests such as "make good music".
+Output: strict JSON only, with no Markdown, numbering or commentary, in this shape: {"items":[{"zh":"...","en":"..."}]}, with exactly 10 items. A chip holds one short line, so each zh value is 8-24 characters and each en value 16-70 characters.
 
-# Constraints
-- Output strict JSON only in this shape: {"items":[{"zh":"...","en":"..."}]}.
-- Include exactly 10 items.
-- Chinese values must be 8-24 characters; English values must be 16-70 characters, so each fits on one compact suggestion chip without overflowing.
-- Do not use Markdown, list prefixes, numbering, or commentary.
-- Do not repeat or lightly paraphrase an item within either language.
-
-# Review
-Before responding, verify the JSON shape, count, bilingual intent alignment, length limits, diversity, and uniqueness.`;
+Before answering, check the shape, the count, the lengths, that zh and en match, and that the ten items differ.`;
 
 async function exists(pathname: string, abortSignal?: AbortSignal): Promise<boolean> {
   try {

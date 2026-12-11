@@ -2,13 +2,14 @@ import { uploadImage, SIGN_IN_REQUIRED_MESSAGE, type ImageAttachment } from '../
 import MessageImages from './MessageImages';
 import { rememberUploadedImagePreview } from '../../lib/image-preview-memory';
 import { MAX_MESSAGE_IMAGES } from '../../lib/image-types';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronUp, LoaderCircle, MessageCircleMore, Mic, MicVocal, Music2, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { ChevronUp, Globe, LoaderCircle, MessageCircleMore, Mic, MicVocal, Music2, X } from 'lucide-react';
 import { ArrowUpIcon, StopIcon } from '../icons';
 import { ImagePlus } from 'lucide-react';
-import ThinkingLevelControl from './ThinkingLevelControl';
+import { isWebSearchEnabled, setWebSearchEnabled, subscribeToWebSearchPreference } from '../../lib/web-search-preference';
 import HummingAudioPlayer from './HummingAudioPlayer';
 import RecordingDots from './RecordingDots';
+import ControlHoverButton from '../studio/ControlHoverButton';
 import { t } from '../../lib/i18n';
 import { checkAirJellyAvailable } from '../../services/airjelly';
 import { getActiveProvider } from '../../services/llm-config';
@@ -199,6 +200,7 @@ export default function ChatInput({
   recordingScope,
 }: ChatInputProps) {
   const [text, setText] = useState('');
+  const webSearchEnabled = useSyncExternalStore(subscribeToWebSearchPreference, isWebSearchEnabled);
   const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
   const sendInProgressRef = useRef(false);
   const [images, setImages] = useState<ImageAttachment[]>([]);
@@ -691,11 +693,7 @@ export default function ChatInput({
   }, [isMobile, replayValue, suggestionActive, currentSuggestion]);
 
   // Only the card's non-interactive blank space pulls focus back to the
-  // textarea. The thinking level control opts itself out via
-  // [data-chat-input-focus-ignore] (see ThinkingLevelControl) so opening,
-  // adjusting or closing it never re-focuses the textarea — and never yanks
-  // the soft keyboard back up. defaultPrevented presses (the control's own
-  // focus protection) are skipped for the same reason.
+  // textarea. Interactive controls and the recording pill opt out.
   //
   // Not while the field holds the guide's preset: it cannot be typed into, and
   // focusing it would only raise a phone's keyboard over the send key.
@@ -1037,10 +1035,8 @@ export default function ChatInput({
               Real layout, always visible regardless of textarea scroll state. */}
           <div className="relative z-20 flex items-center gap-2 px-2 pt-1 pb-2">
             {!presetLock && !isVideoMode && replayValue === undefined && (
-              <button
-                type="button"
-                title={t('addImage')}
-                aria-label={t('addImage')}
+              <ControlHoverButton
+                label={t('addImage')}
                 disabled={sendingImages || inputDisabled || images.length + pendingImages.length >= MAX_MESSAGE_IMAGES}
                 onClick={() => {
                   if (!signedIn) { setImageError(''); setImageNeedsSignIn(true); return; }
@@ -1053,11 +1049,11 @@ export default function ChatInput({
                 }`}
               >
                 <ImagePlus size={20} strokeWidth={1.8} aria-hidden="true" />
-              </button>
+              </ControlHoverButton>
             )}
             <div className={`relative flex min-w-0 flex-1 items-center ${showCaptureControl ? 'min-h-11' : ''}`}>
               {!captureActive && (
-                <div className={`flex min-w-0 flex-1 items-center justify-between gap-2 ${showCaptureControl ? 'pr-11' : ''}`}>
+                <div className={`flex min-w-0 flex-1 items-center justify-between gap-2 ${showCaptureControl ? 'pr-[38px]' : ''}`}>
                   <div className={`min-w-0 ${waitingDim}`}>
                     {presetLock ? null : engineStatus !== 'ready' ? (
                       <div className="flex items-center gap-2 text-[12px] text-text-muted">
@@ -1077,10 +1073,18 @@ export default function ChatInput({
                     ) : null}
                   </div>
                   {replayValue === undefined && !presetLock && (
-                    <ThinkingLevelControl
+                    <ControlHoverButton
                       disabled={inputDisabled}
-                      shouldPreserveInputFocus={() => document.activeElement === textareaRef.current}
-                    />
+                      label={t('webSearch')}
+                      aria-pressed={webSearchEnabled}
+                      onPointerDown={event => {
+                        if (document.activeElement === textareaRef.current) event.preventDefault();
+                      }}
+                      onClick={() => setWebSearchEnabled(!isWebSearchEnabled())}
+                      className={`relative grid h-11 w-8 shrink-0 place-items-center rounded-full before:pointer-events-none before:absolute before:left-0 before:top-1/2 before:size-8 before:-translate-y-1/2 before:rounded-full before:transition-colors enabled:hover:before:bg-text-primary/10 focus-visible:outline-2 focus-visible:outline-brand-accent disabled:cursor-not-allowed disabled:opacity-40 ${webSearchEnabled ? 'text-brand-accent' : 'text-text-secondary'}`}
+                    >
+                      <Globe size={17} aria-hidden="true" className="relative" />
+                    </ControlHoverButton>
                   )}
                 </div>
               )}
@@ -1123,18 +1127,18 @@ export default function ChatInput({
                       )}
                     </div>
                   )}
-                  <button
+                  <ControlHoverButton
                     ref={recordingActionRef}
-                    type="button"
-                    aria-label={receivingRecording ? captureStatus : captureActive
+                    label={receivingRecording ? captureStatus : captureActive
                       ? t('hummingStop') : (zh ? '选择录音方式' : 'Choose recording mode')}
+                    hoverLabel={captureActive || recordingMenuOpen ? false : t('startVoiceInput')}
                     aria-expanded={captureActive ? undefined : recordingMenuOpen}
                     aria-haspopup={captureActive ? undefined : 'menu'}
                     disabled={captureActive ? !micRecording : isLoading || moodPending || humming?.isSubmitting}
                     onClick={captureActive
                       ? (activeHumming ? activeHumming.stopRecording : voiceSpeech.stop)
                       : () => setRecordingMenuOpen(open => !open)}
-                    className="chat-recording-pill-action absolute right-0 top-1/2 grid h-11 w-8 -translate-y-1/2 place-items-center rounded-full"
+                    className={`chat-recording-pill-action absolute right-0 top-1/2 grid h-11 w-8 -translate-y-1/2 place-items-center rounded-full${captureActive ? '' : ' before:pointer-events-none before:absolute before:-inset-x-1 before:top-1/2 before:h-8 before:-translate-y-1/2 before:rounded-lg before:transition-colors enabled:hover:before:bg-text-primary/10'}`}
                   >
                     <span aria-hidden="true" className="chat-recording-pill-mic absolute left-1/2 top-1/2">
                       <Mic size={17} />
@@ -1148,7 +1152,7 @@ export default function ChatInput({
                     <span aria-hidden="true" className="chat-recording-pill-progress col-start-1 row-start-1">
                       <LoaderCircle size={RECORDING_ICON_SIZE} className={receivingRecording ? 'animate-spin motion-reduce:animate-none' : undefined} />
                     </span>
-                  </button>
+                  </ControlHoverButton>
                   {recordingMenuOpen && !captureActive && (voiceEnabled || hummingEnabled) && <div role="menu" className="absolute bottom-full right-0 z-30 mb-2 w-40 rounded-xl border border-border bg-conversation-surface p-1 shadow-lg">
                     <button type="button" role="menuitem"
                       className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-sm text-text-primary hover:bg-surface-hover disabled:opacity-50"
@@ -1202,7 +1206,7 @@ export default function ChatInput({
                   )}
                   /* The guide's send on a phone is pressed with a thumb, so
                      its reach grows to 44px round the 30px disc. Only then:
-                     the thinking-level control that sits beside the key
+                     the web search control that sits beside the key
                      otherwise is not drawn while the preset holds the field,
                      so the wider reach covers nothing else. */
                   className={`inline-flex items-center justify-center rounded-full bg-brand-accent text-on-accent transition duration-200 enabled:hover:bg-brand-accent-hover disabled:cursor-not-allowed size-[30px] disabled:opacity-50${

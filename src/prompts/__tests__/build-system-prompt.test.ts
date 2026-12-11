@@ -94,24 +94,25 @@ describe('active system prompt export contract', () => {
     expect(actual.AGENT_SYSTEM_PROMPT_EN).toEqual(expect.any(Function));
 
     expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('ZH_PERSONA_BLOCK');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('你是 Nocturne，用工具创作和修改 Strudel 音乐');
-    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('意图判断、澄清、确认和后续选项都由 Router 负责');
+    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('你是 Nocturne，oddeNova 中负责写音乐的智能体');
+    expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).toContain('Router 负责与用户的全部对话');
     expect(actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne')).not.toContain('补充感受');
     const zhPrompt = actual.AGENT_SYSTEM_PROMPT_OPENAI('ZH_PERSONA_BLOCK', 'Nocturne');
     expect(zhPrompt).not.toContain('## 分步创作');
     expect(zhPrompt).not.toContain('检查点格式');
-    expect(zhPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
-    expect(zhPrompt).toContain('末尾加上“（推荐）”');
+    // The commit fields' rules live in the commit tool's schema, not in the prompt.
+    expect(zhPrompt).toContain('`deviation`');
+    expect(zhPrompt).not.toContain('（推荐）');
     expect(zhPrompt).not.toContain('接下来可以：');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('EN_PERSONA_BLOCK');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('You are Nocturne, and you create and edit Strudel music with tools');
-    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Router owns the conversation with the user');
+    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('You are Nocturne, the agent that writes the music in oddeNova');
+    expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).toContain('Router owns the whole conversation with the user');
     expect(actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne')).not.toContain('adding feelings');
     const enPrompt = actual.AGENT_SYSTEM_PROMPT_EN('EN_PERSONA_BLOCK', 'Nocturne');
     expect(enPrompt).not.toContain('## Stepwise composition');
     expect(enPrompt).not.toContain('Checkpoint format');
-    expect(enPrompt).toContain('commit({ explanation, layerNotes, suggestions })');
-    expect(enPrompt).toContain('Append " (recommended)"');
+    expect(enPrompt).toContain('`deviation`');
+    expect(enPrompt).not.toContain('(recommended)');
     expect(enPrompt).not.toContain('Next steps:');
   });
 });

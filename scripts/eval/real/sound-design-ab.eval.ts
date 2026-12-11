@@ -123,7 +123,7 @@ async function runSession(brief: typeof BRIEFS[number], arm: typeof ARMS[number]
       instruction: JSON.stringify({ task: brief.task, waveformAvailable: false }),
       initialCode: '',
       locale: 'zh',
-      systemPrompt: arm.systemPrompt + '\n' + SESSION_EXECUTION_PROMPT,
+      systemPrompt: arm.systemPrompt + '\n' + SESSION_EXECUTION_PROMPT.zh,
       delegated: true,
       llm: music,
       sampleSearch: createSampleRetriever(createOpenAICaller({ baseUrl, apiKey, model, maxTokens: 8000, deepseekThinking: { effort: 'low' } })),

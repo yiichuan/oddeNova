@@ -154,12 +154,4 @@ it('keeps the score images a step found or read, http(s) only', () => {
     { url: 'https://a.example.com/1.png', title: ' 江南 第 1 页 ' }, { url: 'javascript:alert(1)' }, { url: 'https://a.example.com/2.png' },
   ] })).toEqual([{ url: 'https://a.example.com/1.png', title: '江南 第 1 页' }, { url: 'https://a.example.com/2.png' }]);
   expect(webImagesOf({})).toEqual([]);
-  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png' }, { ok: true, data: { transcription: 'Bar 1' } }))
-    .toMatchObject({ images: [{ url: 'https://a.example.com/1.png' }] });
-  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png' }, { ok: false, error: 'not_image' }))
-    .not.toHaveProperty('images');
-  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png', page: 'https://a.example.com/canon' },
-    { ok: true, data: { transcription: 'Bar 1' } })).toMatchObject({ page: 'https://a.example.com/canon' });
-  expect(toolProgressFacts('readScoreImage', { url: 'https://a.example.com/1.png', page: 'https://a.example.com/canon' }))
-    .toMatchObject({ phase: 'started', page: 'https://a.example.com/canon' });
 });

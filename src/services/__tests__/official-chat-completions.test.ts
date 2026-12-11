@@ -149,7 +149,7 @@ describe('/api/official/v1/chat/completions', () => {
     expect(JSON.parse(request.body)).toEqual({
       model: 'qwen/vision-test',
       messages: [
-        { role: 'system', content: expect.stringContaining('For sheet music') },
+        { role: 'system', content: expect.stringContaining('Follow the requested focus') },
         ...imageRequest.messages,
       ],
       max_tokens: 16384,

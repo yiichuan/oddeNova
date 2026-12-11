@@ -10,10 +10,10 @@ export const LABEL_TIMEOUT_MS = 8000;
 
 export function sectionLabelPrompt(zh: boolean): string {
   return [
-    'Goal: give each section of a Strudel piece a short name and note, so a reader sees the form at a glance.',
-    'Knowledge: you receive the track-view code and its sections in order, each with its bars (one cycle is one bar) and the tracks that sound in it. The sections are fixed; you only label them. Each section\'s header will read "name · bars · note · tracks", so the bars and the track list are already shown.',
-    `Guidance: names are short lowercase English identifiers that say the section's role in the form (intro, groove, build, drop, breakdown, outro, …). Notes are one line in ${zh ? 'Simplified Chinese, about 12 characters' : 'English, about 6 words'}, saying what the section does in the form (for example ${zh ? '"鼓组进入，推进到主段"' : '"drums enter and push toward the drop"'}), not listing its instruments.`,
-    'Constraints: return only JSON of the form {"sections":[{"name":"intro","note":"…"}]}, one entry per section in the same order. Names use letters and digits only, start with a letter, and are unique.',
+    'Label the sections of a Strudel piece with a short name and a note each, so a reader of its arrange view sees the form at a glance.',
+    'You receive the sections in order, each with its bars (one cycle is one bar) and the tracks that sound in it, then the track-view code. The sections are fixed; you only label them. Each section\'s header will read "name · bars · note · tracks", so the bars and tracks are already shown and the note does not repeat them.',
+    `A name is a short lowercase English identifier for the section's role in the form (intro, groove, build, drop, breakdown, outro, …). A note is one line in ${zh ? 'Simplified Chinese, about 12 characters' : 'English, about 6 words'} saying what the section does in the form (for example ${zh ? '"鼓组进入，推进到主段"' : '"drums enter and push toward the drop"'}), not listing its instruments.`,
+    'Return only JSON of the form {"sections":[{"name":"intro","note":"…"}]}, one entry per section in the same order, even when two sections play alike. Names use letters and digits only, start with a letter, and are unique.',
   ].join('\n');
 }
 

@@ -1,17 +1,8 @@
-// ===========================================================================
-// Web search for the Router, through a provider's own server-side search.
-//
-// DeepSeek (api-docs.deepseek.com/guides/web_tools): declaring
-// { type: 'deepseek_web_search' } on Chat Completions lets the model search,
-// read pages and answer with url_citation annotations, all on DeepSeek's side.
-// Those server tools cannot share a request with function tools, so a search
-// is its own request: the Router calls webSearch, this module asks DeepSeek,
-// and the answer with its sources comes back as the tool result.
-// ===========================================================================
+// Shared prompt and DeepSeek adapter for the server-side search endpoint.
 
-import OpenAI from 'openai';
-import type { ModelConfig } from './llm-config';
-import type { WebResearch, WebSource } from '../lib/web-research';
+import type OpenAI from 'openai';
+import type { WebSearchAttempt } from '../../shared/web-reader.js';
+import type { WebResearch, WebSource } from '../lib/web-research.js';
 
 export type { WebSource };
 export type WebSearchResult = WebResearch;
@@ -19,20 +10,13 @@ export type WebSearchResult = WebResearch;
 export type WebSearcher = (query: string, signal?: AbortSignal) => Promise<WebSearchResult>;
 
 // The web tools page documents them on deepseek-flash only.
-const DEEPSEEK_SEARCH_MODEL = 'deepseek-flash';
-const SEARCH_TIMEOUT_MS = 60_000;
+export const DEEPSEEK_SEARCH_MODEL = 'deepseek-flash';
 const MAX_ANSWER_CHARS = 6000;
 const MAX_SOURCES = 8;
 
-const SEARCH_PROMPT = `Search the web to answer the question. The question comes from an assistant researching for someone else, so the answer reports on the subject rather than addressing the asker. Report what the sources say: names, dates, numbers and other facts, with what is uncertain or disputed marked as such. When the sources do not settle the question, say what you could not confirm. Answer in the question's language.`;
+export const SEARCH_PROMPT = `Search the web to answer the question. The question comes from a music assistant researching for its user, and your answer comes back to it as research, so it reports on the subject rather than addressing the asker. Report what the sources say: names, dates, numbers and other facts, with what is uncertain or disputed marked as such. When the sources do not settle the question, say what you could not confirm. Answer in the question's language.`;
 
-/** Providers whose own API can search the web. */
-export function supportsWebSearch(cfg: Pick<ModelConfig, 'provider'>): boolean {
-  // official proxies the request to DeepSeek with a server key.
-  return cfg.provider === 'deepseek' || cfg.provider === 'official';
-}
-
-type Annotation = { type?: string; url_citation?: { url?: string; title?: string } };
+type Annotation = { type?: string; url?: string; title?: string; url_citation?: { url?: string; title?: string } };
 type ServerToolCalls = Array<{ calls?: Array<{ sources?: Array<{ url?: string; title?: string }> }> }>;
 
 /** Cited sources first, then other pages the search returned, without duplicates. */
@@ -45,7 +29,7 @@ export function sourcesFrom(message: { annotations?: Annotation[]; server_tool_c
     sources.push({ url, title: title?.trim() || url });
   };
   for (const a of message.annotations ?? []) {
-    if (a.type === 'url_citation') add(a.url_citation?.url, a.url_citation?.title);
+    if (a.type === 'url_citation') add(a.url_citation?.url ?? a.url, a.url_citation?.title ?? a.title);
   }
   if (sources.length === 0) {
     for (const step of message.server_tool_calls ?? []) {
@@ -57,21 +41,29 @@ export function sourcesFrom(message: { annotations?: Annotation[]; server_tool_c
   return sources;
 }
 
-export function createDeepSeekWebSearcher(client: OpenAI): WebSearcher {
+export function createDeepSeekWebSearcher(client: OpenAI, options: {
+  allowedDomains?: readonly string[];
+  onUsage?: (usage: WebSearchAttempt['usage']) => void;
+} = {}): WebSearcher {
   return async (query, signal) => {
-    const deadline = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const response = await client.chat.completions.create({
       model: DEEPSEEK_SEARCH_MODEL,
       messages: [
         { role: 'system', content: SEARCH_PROMPT },
-        { role: 'user', content: query },
+        { role: 'user', content: options.allowedDomains?.length
+          ? `${query} (${options.allowedDomains.map(domain => `site:${domain}`).join(' OR ')})` : query },
       ],
       tools: [{ type: 'deepseek_web_search' }],
       thinking: { type: 'disabled' },
       stream: false,
     // DeepSeek extension fields: the server tool type and `thinking`.
-    } as unknown as OpenAI.ChatCompletionCreateParamsNonStreaming, { signal: requestSignal });
+    } as unknown as OpenAI.ChatCompletionCreateParamsNonStreaming, { signal });
+    const usage = response.usage as (OpenAI.CompletionUsage & { prompt_cache_hit_tokens?: number }) | undefined;
+    if (usage) options.onUsage?.({
+      inputTokens: usage.prompt_tokens,
+      outputTokens: usage.completion_tokens,
+      cachedInputTokens: usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens,
+    });
     const message = response.choices[0]?.message as (OpenAI.ChatCompletionMessage & {
       server_tool_calls?: ServerToolCalls;
     }) | undefined;

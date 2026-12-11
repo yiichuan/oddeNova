@@ -86,7 +86,7 @@ async function turn(instruction: string, code: string, scoreSource: ScoreSource 
     initialCode: code,
     ...(scoreSource && { scoreSource }),
     locale: 'zh',
-    systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT,
+    systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT.zh,
     delegated: true,
     llm: recording,
     sounding: soundingEvents,

@@ -27,7 +27,10 @@ export async function transcribeHumming(
   const llm = getActiveLLMCaller({ role: 'humming' });
   const messages: ChatMsg[] = [{
     role: 'system',
-    content: 'Transcribe solo humming from frame measurements. Read the recording using analyzeHummingWaveform, then submit the estimated notes using submitHummingTranscription. First call only the read tool. After reading, call only the submit tool. Keep notes in chronological, non-overlapping order, with timestamps from the start of the recording. Use fractional MIDI for interpreting the contour and whole MIDI pitches for the notes. Preserve separate attacks even when the pitch repeats. Treat a continuous slide or vibrato as one note unless there is evidence of a new attack. Energy dips and renewed high-frequency energy can mark reattacks. Leave silence and breaths out. Return empty notes when there is no clear melody and leave BPM or meter null when unsupported.',
+    content: 'You transcribe a solo humming recording into notes. The notes become the melody the music agent reads and writes from, so they record what was hummed, not a corrected or improved tune.\n'
+      + 'What you receive: analyzeHummingWaveform returns the recording\'s duration and one CSV row per audio frame: time in milliseconds, fractional MIDI pitch (blank when unvoiced), level in dB and high-frequency energy in dB.\n'
+      + 'How to read it: a note is one attack. Repeated pitches with separate attacks are separate notes; a dip in level or renewed high-frequency energy can mark a reattack. A continuous slide or vibrato is one note unless there is evidence of a new attack. Fractional MIDI shows the contour; each note takes the nearest whole MIDI pitch it settles on. Silence and breaths are not notes.\n'
+      + 'Output: submitHummingTranscription with the notes in time order, not overlapping, in seconds from the start of the recording. Mark a note uncertain when its pitch or boundaries are a guess. With no clear melody, submit empty notes. Give bpm and timeSignature only when the note timing supports them, otherwise null.',
   }, { role: 'user', content: 'Transcribe this humming recording.' }];
 
   const request = await llm.chatWithTools(messages, [readWaveform], undefined, undefined, signal, false);

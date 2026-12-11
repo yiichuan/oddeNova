@@ -12,9 +12,9 @@ import sessionsHandler from './api/sessions'
 import onboardingHandler from './api/onboarding'
 import asrHandler from './api/official/v1/tools/asr'
 import musicUnderstandingHandler from './api/official/v1/tools/music-understanding'
-import scoreReaderHandler from './api/official/v1/tools/score-reader'
+import webReaderHandler from './api/official/v1/tools/web-reader'
 import { MUSIC_UNDERSTANDING_PATH } from './shared/music-understanding'
-import { SCORE_READER_PATH } from './shared/score-reader'
+import { WEB_READER_PATH } from './shared/web-reader'
 import { privacyRouteMiddleware } from './server/privacy-route'
 import { sampleAnnotationEditor } from './server/sample-annotation-editor'
 import { localDevTools } from './server/local-dev-tools'
@@ -129,8 +129,8 @@ function officialApiDevMiddleware(): Plugin {
       server.middlewares.use(MUSIC_UNDERSTANDING_PATH, (req, res) => {
         void musicUnderstandingHandler(req, res)
       })
-      server.middlewares.use(SCORE_READER_PATH, (req, res) => {
-        void scoreReaderHandler(req, res)
+      server.middlewares.use(WEB_READER_PATH, (req, res) => {
+        void webReaderHandler(req, res)
       })
       server.middlewares.use('/api/official/v1/tools/asr', (req, res) => {
         void asrHandler(req, res)

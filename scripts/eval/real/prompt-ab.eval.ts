@@ -52,7 +52,7 @@ async function promptVersion(version: string): Promise<{ systemPrompt: string; p
   if (!entry) throw new Error(`Unknown prompt version ${version}`);
   const module = await entry[1]();
   return {
-    systemPrompt: module.AGENT_SYSTEM_PROMPT_OPENAI('', 'Session Agent') + '\n' + SESSION_EXECUTION_PROMPT,
+    systemPrompt: module.AGENT_SYSTEM_PROMPT_OPENAI('', 'Session Agent') + '\n' + SESSION_EXECUTION_PROMPT.zh,
     planShape: module.PLAN_SHAPE ?? 'sections',
   };
 }
