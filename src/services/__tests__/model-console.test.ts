@@ -166,6 +166,7 @@ describe('console API', () => {
     });
     const body = res.body as { roles: { role: string }[]; visionChoices: { model: string }[] };
     expect(body.roles.map(role => role.role)).not.toContain('intent');
+    expect(body.roles.map(role => role.role)).not.toContain('score');
     expect(body.visionChoices.every(choice => choice.model.startsWith('openrouter:'))).toBe(true);
     expect(JSON.stringify(body)).not.toContain('audio-secret');
 
@@ -181,7 +182,6 @@ describe('console API', () => {
 
   it('reports the effective fallback models without offering fallback edits or probes', async () => {
     authenticateUser.mockResolvedValue({ user: { id: 'admin-id' } });
-    vi.stubEnv('OFFICIAL_SCORE_FALLBACK_MODEL', 'qwen:score-from-env');
     const store = fakeStore([{ key: 'nonproduction.fallback.image', value: { model: 'qwen:previously-saved' } }]);
     setConsoleClientForTests(store.client);
     const state = makeRes();
@@ -189,7 +189,6 @@ describe('console API', () => {
     expect(state.body).toMatchObject({
       roles: expect.arrayContaining([
         expect.objectContaining({ role: 'image', fallback: true, model: 'qwen:previously-saved' }),
-        expect.objectContaining({ role: 'score', fallback: true, model: 'qwen:score-from-env' }),
       ]),
     });
     expect(state.body).not.toHaveProperty('visionFallbackChoices');

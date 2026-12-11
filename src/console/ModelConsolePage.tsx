@@ -13,11 +13,10 @@ const ROLE_INFO: Record<ConsoleRole, { name: string; note: string }> = {
   session: { name: text('Session（作曲）', 'Session (composing)'), note: text('写谱、编曲、改代码，决定作曲质量', 'Writes the score and the code; sets the music\'s quality') },
   router: { name: 'Router', note: text('理解用户、回复、读资料；每句话都经过它，宜快', 'Reads each message, replies, gathers material; keep it fast') },
   samples: { name: text('选音色', 'Sample search'), note: text('从采样库里挑音色', 'Picks sounds from the sample library') },
-  image: { name: text('用户识图', 'User image analysis'), note: text('读取用户上传的图片', 'Reads uploaded images') },
-  score: { name: text('乐谱转写', 'Score transcription'), note: text('逐小节读取谱图', 'Transcribes score images measure by measure') },
+  image: { name: text('图片识别', 'Image analysis'), note: text('读取对话附件和网页图片', 'Reads attached and public web images') },
   humming: { name: text('哼唱转音符', 'Humming transcription'), note: text('根据波形测量估计音高和时值', 'Estimates pitches and durations from waveform measurements') },
 };
-const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'image', 'score'];
+const ROLE_ORDER: ConsoleRole[] = ['session', 'router', 'samples', 'humming', 'image'];
 
 const SOURCE: Record<SettingSource, string> = {
   console: text('控制台', 'console'),
@@ -259,7 +258,7 @@ export default function ModelConsolePage() {
                   <code className="mt-1 block text-sm">{entry.model}</code>
                 </div>
               ) : (
-                <RoleRow entry={entry} choices={entry.role === 'image' || entry.role === 'score' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
+                <RoleRow entry={entry} choices={entry.role === 'image' ? state.visionChoices : state.choices} canSave={state.storeConfigured} onSaved={setState} />
               )}
             </Fragment>
           ))}

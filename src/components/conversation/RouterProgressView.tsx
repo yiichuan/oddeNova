@@ -30,7 +30,7 @@ const knownToolIcons = new Map<string, ToolIconName>([
   ['search the web', 'web'],
   ['read a score page', 'web'],
   ['read a web page', 'web'],
-  ['readScoreImage', 'image'],
+  ['readImage', 'image'],
   ['searchSamples', 'search'],
   ['strudelDocs', 'search'],
   ['styleGuide', 'search'],

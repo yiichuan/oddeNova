@@ -10,7 +10,7 @@ import { hummingDraft } from '../../../lib/__tests__/fixtures/humming';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-// Provide localStorage mock for happy-dom (ThinkingLevelControl reads it on mount)
+// Provide localStorage for composer preferences.
 if (!globalThis.localStorage) {
   const store: Record<string, string> = {};
   Object.assign(globalThis, {
@@ -561,7 +561,7 @@ describe('ChatInput engine initialization status', () => {
 
 });
 
-describe('ChatInput Thinking level control', () => {
+describe('ChatInput web search control', () => {
   const roots: Root[] = [];
 
   beforeEach(() => {
@@ -576,18 +576,30 @@ describe('ChatInput Thinking level control', () => {
     localStorage.clear();
   });
 
-  it('renders next to the send button when not in replay mode', () => {
+  it('defaults to enabled and persists a toggle across composer mounts', () => {
     const { container, root } = renderChatInput();
     roots.push(root);
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]')!;
 
-    expect(container.querySelector('button[title="Thinking level"]')).not.toBeNull();
+    expect(trigger.getAttribute('aria-pressed')).toBe('true');
+    expect(trigger.classList.contains('text-brand-accent')).toBe(true);
+    act(() => trigger.click());
+    expect(trigger.getAttribute('aria-pressed')).toBe('false');
+    expect(trigger.classList.contains('text-text-secondary')).toBe(true);
+
+    const remount = renderChatInput();
+    roots.push(remount.root);
+    const remountedTrigger = remount.container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]')!;
+    expect(remountedTrigger.getAttribute('aria-pressed')).toBe('false');
+    act(() => remountedTrigger.click());
+    expect(trigger.getAttribute('aria-pressed')).toBe('true');
   });
 
   it('is disabled while the agent is loading, same as the rest of the input', () => {
     const { container, root } = renderChatInput({ isLoading: true });
     roots.push(root);
 
-    const trigger = container.querySelector<HTMLButtonElement>('button[title="Thinking level"]');
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]');
     expect(trigger?.disabled).toBe(true);
   });
 
@@ -595,11 +607,11 @@ describe('ChatInput Thinking level control', () => {
     const { container, root } = renderChatInput({ replayValue: 's("bd")' });
     roots.push(root);
 
-    expect(container.querySelector('button[title="Thinking level"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Web search"]')).toBeNull();
   });
 });
 
-describe('ChatInput thinking level focus decoupling', () => {
+describe('ChatInput footer focus', () => {
   const roots: Root[] = [];
 
   beforeEach(() => {
@@ -615,21 +627,9 @@ describe('ChatInput thinking level focus decoupling', () => {
   });
 
   function getTrigger(container: HTMLElement): HTMLButtonElement {
-    const trigger = container.querySelector<HTMLButtonElement>('button[title="Thinking level"]');
-    if (!trigger) throw new Error('thinking level trigger not found');
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]');
+    if (!trigger) throw new Error('web search trigger not found');
     return trigger;
-  }
-
-  function getPopover(container: HTMLElement): HTMLElement {
-    const popover = container.querySelector<HTMLElement>('[data-testid="thinking-level-popover"]');
-    if (!popover) throw new Error('thinking level popover not found');
-    return popover;
-  }
-
-  function getSlider(container: HTMLElement): HTMLInputElement {
-    const slider = container.querySelector<HTMLInputElement>('[data-testid="thinking-level-slider"]');
-    if (!slider) throw new Error('thinking level slider not found');
-    return slider;
   }
 
   function press(el: Element, type: string, init: PointerEventInit = {}): PointerEvent {
@@ -645,15 +645,6 @@ describe('ChatInput thinking level focus decoupling', () => {
     const textarea = container.querySelector('textarea');
 
     act(() => getTrigger(container).click());
-
-    expect(getPopover(container)).not.toBeNull();
-    expect(document.activeElement).not.toBe(textarea);
-    expect(onFocusChange).not.toHaveBeenCalledWith(true);
-
-    act(() => getSlider(container).click());
-    const heading = container.querySelector<HTMLElement>('[data-testid="thinking-level-heading"]');
-    if (!heading) throw new Error('thinking level heading not found');
-    act(() => heading.click());
 
     expect(document.activeElement).not.toBe(textarea);
     expect(onFocusChange).not.toHaveBeenCalledWith(true);
@@ -711,20 +702,15 @@ describe('ChatInput thinking level focus decoupling', () => {
     expect(onFocusChange).toHaveBeenCalledWith(true);
     onFocusChange.mockClear();
 
-    act(() => getTrigger(container).click());
-
-    for (const el of [getTrigger(container), getSlider(container), getPopover(container)]) {
-      const pointerDown = press(el, 'pointerdown', {
-        pointerId: 1,
-        isPrimary: true,
-        pointerType: 'touch',
-        button: 0,
-      });
-      expect(pointerDown.defaultPrevented).toBe(true);
-      const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
-      act(() => el.dispatchEvent(mouseDown));
-      expect(mouseDown.defaultPrevented).toBe(true);
-    }
+    const trigger = getTrigger(container);
+    const pointerDown = press(trigger, 'pointerdown', {
+      pointerId: 1,
+      isPrimary: true,
+      pointerType: 'touch',
+      button: 0,
+    });
+    expect(pointerDown.defaultPrevented).toBe(true);
+    act(() => trigger.click());
 
     expect(document.activeElement).toBe(textarea);
     expect(textarea.value).toBe('hello world');
@@ -930,6 +916,24 @@ describe('ChatInput humming recording controls', () => {
       ...patch,
     };
   }
+
+  it('shows all three composer labels immediately on mouse hover and hides them on leave', () => {
+    const { container, root } = renderChatInput({ humming: controller() });
+    roots.push(root);
+
+    for (const [name, label] of [
+      ['Add image', 'Add image'],
+      ['Web search', 'Web search'],
+      ['Choose recording mode', 'Voice input'],
+    ]) {
+      const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+      expect(button.hasAttribute('title')).toBe(false);
+      act(() => button.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' })));
+      expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(label);
+      act(() => button.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' })));
+      expect(document.querySelector('[role="tooltip"]')).toBeNull();
+    }
+  });
 
   it('opens the recording menu and starts humming only after selection', () => {
     const humming = controller();

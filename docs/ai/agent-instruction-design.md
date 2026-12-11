@@ -36,7 +36,7 @@ Session Agent 的文字交给 Router，不直接面向用户，所以它的身�
 3. **有什么限制。** 例如分步时 Session 只写这一步；限制若需要强制执行，由代码落实。
 4. **怎样结束。** 提交动作、交付物，以及哪个事件切换状态。例如“检查点提供完成选项，用户选择后进入完成步骤”。
 
-> 每轮以一种方式结束：直接写出回答，或恰好调用一次 executeSession 或 inspectSession。读取工具的调用都在结束之前；简报要写明小节时，先读取作品。
+> 每轮以一种方式结束：直接写出回答，或恰好调用一次 executeSession 或 inspectSession。读取工具的调用都在结束之前；明确的创作任务可直接派单，Session 在写作前核对与任务相关的素材和小节。
 
 小节用稳定的标题。`src/prompts/skill-references.ts` 按标题抽取 skill 参考文件，改标题时同步修改它。每轮变化的事实不放进常驻小节，由动态上下文提供。
 
@@ -129,7 +129,7 @@ Session Agent 的文字交给 Router，不直接面向用户，所以它的身�
 
 > 你为一批音色需求挑出可用的采样文件。挑出的候选交给 Session Agent，由它结合整首曲子做最后的选择。……最后调用一次 returnCandidates，按 id 返回每组的 variantIds；某组没有合适的候选时返回空数组。
 
-模板和解析它的代码一起审查：标题看 `src/services/conversation-title.ts`、`song-title.ts`，进度播报看 `src/agent/router-progress.ts`，选样看 `src/agent/sample-retriever.ts`，读谱看 `server/score-reader.ts`，每日建议看 `server/daily-suggestions-generation.ts`。
+模板和解析它的代码一起审查：标题看 `src/services/conversation-title.ts`、`song-title.ts`，进度播报看 `src/agent/router-progress.ts`，选样看 `src/agent/sample-retriever.ts`，图片读取看 `server/official-vision.ts`，每日建议看 `server/daily-suggestions-generation.ts`。
 
 ## 指南六　任务简报与交接
 

@@ -76,15 +76,6 @@ export interface ToolContext {
   sampleSearch?: (input: SampleBatchQuery) => Promise<SampleSearchResult[]>;
   /** Queries what each layer of the code plays over [0, cycles); one cycle is one bar. */
   sounding?: (code: string, cycles: number) => Promise<SoundingLayers>;
-  /** Transcribes a score image found on the web, through a vision model. */
-  readScoreImage?: (input: { url: string; page?: string; focus?: string }) => Promise<string>;
-}
-
-/** readScoreImage's arguments as the reader takes them, or nothing when the url is not an http(s) address. */
-export function scoreImageInput(args: ToolArgs): { url: string; page?: string; focus?: string } | undefined {
-  const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
-  const url = text(args.url);
-  return url && /^https?:\/\//i.test(url) ? { url, page: text(args.page), focus: text(args.focus) } : undefined;
 }
 
 export interface ToolResult {
@@ -1051,36 +1042,6 @@ export const TOOLS: ToolDef[] = [
   },
 
   {
-    name: 'readScoreImage',
-    description: 'Transcribe a score image from the brief\'s web research bar by bar.',
-    parameters: {
-      type: 'object',
-      properties: {
-        url: { type: 'string' },
-        page: { type: 'string' },
-        focus: { type: 'string' },
-      },
-      required: ['url'],
-      additionalProperties: false,
-    },
-    handler: async (args, ctx) => {
-      const zh = ctx.isZh ?? true;
-      if (!ctx.readScoreImage) return { ok: false, error: zh ? '本轮无法读取谱子图片' : 'Score images cannot be read this turn' };
-      const input = scoreImageInput(args);
-      if (!input) return { ok: false, error: zh ? 'url 必须是图片的 http(s) 地址' : 'url must be the image\'s http(s) address' };
-      const { url } = input;
-      try {
-        const transcription = await ctx.readScoreImage(input);
-        return { ok: true, data: { url, transcription } };
-      } catch (error) {
-        return { ok: false, error: zh
-          ? `读谱失败：${error instanceof Error ? error.message : String(error)}`
-          : `Could not read the score: ${error instanceof Error ? error.message : String(error)}` };
-      }
-    },
-  },
-
-  {
     name: 'commit',
     description:
       '终止本次 agent 循环，把最终代码交给播放器 hot-reload 播放。必须在所有编辑完成且 validate 通过后调用。一次会话内只能调用一次。',
@@ -1110,6 +1071,7 @@ export const TOOLS: ToolDef[] = [
           items: { type: 'string' },
         },
         deviation: { type: 'string', description: DEVIATION_ZH },
+        sourceUrls: { type: 'array', items: { type: 'string' }, maxItems: 8 },
       },
       required: ['explanation'],
     },
@@ -1182,14 +1144,6 @@ const TOOL_SCHEMAS_ZH = {
       explanation: STEP_NOTE_ZH,
     },
   },
-  readScoreImage: {
-    description: '用视觉模型把简报 webResearch.scorePages 中的一张谱图逐小节转写成文字：调（简谱的 1= ）、拍号、速度，每小节每个音写成 音高:拍数（简谱高八度点写 \'、低八度点写 ,），读不清的音标 ?。转写可能有错：同一小节两次读取一致、各小节拍数符合拍号，说明读对了；与页面上以文字写出的谱不一致时，以文字谱为准。多页谱子逐页读，按页序拼接。',
-    params: {
-      url: '谱图地址，照抄 scorePages 中 images 的 url',
-      page: '谱图所在网页的地址（scorePages 的 url），用于取图',
-      focus: '要重点读的部分，如“只读主旋律”“第 9–24 小节”；整页都要时省略',
-    },
-  },
   commit: {
     description:
       '结束本次运行：把当前草稿作为最终代码交给播放器，并把 explanation、layerNotes、suggestions 和 deviation 交给 Router。草稿要先通过 validate。每次运行只调用一次，之后不再有任何调用或文字。',
@@ -1199,6 +1153,7 @@ const TOOL_SCHEMAS_ZH = {
       layerNotes: LAYER_NOTES_ZH,
       suggestions: SUGGESTIONS_ZH,
       deviation: DEVIATION_ZH,
+      sourceUrls: '实际用于写入音符的网页或图片地址。填写读取工具返回的地址；省略只查阅、未采用的来源。',
     },
   },
 };
@@ -1254,14 +1209,6 @@ const TOOL_SCHEMAS_EN = {
       explanation: STEP_NOTE_EN,
     },
   },
-  readScoreImage: {
-    description: 'Transcribe one score image from the brief\'s webResearch.scorePages into text with a vision model: the key (jianpu\'s 1= line), meter and tempo, then every bar with each note as pitch:beats (in jianpu, \' for each dot above, , for each dot below), unreadable notes marked ?. A transcription can be wrong: two readings of a bar that agree, and bars that add up to the meter, mean it is right; where it disagrees with notation written as text on the page, the text wins. Read a multi-page score page by page and join the pages in order.',
-    params: {
-      url: 'The score image\'s address, copied from an images entry in scorePages',
-      page: 'The address of the page the image is on (the scorePages url), used to fetch the image',
-      focus: 'The part to read closely, e.g. "the melody only" or "bars 9–24"; leave out to read the whole page',
-    },
-  },
   commit: {
     description:
       'End the run: hand the current draft to the player as the final code, and explanation, layerNotes, suggestions and deviation to Router. The draft must pass validate first. Call it once per run; nothing follows it.',
@@ -1271,6 +1218,7 @@ const TOOL_SCHEMAS_EN = {
       layerNotes: LAYER_NOTES_EN,
       suggestions: SUGGESTIONS_EN,
       deviation: DEVIATION_EN,
+      sourceUrls: 'Page or image URLs used to write the notes. Copy addresses from the read results and omit sources you only consulted.',
     },
   },
 };

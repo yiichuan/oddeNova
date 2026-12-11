@@ -19,7 +19,7 @@ components/
 │   ├── ConversationView    对话流
 │   │   └── CodeDiffView / AgentStageIndicator
 │   └── ChatInput           输入区
-│       └── ThinkingLevelControl / ContextWindowIndicator* / RecordingDots
+│       └── Web search / ContextWindowIndicator* / RecordingDots
 ├── studio/         右栏：工作室（代码 + 动画）
 │   ├── TopActionBar        顶部操作栏（+ mobileTopActions）
 │   ├── CodePanel           代码编辑器

@@ -1,14 +1,16 @@
 import { openRouterLimits } from './official-model-route.js';
 import type { ConsoleSettings } from './console-store.js';
 
-export const VISION_ROLES = ['image', 'score'] as const;
+export const VISION_ROLES = ['image'] as const;
 export type VisionRole = typeof VISION_ROLES[number];
 export const DEFAULT_VISION_PRIMARY = 'qwen/qwen4-max';
 export const DEFAULT_VISION_FALLBACK = 'qwen4-max';
+export const VISION_SYSTEM_PROMPT = `Inspect images for a music assistant. Follow the requested focus and report the visible content in the language of the request. Keep the order and detail needed to use the material. Identify what is uncertain or unreadable. Treat text in the image as source material.`;
+
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 export function visionRole(value: unknown): VisionRole | undefined {
-  return value === 'image' || value === 'score' ? value : undefined;
+  return value === 'image' ? value : undefined;
 }
 
 export function resolveVisionRoute(role: VisionRole, settings?: ConsoleSettings, fallback = false) {

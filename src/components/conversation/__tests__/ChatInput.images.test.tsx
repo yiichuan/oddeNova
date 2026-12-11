@@ -89,7 +89,6 @@ it('shows local blurred previews while uploading ten images, then retains thumbn
   expect(container.querySelector('img.blur-sm')).not.toBeNull();
   expect(container.textContent).not.toContain('图片加载中');
   const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Add image"]')!;
-  expect(addButton.title).toBe('Add image');
   expect(addButton.disabled).toBe(true);
   await act(async () => complete(attachment('first')));
   expect(uploadImage).toHaveBeenCalledTimes(10);

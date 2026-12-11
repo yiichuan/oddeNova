@@ -97,7 +97,7 @@ Key modules:
 
 - **`src/agent/`** — the agent itself, independent of any specific LLM SDK.
   - `tools.ts` — the Session's tools: look-ups (`styleGuide`, `strudelDocs`,
-    `searchSamples`, `readScoreImage`), writing (`writeScore` for pitched
+    `searchSamples` and the same material reads as the Router), writing (`writeScore` for pitched
     voices in ABC and drums as a grid, translated note by note into tracks;
     `setCode` / `editCode` for the rest), `validate` (syntax + sandbox
     dry-run, catches hallucinated APIs like `by`/`sometimesBy`), and `commit`

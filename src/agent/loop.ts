@@ -19,13 +19,13 @@ import type { AgentTraceSink } from '../lib/agent-trace';
 
 import { dispatchToolCall, type ToolCallRequest, type ToolCallOutcome } from './executor';
 import { parseToolArguments } from './tool-arguments';
+import { READ_TOOL_NAMES, type ReadTools } from './read-tools';
 import { toolProgressFacts } from './router-progress';
 import {
   CommitSignal,
   getOpenAIToolSchemas,
   parseLayerNotes,
   parseSuggestions,
-  scoreImageInput,
   validateCommittedCode,
   type AgentState,
   type ToolContext,
@@ -158,8 +158,7 @@ export interface RunAgentOptions {
   llm: LLMCaller;
   selectedSound?: AgentState['selectedSound'];
   sampleSearch?: ToolContext['sampleSearch'];
-  /** Reads score images found by Router's web research; readScoreImage is offered only with it. */
-  readScoreImage?: ToolContext['readScoreImage'];
+  readers?: ReadTools;
   /** Queries what the code's layers play; the existing groove is shown to the model and writeScore checks against it. */
   sounding?: ToolContext['sounding'];
   /** The score the starting code's score layers were written from, as kept with its version. */
@@ -331,6 +330,8 @@ export interface RunAgentResult {
   suggestions?: string[];
   /** From `commit`: where the result departs from the brief or the initial plan, and why. */
   deviation?: string;
+  sourceUrls?: string[];
+  clarification?: string;
   /** The plan's form, lead and motif, when a plan landed this run; stored beside the code. */
   intent?: PieceIntent;
   /** The score the committed code's score layers were written from; stored beside the code. */
@@ -338,7 +339,7 @@ export interface RunAgentResult {
   iterations: number;
   committed: boolean;
   tokenUsage?: TokenUsage;
-  terminationReason?: 'committed' | 'text_reply' | 'no_commit' | 'iteration_limit' | 'timeout' | 'aborted' | 'validation_failed';
+  terminationReason?: 'committed' | 'text_reply' | 'no_commit' | 'iteration_limit' | 'timeout' | 'aborted' | 'validation_failed' | 'needs_clarification';
 }
 
 const DEFAULT_MAX_ITER = 30;
@@ -463,7 +464,7 @@ const UNSENT_TOOL_CALL = [
   /```[a-z]*\s*\n[\s\S]*?(?:setcp[sm]\s*\(|stack\s*\(|^\s*_?\$\s*:|\b(?:note|n|s|sound)\s*\(\s*["'`])/m,
   /```[a-z]*\s*\n(?:[A-Z]:.*\n)*K:.*\n[\s\S]*?\|/,
   /"(?:code|abc)"\s*:\s*"/,
-  /"name"\s*:\s*"(?:setCode|editCode|writeScore|validate|commit|strudelDocs|searchSamples|styleGuide|readScoreImage)"/,
+  /"name"\s*:\s*"(?:setCode|editCode|writeScore|validate|commit|strudelDocs|searchSamples|styleGuide|readImage|readHumming|readWebPage|webSearch|pieceOverview|pieceContour|pieceNotes|pieceTime|requestClarification)"/,
   /\b(?:setCode|editCode|writeScore|commit)\s*\(\s*\{/,
 ];
 const PLANNING_DUMP_LENGTH = 600;
@@ -563,7 +564,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       entry: entry.kind === 'strategy' ? { ...entry, durationMs: performance.now() - iterationStarted } : entry,
     }) : undefined;
   const ctx: ToolContext = {
-    state, isZh, sampleSearch: opts.sampleSearch, sounding: opts.sounding, readScoreImage: opts.readScoreImage, reportSession,
+    state, isZh, sampleSearch: opts.sampleSearch, sounding: opts.sounding, reportSession,
   };
   const userText = typeof opts.preparedUserContent === 'string' ? opts.preparedUserContent : instruction;
   // A delegated run carries Router's brief; a direct run carries the user's own words.
@@ -597,9 +598,30 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     { role: 'user', content: Array.isArray(opts.preparedUserContent) ? opts.preparedUserContent.map((block, index) => index === 0 && block.type === 'text' ? { ...block, text: userTurn } : block) : userTurn },
   ];
 
-  const tools = getOpenAIToolSchemas(isZh, Boolean(opts.delegated), opts.planShape)
-    .filter(tool => (ctx.sampleSearch || tool.function.name !== 'searchSamples')
-      && (ctx.readScoreImage || tool.function.name !== 'readScoreImage'));
+  const clarificationTool = 'requestClarification';
+  const tools: Parameters<LLMCaller['chatWithTools']>[1] = [
+    ...getOpenAIToolSchemas(isZh, Boolean(opts.delegated), opts.planShape)
+      .filter(tool => ctx.sampleSearch || tool.function.name !== 'searchSamples'),
+    ...(opts.readers?.schemas ?? []),
+  ];
+  if (opts.delegated) tools.push({
+    type: 'function',
+    function: {
+      name: clarificationTool,
+      description: isZh
+        ? '交给 Router 一个必须由用户回答的问题，并结束本次创作。草稿不会保存。'
+        : 'End the music task with one question the user must answer. Router asks it and the draft is discarded.',
+      parameters: {
+        type: 'object',
+        properties: { question: { type: 'string', maxLength: 600 } },
+        required: ['question'],
+        additionalProperties: false,
+      },
+    },
+  });
+  let remainingReads = 12;
+  let clarification: string | undefined;
+  let sourceUrls: string[] | undefined;
   const start = Date.now();
   let iterations = 0;
   let explanation = '';
@@ -709,22 +731,19 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     // Uses \0 as separator to avoid any ambiguity with tool names or argument strings.
     const iterResultCache = new Map<string, string>();
 
-    // Score images asked for in one response are read at the same time: each read
-    // takes tens of seconds, and none depends on another.
-    if (opts.readScoreImage) {
-      const reader = opts.readScoreImage;
-      const reads = new Map<string, Promise<string>>();
-      for (const call of resp.toolCalls) {
-        if (call.name !== 'readScoreImage') continue;
-        const parsedCall = parseToolArguments(call.arguments);
-        const input = parsedCall.ok ? scoreImageInput(parsedCall.args) : undefined;
-        const key = input && JSON.stringify(input);
-        if (!input || !key || reads.has(key)) continue;
-        const read = reader(input);
-        read.catch(() => undefined); // awaited by its tool call
-        reads.set(key, read);
+    // A clarification ends the task even if the model also proposed a write or commit.
+    const clarificationCall = opts.delegated && resp.toolCalls.find(call => call.name === clarificationTool);
+    if (clarificationCall) {
+      const parsed = parseToolArguments(clarificationCall.arguments);
+      const question = parsed.ok && parsed.args.question;
+      if (typeof question === 'string' && question.trim() && question.length <= 600) {
+        clarification = question.trim();
+        finalCode = initialCode;
+        previewDraft();
+        terminationReason = 'needs_clarification';
+        trace?.({ from: 'session', to: 'router', label: '请求澄清', data: { question: clarification } });
+        break outer;
       }
-      ctx.readScoreImage = input => reads.get(JSON.stringify(input)) ?? reader(input);
     }
 
     const outcomes: ToolCallOutcome[] = [];
@@ -766,7 +785,30 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       }
 
       try {
-        const outcome = await dispatchToolCall(call, ctx, undefined, trace);
+        let outcome: ToolCallOutcome;
+        if (READ_TOOL_NAMES.has(call.name)) {
+          let result: ToolCallOutcome['result'];
+          if (!opts.readers || !opts.readers.schemas.some(tool => tool.function.name === call.name)) {
+            result = { ok: false, error: 'Read tool unavailable this turn' };
+          } else if (!parsedCall.ok) {
+            result = { ok: false, error: parsedCall.error };
+          } else if (remainingReads === 0) {
+            result = { ok: false, error: 'No more reads this turn. Use the evidence already available or ask for clarification.' };
+          } else {
+            remainingReads--;
+            try {
+              result = { ok: true, data: { reading: await opts.readers.read(call.name, parsedArgs) } };
+            } catch (error) {
+              signal?.throwIfAborted();
+              result = { ok: false, error: getErrorMessage(error) };
+            }
+          }
+          outcome = { id: call.id, name: call.name, result };
+        } else if (call.name === clarificationTool && opts.delegated) {
+          outcome = { id: call.id, name: call.name, result: { ok: false, error: 'Supply one nonempty question of up to 600 characters' } };
+        } else {
+          outcome = await dispatchToolCall(call, ctx, undefined, trace);
+        }
         if (writesCode(call.name)) {
           if (outcome.result.ok && (acceptedDraft || state.code !== draftBaseline)) {
             acceptedDraft = {
@@ -820,6 +862,10 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
           error: outcome.result.error,
         });
       } catch (e) {
+        if (signal?.aborted) {
+          terminationReason = 'aborted';
+          break outer;
+        }
         if (writesCode(call.name)) previewDraft(acceptedDraft);
         if (e instanceof CommitSignal) {
           // Commit terminates the loop. Record the tool reply so the
@@ -838,6 +884,10 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
               if (Object.keys(notes).length > 0) layerNotes = notes;
               const nextSteps = parseSuggestions(commitArgs.suggestions);
               if (nextSteps.length > 0) suggestions = nextSteps;
+              if (Array.isArray(commitArgs.sourceUrls)) {
+                sourceUrls = [...new Set<string>((commitArgs.sourceUrls as unknown[]).filter((url: unknown): url is string =>
+                  typeof url === 'string' && url.length <= 2000 && /^https?:\/\//i.test(url)))].slice(0, 8);
+              }
               if (typeof commitArgs.deviation === 'string' && commitArgs.deviation.trim()) deviation = commitArgs.deviation.trim();
             } catch {
               /* ignore */
@@ -896,7 +946,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   // the player is in fact about to hot-reload that very code. If validation
   // fails we keep `committed=false` so App.tsx can surface the runtime error.
   // Skip the fallback entirely if the user explicitly aborted.
-  if (!committed && !signal?.aborted) {
+  if (!clarification && !committed && !signal?.aborted) {
     const codeChanged = !!state.code && state.code !== initialCode;
     if (codeChanged) {
       const validationStarted = performance.now();
@@ -970,6 +1020,8 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
     ...(committed && layerNotes ? { layerNotes } : {}),
     ...(committed && suggestions ? { suggestions } : {}),
     ...(committed && deviation ? { deviation } : {}),
+    ...(committed && sourceUrls?.length ? { sourceUrls } : {}),
+    ...(clarification ? { clarification } : {}),
     ...(committed && state.intent ? { intent: state.intent } : {}),
     ...(committedSource && { scoreSource: committedSource }),
     iterations,

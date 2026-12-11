@@ -3,7 +3,7 @@
 
 import { getAccessToken } from '../services/auth-service';
 
-export type ConsoleRole = 'router' | 'session' | 'samples' | 'humming' | 'image' | 'score';
+export type ConsoleRole = 'router' | 'session' | 'samples' | 'humming' | 'image';
 export type SettingSource = 'console' | 'environment' | 'default';
 
 export interface ConsoleState {

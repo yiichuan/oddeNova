@@ -102,7 +102,7 @@ export async function readConsoleSettings({ fresh = false } = {}): Promise<Conso
       if (role && setting) (settings.visionFallbacks ??= {})[role] = setting;
     } else {
       const role = [...OFFICIAL_ROLES, ...VISION_ROLES].find(item => SETTING_KEYS.model(item) === key);
-      const setting = role && roleSetting(row.value, role === 'image' || role === 'score' ? /^openrouter:\S+$/ : /^(openrouter|deepseek):\S+$/);
+      const setting = role && roleSetting(row.value, role === 'image' ? /^openrouter:\S+$/ : /^(openrouter|deepseek):\S+$/);
       if (role && setting) settings.models[role] = setting;
     }
   }

@@ -212,7 +212,7 @@ async function applyRoutedExecution(
   const { result, synthesize, created, status } = routed;
   if (status !== 'candidate') {
     const receipt = { ref, status, playback: 'not_attempted' } as const;
-    let answer = formatExecutionReceipt(created, receipt);
+    let answer = result.clarification ?? formatExecutionReceipt(created, receipt);
     trace?.({ from: 'router', label: '结束执行 · 未产生修订', data: receipt, failed: status !== 'no_change' });
     if (synthesize && ownsTurn() && !signal.aborted) {
       try {

@@ -123,7 +123,7 @@ export async function handleConsoleRequest(req: VercelRequest, res: VercelRespon
           return void res.status(400).json({ error: 'Choose one of the offered vision models' });
         }
         const model = body.model.slice(body.model.indexOf(':') + 1);
-        return void res.status(200).json(await probeVision(vision, model, providers));
+        return void res.status(200).json(await probeVision(model, providers));
       }
       const route = typeof body.model === 'string' && offered.has(body.model) && providers !== false ? routeOf(body.model, providers) : undefined;
       if (!route) return void res.status(400).json({ error: 'Choose one of the offered models' });
