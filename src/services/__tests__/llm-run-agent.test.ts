@@ -974,7 +974,7 @@ describe('Router and Session integration', () => {
         name: string;
         input_schema: { required?: string[] };
       }>;
-      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession', 'readWebPage']);
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'reply', 'executeSession', 'readWebPage']);
       expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
       expect(result).toEqual({
         kind: 'reply',
@@ -1009,6 +1009,7 @@ describe('Router and Session integration', () => {
     expect(answerRequest.tools).toBeUndefined();
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-previous');
     expect(JSON.stringify(answerRequest.messages)).toContain('rev-current');
+    expect(JSON.stringify(answerRequest.messages)).toContain('\\"scoreChanged\\":false');
   });
 
   it('hands the Session suggestions to Router for the reply options', async () => {
@@ -1334,7 +1335,17 @@ describe('Router and Session integration', () => {
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
       // official proxies DeepSeek, whose own web search Router can call.
-      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage']);
+      .toEqual(['inspectSession', 'reply', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
+    expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('required');
+  });
+
+  it('takes a reply call as the answer, so words never stand in for a delegation', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'reply', { text: 'Hi there.' }))
+      .mockReturnValueOnce(respond('Hi there.'));
+    await expect(runConversationTurn(request('Hello'))).resolves.toMatchObject({ kind: 'reply' });
+    expect(anthropicStreamMock.mock.calls[0][0].tool_choice).toEqual({ type: 'any' });
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 });

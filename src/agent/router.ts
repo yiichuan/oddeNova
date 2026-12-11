@@ -1,4 +1,5 @@
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
+import type { PromptLanguage } from '../prompts/modules/types';
 import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
 import type { ChatMsg, LLMCaller } from './loop';
@@ -80,6 +81,21 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
           includeSoundCandidates: { type: 'boolean', description: 'Include playable catalog candidates when the user asks to compare sounds.' },
         },
         required: ['question'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'reply',
+      description: 'Answer the user in words. The score stays as it is.',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: 'The reply to the user.' },
+        },
+        required: ['text'],
         additionalProperties: false,
       },
     },
@@ -240,7 +256,7 @@ const MAX_READS = 6;
 
 // Sent back for a read asked for after the reads of this turn ran out, so the
 // model can still answer or delegate instead of the turn failing.
-const NO_READS_LEFT = 'No reads are left in this turn. Answer, or call executeSession or inspectSession, with what you have read.';
+const NO_READS_LEFT = 'No reads are left in this turn. Call reply, executeSession or inspectSession with what you have read.';
 
 const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
   type: 'function',
@@ -268,6 +284,7 @@ class InvalidRouterResponse extends Error {}
 
 function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
+  // Plain text comes only from providers that cannot be required to call a tool (Kimi, GLM).
   if (response.toolCalls.length === 0 && text) return { kind: 'reply', text };
   if (response.toolCalls.length !== 1) throw new InvalidRouterResponse('Expected one answer or delegation');
 
@@ -282,6 +299,11 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     throw new InvalidRouterResponse('Expected a delegation object');
   }
   const properties = args as Record<string, unknown>;
+  if (name === 'reply'
+    && Object.keys(properties).every(key => key === 'text')
+    && typeof properties.text === 'string' && properties.text.trim()) {
+    return { kind: 'reply', text: properties.text.trim() };
+  }
   if (name === 'inspectSession'
     && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates')
     && (properties.includeSoundCandidates === undefined || typeof properties.includeSoundCandidates === 'boolean')
@@ -319,7 +341,7 @@ async function requestRouter<T>(
     const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     try {
-      const response = await llm.chatWithTools(messages, tools, undefined, undefined, requestSignal, false);
+      const response = await llm.chatWithTools(messages, tools, undefined, undefined, requestSignal, false, undefined, undefined, 'required');
       requestSignal.throwIfAborted();
       return parse(response);
     } catch (error) {
@@ -336,11 +358,17 @@ async function requestRouter<T>(
 
 export type RouterVoice = { name: string; prompt?: string };
 
-export function withVoice(instructions: string, voice?: RouterVoice): string {
+const VOICE_NOTE: Record<PromptLanguage, string> = {
+  zh: '面向用户的语气使用所选人格。遵循上面的说明。',
+  en: 'Use the selected persona for user-facing tone. Follow the instructions above.',
+};
+
+/** Appends the persona to a Router prompt, in the prompt's own language. */
+export function withVoice(instructions: string, voice?: RouterVoice, locale: PromptLanguage = 'en'): string {
   if (!voice) return instructions;
   return `${instructions}
 
-Use the selected persona for user-facing tone. Follow the instructions above.
+${VOICE_NOTE[locale]}
 ${JSON.stringify({ name: voice.name, prompt: voice.prompt })}`;
 }
 
@@ -403,10 +431,12 @@ export async function routeConversation(
     readImage?: ImageReader;
     /** Reads hummed takes; its tool is offered only when this is given and the context lists takes. */
     readHumming?: HummingReader;
+    /** Language of the Router prompt sent; only that language's text reaches the model. */
+    locale?: PromptLanguage;
   } = {},
 ): Promise<RouterDecision & { readings?: PieceReading[] }> {
   const messages: ChatMsg[] = [
-    { role: 'system', content: ROUTER_PROMPT },
+    { role: 'system', content: ROUTER_PROMPT[options.locale ?? 'en'] },
     ...history,
     { role: 'user', content: JSON.stringify({ session: sessionContext, message: userContent }) },
   ];
@@ -493,13 +523,14 @@ export async function answerWithSessionResult(
   signal?: AbortSignal,
   voice?: RouterVoice,
   onTextDelta?: (delta: string) => void,
+  locale: PromptLanguage = 'en',
 ): Promise<string> {
   signal?.throwIfAborted();
   const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
     const response = await llm.chatWithTools([
-      { role: 'system', content: withVoice(ROUTER_RESULT_PROMPT, voice) },
+      { role: 'system', content: withVoice(ROUTER_RESULT_PROMPT[locale], voice, locale) },
       ...history,
       { role: 'user', content: JSON.stringify({ message: userContent, sessionResult: result }) },
     ], [], onTextDelta && (delta => {

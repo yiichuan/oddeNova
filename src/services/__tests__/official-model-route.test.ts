@@ -107,5 +107,7 @@ describe('official model routes', () => {
     expect(withMandatoryReasoning(off, 400, '{"error":{"message":"bad tools"}}')).toBeUndefined();
     expect(withMandatoryReasoning({ model: 'm', reasoning: { effort: 'high' } }, 400, refusal)).toBeUndefined();
     expect(withMandatoryReasoning(off, 402, refusal)).toBeUndefined();
+    expect(withMandatoryReasoning({ ...off, tool_choice: 'required' }, 400, refusal))
+      .toEqual({ model: 'm', reasoning: { effort: 'low' }, tool_choice: 'auto' });
   });
 });

@@ -50,6 +50,8 @@ Router 派来的任务再追加 `session-execution.ts`（见 `src/services/llm.t
 | 人格的语气 | `persona/oddenova.ts` |
 | Router 的对话、派单、进度播报 | `router.ts` |
 
+除 v31 及以前的历史版本外，这里每份提示词都是中英文并排的 `{ zh, en }`（`PromptModule`），调用方按界面语言只取其中一种发给模型：Session 系统提示词和 `session-execution.ts` 由 `src/services/llm.ts` 按 `isZh()` 选择；Router 的三份提示词和 `sample-search.ts` 的选样提示词由调用方传入 `locale`（未传时 Router 默认英文、选样默认中文；离线评测脚本固定用中文）。修改任何一种语言都要同步修改另一种。
+
 模块的中英文必须同步修改。模块没有版本号，历史看 Git；它们对引用它的所有基础版本（v32 起）同时生效，v31 及以前的版本不受影响。
 
 ## 不在这里的 agent 文本

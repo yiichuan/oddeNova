@@ -1,3 +1,6 @@
+import { PROMPT_EDITOR_PATH } from '../../shared/prompt-editor';
+export { PROMPT_EDITOR_PATH };
+
 /** Path routing shared by every entry; no UI, audio or storage dependencies. */
 export const LEARN_PATH_PREFIX = '/learn';
 export const LOCAL_TOOLS_PATH = '/local-tools';
@@ -26,6 +29,10 @@ export function isSampleLibraryPath(pathname: string = window.location.pathname)
 
 export function isLocalToolsPath(pathname: string = window.location.pathname): boolean {
   return pathname === LOCAL_TOOLS_PATH || pathname === `${LOCAL_TOOLS_PATH}/`;
+}
+
+export function isPromptEditorPath(pathname: string = window.location.pathname): boolean {
+  return pathname === PROMPT_EDITOR_PATH || pathname === PROMPT_EDITOR_PATH + '/';
 }
 
 export function isPromptComparePath(pathname: string = window.location.pathname): boolean {

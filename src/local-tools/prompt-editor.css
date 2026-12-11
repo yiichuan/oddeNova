@@ -1,0 +1,110 @@
+.prompt-editor__workspace {
+  display: grid;
+  grid-template-columns: clamp(194px, 21vw, 264px) minmax(0, 1fr);
+  min-height: calc(100dvh - 58px);
+}
+
+.prompt-editor__sidebar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  height: calc(100dvh - 58px);
+  padding: 20px 14px;
+  border-right: 1px solid var(--lt-line);
+  background: #efefe6;
+}
+
+.prompt-editor__sidebar nav { overflow-y: auto; }
+.prompt-editor__sidebar details { margin-bottom: 12px; }
+.prompt-editor__sidebar summary { padding: 7px 6px; cursor: pointer; font-size: 13px; font-weight: 650; }
+.prompt-editor__sidebar summary span { margin-left: 4px; color: #657165; font-weight: 400; }
+.prompt-editor__sidebar input,
+.prompt-editor__context select {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #b9c1b4;
+  border-radius: 4px;
+  color: inherit;
+  background: #fffefa;
+  font: inherit;
+  font-size: 13px;
+}
+
+.prompt-editor__sidebar button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 4px;
+  text-align: left;
+  color: #3d4a40;
+  background: transparent;
+  font: 12px/1.4 "IBM Plex Mono", monospace;
+  cursor: pointer;
+}
+
+.prompt-editor__sidebar button span { overflow-wrap: anywhere; }
+.prompt-editor__sidebar button small { flex: none; color: #325948; font-family: "DM Sans", sans-serif; }
+.prompt-editor__sidebar button:hover,
+.prompt-editor__sidebar button[aria-current] { background: #dce6d8; }
+.prompt-editor__sidebar button[aria-current] { color: #173d2d; font-weight: 650; }
+.prompt-editor__main { min-width: 0; padding: 24px clamp(16px, 2.5vw, 36px); }
+.prompt-editor__bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.prompt-editor__bar h2 { margin: 0 0 4px; font-size: 22px; line-height: 1.25; }
+.prompt-editor__bar code { color: #536057; font-size: 12px; overflow-wrap: anywhere; }
+.prompt-editor__actions { display: flex; flex-shrink: 0; gap: 8px; }
+
+.prompt-editor__save,
+.prompt-editor__secondary {
+  width: fit-content;
+  border: 1px solid #b9c1b4;
+  border-radius: 4px;
+  padding: 8px 13px;
+  color: #284034;
+  background: #fffefa;
+  cursor: pointer;
+  font: 600 13px/1.4 "DM Sans", sans-serif;
+}
+
+.prompt-editor__save { border-color: #234b39; color: #f3f7f1; background: #234b39; }
+.prompt-editor button:disabled { cursor: default; opacity: .55; }
+.prompt-editor__context { margin: 15px 0; }
+.prompt-editor__context label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.prompt-editor__context select { width: min(100% - 3em, 480px); }
+.prompt-editor__context p { min-height: 1.4em; margin: 8px 0 0; color: #445d4e; font-size: 13px; }
+.prompt-editor__error { padding: 10px 12px; border: 1px solid #ddb8a8; border-radius: 4px; color: #792e24; background: #fff0e9; }
+.prompt-editor__empty { color: #536057; }
+
+.prompt-editor__panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.prompt-editor__language { display: grid; align-content: start; gap: 8px; }
+.prompt-editor__language label { font-size: 13px; font-weight: 650; }
+.prompt-editor__language small { margin-left: 5px; color: #5e6a5c; font-weight: 400; }
+.prompt-editor__language textarea {
+  display: block;
+  width: 100%;
+  height: max(360px, calc(100dvh - 254px));
+  min-height: 210px;
+  resize: vertical;
+  padding: 14px;
+  border: 1px solid #b9c1b4;
+  border-radius: 5px;
+  color: #202a24;
+  background: #fffefa;
+  font: 13px/1.7 "IBM Plex Mono", "PingFang SC", monospace;
+  tab-size: 2;
+}
+.prompt-editor__language textarea[readonly] { color: #47554b; background: #eeefe7; }
+
+@media (max-width: 760px) {
+  .prompt-editor__workspace { grid-template-columns: minmax(0, 1fr); }
+  .prompt-editor__sidebar { position: static; height: auto; max-height: 32dvh; border-right: 0; border-bottom: 1px solid var(--lt-line); }
+  .prompt-editor__panes { gap: 8px; }
+  .prompt-editor__language textarea { padding: 8px; font-size: 12px; }
+  .prompt-editor__bar { flex-wrap: wrap; }
+}

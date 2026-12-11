@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { routeConversation } from '../router';
+import { answerWithSessionResult, routeConversation } from '../router';
+import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../../prompts/router';
 import type { LLMCaller } from '../loop';
 
 type Response = Awaited<ReturnType<LLMCaller['chatWithTools']>>;
@@ -18,6 +19,25 @@ function scriptedLLM(responses: Response[]) {
 }
 
 const toolNames = (tools: Parameters<LLMCaller['chatWithTools']>[1]) => tools.map(tool => tool.function.name);
+
+describe('Router prompt language', () => {
+  it('sends only the prompt for the requested locale', async () => {
+    const { llm, calls } = scriptedLLM([{ content: '你好！', toolCalls: [] }, { content: 'Hi!', toolCalls: [] }]);
+    await routeConversation(llm, [], '你好', { hasCode: false, hasHumming: false }, { locale: 'zh' });
+    await routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false });
+    expect(calls[0][0][0].content).toBe(ROUTER_PROMPT.zh);
+    expect(calls[1][0][0].content).toBe(ROUTER_PROMPT.en);
+  });
+
+  it('appends the persona note in the reply prompt\'s language', async () => {
+    const { llm, calls } = scriptedLLM([{ content: '好的', toolCalls: [] }]);
+    await answerWithSessionResult(llm, [], '你好', {}, undefined, { name: 'oddeNova' }, undefined, 'zh');
+    const system = String(calls[0][0][0].content);
+    expect(system.startsWith(ROUTER_RESULT_PROMPT.zh)).toBe(true);
+    expect(system).toContain('面向用户的语气使用所选人格');
+    expect(system).not.toContain('Use the selected persona');
+  });
+});
 
 describe('routeConversation web search', () => {
   it('offers webSearch only when a searcher is given', async () => {

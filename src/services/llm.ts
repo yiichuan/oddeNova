@@ -333,7 +333,7 @@ export function getActiveLLMCaller(options?: { disableDeepSeekThinking?: boolean
 // ===========================================================================
 
 const anthropicLLMCaller: LLMCaller = {
-  async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
+  async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments, toolChoice = 'auto') {
     const anthropic = getAnthropicClient();
     const model = getModel();
     const { system, messages: amsgs } = convertChatHistory(messages);
@@ -343,6 +343,8 @@ const anthropicLLMCaller: LLMCaller = {
       system,
       messages: amsgs,
       ...(tools.length > 0 ? { tools: convertTools(tools) } : {}),
+      // Anthropic cannot force a tool call while thinking.
+      ...(tools.length > 0 && toolChoice === 'required' && !enableThinking ? { tool_choice: { type: 'any' } } : {}),
       // Adaptive-thinking models reject a caller-set temperature.
       ...(!isAnthropicAdaptiveModel(model) ? { temperature: 1 } : {}),
       max_tokens: anthropicMaxOutputTokens(model),
@@ -412,9 +414,12 @@ const anthropicLLMCaller: LLMCaller = {
 // LLMCaller implementation — OpenAI / OpenAI-compat path
 // ===========================================================================
 
+/** OpenAI-protocol providers that accept tool_choice 'required'. */
+const FORCED_TOOL_PROVIDERS = new Set(['openai', 'deepseek', 'official']);
+
 function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disableDeepSeekThinking?: boolean; role?: CallerRole } = {}): LLMCaller {
   return {
-    async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments) {
+    async chatWithTools(messages: ChatMsg[], tools, onTextDelta, onReasoningDelta, signal, enableThinking = true, thinkingLevel: ThinkingLevel = 'medium', onToolArguments, toolChoice = 'auto') {
       const oai = getOpenAIClient();
       const cfg = getActiveModelConfig();
       // OpenAI's GPT-5 reasoning models and Kimi's thinking models fix
@@ -441,7 +446,8 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
         ...(tools.length > 0
           ? {
               tools: tools as OpenAI.ChatCompletionTool[],
-              tool_choice: 'auto' as const,
+              // Kimi and GLM accept only 'auto'.
+              tool_choice: toolChoice === 'required' && FORCED_TOOL_PROVIDERS.has(cfg.provider) ? 'required' as const : 'auto' as const,
             }
           : {}),
         ...(!fixedTemperature ? { temperature: 0.7 } : {}),
@@ -667,7 +673,7 @@ async function executeMusic({
   const sampleSearch = sampleCaller && createSampleRetriever(
     model ? traceModel(sampleCaller, trace, 'session', '采样检索模型', model) : sampleCaller,
     {
-      signal, onUsage: usage => {
+      signal, locale, onUsage: usage => {
         retrievalUsage.inputTokens += usage.inputTokens;
         retrievalUsage.outputTokens += usage.outputTokens;
         retrievalUsage.cachedInputTokens += usage.cachedInputTokens ?? 0;
@@ -686,7 +692,7 @@ async function executeMusic({
     initialCode: currentCode,
     scoreSource,
     locale,
-    systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT,
+    systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT[locale],
     planShape: PLAN_SHAPE,
     delegated: true,
     llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
@@ -813,7 +819,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   trace?.({ from: 'client', label: '准备用户输入', data: {
     imageIds: images?.map(image => image.id), humming: Boolean(humming), historyTurns: history?.length ?? 0,
   } });
-  const persona = resolvePersonaBlock(getActivePersonaSync(), isZh() ? 'zh' : 'en');
+  const locale = isZh() ? 'zh' : 'en';
+  const persona = resolvePersonaBlock(getActivePersonaSync(), locale);
   const voice = { name: persona.name, prompt: persona.block };
   const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
   const caller = trace ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
@@ -833,7 +840,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   const progress = onProgress && !isDemoMode() ? createRouterProgress(router, text, voice, signal, entry => {
     trace?.({ from: 'router', to: 'client', label: '发布进度', data: entry });
     onProgress({ kind: 'router_progress', entry });
-  }) : undefined;
+  }, locale) : undefined;
   let activeStage: RouterStage | undefined;
   const stage = (value: RouterStage) => {
     if (activeStage === value) return;
@@ -850,7 +857,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     try {
       const auditionMode = options?.auditionSoundIds !== undefined;
       const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
-      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta);
+      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta, locale);
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
@@ -1072,7 +1079,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           number: take.number, from: take.from, durationSeconds: take.durationSeconds, read: isTranscribedHumming(takeOf(take)) })) }),
       }, { signal, onRetry: () => onProgress?.({ kind: 'request_retry' }), readPiece: readCurrentPiece,
         ...(searchWeb && { searchWeb }), ...(readWebPage && { readWebPage }), ...(readImage && { readImage }),
-        ...(readHumming && { readHumming }) });
+        ...(readHumming && { readHumming }), locale });
     // Work on this message's images rests on what they show: if Router never looked, look for the request.
     const ownImages = conversationImages.filter(image => image.from === 'this message');
     if (decision.kind !== 'reply' && ownImages.length
@@ -1130,12 +1137,13 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
       const soundCandidates = decision.includeSoundCandidates
-        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal }), isZh())
+        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), isZh())
         : undefined;
       signal.throwIfAborted();
       const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
-      const facts = { ...inspectSession(decision.question, current, previous),
-        ...(soundCandidates && { soundCandidates, scoreChanged: false }),
+      // An inspection changes nothing: the reply may not describe the score as changed.
+      const facts = { ...inspectSession(decision.question, current, previous), scoreChanged: false,
+        ...(soundCandidates && { soundCandidates }),
         ...(pieceReadings && { pieceReadings }),
         ...(webResearch && { webResearch }),
         ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),

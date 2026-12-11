@@ -133,9 +133,11 @@ git add src/prompts/active.ts
 git commit -m "prompts: revert to v{N}"  # v{N} 为回滚后的目标版本号
 ```
 
-## 查看版本差异
+## 本地提示词工具与版本差异
 
-运行 `npm run dev` 后访问 `/local-tools`，可进入提示词版本比较或采样库。提示词比较也可直接访问 `/local-tools/prompt-compare`。这些入口只在 Vite 本地开发服务中启用，并校验本机请求。
+运行 `npm run dev` 后访问 `/local-tools`，可进入提示词编辑、提示词版本比较或采样库。提示词比较也可直接访问 `/local-tools/prompt-compare`。这些入口只在 Vite 本地开发服务中启用，并校验本机请求。
+
+提示词编辑可直接访问 `/local-tools/prompt-editor`。它按文件显示中英文原文，Session 基础版本只列出当前启用的版本。`src/prompts/` 下的 Router、执行职责和选样提示词已是中英文并排，直接编辑两种语言；其余英文单语段落显示预先写好的只读译文。英文有变动时，中文栏会提示译文对应旧版。保存模块时同步生成 skill 参考文件。保存已提交的当前 Session 基础版本时创建并启用下一版本，再次保存该工作版本会直接更新它。
 
 运行 `npm run prompt:diff -- --from v25 --to v26`，生成 `.local/prompt-diffs/v25-v26.html`。直接打开 HTML 可切换中文、英文，查看差异上下文、完整文本并排和源码并排，也可下载 diff。用其他版本号替换参数即可复用。
 

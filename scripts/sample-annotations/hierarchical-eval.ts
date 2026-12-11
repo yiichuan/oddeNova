@@ -191,7 +191,7 @@ async function main() {
     const allowed = Object.create(null) as typeof baseline.rows;
     const tools = mode === 'hierarchical' ? [detailsTool, MODEL_BATCH_SEARCH_TOOL] : [MODEL_BATCH_SEARCH_TOOL];
     const content = mode === 'hierarchical' ? guide : baseline.text;
-    const prompt = mode === 'hierarchical' ? browsePrompt : MODEL_BATCH_SEARCH_PROMPT;
+    const prompt = mode === 'hierarchical' ? browsePrompt : MODEL_BATCH_SEARCH_PROMPT.zh;
     const messages: Message[] = [
       { role: 'system', content: prompt }, { role: 'user', content },
       { role: 'user', content: JSON.stringify({ queries }) },

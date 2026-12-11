@@ -121,9 +121,9 @@ const SUGGESTIONS_ZH =
 const SUGGESTIONS_EN =
   'The two or three most worthwhile next steps (three at most), most recommended first: at a stepwise checkpoint they become options the user can click, otherwise they are shown as next-step hints in the input field. Each is one short sentence the user can act on with one click: the action, then how it will sound, e.g. "Let the drums play two more bars before the solo comes in". Word them for the user\'s familiarity with composition and arrangement, judged from the brief and the user\'s words it quotes: technical terms for a user who writes like a musician, everyday descriptions of the sound for one who describes music by feeling or scene. Widely known words such as pitch, chord or instrument names are not jargon. No numbers, no questions. Append " (recommended)" to the one you recommend most, and only to that one.';
 const DEVIATION_ZH =
-  '结果与任务简报的要求或你开始的计划不一致时填写：遇到了什么问题，最终怎么做的，与要求相比有什么不同。完全按简报完成时省略。Router 据此告诉用户。';
+  '结果与任务简报的要求或你开始的计划不一致时填写：遇到了什么问题，最终怎么做的，与要求相比有什么不同。用户给的曲子改了音，也是不一致。完全按简报完成时省略。Router 据此告诉用户。';
 const DEVIATION_EN =
-  'Fill in when the result differs from what the brief asked or from your initial plan: what problem came up, what you did in the end, and how that differs from what was asked. Omit when the brief was carried out as asked. Router relays it to the user.';
+  'Fill in when the result differs from what the brief asked or from your initial plan: what problem came up, what you did in the end, and how that differs from what was asked. A changed note in a tune the user gave is a difference. Omit when the brief was carried out as asked. Router relays it to the user.';
 const SUGGESTION_MAX = 3;
 const SUGGESTION_MAX_CHARS = 80;
 

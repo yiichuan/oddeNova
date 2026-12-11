@@ -2,6 +2,7 @@ import type { SessionProgress, RouterProgress } from './progress';
 import type { LLMCaller } from './loop';
 import { withVoice, type RouterVoice } from './router';
 import { ROUTER_PROGRESS_PROMPT } from '../prompts/router';
+import type { PromptLanguage } from '../prompts/modules/types';
 
 const MAX_BATCH = 12;
 const MAX_PENDING = 36;
@@ -90,6 +91,7 @@ export function createRouterProgress(
   voice: RouterVoice,
   signal: AbortSignal,
   publish: (entry: RouterProgress) => void,
+  locale: PromptLanguage = 'en',
 ) {
   let pending: SessionProgress[] = [];
   /** The brief the Session is carrying out, once Router has delegated. */
@@ -153,7 +155,7 @@ export function createRouterProgress(
     });
     try {
       const result = await llm.chatWithTools([
-        { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT, voice) },
+        { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT[locale], voice, locale) },
         { role: 'user', content: JSON.stringify({ message, ...(task && { task }), events: batch }) },
       ], [], read, undefined, deadline, false);
       if (!deadline.aborted && !result.toolCalls.length) {

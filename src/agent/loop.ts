@@ -90,6 +90,8 @@ export interface LLMCaller {
     /** How deep to think when enabled; ignored when enableThinking is false (default 'medium'). */
     thinkingLevel?: ThinkingLevel,
     onToolArguments?: (name: string, args: string) => void,
+    /** 'required' asks for a tool call on every response where the provider supports forcing one (default 'auto'). */
+    toolChoice?: 'auto' | 'required',
   ): Promise<{
     content: string | null;
     /** DeepSeek thinking mode: pass through so the loop can echo it back. */
