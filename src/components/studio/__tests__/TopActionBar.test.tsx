@@ -587,6 +587,130 @@ stack(
     expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '4']);
   });
 
+  describe('separate tracks', () => {
+    const checkboxes = (scope: ParentNode) => [...scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    const click = (element: HTMLElement) => act(() => { element.click(); });
+    const download = async (container: HTMLElement) => {
+      await act(async () => { getLastButton(container, 'Download').click(); });
+    };
+
+    it('exports the full mix unless told otherwise (D1)', async () => {
+      const onExport = vi.fn().mockResolvedValue(true);
+      const { container } = renderPopover(LOOPING_CODE, { onExport });
+      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
+      expect(checkboxes(container)).toHaveLength(0);
+      await download(container);
+      expect(onExport.mock.calls[0][0]).not.toHaveProperty('stems');
+    });
+
+    it('needs a selection, then exports it in source order (D2, D3)', async () => {
+      const onExport = vi.fn().mockResolvedValue(true);
+      const { container } = renderPopover(LOOPING_CODE, { onExport });
+      click(getButton(container, 'Tracks'));
+      expect(checkboxes(container).map((box) => box.closest('label')?.textContent)).toEqual(['PIANO', 'LOW', 'AIR']);
+      expect(getLastButton(container, 'Download').disabled).toBe(true);
+
+      click(checkboxes(container)[2]);
+      await download(container);
+      click(checkboxes(container)[0]);
+      await download(container);
+      click(getButton(container, 'Select all'));
+      await download(container);
+      expect(onExport.mock.calls.map(([params]) => params.stems.map((stem: { name: string }) => stem.name)))
+        .toEqual([['AIR'], ['PIANO', 'AIR'], ['PIANO', 'LOW', 'AIR']]);
+
+      click(getButton(container, 'Clear'));
+      expect(getLastButton(container, 'Download').disabled).toBe(true);
+    });
+
+    it('offers no choice for a piece with one track (D4)', () => {
+      const { container } = renderPopover('stack(\n  /* @layer KICK */\n  s("bd*4")\n)');
+      expect(container.textContent).not.toContain('Export content');
+    });
+
+    it('starts over each time it opens (D5)', () => {
+      const { container, rerender } = renderPopover(LOOPING_CODE);
+      click(getButton(container, 'Tracks'));
+      click(checkboxes(container)[0]);
+      rerender({ open: false });
+      rerender({ open: true });
+      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
+      click(getButton(container, 'Tracks'));
+      expect(checkboxes(container).some((box) => box.checked)).toBe(false);
+    });
+
+    const KIT = `stack(
+  /* @layer BASS */
+  note("c2").s("sawtooth"),
+  /* @layer KICK */
+  s("bd*4"),
+  /* @layer LEAD */
+  note("c5").s("triangle"),
+  /* @layer HATS */
+  s("hh*8")
+)`;
+    const labels = (scope: ParentNode) => checkboxes(scope).map((box) => box.closest('label')?.textContent);
+
+    const DRUM_MIX = { name: 'Drums', tracks: ['KICK', 'HATS'] };
+    const alone = (name: string) => ({ name, tracks: [name] });
+
+    it('folds the kit into one entry that exports as one file (D7)', async () => {
+      const onExport = vi.fn().mockResolvedValue(true);
+      const { container } = renderPopover(KIT, { onExport });
+      click(getButton(container, 'Tracks'));
+      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
+      click(checkboxes(container)[1]);
+      await download(container);
+      click(getButton(container, 'Select all'));
+      await download(container);
+      expect(onExport.mock.calls.map(([params]) => params.stems))
+        .toEqual([[DRUM_MIX], [alone('BASS'), DRUM_MIX, alone('LEAD')]]);
+      click(getButton(container, 'Clear'));
+      expect(getLastButton(container, 'Download').disabled).toBe(true);
+    });
+
+    it('opens the kit to export single parts, apart from the mix (D8)', async () => {
+      const onExport = vi.fn().mockResolvedValue(true);
+      const { container } = renderPopover(KIT, { onExport });
+      click(getButton(container, 'Tracks'));
+      click(getButton(container, 'Expand drums'));
+      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'KICK', 'HATS', 'LEAD']);
+      click(checkboxes(container)[3]);
+      expect(checkboxes(container)[1].checked).toBe(false);
+      await download(container);
+      click(checkboxes(container)[1]);
+      await download(container);
+      expect(onExport.mock.calls.map(([params]) => params.stems))
+        .toEqual([[alone('HATS')], [DRUM_MIX, alone('HATS')]]);
+      const extraFiles = 'Besides the drum mix, each part you picked downloads as its own file';
+      expect(container.textContent).toContain(extraFiles);
+      click(getButton(container, 'Collapse drums'));
+      expect(container.textContent).toContain(extraFiles);
+      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
+      expect(container.textContent).toContain('+1');
+      click(checkboxes(container)[1]);
+      expect(container.textContent).not.toContain(extraFiles);
+    });
+
+    it('lists a lone drum track by itself (D9)', () => {
+      const { container } = renderPopover(KIT.replace('s("hh*8")', 's("vinyl")'));
+      click(getButton(container, 'Tracks'));
+      expect(labels(container)).toEqual(['BASS', 'KICK', 'LEAD', 'HATS']);
+    });
+
+    it('drops a chosen track the code loses while open (D6)', async () => {
+      const onExport = vi.fn().mockResolvedValue(true);
+      const { container, rerender } = renderPopover(LOOPING_CODE, { onExport });
+      click(getButton(container, 'Tracks'));
+      click(getButton(container, 'Select all'));
+      rerender({ code: LOOPING_CODE.replace('@layer LOW', '@layer BASS') });
+      await download(container);
+      expect(onExport.mock.calls[0][0].stems).toEqual([
+        { name: 'PIANO', tracks: ['PIANO'] }, { name: 'AIR', tracks: ['AIR'] },
+      ]);
+    });
+  });
+
   /* The phone's form of the same dialog. It is opened from a row of keys hung
      on the code window, and that window is drawn at a scale — so anything
      `fixed` left inside it measures itself against the window rather than the

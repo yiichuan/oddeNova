@@ -72,6 +72,7 @@
     "@vercel/speed-insights": "^2.0.0",
     "acorn": "8.16.0",
     "claviature": "^0.1.0",
+    "fflate": "^0.8.4",
     "idb": "^8.0.3",
     "lucide": "1.23.0",
     "lucide-react": "^1.23.0",

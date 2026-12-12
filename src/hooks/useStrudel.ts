@@ -6,6 +6,7 @@ import { getErrorMessage, isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
 import { strudelService, type StrudelState } from '../services/strudel';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
+import type { ExportStem } from '../lib/export-tracks';
 
 const MAX_HISTORY = 50;
 const unavailablePlayback = new PlaybackTelemetry();
@@ -132,7 +133,7 @@ export function useStrudel() {
   // master volume / LPF are at their defaults. The caller (CodePanel) must re-apply the
   // current UI values via strudelService.setMasterVolume / setMasterLPF.
   const exportAudio = useCallback(
-    async (params: { filename: string; beginCycle: number; endCycle: number; sampleRate: number; format?: 'wav' | 'mp3' | 'm4a'; signal?: AbortSignal }): Promise<boolean> => {
+    async (params: { filename: string; beginCycle: number; endCycle: number; sampleRate: number; format?: 'wav' | 'mp3' | 'm4a'; stems?: ExportStem[]; signal?: AbortSignal }): Promise<boolean> => {
       if (exportActive.current) return false;
       exportActive.current = true;
       setExportState({ status: 'exporting', progress: 0 });
