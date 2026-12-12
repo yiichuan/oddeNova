@@ -4,12 +4,14 @@ import type { UploadShareInput } from '../../services/share';
 import type { ComponentType } from 'react';
 import type { ShareDialogProps } from '../overlays/ShareDialog';
 import { useIsMobile } from '../../hooks/useIsMobile';
-import { BookOpenIcon, DownloadIcon, GitBranchIcon, MenuIcon, SettingsIcon, ShareIcon, SparkleIcon, UserIcon } from '../icons';
+import { BookOpenIcon, ChevronRightIcon, DownloadIcon, GitBranchIcon, MenuIcon, SettingsIcon, ShareIcon, SparkleIcon, UserIcon } from '../icons';
 import type { Session } from '../../hooks/useSessions';
 import type { ChatMessage } from '../../hooks/useChat';
 import { zh, t } from '../../lib/i18n';
 import { GITHUB_URL as githubUrl, LEARN_URL as learnUrl } from '../../lib/external-links';
 import { useExportPopoverController, type ExportParams } from '../../hooks/useExportPopoverController';
+import { drumTracks } from '../../lib/drum-tracks';
+import { exportableTracks, type ExportStem } from '../../lib/export-tracks';
 import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../lib/strudel-timing';
 import ControlHoverLabel from './ControlHoverLabel';
 import type { ControlHoverLabelAnchor } from './control-hover-anchor';
@@ -214,6 +216,24 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
+function TrackCheckbox({ label, checked, onChange }: {
+  label: string;
+  checked: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[4px] px-1.5 py-1 text-[12px] text-text-primary hover:bg-surface-hover">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        className="shrink-0 accent-accent"
+      />
+      <span className="min-w-0 truncate" title={label}>{label}</span>
+    </label>
+  );
+}
+
 type GenerateTitleState = 'idle' | 'loading' | 'error';
 
 interface TitleFormState {
@@ -251,6 +271,10 @@ export function ExportPopover({
   const [sampleRate, setSampleRate] = useState(48000);
   const [format, setFormat] = useState<'wav' | 'mp3' | 'm4a'>('wav');
   const [sampleRateOpen, setSampleRateOpen] = useState(false);
+  const [tracksOnly, setTracksOnly] = useState(false);
+  const [checkedTracks, setCheckedTracks] = useState<ReadonlySet<string>>(new Set());
+  const [drumMixChecked, setDrumMixChecked] = useState(false);
+  const [drumsExpanded, setDrumsExpanded] = useState(false);
   const [prevOpen, setPrevOpen] = useState(false);
   const { filename, filenamePlaceholder, generateTitleState } = titleForm;
 
@@ -272,9 +296,37 @@ export function ExportPopover({
     ? displaySeconds / displayCycles
     : bpm > 0 ? 240 / bpm : 0;
 
+  // One track is the whole piece, so there is nothing to choose from.
+  const tracks = useMemo(() => {
+    const names = open ? exportableTracks(code) : [];
+    return names.length > 1 ? names : [];
+  }, [open, code]);
+  // The kit's parts fold into one entry; a lone drum track stands on its own.
+  const drums = useMemo(() => {
+    const names = tracks.length > 0 ? drumTracks(code) : new Set<string>();
+    const parts = tracks.filter((name) => names.has(name));
+    return parts.length > 1 ? parts : [];
+  }, [tracks, code]);
+  /* Every checked box is one file: the kit's box mixes all its parts, a part's
+     box exports that part alone. Read through the current list, because the
+     code may change while this is open. */
+  const stems: ExportStem[] = tracks.flatMap((name) => [
+    ...(name === drums[0] && drumMixChecked ? [{ name: t('exportDrumGroup'), tracks: drums }] : []),
+    ...(checkedTracks.has(name) ? [{ name, tracks: [name] }] : []),
+  ]);
+  const others = tracks.filter((name) => !drums.includes(name));
+  const allChecked = others.every((name) => checkedTracks.has(name)) && (drums.length === 0 || drumMixChecked);
+  const selectedDrums = drums.filter((name) => checkedTracks.has(name));
+  const drumPartsExtra = drumMixChecked && selectedDrums.length > 0;
+  const exportingTracks = tracksOnly && tracks.length > 0;
+
   if (prevOpen !== open) {
     setPrevOpen(open);
     if (open) {
+      setTracksOnly(false);
+      setCheckedTracks(new Set());
+      setDrumMixChecked(false);
+      setDrumsExpanded(false);
       /* Opened on the default display range. Re-read every time it opens rather
          than kept from the last export: between two openings the code has very
          likely changed, and last time's numbers would be a window on a piece
@@ -305,7 +357,14 @@ export function ExportPopover({
   const commitBegin = (str: string) => { const v = Math.max(0, parseInt(str, 10) || 0); setBeginCycle(v); setBeginCycleStr(String(v)); };
   const commitEnd   = (str: string) => { const v = Math.max(0, parseInt(str, 10) || 0); setEndCycle(v);   setEndCycleStr(String(v)); };
 
+  const toggleTrack = (name: string) => setCheckedTracks((current) => {
+    const next = new Set(current);
+    if (!next.delete(name)) next.add(name);
+    return next;
+  });
+
   const canExport = useMemo(() => endCycle > beginCycle, [endCycle, beginCycle]);
+  const canDownload = canExport && (!exportingTracks || stems.length > 0);
   const durationStr = useMemo(() => {
     if (!canExport || cycleSeconds <= 0) return null;
     return formatDuration((endCycle - beginCycle) * cycleSeconds);
@@ -314,8 +373,15 @@ export function ExportPopover({
   if (!open) return null;
 
   const handleExport = async () => {
-    if (!canExport) return;
-    await onExport({ filename: filename.trim() || filenamePlaceholder, beginCycle, endCycle, sampleRate, format });
+    if (!canDownload) return;
+    await onExport({
+      filename: filename.trim() || filenamePlaceholder,
+      beginCycle,
+      endCycle,
+      sampleRate,
+      format,
+      ...(exportingTracks && { stems }),
+    });
   };
   const handleGenerateTitle = async () => {
     const requestId = Symbol('generateTitleRequest');
@@ -407,6 +473,92 @@ export function ExportPopover({
               <span className="text-[11px] text-error">{t('generateSongTitleFailed')}</span>
             )}
           </Field>
+          {tracks.length > 0 && (
+            /* Not a Field: that is a <label>, and these are several controls. */
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] text-text-muted">{t('exportContent')}</span>
+              <div className="flex gap-2" role="group" aria-label={t('exportContent')}>
+                {[false, true].map((value) => (
+                  <button
+                    key={String(value)}
+                    type="button"
+                    aria-pressed={tracksOnly === value}
+                    onClick={() => setTracksOnly(value)}
+                    className={`flex-1 rounded-[6px] border px-2 py-1.5 text-[12px] transition-colors ${tracksOnly === value ? 'border-accent bg-selected-item-bg text-on-accent' : 'border-border bg-auth-field text-text-secondary hover:text-text-primary'}`}
+                  >
+                    {t(value ? 'exportTracks' : 'exportFullMix')}
+                  </button>
+                ))}
+              </div>
+              {exportingTracks && (
+                <>
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-text-muted">
+                    <span>{t('exportTracksSelected')} {stems.length}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCheckedTracks(new Set(allChecked ? [] : others));
+                        setDrumMixChecked(!allChecked && drums.length > 0);
+                      }}
+                      className="text-text-secondary hover:text-text-primary"
+                    >
+                      {t(allChecked ? 'exportClearSelection' : 'exportSelectAll')}
+                    </button>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label={t('exportTracks')}
+                    className="max-h-[132px] overflow-y-auto rounded-[6px] border border-border bg-auth-field p-1"
+                  >
+                    {tracks.map((name) => {
+                      if (!drums.includes(name)) {
+                        return <TrackCheckbox key={name} label={name} checked={checkedTracks.has(name)} onChange={() => toggleTrack(name)} />;
+                      }
+                      // The group stands where its first part was written.
+                      if (name !== drums[0]) return null;
+                      return (
+                        <div key={name}>
+                          <div className="flex items-center">
+                            <TrackCheckbox
+                              label={t('exportDrumGroupMixed')}
+                              checked={drumMixChecked}
+                              onChange={() => setDrumMixChecked((checked) => !checked)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setDrumsExpanded((expanded) => !expanded)}
+                              aria-expanded={drumsExpanded}
+                              aria-label={t(drumsExpanded ? 'exportCollapseDrums' : 'exportExpandDrums')}
+                              title={t(drumsExpanded ? 'exportCollapseDrums' : 'exportExpandDrums')}
+                              className="flex w-14 shrink-0 cursor-pointer items-center justify-end gap-1 self-stretch rounded-[4px] pr-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"
+                            >
+                              {!drumsExpanded && selectedDrums.length > 0 && (
+                                <span className="text-[11px]">+{selectedDrums.length}</span>
+                              )}
+                              <ChevronRightIcon size={14} className={`transition-transform ${drumsExpanded ? 'rotate-90' : ''}`} />
+                            </button>
+                          </div>
+                          {drumsExpanded && (
+                            <div role="group" aria-label={t('exportDrumGroup')} className="pl-4">
+                              {drums.map((part) => (
+                                <TrackCheckbox key={part} label={part} checked={checkedTracks.has(part)} onChange={() => toggleTrack(part)} />
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {/* One line at a time: the extra files matter more than the packaging. */}
+                  {stems.length > 1 && (
+                    <span role="status" className={`text-[11px] ${drumPartsExtra ? 'text-text-primary' : 'text-text-muted'}`}>
+                      {t(drumPartsExtra ? 'exportDrumPartsExtra' : 'exportTracksZipHint')}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           <div className="flex gap-2">
             <Field label={t('startCycle')}><CycleInput value={beginCycleStr} onChange={setBeginCycleStr} onCommit={commitBegin} /></Field>
             <Field label={t('endCycle')}><CycleInput value={endCycleStr}   onChange={setEndCycleStr}   onCommit={commitEnd} /></Field>
@@ -484,7 +636,7 @@ export function ExportPopover({
           </Field>
           <div className="flex justify-end gap-2 pt-1">
             <button onClick={onClose} className="rounded-[6px] border border-border px-3 py-1.5 text-[12px] text-text-secondary hover:text-text-primary">{t('cancel')}</button>
-            <button onClick={handleExport} disabled={!canExport} className="rounded-[6px] bg-accent px-3 py-1.5 text-[12px] text-on-accent hover:bg-accent-light disabled:cursor-not-allowed disabled:opacity-40">{t('download')}</button>
+            <button onClick={handleExport} disabled={!canDownload} className="rounded-[6px] bg-accent px-3 py-1.5 text-[12px] text-on-accent hover:bg-accent-light disabled:cursor-not-allowed disabled:opacity-40">{t('download')}</button>
           </div>
         </>
       )}
