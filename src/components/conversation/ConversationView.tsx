@@ -357,7 +357,7 @@ function MessageHummingTake({ humming, ownerKey, label }: {
   }, [hummingId, ownerKey]);
   const currentAudioAsset = audioAsset?.key === audioAssetKey ? audioAsset : null;
   return (
-    <div className="min-w-0">
+    <div className="grid min-w-0 justify-items-end">
       <HummingAudioPlayer
         compact
         src={currentAudioAsset?.url}
@@ -367,7 +367,9 @@ function MessageHummingTake({ humming, ownerKey, label }: {
         disabled={!ownerKey || Boolean(currentAudioAsset?.unavailable)}
       />
       {(!ownerKey || currentAudioAsset?.unavailable) && (
-        <p className="mt-1 text-[11px] text-text-muted">{t('hummingAudioUnavailable')}</p>
+        <p className="mt-1 max-w-[56cqw] text-right text-[11px] text-text-muted">
+          {t('hummingMessageAudioUnavailable')}
+        </p>
       )}
     </div>
   );

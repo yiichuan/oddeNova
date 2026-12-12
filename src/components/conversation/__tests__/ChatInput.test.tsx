@@ -7,6 +7,7 @@ import ChatInput from '../ChatInput';
 
 import type { HummingInputController } from '../../../hooks/useHummingInput';
 import { hummingDraft } from '../../../lib/__tests__/fixtures/humming';
+import { setWebSearchEnabled } from '../../../lib/web-search-preference';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -572,27 +573,32 @@ describe('ChatInput web search control', () => {
     for (const root of roots.splice(0)) {
       act(() => root.unmount());
     }
+    setWebSearchEnabled(false);
     document.body.innerHTML = '';
     localStorage.clear();
   });
 
-  it('defaults to enabled and persists a toggle across composer mounts', () => {
+  it('defaults to off and shares the toggle across composer mounts without saving it', () => {
+    const legacyKey = 'vibe_web_search_enabled';
+    localStorage.setItem(legacyKey, 'true');
     const { container, root } = renderChatInput();
     roots.push(root);
     const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]')!;
 
-    expect(trigger.getAttribute('aria-pressed')).toBe('true');
-    expect(trigger.classList.contains('text-brand-accent')).toBe(true);
-    act(() => trigger.click());
     expect(trigger.getAttribute('aria-pressed')).toBe('false');
     expect(trigger.classList.contains('text-text-secondary')).toBe(true);
+    localStorage.removeItem(legacyKey);
+    act(() => trigger.click());
+    expect(trigger.getAttribute('aria-pressed')).toBe('true');
+    expect(trigger.classList.contains('text-brand-accent')).toBe(true);
+    expect(localStorage.getItem(legacyKey)).toBeNull();
 
     const remount = renderChatInput();
     roots.push(remount.root);
     const remountedTrigger = remount.container.querySelector<HTMLButtonElement>('button[aria-label="Web search"]')!;
-    expect(remountedTrigger.getAttribute('aria-pressed')).toBe('false');
+    expect(remountedTrigger.getAttribute('aria-pressed')).toBe('true');
     act(() => remountedTrigger.click());
-    expect(trigger.getAttribute('aria-pressed')).toBe('true');
+    expect(trigger.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('is disabled while the agent is loading, same as the rest of the input', () => {
@@ -622,6 +628,7 @@ describe('ChatInput footer focus', () => {
     for (const root of roots.splice(0)) {
       act(() => root.unmount());
     }
+    setWebSearchEnabled(false);
     document.body.innerHTML = '';
     localStorage.clear();
   });

@@ -981,7 +981,7 @@ describe('Router and Session integration', () => {
         name: string;
         input_schema: { required?: string[] };
       }>;
-      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession', 'webSearch', 'readWebPage', 'readImage']);
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession']);
       expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
       expect(result).toEqual({
         kind: 'reply',
@@ -1131,6 +1131,7 @@ describe('Router and Session integration', () => {
   });
 
   it('shares page reads, lets Session inspect a web image, and only reports read sources it used', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(true);
     const imageUrl = 'https://example.com/music.png';
     const page = { url: 'https://example.com/music', title: 'Sheet music',
       images: [{ number: 1, url: imageUrl }], text: '[image 1]' };
@@ -1158,6 +1159,7 @@ describe('Router and Session integration', () => {
       expect(final).toContain(page.url);
       expect(final).not.toContain('invented.example.com');
     } finally {
+      preference.mockRestore();
       vi.unstubAllGlobals();
     }
   });
@@ -1374,12 +1376,13 @@ describe('Router and Session integration', () => {
     await expect(runConversationTurn(request('Lower the kick.'))).resolves.toMatchObject({ kind: 'execute' });
     expect(openAIChatCreateMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
-      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime', 'webSearch', 'readWebPage', 'readImage']);
+      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
     expect(runAgentLoopMock).toHaveBeenCalledOnce();
     expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('auto');
   });
 
   it('uses one official search request for Router and Session even with a different composing provider', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(true);
     const trace = vi.fn();
     const query = 'When did the Eiffel Tower open?';
     const args = { query, allowedDomains: ['example.org'] };
@@ -1402,12 +1405,12 @@ describe('Router and Session integration', () => {
       }));
       expect(trace).toHaveBeenCalledWith(expect.objectContaining({ label: '联网搜索', data: { ...result, attempts } }));
     } finally {
+      preference.mockRestore();
       vi.unstubAllGlobals();
     }
   });
 
-  it('disables all public web tools in both roles when the current message has no links', async () => {
-    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+  it('disables all public web tools by default in both roles when the current message has no links', async () => {
     const send = vi.fn();
     vi.stubGlobal('fetch', send);
     anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
@@ -1437,7 +1440,6 @@ describe('Router and Session integration', () => {
         .toEqual({ mode: 'user_links_only', allowedUrls: [], reads: [] });
       expect(send).not.toHaveBeenCalled();
     } finally {
-      preference.mockRestore();
       vi.unstubAllGlobals();
     }
   });
