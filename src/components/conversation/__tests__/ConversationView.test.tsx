@@ -2811,7 +2811,7 @@ describe('ConversationView humming attachments', () => {
     const bubble = container.querySelector<HTMLElement>('[data-rollback-bubble="user-humming"]')!;
     expect(bubble.textContent).not.toContain('Humming recording');
     expect(bubble.textContent).toContain('Humming 01');
-    expect(bubble.textContent).toContain('The original recording is no longer on this device');
+    expect(bubble.textContent).toContain('The original recording is no longer on this device. The transcription is retained in the conversation.');
     expect(bubble.querySelector('audio')).not.toBeNull();
     expect(bubble.querySelector<HTMLButtonElement>('[aria-label="Play Humming 01"]')?.disabled).toBe(true);
   });

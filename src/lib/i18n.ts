@@ -420,6 +420,7 @@ const S: Record<string, readonly [string, string]> = {
   hummingDelete: ['删除录音', 'Delete recording'],
   hummingPreview: ['试听哼唱录音', 'Preview humming recording'],
   hummingAudioUnavailable: ['这台设备上已找不到原始录音；识别出的旋律仍可用于 AI 对话。', 'The original recording is no longer on this device. The detected melody is still available to the AI conversation.'],
+  hummingMessageAudioUnavailable: ['原始录音不在此设备，听写结果保留在对话中', 'The original recording is no longer on this device. The transcription is retained in the conversation.'],
   hummingStorageUnavailable: ['录音无法持久保存。请重试保存，或删除录音后只发送文字。', 'The recording could not be saved. Retry saving or delete it to send text only.'],
   hummingRetrySave: ['重试保存', 'Retry saving'],
   hummingMicUnavailable: ['此浏览器无法使用麦克风录音。', 'Microphone recording is unavailable in this browser.'],
