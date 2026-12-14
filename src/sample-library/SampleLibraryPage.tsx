@@ -15,7 +15,6 @@ import { CategoryEditor } from './CategoryEditor';
 import { StyleAudition } from './StyleAudition';
 import { ModelInputFields, ModelInputPreview } from './ModelInputFields';
 import type { SampleCategory } from './annotation-editor-types';
-import type { GenreAnnotation } from './genre-annotation';
 import './sample-library.css';
 
 type SourcesState = { status: 'loading' | 'failed' } | { status: 'ready'; sources: PreviewSources };
@@ -43,60 +42,20 @@ function DescriptionDetails({ description }: { description?: SoundDescription })
   </div>;
 }
 
-type ExpertGenres = GenreAnnotation['styles'];
-
-/** The style picks made by ear on the style page for this variant, from the published genres.json. */
-function expertGenres(variant: SampleVariant, genres: SampleGenres | null | undefined): ExpertGenres {
-  const annotation = genres?.[variant.id];
-  return annotation && annotation.sha256 === variant.sha256 ? annotation.styles.filter(style => style.source === 'expert') : [];
-}
-
-function GenreDetails({ id, sha256, expert }: Pick<SampleVariant, 'id' | 'sha256'> & { expert: ExpertGenres }) {
-  const [annotation, setAnnotation] = useState<GenreAnnotation | null>();
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void fetch('/api/local/sample-annotations/genre/' + encodeURIComponent(id), { signal: controller.signal })
-      .then(async response => {
-        if (!response.ok) throw new Error('曲风标注加载失败');
-        return await response.json() as GenreAnnotation | null;
-      })
-      .then(data => {
-        if (!controller.signal.aborted) setAnnotation(data?.sha256 === sha256 ? data : null);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setError(true);
-      });
-    return () => controller.abort();
-  }, [id, sha256]);
-
+function GenreDetails({ variant, genres }: { variant: SampleVariant; genres?: SampleGenres | null }) {
+  const entry = genres?.[variant.id];
+  const styles = entry && entry.sha256 === variant.sha256 ? entry.styles : [];
   return <section aria-label="推荐曲风" className="sl-description">
     <h3>推荐曲风</h3>
-    {expert.length > 0 && <>
-      <p className="sl-note">人工标注 · 在曲风配器的代表段落中试听选定</p>
-      <ul className="sl-genre-list">
-        {expert.map(style => <li key={style.id}>
-          <strong>{genreLabels.get(style.id) ?? style.id}</strong> <span className="sl-status sl-expert_confirmed">人工选定</span>
-          <p>{style.role} · {style.reason}</p>
-        </li>)}
-      </ul>
-    </>}
-    {error ? <p className="sl-note" role="status">曲风标注加载失败，请刷新页面重试。</p>
-      : annotation === undefined ? <p className="sl-note" role="status">正在加载曲风标注…</p>
-        : annotation === null ? <p className="sl-note">{expert.length ? '此变体暂无模型曲风初标。' : '此变体暂无曲风标注。'}</p>
-          : <>
-            <p className="sl-note">千问初标 · 基于单音色参考音频</p>
-            {annotation.styles.length ? <ul className="sl-genre-list">
-              {annotation.styles.map(style => <li key={style.id}>
-                <strong>{genreLabels.get(style.id) ?? style.id}</strong>
-                <p>{style.role} · {style.reason}</p>
-              </li>)}
-            </ul> : <p>本轮没有词表内的曲风推荐。</p>}
-            <details className="sl-raw">
-              <summary>查看千问听感</summary>
-              <p>{annotation.heard}</p>
-            </details>
-          </>}
+    {genres === undefined ? <p className="sl-note" role="status">正在加载曲风标注…</p>
+      : genres === null ? <p className="sl-note" role="status">曲风标注加载失败，请刷新页面重试。</p>
+        : styles.length ? <ul className="sl-genre-list">
+          {styles.map(style => <li key={style.id}>
+            <strong>{genreLabels.get(style.id) ?? style.id}</strong>
+            {style.source === 'expert' && <span className="sl-status sl-expert_confirmed">人工选定</span>}
+            <p>{style.role} · {style.reason}</p>
+          </li>)}
+        </ul> : <p className="sl-note">此变体暂无曲风推荐。</p>}
   </section>;
 }
 
@@ -106,9 +65,9 @@ function modelSnippet(variantText: string | undefined, sample: SearchSample, var
   return detailHeading(sample, english) + '\n' + variantDetailText(variantText, variant, english);
 }
 
-function VariantDetails({ variant, expert, modelLegend, modelGuide, modelSnippet }: {
+function VariantDetails({ variant, genres, modelLegend, modelGuide, modelSnippet }: {
   variant: SampleVariant;
-  expert: ExpertGenres;
+  genres: SampleGenres | null | undefined;
   modelLegend: string;
   modelGuide?: string;
   modelSnippet: string;
@@ -123,7 +82,7 @@ function VariantDetails({ variant, expert, modelLegend, modelGuide, modelSnippet
         <DescriptionDetails description={variant.modelSoundDescription} />
       </details>}
     </section>
-    {import.meta.env.DEV && <GenreDetails key={variant.id + variant.sha256} id={variant.id} sha256={variant.sha256} expert={expert} />}
+    <GenreDetails variant={variant} genres={genres} />
     {variant.features ? <FeatureDetails features={variant.features} measured={variant.measuredEnvelope} /> : <p className="sl-note">这个变体还没有可用的听感标注。</p>}
     <details className="sl-raw">
       <summary>发给选择模型的内容</summary>
@@ -450,7 +409,7 @@ export default function SampleLibraryPage() {
               <CategoryEditor sample={current.sample} disabled={annotationGuard === 'busy'} onGuardChange={setCategoryGuard}
                 onSaved={value => categorySaved(current.sample.key, value)} />
             </AnnotationEditor>
-              : <VariantDetails variant={variant} expert={expertGenres(variant, genres)}
+              : <VariantDetails variant={variant} genres={genres}
                 modelLegend={detailLegend(false)}
                 modelGuide={overviews ? guideLine(current.sample, overviews) : undefined}
                 modelSnippet={modelSnippet(modelCatalog?.variantTexts.get(variant), current.sample, variant, english)} />}

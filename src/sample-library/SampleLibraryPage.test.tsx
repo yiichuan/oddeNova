@@ -7,6 +7,7 @@ import type { SearchCatalog } from '../lib/sample-search';
 import SampleLibraryPage from './SampleLibraryPage';
 import { stylePage } from './style-passages';
 import { serializeFullCatalog } from '../lib/sample-catalog-context';
+import * as sampleGuide from '../lib/sample-guide';
 import { detailHeading, detailLegend, variantDetailText } from '../lib/sample-guide';
 
 // The style view plays its passage through the Strudel engine; here it only records what would play.
@@ -136,27 +137,22 @@ it('labels an empty model input cell on its closing separator', async () => {
   expect(preview.querySelector('[title="失真 (distortion)"]')?.textContent).toBe('not_obvious');
 });
 
-it('loads genre recommendations by variant ID and updates them when switching variants', async () => {
-  vi.stubEnv('DEV', true);
+it('shows published genre picks only for the matching variant and audio hash', async () => {
   const [first, second] = fixture.samples.find(sample => sample.key === 'piano')!.variants;
-  const genrePrefix = '/api/local/sample-annotations/genre/';
-  const fetchMock = vi.fn(async (path: string) => ({
-    ok: true,
-    json: async () => path.startsWith(genrePrefix)
-      ? path === genrePrefix + first.id
-        ? { sha256: first.sha256, heard: '起音清脆', styles: [{ id: 'city-pop', role: '和弦伴奏', reason: '短促的音尾适合切分。' }] }
-        : { sha256: second.sha256, heard: '声音圆润', styles: [] }
-      : path === catalogPath ? fixture : readPublicJson(path),
-  }));
-  vi.stubGlobal('fetch', fetchMock);
+  const styles = [{ id: 'city-pop', role: '和弦伴奏', reason: '短促的音尾适合切分。' }];
+  mockFetch();
+  vi.spyOn(sampleGuide, 'loadSampleGenres').mockResolvedValue({
+    [first.id]: { sha256: first.sha256!, styles },
+    [second.id]: { sha256: 'stale', styles },
+  });
   const host = await render();
   await search(host, 'piano');
-  expect(host.querySelector('[aria-label="推荐曲风"]')?.textContent).toContain('City pop');
-  expect(host.querySelector('[aria-label="推荐曲风"]')?.textContent).toContain('和弦伴奏');
+  const panel = () => host.querySelector('[aria-label="推荐曲风"]')?.textContent;
+  expect(panel()).toContain('City pop');
+  expect(panel()).toContain('和弦伴奏');
   await click(rows(host)[1].querySelector<HTMLButtonElement>('.sl-variant-select')!);
-  expect(fetchMock).toHaveBeenCalledWith(genrePrefix + second.id, expect.objectContaining({ signal: expect.anything() }));
-  expect(host.querySelector('[aria-label="推荐曲风"]')?.textContent).toContain('没有词表内的曲风推荐');
-  expect(host.querySelector('[aria-label="推荐曲风"]')?.textContent).not.toContain('City pop');
+  expect(panel()).toContain('暂无曲风推荐');
+  expect(panel()).not.toContain('City pop');
 });
 
 it('edits the selected sample category and refreshes the displayed model input', async () => {

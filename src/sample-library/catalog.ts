@@ -19,6 +19,7 @@ export const labels: Record<string, string> = {
 };
 export type StatusFilter = 'all' | SampleVariant['annotationStatus'];
 export const genreLabels = new Map(STYLE_CATALOG.map(({ id, name }) => [id, name]));
+const genreSearch = new Map(STYLE_CATALOG.map(({ id, name, aliases }) => [id, [id, name, ...aliases].join(' ')]));
 export interface CatalogFilters {
   status: StatusFilter;
   category: string | null | undefined;
@@ -61,7 +62,7 @@ export function indexCatalog(samples: SearchSample[], genres?: SampleGenres | nu
         genreIds,
         text: [
           variant.articulation, variant.rootNote, ...features.map(feature => feature.text),
-          ...genreIds.map(id => `${id} ${genreLabels.get(id) ?? ''}`),
+          ...genreIds.map(id => genreSearch.get(id) ?? id),
         ].join(' ').toLowerCase(),
       };
     }),

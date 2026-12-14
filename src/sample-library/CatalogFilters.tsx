@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { FEATURE_OPTIONS } from '../lib/sample-search';
+import { STYLE_GROUPS } from '../agent/styles/catalog';
 import { emptyFilters, genreLabels, labels, statusLabels, type CatalogFilters as Filters } from './catalog';
 
 function CategoryPicker({ categories, value, onChange }: {
@@ -87,7 +88,9 @@ export function CatalogFilters({ query, categories, filters, genreStatus, onQuer
         <select value={genre} disabled={genreStatus !== 'ready'}
           onChange={event => onChange({ ...filters, genre: event.target.value })}>
           <option value="">{genreStatus === 'loading' ? '加载曲风…' : genreStatus === 'failed' ? '曲风加载失败' : '全部曲风'}</option>
-          {[...genreLabels].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          {STYLE_GROUPS.map(group => <optgroup key={group.label} label={group.label}>
+            {group.entries.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+          </optgroup>)}
         </select>
       </label>
       <details className="sl-picker" name="sample-filters">
