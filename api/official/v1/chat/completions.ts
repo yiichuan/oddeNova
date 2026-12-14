@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
-import { authenticateUser, requireAuthUser } from '../../../../server/session-utils.js';
+import { bearerUser, requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
 import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../../server/official-model-route.js';
 import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
@@ -138,8 +138,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (route?.upstream === 'openrouter' && role === 'humming') {
     // A take's notes are read for guests too: without a signed-in user, a
     // sign-in check that cannot answer, or the day's calls used, DeepSeek reads them.
-    const auth = await authenticateUser(req).catch(() => null);
-    if (!auth || !await takeOpenRouterRequest(auth.user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
+    const user = await bearerUser(req).catch(() => null);
+    if (!user || !await takeOpenRouterRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
   } else if (route?.upstream === 'openrouter') {
     // OpenRouter is paid for per call with the server's key: only for signed-in
     // users, and only so many calls a day each; past that, DeepSeek answers.
