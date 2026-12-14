@@ -10,6 +10,7 @@ interface Frame {
   level: number;
   treble: number;
   pitch: number | null;
+  periodicity: number | null;
 }
 
 function quantile(values: number[], q: number): number {
@@ -23,52 +24,95 @@ function db(energy: number, length: number): number {
   return 10 * Math.log10(Math.max(1e-12, energy / length));
 }
 
-function estimatePitch(samples: Float32Array, center: number, halfWindow: number, scores: Float64Array): number | null {
-  const rate = HUMMING_WAVEFORM_SAMPLE_RATE;
-  // Correlate sample pairs symmetrically around the frame time. Choose the
-  // shortest strong period to avoid mistaking multiples for lower octaves.
-  for (let lag = 12; lag < scores.length; lag += 1) {
-    let a = 0;
-    let b = 0;
-    let cross = 0;
-    const start = center - halfWindow - Math.floor(lag / 2);
-    for (let i = start; i < start + halfWindow * 2; i += 1) {
-      const left = samples[i] ?? 0;
-      const right = samples[i + lag] ?? 0;
-      a += left * left;
-      b += right * right;
-      cross += left * right;
-    }
-    scores[lag] = cross / (Math.sqrt(a * b) || 1);
-  }
+const MIN_LAG = 12;
+const MAX_LAG = 201;
+const LONG_HALF_WINDOW = 300;
+const SHORT_HALF_WINDOW = 180;
+// Zero padding that covers the widest window at the longest lag, so the
+// correlation loops read the buffer without bounds checks.
+const PADDING = LONG_HALF_WINDOW + Math.ceil(MAX_LAG / 2) + 1;
 
+interface PitchEstimate {
+  midi: number;
+  periodicity: number;
+}
+
+function pickPitch(scores: Float64Array): PitchEstimate | null {
+  // Choose the shortest strong period to avoid mistaking multiples for lower octaves.
   let strongest = 0;
-  for (let lag = 13; lag < scores.length - 1; lag += 1) {
+  for (let lag = MIN_LAG + 1; lag < MAX_LAG; lag += 1) {
     if (scores[lag] > scores[lag - 1] && scores[lag] >= scores[lag + 1]) {
       strongest = Math.max(strongest, scores[lag]);
     }
   }
   const threshold = Math.max(0.7, strongest * 0.92);
-  for (let lag = 13; lag < scores.length - 1; lag += 1) {
+  for (let lag = MIN_LAG + 1; lag < MAX_LAG; lag += 1) {
     const [left, middle, right] = [scores[lag - 1], scores[lag], scores[lag + 1]];
     if (middle >= threshold && middle > left && middle >= right) {
       const period = lag + 0.5 * (left - right) / (left - 2 * middle + right);
-      return 69 + 12 * Math.log2(rate / period / 440);
+      return { midi: 69 + 12 * Math.log2(HUMMING_WAVEFORM_SAMPLE_RATE / period / 440), periodicity: Math.min(1, middle) };
     }
   }
   return null;
 }
 
+/**
+ * Correlates sample pairs symmetrically around the frame time over a long and
+ * a short window. The windows share a centre, so the short window's sums are
+ * the middle of the long window's and each sample pair is read once.
+ */
+function estimatePitches(
+  padded: Float32Array,
+  center: number,
+  longScores: Float64Array,
+  shortScores: Float64Array,
+): { longer: PitchEstimate | null; shorter: PitchEstimate | null } {
+  const sides = LONG_HALF_WINDOW - SHORT_HALF_WINDOW;
+  for (let lag = MIN_LAG; lag <= MAX_LAG; lag += 1) {
+    const shortStart = center - SHORT_HALF_WINDOW - Math.floor(lag / 2);
+    const shortEnd = shortStart + SHORT_HALF_WINDOW * 2;
+    let a = 0;
+    let b = 0;
+    let cross = 0;
+    for (let i = shortStart; i < shortEnd; i += 1) {
+      const left = padded[i];
+      const right = padded[i + lag];
+      a += left * left;
+      b += right * right;
+      cross += left * right;
+    }
+    shortScores[lag] = cross / (Math.sqrt(a * b) || 1);
+    for (let i = shortStart - sides; i < shortStart; i += 1) {
+      const left = padded[i];
+      const right = padded[i + lag];
+      a += left * left;
+      b += right * right;
+      cross += left * right;
+    }
+    for (let i = shortEnd; i < shortEnd + sides; i += 1) {
+      const left = padded[i];
+      const right = padded[i + lag];
+      a += left * left;
+      b += right * right;
+      cross += left * right;
+    }
+    longScores[lag] = cross / (Math.sqrt(a * b) || 1);
+  }
+  return { longer: pickPitch(longScores), shorter: pickPitch(shortScores) };
+}
+
 export function measureHummingFrames(samples: Float32Array): { frames: Frame[]; floor: number } {
   const hop = Math.round(HUMMING_WAVEFORM_SAMPLE_RATE * HUMMING_FRAME_SECONDS);
+  const padded = new Float32Array(samples.length + PADDING * 2);
+  padded.set(samples, PADDING);
   const frames: Frame[] = [];
   for (let center = 0; center < samples.length; center += hop) {
     let power = 0;
     let highPower = 0;
-    for (let index = center - hop / 2; index < center + hop / 2; index += 1) {
-      const sample = samples[index] ?? 0;
+    for (let index = PADDING + center - hop / 2; index < PADDING + center + hop / 2; index += 1) {
+      const sample = padded[index];
       power += sample * sample;
-      const difference = sample - (samples[index - 1] ?? 0);
+      const difference = sample - padded[index - 1];
       highPower += difference * difference;
     }
     frames.push({
@@ -76,21 +120,26 @@ export function measureHummingFrames(samples: Float32Array): { frames: Frame[]; 
       level: db(power, hop),
       treble: db(highPower, hop),
       pitch: null,
+      periodicity: null,
     });
   }
 
   const levels = frames.map(frame => frame.level);
   const peak = quantile([...levels], 0.95);
   const floor = Math.max(-78, peak - 30, Math.min(peak - 17, quantile(levels, 0.2) + 8));
-  const scores = new Float64Array(202);
+  const longScores = new Float64Array(MAX_LAG + 1);
+  const shortScores = new Float64Array(MAX_LAG + 1);
   for (const [index, frame] of frames.entries()) {
     if (frame.level < floor) continue;
-    const center = index * hop;
-    const longer = estimatePitch(samples, center, 300, scores);
-    const shorter = estimatePitch(samples, center, 180, scores);
-    frame.pitch = shorter !== null && longer !== null && Math.abs(shorter - longer) < 0.8
-      ? (shorter + longer) / 2
-      : longer ?? shorter;
+    const { longer, shorter } = estimatePitches(padded, PADDING + index * hop, longScores, shortScores);
+    const selected = longer ?? shorter;
+    if (!selected) continue;
+    frame.pitch = selected.midi;
+    frame.periodicity = selected.periodicity;
+    if (longer && shorter && Math.abs(shorter.midi - longer.midi) < 0.8) {
+      frame.pitch = (shorter.midi + longer.midi) / 2;
+      frame.periodicity = (shorter.periodicity + longer.periodicity) / 2;
+    }
   }
   return { frames, floor };
 }

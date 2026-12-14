@@ -691,7 +691,7 @@ describe('Router and Session integration', () => {
       expect(routed.message).toContain('[attached humming takes #1]');
       expect(routed.session.hummingTakes).toEqual([{ number: 1, from: 'this message', durationSeconds: 5, read: false }]);
       expect(JSON.stringify(first.messages)).not.toContain('C#4');
-      expect(readHummingTakeMock).toHaveBeenCalledWith(recording, 'user:me', expect.any(AbortSignal));
+      expect(readHummingTakeMock).toHaveBeenCalledWith(recording, 'user:me', expect.any(AbortSignal), undefined);
       expect(onHummingRead).toHaveBeenCalledWith('message-1', humming);
       // Router decides from a summary; note timing stays with the Session brief.
       const reading = anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content;

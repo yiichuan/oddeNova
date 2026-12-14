@@ -1039,7 +1039,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage('humming');
       const started = performance.now();
       try {
-        const read = await Promise.all(chosen.map(take => readOnce(hummingCache, String(take.number), () => readHummingTake(takeOf(take), request.ownerKey!, signal))));
+        const read = await Promise.all(chosen.map(take => readOnce(hummingCache, String(take.number), () => readHummingTake(takeOf(take), request.ownerKey!, signal, trace && { sink: trace, actor: by }))));
         signal.throwIfAborted();
         chosen.forEach((take, position) => {
           if (hummingReadings.has(take.number)) return;

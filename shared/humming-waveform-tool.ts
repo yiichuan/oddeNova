@@ -1,13 +1,11 @@
 import { HUMMING_MAX_NOTES, type HummingModelRhythm, type HummingNote } from '../src/types/humming.js';
 
-export const HUMMING_WAVEFORM_TOOL = 'analyzeHummingWaveform';
-
 const time = { type: 'number', minimum: 0 } as const;
 export const hummingWaveformTool = {
   type: 'function',
   function: {
-    name: HUMMING_WAVEFORM_TOOL,
-    description: 'Submit the estimated monophonic notes heard in this audio, ordered by start time.',
+    name: 'submitHummingTranscription',
+    description: 'Submit the lead melody as non-overlapping notes ordered by start time.',
     parameters: {
       type: 'object',
       properties: {
@@ -21,6 +19,11 @@ export const hummingWaveformTool = {
               pitchMidi: { type: 'integer', minimum: 21, maximum: 108, description: 'MIDI pitch. Middle C is 60.' },
               startSeconds: { ...time, description: 'Seconds from the start of the recording.' },
               endSeconds: { ...time, description: 'Seconds from the start of the recording; after startSeconds and no later than the next note\'s start.' },
+              pitchBendsCents: {
+                type: 'array', minItems: 2, maxItems: 5,
+                items: { type: 'number', minimum: -1200, maximum: 1200 },
+                description: 'For a supported pitch contour, give two to five evenly spaced estimates from start to end, in cents relative to pitchMidi. Omit if the contour has insufficient evidence.',
+              },
               uncertain: { type: 'boolean', description: 'True when the pitch or boundaries are a guess.' },
             },
             required: ['pitchMidi', 'startSeconds', 'endSeconds'],
@@ -54,18 +57,27 @@ export function parseHummingToolResult(value: unknown, durationSeconds: number) 
   const rhythm = parseHummingModelRhythm({ bpm: value.bpm, timeSignature: value.timeSignature });
   if (!rhythm) return null;
 
-  const notes: (Pick<HummingNote, 'pitchMidi' | 'startSeconds' | 'uncertain'> & { endSeconds: number })[] = [];
+  const notes: (Pick<HummingNote, 'pitchMidi' | 'startSeconds' | 'pitchBendsCents' | 'uncertain'> & { endSeconds: number })[] = [];
   let previousEnd = 0;
   for (const note of value.notes) {
     if (!isRecord(note)) return null;
-    const { pitchMidi, startSeconds, endSeconds, uncertain } = note;
+    const { pitchMidi, startSeconds, endSeconds, pitchBendsCents, uncertain } = note;
     if (typeof pitchMidi !== 'number' || !Number.isInteger(pitchMidi) || pitchMidi < 21 || pitchMidi > 108
       || typeof startSeconds !== 'number' || !Number.isFinite(startSeconds) || startSeconds < previousEnd
       || typeof endSeconds !== 'number' || !Number.isFinite(endSeconds)
       || endSeconds <= startSeconds || endSeconds > durationSeconds
       || (uncertain !== undefined && typeof uncertain !== 'boolean')) return null;
-    notes.push({ pitchMidi, startSeconds, endSeconds, ...(uncertain === true ? { uncertain: true } : {}) });
+    if (pitchBendsCents !== undefined && (
+      !Array.isArray(pitchBendsCents) || pitchBendsCents.length < 2 || pitchBendsCents.length > 5
+      || pitchBendsCents.some(bend => typeof bend !== 'number' || !Number.isFinite(bend) || Math.abs(bend) > 1200)
+    )) return null;
+    notes.push({
+      pitchMidi, startSeconds, endSeconds,
+      ...(pitchBendsCents && { pitchBendsCents }),
+      ...(uncertain === true && { uncertain: true }),
+    });
     previousEnd = endSeconds;
   }
   return { notes, ...rhythm };
 }
+

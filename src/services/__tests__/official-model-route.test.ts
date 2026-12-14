@@ -2,6 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../server/official-model-route';
 
 describe('official model routes', () => {
+  it('reads humming notes on OpenRouter GPT-6.2 Sol unless the console or environment chooses', () => {
+    expect(resolveOfficialRoute('humming', {})).toEqual({ upstream: 'openrouter', model: 'openai/gpt-6.2-sol', source: 'default' });
+    expect(resolveOfficialRoute('humming', { OFFICIAL_HUMMING_MODEL: 'deepseek:deepseek-flash' }))
+      .toEqual({ upstream: 'deepseek', model: 'deepseek-flash', source: 'environment' });
+    expect(resolveOfficialRoute('humming', {}, { humming: { model: 'openrouter:z-ai/glm-5.4' } }))
+      .toEqual({ upstream: 'openrouter', model: 'z-ai/glm-5.4', source: 'console' });
+  });
+
   it('reads only the roles it knows', () => {
     expect(officialRole('session')).toBe('session');
     expect(officialRole(['router'])).toBe('router');
@@ -97,6 +105,8 @@ describe('official model routes', () => {
     expect(toOpenRouterBody({ thinking: { type: 'disabled' } }, route)).toEqual({ model: 'm', reasoning: { enabled: false } });
     expect(toOpenRouterBody({ thinking: { type: 'enabled' } }, route)).toEqual({ model: 'm', reasoning: { effort: 'medium' } });
     expect(toOpenRouterBody({ reasoning_effort: 'low' }, route)).toEqual({ model: 'm', reasoning: { effort: 'low' } });
+    // The humming transcription's low thinking, as the official client writes it.
+    expect(toOpenRouterBody({ thinking: { type: 'enabled' }, reasoning_effort: 'low' }, route)).toEqual({ model: 'm', reasoning: { effort: 'low' } });
     expect(toOpenRouterBody({}, route)).toEqual({ model: 'm' });
   });
 

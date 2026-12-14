@@ -8,6 +8,7 @@ import { isWebImages, isWebResearchList, isWebSources } from './web-research.js'
 import { isImageReadingList } from './image-readings.js';
 import {
   BASIC_PITCH_MODEL_VERSION,
+  HUMMING_AGENT_FRAME_PREPROCESSING_VERSION,
   HUMMING_AGENT_PREPROCESSING_VERSION,
   HUMMING_LLM_MODEL_VERSION,
   HUMMING_LLM_PREPROCESSING_VERSION,
@@ -227,6 +228,7 @@ function projectMelody(value: Record<string, unknown>, recordingDurationSeconds:
         && typeof transcription.modelVersion === 'string'
         && /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(transcription.modelVersion)
         && (transcription.preprocessingVersion === HUMMING_AGENT_PREPROCESSING_VERSION
+          || transcription.preprocessingVersion === HUMMING_AGENT_FRAME_PREPROCESSING_VERSION
           || (transcription.preprocessingVersion === HUMMING_LLM_PREPROCESSING_VERSION
             && transcription.modelVersion === HUMMING_LLM_MODEL_VERSION))
         && modelRhythm

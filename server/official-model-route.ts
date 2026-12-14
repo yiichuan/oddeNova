@@ -12,7 +12,8 @@
 // The model console (/console, server/console-store.ts) can set a role's model
 // too; a console setting comes before the environment variable. A role with
 // neither, an unknown role or no role keeps today's behaviour: the request goes
-// to DeepSeek as the client wrote it. Web search has its own server-side routing.
+// to DeepSeek as the client wrote it, except humming, whose notes go to
+// HUMMING_DEFAULT_MODEL on OpenRouter. Web search has its own server-side routing.
 
 export const OFFICIAL_ROLES = ['router', 'session', 'samples', 'humming'] as const;
 export type OfficialRole = typeof OFFICIAL_ROLES[number];
@@ -25,6 +26,9 @@ export function officialRole(value: unknown): OfficialRole | undefined {
   const role = Array.isArray(value) ? value[0] : value;
   return (OFFICIAL_ROLES as readonly unknown[]).includes(role) ? role as OfficialRole : undefined;
 }
+
+/** Reads the frame measurements of a hummed take into notes unless the console or OFFICIAL_HUMMING_MODEL says otherwise. */
+export const HUMMING_DEFAULT_MODEL = 'openai/gpt-6.2-sol';
 
 /** A model as the console and the environment write it, `openrouter:<model>` or `deepseek:<model>`, as a route. */
 export function routeOf(spec: string | undefined, providers?: string[]): OfficialRoute | undefined {
@@ -39,7 +43,8 @@ export type RouteSource = 'console' | 'environment' | 'default';
 
 /**
  * The route for a role: the console's setting, else OFFICIAL_<ROLE>_MODEL,
- * else DeepSeek as sent. A value that is not understood is passed over.
+ * else humming's OpenRouter default, else DeepSeek as sent. A value that is
+ * not understood is passed over.
  */
 export function resolveOfficialRoute(
   role: OfficialRole | undefined,
@@ -55,7 +60,8 @@ export function resolveOfficialRoute(
   const providers = env[`OFFICIAL_${name}_PROVIDERS`]?.split(',').map(item => item.trim()).filter(Boolean);
   const fromEnv = routeOf(spec, providers);
   if (fromEnv) return { ...fromEnv, source: 'environment' };
-  if (spec) console.warn(`[official-proxy] OFFICIAL_${name}_MODEL is not "openrouter:<model>" or "deepseek:<model>"; using DeepSeek as sent`);
+  if (spec) console.warn(`[official-proxy] OFFICIAL_${name}_MODEL is not "openrouter:<model>" or "deepseek:<model>"; using the default`);
+  if (role === 'humming') return { upstream: 'openrouter', model: HUMMING_DEFAULT_MODEL, source: 'default' };
   return { upstream: 'deepseek', source: 'default' };
 }
 

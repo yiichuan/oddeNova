@@ -19,6 +19,7 @@ export const CONSOLE_MODEL_CHOICES: ModelChoice[] = [
   { model: 'openrouter:anthropic/claude-opus-5.5', label: 'Claude Opus 5.5', note: 'OpenRouter' },
   { model: 'openrouter:google/gemini-4-carbon', label: 'Gemini 4 Carbon', note: 'OpenRouter' },
   { model: 'openrouter:openai/gpt-6.2-sol', label: 'GPT-6.2 Sol', note: 'OpenRouter' },
+  { model: 'openrouter:openai/gpt-6.3-astra', label: 'GPT-6.3 Astra', note: 'OpenRouter' },
 ];
 
 /** The offered models: the list above and any the deployment adds. */

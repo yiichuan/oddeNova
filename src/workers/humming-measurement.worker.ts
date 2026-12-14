@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
-import { HUMMING_WAVEFORM_SAMPLE_RATE, measureHummingFrames } from '../lib/humming-waveform';
+import { HUMMING_WAVEFORM_SAMPLE_RATE } from '../lib/humming-waveform';
+import { formatHummingEvidence } from '../lib/humming-spectrum';
 import { resampleMono } from '../services/humming-audio';
 
 const scope = self as DedicatedWorkerGlobalScope;
@@ -8,12 +9,7 @@ scope.addEventListener('message', (event: MessageEvent<{ samples: Float32Array; 
   try {
     const { samples, sampleRate } = event.data;
     const mono = resampleMono(samples, sampleRate, HUMMING_WAVEFORM_SAMPLE_RATE);
-    const { frames } = measureHummingFrames(mono);
-    // Keep the original time and the unrounded-to-note
-    // pitch and both energy measurements, leaving segmentation to the agent.
-    const csv = frames.map(({ time, pitch, level, treble }) =>
-      `${Math.round(time * 1000)},${pitch?.toFixed(1) ?? ''},${Math.round(level)},${Math.round(treble)}`).join('\n');
-    scope.postMessage({ csv });
+    scope.postMessage(formatHummingEvidence(mono));
   } catch {
     scope.postMessage({ error: 'invalid_audio' });
   }

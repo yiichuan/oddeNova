@@ -63,11 +63,19 @@ function getBearerToken(req: Pick<VercelRequest, 'headers'>): string | null {
 
 // Endpoints that only verify a token do not need Storage, PostgREST or Realtime.
 export async function requireAuthUser(req: VercelRequest, res: VercelResponse): Promise<User | null> {
+  const user = await bearerUser(req);
+  if (!user) res.status(401).json({ error: 'Unauthorized' });
+  return user;
+}
+
+/**
+ * The signed-in user the request's Bearer token names, or null. It uses the
+ * auth client alone, which needs no WebSocket (Node 20 has none). Throws when
+ * the auth service could not be reached.
+ */
+export async function bearerUser(req: Pick<VercelRequest, 'headers'>): Promise<User | null> {
   const token = getBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return null;
-  }
+  if (!token) return null;
 
   const { url, key } = getSupabaseConfig();
   const auth = new AuthClient({
@@ -79,11 +87,7 @@ export async function requireAuthUser(req: VercelRequest, res: VercelResponse): 
   });
   const { data, error } = await auth.getUser(token);
   if (isAuthRetryableFetchError(error)) throw error;
-  if (error || !data.user) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return null;
-  }
-  return data.user;
+  return error || !data.user ? null : data.user;
 }
 
 class AuthServiceUnavailableError extends Error {

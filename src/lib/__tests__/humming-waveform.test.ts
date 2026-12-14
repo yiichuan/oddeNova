@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeHummingWaveform, HUMMING_WAVEFORM_SAMPLE_RATE } from '../humming-waveform';
+import { analyzeHummingWaveform, HUMMING_WAVEFORM_SAMPLE_RATE, measureHummingFrames } from '../humming-waveform';
 import { estimateHummingRhythm } from '../humming-rhythm';
 
 interface Tone {
@@ -59,5 +59,59 @@ describe('monophonic waveform analysis', () => {
     expect(rhythm.tempo).toMatchObject({ bpm: 120, beat_seconds: 0.5 });
     expect(rhythm.meter).toMatchObject({ time_signature: '3/4', first_supported_downbeat_seconds: 0.4 });
     expect(estimateHummingRhythm(notes.map(note => ({ ...note, levelDb: 0 })), 0.4).meter).toBeNull();
+  });
+});
+
+// The pitch estimator before the long and short windows shared their sums.
+function referencePitch(samples: Float32Array, center: number, halfWindow: number): number | null {
+  const scores = new Float64Array(202);
+  for (let lag = 12; lag < scores.length; lag += 1) {
+    let a = 0;
+    let b = 0;
+    let cross = 0;
+    const start = center - halfWindow - Math.floor(lag / 2);
+    for (let i = start; i < start + halfWindow * 2; i += 1) {
+      const left = samples[i] ?? 0;
+      const right = samples[i + lag] ?? 0;
+      a += left * left;
+      b += right * right;
+      cross += left * right;
+    }
+    scores[lag] = cross / (Math.sqrt(a * b) || 1);
+  }
+  let strongest = 0;
+  for (let lag = 13; lag < 201; lag += 1) {
+    if (scores[lag] > scores[lag - 1] && scores[lag] >= scores[lag + 1]) strongest = Math.max(strongest, scores[lag]);
+  }
+  const threshold = Math.max(0.7, strongest * 0.92);
+  for (let lag = 13; lag < 201; lag += 1) {
+    const [left, middle, right] = [scores[lag - 1], scores[lag], scores[lag + 1]];
+    if (middle >= threshold && middle > left && middle >= right) {
+      return 69 + 12 * Math.log2(HUMMING_WAVEFORM_SAMPLE_RATE / (lag + 0.5 * (left - right) / (left - 2 * middle + right)) / 440);
+    }
+  }
+  return null;
+}
+
+describe('frame measurement', () => {
+  it('measures the same pitches as separate long and short window passes', () => {
+    const samples = hum([
+      { start: 0.1, end: 0.6, from: 45, to: 47 },
+      { start: 0.7, end: 1.1, from: 64 },
+      { start: 1.15, end: 1.4, from: 81 },
+    ], 1.5);
+    const { frames } = measureHummingFrames(samples);
+    let voiced = 0;
+    for (const [index, frame] of frames.entries()) {
+      if (frame.pitch === null) continue;
+      voiced += 1;
+      const longer = referencePitch(samples, index * 120, 300);
+      const shorter = referencePitch(samples, index * 120, 180);
+      const expected = shorter !== null && longer !== null && Math.abs(shorter - longer) < 0.8
+        ? (shorter + longer) / 2
+        : longer ?? shorter;
+      expect(frame.pitch).toBeCloseTo(expected!, 9);
+    }
+    expect(voiced).toBeGreaterThan(80);
   });
 });
