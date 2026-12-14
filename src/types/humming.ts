@@ -13,7 +13,8 @@ export const HUMMING_WAVEFORM_PREPROCESSING_VERSION = 'mono-sinc-12000-v1';
 
 export const HUMMING_LLM_MODEL_VERSION = 'qwen3.8-omni-flash';
 export const HUMMING_LLM_PREPROCESSING_VERSION = 'mono-pcm16-wav-v1';
-export const HUMMING_AGENT_PREPROCESSING_VERSION = 'mono-sinc-12000-frames-v1';
+export const HUMMING_AGENT_FRAME_PREPROCESSING_VERSION = 'mono-sinc-12000-frames-v1';
+export const HUMMING_AGENT_PREPROCESSING_VERSION = 'mono-sinc-12000-spectrum-v2';
 
 export interface HummingModelRhythm {
   bpm: number | null;
@@ -74,7 +75,8 @@ type HummingTranscription = {
 } | {
   engine: 'audio-llm';
   modelVersion: string;
-  preprocessingVersion: typeof HUMMING_LLM_PREPROCESSING_VERSION | typeof HUMMING_AGENT_PREPROCESSING_VERSION;
+  preprocessingVersion: typeof HUMMING_LLM_PREPROCESSING_VERSION
+    | typeof HUMMING_AGENT_FRAME_PREPROCESSING_VERSION | typeof HUMMING_AGENT_PREPROCESSING_VERSION;
   modelRhythm: HummingModelRhythm;
 });
 

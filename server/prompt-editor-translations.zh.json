@@ -215,24 +215,6 @@
       "text": "搜索网页以回答问题。问题来自替他人做研究的助手，回答应聚焦主题。报告来源中的姓名、日期、数字及其他事实，并标明不确定或有争议之处。来源不足以解决问题时说明无法确认的内容。用问题所用的语言作答。"
     }
   },
-  "src/services/humming-transcriber.ts": {
-    "readWaveform / function / description:1": {
-      "hash": "3b735118164c63ab3095015d6a334d27a7ff245483a06b80725e6942a327e759",
-      "text": "测量当前录音，返回每个音频帧的音高与能量。"
-    },
-    "transcribeHumming / messages / content:1": {
-      "hash": "7be49606425e558b2aa0c1f9b295c78714cd1df04893ce10d8fe28542b5c1b6d",
-      "text": "根据逐帧测量转写单人哼唱。先用 analyzeHummingWaveform 读录音，再用 submitHummingTranscription 提交估计音符。第一轮只调用读取工具，读完只调用提交工具。按时间排序，音符不得重叠，时间从录音起点计算。用小数 MIDI 判断音高轮廓，提交音符用整数 MIDI 音高。即便连续音符音高相同，独立起音仍各自保留。连续滑音或颤音当作一个音，除非有新起音证据。能量降低后高频能量回升可能标志重新起音。去掉静音和换气。无明确旋律时返回空音符列表，缺乏依据的 BPM 和拍号填 null。"
-    },
-    "transcribeHumming / messages / content:2": {
-      "hash": "c4fb7cbe497bb4e107dc8ca636c921a6765063b42ce08e29abfd9a1d609c0669",
-      "text": "转写这段哼唱录音。"
-    },
-    "transcribeHumming / content:1": {
-      "hash": "fa5bb830320c719e8944242a3efbd1917c37e1e67e9c81b5ffa9d3f7e73547fd",
-      "text": "录音时长：⟦1: durationSeconds⟧ 秒。CSV 列依次为时间（毫秒）、小数 MIDI 音高（无声带振动时为空）、电平 dB、高频能量 dB。提交音符时把毫秒换算成秒。\n⟦2: csv⟧"
-    }
-  },
   "api/official/v1/tools/music-understanding.ts": {
     "task:1": {
       "hash": "342376a4bcc186193efc4f13b6904d33f22961d583efd722bbfa7dc6aa281409",
@@ -585,6 +567,20 @@
     "PROMPT:1": {
       "hash": "b0407612cf5c037ba11ec26b69cd9a6dd7c02b0601e30ce570d1ab25944a21a8",
       "text": "目标：把音乐采样的中文标注翻成英文，供制作音乐的 AI 选音色。\n原则：保持含义准确、用词简洁自然，像声音设计师的写法。不添加、删减或弱化已有描述。\n知识：字符串包括采样类别、听感描述、听感联想，以及为何某个音色适合某种音乐风格、在其中担任什么角色。有些类别已经中英并列，如 \"底鼓 kick bass drum\"。\n引导：用标准音乐制作术语（attack、sustain、decay、tail、timbre、pad、pluck、hi-hat）。字符串已含对应英文时，只给出自然大小写的英文。专名、型号、风格名、音名和数字原样保留。中文乐器名用拼音加简短英文解释，如 \"yunluo (gong chime)\"。输出中不得有汉字。\n约束：输入为以编号作键、中文字符串作值的 JSON 对象。输出一个键完全相同的 JSON 对象，每个值是普通英文字符串。"
+    }
+  },
+  "shared/humming-evidence.ts": {
+    "EVIDENCE_GUIDE:1": {
+      "hash": "bdda32e38799613f9fb5536b514af8a3b10b297cd611ac481234e3ab68ec4466",
+      "text": "逐帧测量表来自单声道录音。f0_hz 是候选基频，periodicity 是 0 到 1 的归一化自相关周期性。缺乏可靠候选时，两项均为空。rms_db 是整体电平。attack_db 是由短帧波形差分得到的高频加权能量。high_band_db 是 1.5 kHz 以上的频谱能量。peaks 的每一项为峰频率（Hz）和相对该帧最强频点的幅度（dB）。起音表列出候选起音，强度为短窗能量上升的 dB 值。\n用峰间距和整数倍关系核对基频，响亮的峰可能在基频之上。取稳定段，按 A4 = 440 Hz 的十二平均律选最接近的 MIDI 音高。\n先查看候选起音表。逐个检查相邻帧的能量是否回升，将有测量支持的起音作为音符边界。即使没有静音或换音高，也保留同音重发。连续滑音或颤音保留为一个音，出现独立起音或持续稳定的新音高时再考虑切分。\n有重叠声音时跟踪主声部。音高或边界有歧义时，选择附近帧支持更充分的解释，将该音标为不确定。排除静音和换气。"
+    },
+    "HUMMING_TRANSCRIPTION_INSTRUCTIONS:1": {
+      "hash": "e948e8007496a95f0d9f31231b5d18600ae471bda8915802ff689f2b9f893943",
+      "text": "为音乐 Agent 转写哼唱的主旋律。保留实际唱出的音高、起音和时序。\n⟦1: EVIDENCE_GUIDE⟧"
+    },
+    "formatHummingEvidenceMessage:1": {
+      "hash": "1780f4386255a2b3a703ddbc07fff3d24b6522087cef8821840d8b067f8232d2",
+      "text": "录音时长（秒）为 ⟦1: durationSeconds⟧\n候选起音\ntime_s,onset_strength\n⟦2: evidence.onsetsCsv⟧\n频谱峰\ntime_s,peaks\n⟦3: evidence.spectraCsv⟧\n逐帧测量\n⟦4: HUMMING_EVIDENCE_COLUMNS⟧\n⟦5: evidence.framesCsv⟧"
     }
   }
 }

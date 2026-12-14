@@ -342,6 +342,51 @@ describe('/api/official/v1/chat/completions', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  describe('humming notes', () => {
+    const body = { model: 'deepseek-flash', stream: false, thinking: { type: 'enabled' }, reasoning_effort: 'low', messages: [{ role: 'user', content: 'frames' }] };
+    beforeEach(() => {
+      process.env.OFFICIAL_API_KEY = 'sk-official';
+      vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+      vi.stubEnv('SUPABASE_URL', 'https://auth.test');
+      vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
+    });
+
+    it('go to GPT-6.2 Sol on OpenRouter at low reasoning for a signed-in user', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
+        .mockResolvedValueOnce(Response.json({ ok: true }));
+      vi.stubGlobal('fetch', fetchMock);
+      await handler(makeReq('POST', body, { role: 'humming' }, { authorization: 'Bearer user-token' }), makeRes() as unknown as VercelResponse);
+      const [url, request] = fetchMock.mock.calls[1];
+      expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+      expect(JSON.parse(request.body)).toMatchObject({ model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' } });
+    });
+
+    it('go to DeepSeek for a guest instead of failing', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+      vi.stubGlobal('fetch', fetchMock);
+      const res = makeRes();
+      await handler(makeReq('POST', body, { role: 'humming' }), res as unknown as VercelResponse);
+      expect(res.statusCodeValue).toBe(200);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0][0]).toBe('https://api.deepseek.com/v1/chat/completions');
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(body);
+    });
+
+    it('go to DeepSeek when OpenRouter refuses, even for a reason other routes pass on', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
+        .mockResolvedValueOnce(Response.json({ error: { message: 'This model is not available in your region.' } }, { status: 403 }))
+        .mockResolvedValueOnce(Response.json({ ok: true }));
+      vi.stubGlobal('fetch', fetchMock);
+      const res = makeRes();
+      await handler(makeReq('POST', body, { role: 'humming' }, { authorization: 'Bearer user-token' }), res as unknown as VercelResponse);
+      expect(fetchMock.mock.calls[2][0]).toBe('https://api.deepseek.com/v1/chat/completions');
+      expect(res.statusCodeValue).toBe(200);
+    });
+  });
+
   it('keeps requests without a role, such as web search, on DeepSeek', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
     vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');

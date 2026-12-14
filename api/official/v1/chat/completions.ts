@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
-import { requireAuthUser } from '../../../../server/session-utils.js';
+import { authenticateUser, requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
 import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../../server/official-model-route.js';
 import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
@@ -135,7 +135,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const settings = role ? await readConsoleSettings().catch(() => undefined) : undefined;
   let route = isKimi ? undefined : resolveOfficialRoute(role, process.env, settings?.models);
   const limits = openRouterLimits(settings);
-  if (route?.upstream === 'openrouter') {
+  if (route?.upstream === 'openrouter' && role === 'humming') {
+    // A take's notes are read for guests too: without a signed-in user, a
+    // sign-in check that cannot answer, or the day's calls used, DeepSeek reads them.
+    const auth = await authenticateUser(req).catch(() => null);
+    if (!auth || !await takeOpenRouterRequest(auth.user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
+  } else if (route?.upstream === 'openrouter') {
     // OpenRouter is paid for per call with the server's key: only for signed-in
     // users, and only so many calls a day each; past that, DeepSeek answers.
     let user;
@@ -170,7 +175,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           if (!officialKey) throw error;
         }
       }
-      if (officialKey && (!upstream || canFallbackFrom(upstream.status))) {
+      // Humming falls back from any refusal, such as a model not offered in the server's region.
+      if (officialKey && (!upstream || canFallbackFrom(upstream.status) || (role === 'humming' && !upstream.ok))) {
         console.warn('[official-proxy] OpenRouter fallback', { role, status: upstream?.status, configured: Boolean(routerKey) });
         await upstream?.body?.cancel().catch(() => undefined);
         upstream = undefined;
