@@ -183,7 +183,7 @@ it('applies a batch of style picks in one write, replacing the model guess, and 
   expect((await readGenres())[1]).toBeUndefined();
 
   const before = await readFile(genresPath, 'utf8');
-  await expect(edit.pickStyles({ picks: [{ ...pick, selected: false }, { ...pick, style: 'polka' }] })).rejects.toMatchObject({ status: 400 });
+  await expect(edit.pickStyles({ picks: [{ ...pick, selected: false }, { ...pick, style: 'unknown-style' }] })).rejects.toMatchObject({ status: 400 });
   await expect(edit.pickStyles({ picks: [{ ...pick, selected: false }, { ...pick, index: 5 }] })).rejects.toMatchObject({ status: 404 });
   expect(await readFile(genresPath, 'utf8')).toBe(before);
 });
