@@ -123,10 +123,10 @@ describe('/api/official/v1/chat/completions', () => {
     stream: true,
   };
 
-  it('verifies image requests and calls OpenRouter without native WebSocket', async () => {
+  it('verifies image requests and calls AI Gateway without native WebSocket', async () => {
     vi.stubGlobal('WebSocket', undefined);
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
-    vi.stubEnv('OPENROUTER_VISION_MODEL', 'qwen/vision-test');
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-vision');
+    vi.stubEnv('AI_GATEWAY_VISION_MODEL', 'alibaba/vision-test');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     const upstream = JSON.stringify({ choices: [{ message: { content: 'A sheet score' } }] });
@@ -144,10 +144,10 @@ describe('/api/official/v1/chat/completions', () => {
       headers: expect.objectContaining({ apikey: 'anon-test', Authorization: 'Bearer user-token' }),
     }));
     const [url, request] = fetchMock.mock.calls[1];
-    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
     expect(request.headers.Authorization).toBe('Bearer sk-vision');
     expect(JSON.parse(request.body)).toEqual({
-      model: 'qwen/vision-test',
+      model: 'alibaba/vision-test',
       messages: [
         { role: 'system', content: expect.stringContaining('Follow the requested focus') },
         ...imageRequest.messages,
@@ -163,9 +163,9 @@ describe('/api/official/v1/chat/completions', () => {
     { status: 429, fallbackStatus: 503, expectedStatus: 502 },
     { status: 403, fallbackStatus: null, expectedStatus: 502 },
     { status: 400, fallbackStatus: null, expectedStatus: 502 },
-  ])('handles $status from OpenRouter with direct fallback $fallbackStatus', async ({ status, fallbackStatus, expectedStatus }) => {
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
-    vi.stubEnv('OFFICIAL_IMAGE_MODEL', 'openrouter:qwen/primary');
+  ])('handles $status from AI Gateway with direct fallback $fallbackStatus', async ({ status, fallbackStatus, expectedStatus }) => {
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-vision');
+    vi.stubEnv('OFFICIAL_IMAGE_MODEL', 'gateway:alibaba/primary');
     vi.stubEnv('OFFICIAL_IMAGE_FALLBACK_MODEL', 'qwen:backup');
     vi.stubEnv('OFFICIAL_VISION_API_KEY', 'sk-direct-vision');
     vi.stubEnv('OFFICIAL_VISION_BASE_URL', 'https://vision.test/compatible-mode/v1');
@@ -190,7 +190,7 @@ describe('/api/official/v1/chat/completions', () => {
     expect(res.statusCodeValue).toBe(expectedStatus);
     expect(fetchMock).toHaveBeenCalledTimes(fallbackStatus === null ? 2 : 3);
     const primaryBody = JSON.parse(fetchMock.mock.calls[1][1].body);
-    expect(primaryBody.model).toBe('qwen/primary');
+    expect(primaryBody.model).toBe('alibaba/primary');
     if (fallbackStatus !== null) {
       const [url, request] = fetchMock.mock.calls[2];
       expect(url).toBe('https://vision.test/compatible-mode/v1/chat/completions');
@@ -201,7 +201,7 @@ describe('/api/official/v1/chat/completions', () => {
   });
 
   it('reports both routes unavailable without logging signed image URLs', async () => {
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-vision');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     vi.stubGlobal('fetch', vi.fn()
@@ -219,8 +219,8 @@ describe('/api/official/v1/chat/completions', () => {
     expect(JSON.stringify(warn.mock.calls)).not.toContain('storage.test');
   });
 
-  it('does not spend the OpenRouter key on unsigned requests', async () => {
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-vision');
+  it('does not spend the AI Gateway key on unsigned requests', async () => {
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-vision');
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const res = makeRes();
@@ -279,10 +279,10 @@ describe('/api/official/v1/chat/completions', () => {
     expect(JSON.parse(String(request?.body)).model).toBe('deepseek-v4-pro');
   });
 
-  it('sends a role routed to OpenRouter there for a signed-in user, rewritten', async () => {
+  it('sends a role routed to AI Gateway there for a signed-in user, rewritten', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
-    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'gateway:anthropic/claude-x');
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-router');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     const fetchMock = vi.fn()
@@ -297,19 +297,19 @@ describe('/api/official/v1/chat/completions', () => {
     }, { role: 'session' }, { authorization: 'Bearer user-token' }), res as unknown as VercelResponse);
 
     const [url, request] = fetchMock.mock.calls[1];
-    expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
     expect(request.headers.Authorization).toBe('Bearer sk-router');
     expect(JSON.parse(request.body)).toEqual({
       model: 'anthropic/claude-x', stream: true, reasoning: { effort: 'high' }, messages: [{ role: 'user', content: 'write' }],
-      max_tokens: 65536, cache_control: { type: 'ephemeral' },
+      max_tokens: 65536, providerOptions: { gateway: { caching: 'auto' } },
     });
     expect(res.chunks.join('')).toContain('data: {"ok":true}');
   });
 
   it('resends with low reasoning when the routed model refuses reasoning off', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
-    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'gateway:anthropic/claude-x');
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-router');
     vi.stubEnv('SUPABASE_URL', 'https://auth.test');
     vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     const fetchMock = vi.fn()
@@ -324,14 +324,14 @@ describe('/api/official/v1/chat/completions', () => {
     }, { role: 'session' }, { authorization: 'Bearer user-token' }), res as unknown as VercelResponse);
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body).reasoning).toEqual({ enabled: false });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).reasoning).toEqual({ effort: 'none' });
     expect(JSON.parse(fetchMock.mock.calls[2][1].body).reasoning).toEqual({ effort: 'low' });
     expect(res.chunks.join('')).toContain('data: {"ok":true}');
   });
 
-  it('does not spend the OpenRouter key on a routed request without a signed-in user', async () => {
-    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
-    vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+  it('does not spend the AI Gateway key on a routed request without a signed-in user', async () => {
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'gateway:anthropic/claude-x');
+    vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-router');
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const res = makeRes();
@@ -346,19 +346,19 @@ describe('/api/official/v1/chat/completions', () => {
     const body = { model: 'deepseek-flash', stream: false, thinking: { type: 'enabled' }, reasoning_effort: 'low', messages: [{ role: 'user', content: 'frames' }] };
     beforeEach(() => {
       process.env.OFFICIAL_API_KEY = 'sk-official';
-      vi.stubEnv('OPENROUTER_API_KEY', 'sk-router');
+      vi.stubEnv('AI_GATEWAY_API_KEY', 'sk-router');
       vi.stubEnv('SUPABASE_URL', 'https://auth.test');
       vi.stubEnv('SUPABASE_ANON_KEY', 'anon-test');
     });
 
-    it('go to GPT-6.2 Sol on OpenRouter at low reasoning for a signed-in user', async () => {
+    it('go to GPT-6.2 Sol on AI Gateway at low reasoning for a signed-in user', async () => {
       const fetchMock = vi.fn()
         .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
         .mockResolvedValueOnce(Response.json({ ok: true }));
       vi.stubGlobal('fetch', fetchMock);
       await handler(makeReq('POST', body, { role: 'humming' }, { authorization: 'Bearer user-token' }), makeRes() as unknown as VercelResponse);
       const [url, request] = fetchMock.mock.calls[1];
-      expect(url).toBe('https://openrouter.ai/api/v1/chat/completions');
+      expect(url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
       expect(JSON.parse(request.body)).toMatchObject({ model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' } });
     });
 
@@ -373,7 +373,7 @@ describe('/api/official/v1/chat/completions', () => {
       expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(body);
     });
 
-    it('go to DeepSeek when OpenRouter refuses, even for a reason other routes pass on', async () => {
+    it('go to DeepSeek when AI Gateway refuses, even for a reason other routes pass on', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const fetchMock = vi.fn()
         .mockResolvedValueOnce(Response.json({ id: 'user-id' }))
@@ -389,8 +389,8 @@ describe('/api/official/v1/chat/completions', () => {
 
   it('keeps requests without a role, such as web search, on DeepSeek', async () => {
     process.env.OFFICIAL_API_KEY = 'sk-official';
-    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'openrouter:anthropic/claude-x');
-    vi.stubEnv('OFFICIAL_ROUTER_MODEL', 'openrouter:anthropic/claude-x');
+    vi.stubEnv('OFFICIAL_SESSION_MODEL', 'gateway:anthropic/claude-x');
+    vi.stubEnv('OFFICIAL_ROUTER_MODEL', 'gateway:anthropic/claude-x');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true })));
     const search = { model: 'deepseek-flash', tools: [{ type: 'deepseek_web_search' }], stream: false };
 

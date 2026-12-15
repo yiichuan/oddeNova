@@ -1,15 +1,16 @@
+import { AI_GATEWAY_BASE_URL, gatewayKey } from '../../../../server/ai-gateway.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { resolveOfficialApiKey } from '../../../../server/official-api-key.js';
 import { bearerUser, requireAuthUser } from '../../../../server/session-utils.js';
 import { hasImageMessages } from '../../../../shared/chat-images.js';
-import { officialRole, openRouterLimits, resolveOfficialRoute, toOpenRouterBody, withMandatoryReasoning } from '../../../../server/official-model-route.js';
-import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
+import { officialRole, aiGatewayLimits, resolveOfficialRoute, toAiGatewayBody, withMandatoryReasoning } from '../../../../server/official-model-route.js';
+import { readConsoleSettings, takeAiGatewayRequest } from '../../../../server/console-store.js';
 import { handleConsoleRequest } from '../../../../server/model-console.js';
 
 import { canFallbackFrom, runOfficialVision, VisionError, VISION_SYSTEM_PROMPT } from '../../../../server/official-vision.js';
 
 const DEEPSEEK_CHAT_COMPLETIONS_URL = 'https://api.deepseek.com/v1/chat/completions';
-const OPENROUTER_CHAT_COMPLETIONS_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const AI_GATEWAY_CHAT_COMPLETIONS_URL = AI_GATEWAY_BASE_URL + '/chat/completions';
 
 const KIMI_CHAT_COMPLETIONS_URL = 'https://api.moonshot.cn/v1/chat/completions';
 
@@ -73,8 +74,8 @@ async function handleVision(req: VercelRequest, res: VercelResponse, messages: {
     }
     if (!user) return;
     const settings = await readConsoleSettings().catch(() => undefined);
-    const limit = openRouterLimits(settings).dailyRequests;
-    if (!await takeOpenRouterRequest(user.id, limit)) {
+    const limit = aiGatewayLimits(settings).dailyRequests;
+    if (!await takeAiGatewayRequest(user.id, limit)) {
       return void res.status(429).json({ code: 'VISION_LIMIT_REACHED' });
     }
     const content = await runOfficialVision({
@@ -94,11 +95,11 @@ async function handleVision(req: VercelRequest, res: VercelResponse, messages: {
   }
 }
 
-async function sendOpenRouter(payload: unknown, key: string): Promise<Response> {
+async function sendAiGateway(payload: unknown, key: string): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 35_000);
   try {
-    return await fetch(OPENROUTER_CHAT_COMPLETIONS_URL, {
+    return await fetch(AI_GATEWAY_CHAT_COMPLETIONS_URL, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -134,41 +135,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const role = isKimi ? undefined : officialRole(req.query?.role);
   const settings = role ? await readConsoleSettings().catch(() => undefined) : undefined;
   let route = isKimi ? undefined : resolveOfficialRoute(role, process.env, settings?.models);
-  const limits = openRouterLimits(settings);
-  if (route?.upstream === 'openrouter' && role === 'humming') {
+  const limits = aiGatewayLimits(settings);
+  if (route?.upstream === 'gateway' && role === 'humming') {
     // A take's notes are read for guests too: without a signed-in user, a
     // sign-in check that cannot answer, or the day's calls used, DeepSeek reads them.
     const user = await bearerUser(req).catch(() => null);
-    if (!user || !await takeOpenRouterRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
-  } else if (route?.upstream === 'openrouter') {
-    // OpenRouter is paid for per call with the server's key: only for signed-in
+    if (!user || !await takeAiGatewayRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
+  } else if (route?.upstream === 'gateway') {
+    // AI Gateway is paid for per call with the server's key: only for signed-in
     // users, and only so many calls a day each; past that, DeepSeek answers.
     let user;
     try {
       user = await requireAuthUser(req, res);
     } catch {
-      res.status(502).json({ error: 'Supabase authentication request failed', code: 'OPENROUTER_AUTH_UNAVAILABLE' });
+      res.status(502).json({ error: 'Supabase authentication request failed', code: 'AI_GATEWAY_AUTH_UNAVAILABLE' });
       return;
     }
     if (!user) return;
-    if (!await takeOpenRouterRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
+    if (!await takeAiGatewayRequest(user.id, limits.dailyRequests)) route = { upstream: 'deepseek', source: route.source };
   }
   const officialKey = isKimi ? '' : resolveOfficialApiKey();
-  const routerKey = process.env.OPENROUTER_API_KEY?.trim();
-  let viaOpenRouter = route?.upstream === 'openrouter';
-  let provider = isKimi ? 'kimi' : viaOpenRouter ? 'openrouter' : 'official';
+  const aiGatewayKey = gatewayKey();
+  let viaAiGateway = route?.upstream === 'gateway';
+  let provider = isKimi ? 'kimi' : viaAiGateway ? 'gateway' : 'official';
   try {
     let upstream: Response | undefined;
-    if (route?.upstream === 'openrouter') {
-      if (routerKey) {
+    if (route?.upstream === 'gateway') {
+      if (aiGatewayKey) {
         try {
-          const payload = toOpenRouterBody(body, route, limits.maxTokens);
-          upstream = await sendOpenRouter(payload, routerKey);
+          const payload = toAiGatewayBody(body, route, limits.maxTokens);
+          upstream = await sendAiGateway(payload, aiGatewayKey);
           if (upstream.status === 400) {
             const errorBody = await upstream.text();
             const retry = withMandatoryReasoning(payload, upstream.status, errorBody);
             upstream = retry
-              ? await sendOpenRouter(retry, routerKey)
+              ? await sendAiGateway(retry, aiGatewayKey)
               : new Response(errorBody, { status: upstream.status, headers: upstream.headers });
           }
         } catch (error) {
@@ -177,17 +178,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
       // Humming falls back from any refusal, such as a model not offered in the server's region.
       if (officialKey && (!upstream || canFallbackFrom(upstream.status) || (role === 'humming' && !upstream.ok))) {
-        console.warn('[official-proxy] OpenRouter fallback', { role, status: upstream?.status, configured: Boolean(routerKey) });
+        console.warn('[official-proxy] AI Gateway fallback', { role, status: upstream?.status, configured: Boolean(aiGatewayKey) });
         await upstream?.body?.cancel().catch(() => undefined);
         upstream = undefined;
-        viaOpenRouter = false;
+        viaAiGateway = false;
         provider = 'official';
       }
     }
 
     if (!upstream) {
       if (!isKimi && !officialKey) {
-        res.status(500).json({ error: viaOpenRouter ? 'OPENROUTER_API_KEY is not configured' : 'OFFICIAL_API_KEY is not configured' });
+        res.status(500).json({ error: viaAiGateway ? 'AI_GATEWAY_API_KEY is not configured' : 'OFFICIAL_API_KEY is not configured' });
         return;
       }
       const requestBody = route?.upstream === 'deepseek' && route.model ? { ...body, model: route.model } : body;
@@ -208,7 +209,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         status: upstream.status,
         contentType,
         requestId: upstream.headers.get('x-request-id'),
-        ...(route?.upstream === 'openrouter' && { model: route.model }),
+        ...(route?.upstream === 'gateway' && { model: route.model }),
         ...summarizeUpstreamError(errorBody),
       });
       res.setHeader('Content-Type', contentType);
@@ -229,11 +230,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       res.end();
       return;
     }
-    if (viaOpenRouter) {
-      console.error('[openrouter-proxy] Chat request failed', { model: route?.upstream === 'openrouter' ? route.model : undefined });
+    if (viaAiGateway) {
+      console.error('[gateway-proxy] Chat request failed', { model: route?.upstream === 'gateway' ? route.model : undefined });
       res.status(502).json({
-        error: 'OpenRouter request failed',
-        code: 'OPENROUTER_UPSTREAM_UNAVAILABLE',
+        error: 'AI Gateway request failed',
+        code: 'AI_GATEWAY_UPSTREAM_UNAVAILABLE',
       });
       return;
     }

@@ -580,9 +580,9 @@ export default defineConfig(({ command, isPreview, mode }) => {
   if (command === 'serve' && !isPreview && !process.env.VITEST) {
     useEnvProxyForDevFetch(env.ODDENOVA_DEV_PROXY?.trim())
   }
-  // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_OPENROUTER_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
-  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS|FALLBACK_MODEL)$|^OFFICIAL_OPENROUTER_|^CONSOLE_/.test(key))
-  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
+  // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_AI_GATEWAY_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
+  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS|FALLBACK_MODEL)$|^OFFICIAL_(?:AI_GATEWAY|OPENROUTER)_|^CONSOLE_/.test(key))
+  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN', 'AI_GATEWAY_VISION_MODEL', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 

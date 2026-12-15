@@ -8,8 +8,8 @@
 //
 // Session progress goes through Router's narration as in the app, and each
 // narrated row is kept beside the facts it was written from.
-// Router and Session both run on DeepSeek-V4.1-Flash through OpenRouter, the
-// key being OPENROUTER_API_KEY in .env.local. Router runs without thinking;
+// Router and Session both run on DeepSeek-V4.1-Flash through AI Gateway, the
+// key being AI_GATEWAY_API_KEY in .env.local. Router runs without thinking;
 // Session thinks as the app's delegated runs do: in writing rounds for full
 // work, only to repair for light work, at medium effort.
 // Output: scripts/eval/real/score-first/out/<label>/ with run-N.json (the
@@ -36,14 +36,14 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
 const MODEL = 'deepseek/deepseek-v4.1-flash-1017';
-const openrouter = { baseUrl: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' };
+const gateway = { baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: process.env.AI_GATEWAY_API_KEY || '' };
 const task = process.env.EVAL_TASK || '一段 15 秒的钢琴曲，主题是“清晨”';
 const runs = Math.max(1, Number(process.env.EVAL_RUNS) || 5);
 const label = process.env.EVAL_LABEL || `melody-rerun-${new Date().toISOString().slice(0, 10)}`;
-const enabled = process.env.EVAL_REAL === '1' && Boolean(openrouter.apiKey);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(gateway.apiKey);
 
 interface Round {
   index: number;
@@ -101,7 +101,7 @@ function strudelLink(code: string): string {
 
 async function runOnce(take: number) {
   const started = Date.now();
-  const router = createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'medium' } });
+  const router = createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 8000, gatewayReasoning: { effort: 'medium' } });
   const decision = await routeConversation(router, [], task, { hasCode: false, hasHumming: false });
   if (decision.kind !== 'execute') return { take, decision, rounds: [], code: '', seconds: (Date.now() - started) / 1000 };
   const brief = JSON.stringify({ task: decision.task.instruction, waveformAvailable: false });
@@ -111,7 +111,7 @@ async function runOnce(take: number) {
   const narrated: RouterProgress[] = [];
   const narration = createRouterProgress(router, task, { name: 'oddeNova' }, new AbortController().signal, entry => { narrated.push(entry); });
   let repairing = false;
-  const music = recording(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 65536, openrouterReasoning: { effort: 'medium' } }), rounds);
+  const music = recording(createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 65536, gatewayReasoning: { effort: 'medium' } }), rounds);
   const result = await runAgentLoop({
     instruction: brief,
     initialCode: '',
@@ -119,7 +119,7 @@ async function runOnce(take: number) {
     systemPrompt: buildSystemPrompt({ executionOnly: true, locale: 'zh' }) + '\n' + SESSION_EXECUTION_PROMPT.zh,
     delegated: true,
     llm: music,
-    sampleSearch: createSampleRetriever(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' } })),
+    sampleSearch: createSampleRetriever(createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 8000, gatewayReasoning: { effort: 'low' } })),
     enableThinking: true,
     thinkingRounds: 'writing',
     thinkingLevel: 'medium',

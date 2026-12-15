@@ -1,5 +1,5 @@
 // The model console (/console): which model each role of the official
-// experience uses in this deployment, and the limits on OpenRouter calls.
+// experience uses in this deployment, and the limits on AI Gateway calls.
 // A model is tested live from the server before it can be saved; a save takes
 // effect within about 30 seconds, with no redeploy.
 
@@ -92,7 +92,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
 
   const providerList = providers.split(',').map(item => item.trim()).filter(Boolean);
   const key = `${model}|${providerList.join(',')}`;
-  const viaOpenRouter = model.startsWith('openrouter:');
+  const viaAiGateway = model.startsWith('gateway:');
   const tested = probe?.key === key && probe.result.ok;
   const savedAlready = entry.source === 'console' ? key === `${entry.model}|${entry.providers.join(',')}` : model === DEFAULT_CHOICE;
 
@@ -100,8 +100,8 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
     setBusy(kind);
     setError(undefined);
     try {
-      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaOpenRouter ? providerList : []) });
-      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : []));
+      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaAiGateway ? providerList : []) });
+      else onSaved(await consoleApi.setModel(entry.role, model || null, viaAiGateway ? providerList : []));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -132,7 +132,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
             <option key={choice.model} value={choice.model}>{choice.label}{choice.note ? ` — ${choice.note}` : ''}</option>
           ))}
         </select>
-        {viaOpenRouter && (
+        {viaAiGateway && (
           <input
             className="w-48 rounded border border-neutral-300 bg-transparent px-2 py-1 text-sm dark:border-neutral-700"
             placeholder={text('上游（可选，逗号分隔）', 'Upstreams (optional, comma-separated)')}
@@ -190,7 +190,7 @@ function LimitsForm({ state, canSave, onSaved }: { state: ConsoleState; canSave:
 
   return (
     <section className="mt-8">
-      <h2 className="text-base font-semibold">{text('OpenRouter 调用上限', 'OpenRouter limits')}</h2>
+      <h2 className="text-base font-semibold">{text('AI Gateway 调用上限', 'AI Gateway limits')}</h2>
       <p className="mt-1 text-xs text-neutral-500">
         {text('每日额度用完后，文本任务改用 DeepSeek，视觉任务暂停到次日。留空则用环境变量或默认值。',
           'At the daily limit, text calls use DeepSeek and vision calls pause until the next day. Leave blank for the environment or default.')}
@@ -242,11 +242,11 @@ export default function ModelConsolePage() {
           <Badge>{state.environmentGroup === 'production' ? text('生产配置', 'Production group') : text('非生产配置', 'Nonproduction group')}</Badge>
           {!state.officialVisionConfigured && <Badge tone="warn">{text('官方视觉备用未配置', 'Official vision fallback unavailable')}</Badge>}
           {!state.storeConfigured && <Badge tone="bad">{text('未配置 SUPABASE_SERVICE_ROLE_KEY，无法保存', 'SUPABASE_SERVICE_ROLE_KEY missing: cannot save')}</Badge>}
-          {!state.openRouterConfigured && <Badge tone="warn">{text('未配置 OPENROUTER_API_KEY', 'OPENROUTER_API_KEY missing')}</Badge>}
+          {!state.aiGatewayConfigured && <Badge tone="warn">{text('未配置 AI_GATEWAY_API_KEY', 'AI_GATEWAY_API_KEY missing')}</Badge>}
         </div>
         <p className="mt-2 text-xs text-neutral-500">
-          {text('选好模型先点“测试”，测试从服务器发出，通过后才能保存。保存后约 30 秒内生效，不用重新部署。走 OpenRouter 的角色只对已登录用户开放。联网搜索固定用 DeepSeek，不在这里设置。',
-            'Test a model before saving it; the test runs from the server. A save takes effect within about 30 seconds, with no redeploy. Roles on OpenRouter serve signed-in users only. Web search always uses DeepSeek.')}
+          {text('选好模型先点“测试”，测试从服务器发出，通过后才能保存。保存后约 30 秒内生效，不用重新部署。走 AI Gateway 的角色只对已登录用户开放。联网搜索由服务端配置，不在这里设置。',
+            'Test a model before saving it; the test runs from the server. A save takes effect within about 30 seconds, with no redeploy. Roles on AI Gateway serve signed-in users only. Web search is configured on the server.')}
         </p>
         <section className="mt-4">
           {roles.map(entry => (

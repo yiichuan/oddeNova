@@ -1,3 +1,5 @@
+import { gatewayProviderOptions, gatewayProviders, normalizeGatewaySpec } from './ai-gateway.js';
+
 // Which model answers an official request, chosen on the server per role.
 //
 // The client names the role a request plays (?role=session) and nothing else:
@@ -5,22 +7,22 @@
 // deployment's environment without a client release, and a client cannot spend
 // the official keys on a model it picks itself.
 //
-//   OFFICIAL_SESSION_MODEL=openrouter:anthropic/claude-x   → OpenRouter, that model
+//   OFFICIAL_SESSION_MODEL=gateway:anthropic/claude-x   → AI Gateway, that model
 //   OFFICIAL_SESSION_MODEL=deepseek:deepseek-v4-pro        → DeepSeek, that model
-//   OFFICIAL_SESSION_PROVIDERS=anthropic,google-vertex     → OpenRouter upstreams, in order, no others
+//   OFFICIAL_SESSION_PROVIDERS=anthropic,google-vertex     → AI Gateway upstreams, in order, no others
 //
 // The model console (/console, server/console-store.ts) can set a role's model
 // too; a console setting comes before the environment variable. A role with
 // neither, an unknown role or no role keeps today's behaviour: the request goes
 // to DeepSeek as the client wrote it, except humming, whose notes go to
-// HUMMING_DEFAULT_MODEL on OpenRouter. Web search has its own server-side routing.
+// HUMMING_DEFAULT_MODEL on AI Gateway. Web search has its own server-side routing.
 
 export const OFFICIAL_ROLES = ['router', 'session', 'samples', 'humming'] as const;
 export type OfficialRole = typeof OFFICIAL_ROLES[number];
 
 export type OfficialRoute =
   | { upstream: 'deepseek'; model?: string }
-  | { upstream: 'openrouter'; model: string; providers?: string[] };
+  | { upstream: 'gateway'; model: string; providers?: string[] };
 
 export function officialRole(value: unknown): OfficialRole | undefined {
   const role = Array.isArray(value) ? value[0] : value;
@@ -30,12 +32,12 @@ export function officialRole(value: unknown): OfficialRole | undefined {
 /** Reads the frame measurements of a hummed take into notes unless the console or OFFICIAL_HUMMING_MODEL says otherwise. */
 export const HUMMING_DEFAULT_MODEL = 'openai/gpt-6.2-sol';
 
-/** A model as the console and the environment write it, `openrouter:<model>` or `deepseek:<model>`, as a route. */
+/** A model as the console and the environment write it, `gateway:<model>` or `deepseek:<model>`, as a route. */
 export function routeOf(spec: string | undefined, providers?: string[]): OfficialRoute | undefined {
-  const match = spec?.trim().match(/^(openrouter|deepseek):(\S+)$/);
+  const match = normalizeGatewaySpec(spec?.trim() ?? '').match(/^(gateway|deepseek):(\S+)$/);
   if (!match) return undefined;
   if (match[1] === 'deepseek') return { upstream: 'deepseek', model: match[2] };
-  return { upstream: 'openrouter', model: match[2], ...(providers?.length && { providers }) };
+  return { upstream: 'gateway', model: match[2], ...(providers?.length && { providers: gatewayProviders(providers) }) };
 }
 
 /** Where a role's route came from: the console, an environment variable, or neither (DeepSeek as sent). */
@@ -43,7 +45,7 @@ export type RouteSource = 'console' | 'environment' | 'default';
 
 /**
  * The route for a role: the console's setting, else OFFICIAL_<ROLE>_MODEL,
- * else humming's OpenRouter default, else DeepSeek as sent. A value that is
+ * else humming's AI Gateway default, else DeepSeek as sent. A value that is
  * not understood is passed over.
  */
 export function resolveOfficialRoute(
@@ -60,19 +62,19 @@ export function resolveOfficialRoute(
   const providers = env[`OFFICIAL_${name}_PROVIDERS`]?.split(',').map(item => item.trim()).filter(Boolean);
   const fromEnv = routeOf(spec, providers);
   if (fromEnv) return { ...fromEnv, source: 'environment' };
-  if (spec) console.warn(`[official-proxy] OFFICIAL_${name}_MODEL is not "openrouter:<model>" or "deepseek:<model>"; using the default`);
-  if (role === 'humming') return { upstream: 'openrouter', model: HUMMING_DEFAULT_MODEL, source: 'default' };
+  if (spec) console.warn(`[official-proxy] OFFICIAL_${name}_MODEL is not "gateway:<model>" or "deepseek:<model>"; using the default`);
+  if (role === 'humming') return { upstream: 'gateway', model: HUMMING_DEFAULT_MODEL, source: 'default' };
   return { upstream: 'deepseek', source: 'default' };
 }
 
-/** OpenRouter calls one user may make in a UTC day, and output tokens one call may ask for, when nothing sets them. */
-export const OPENROUTER_DEFAULTS = { dailyRequests: 300, maxTokens: 65536 } as const;
+/** AI Gateway calls one user may make in a UTC day, and output tokens one call may ask for, when nothing sets them. */
+export const AI_GATEWAY_DEFAULTS = { dailyRequests: 300, maxTokens: 65536 } as const;
 
 /**
- * The limits on OpenRouter calls: the console's, else OFFICIAL_OPENROUTER_DAILY_REQUESTS
- * and OFFICIAL_OPENROUTER_MAX_TOKENS, else the defaults.
+ * The limits on AI Gateway calls: the console's, else OFFICIAL_AI_GATEWAY_DAILY_REQUESTS
+ * and OFFICIAL_AI_GATEWAY_MAX_TOKENS, else the defaults.
  */
-export function openRouterLimits(
+export function aiGatewayLimits(
   set: { dailyRequests?: number; maxTokens?: number } = {},
   env: Record<string, string | undefined> = process.env,
 ): { dailyRequests: number; maxTokens: number } {
@@ -81,60 +83,43 @@ export function openRouterLimits(
     return env[name]?.trim() && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
   };
   return {
-    dailyRequests: set.dailyRequests ?? fromEnv('OFFICIAL_OPENROUTER_DAILY_REQUESTS') ?? OPENROUTER_DEFAULTS.dailyRequests,
-    maxTokens: set.maxTokens ?? fromEnv('OFFICIAL_OPENROUTER_MAX_TOKENS') ?? OPENROUTER_DEFAULTS.maxTokens,
+    dailyRequests: set.dailyRequests ?? fromEnv('OFFICIAL_AI_GATEWAY_DAILY_REQUESTS') ?? fromEnv('OFFICIAL_OPENROUTER_DAILY_REQUESTS') ?? AI_GATEWAY_DEFAULTS.dailyRequests,
+    maxTokens: set.maxTokens ?? fromEnv('OFFICIAL_AI_GATEWAY_MAX_TOKENS') ?? fromEnv('OFFICIAL_OPENROUTER_MAX_TOKENS') ?? AI_GATEWAY_DEFAULTS.maxTokens,
   };
 }
 
-/**
- * The same OpenRouter request with reasoning turned on at the lowest effort,
- * for a model that refused it turned off (some, such as Claude Opus 5.5,
- * always reason); undefined when the request did not turn reasoning off or the
- * refusal was something else.
- */
+/** Retry only when the upstream explicitly requires reasoning. */
 export function withMandatoryReasoning(payload: Record<string, unknown>, status: number, errorBody: string): Record<string, unknown> | undefined {
-  const off = (payload.reasoning as { enabled?: unknown } | undefined)?.enabled === false;
-  if (!off || status !== 400 || !/reasoning is mandatory/i.test(errorBody)) return undefined;
+  const off = (payload.reasoning as { effort?: unknown } | undefined)?.effort === 'none';
+  if (!off || status !== 400 || !/reasoning is mandatory|reasoning.*(?:cannot be disabled|does not support none)/i.test(errorBody)) return undefined;
   return { ...payload, reasoning: { effort: 'low' } };
 }
 
-const CACHE = { type: 'ephemeral' } as const;
+const EFFORT: Record<string, string> = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'high', xhigh: 'xhigh' };
 
-// DeepSeek's effort values (low, high, max) on OpenRouter's scale.
-const EFFORT: Record<string, string> = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'high', xhigh: 'high' };
-
-/**
- * A request the client wrote for DeepSeek, rewritten for OpenRouter: the
- * route's model, DeepSeek's `thinking` / `reasoning_effort` as OpenRouter's
- * `reasoning`, no caller temperature (reasoning models fix their own), and no
- * DeepSeek `reasoning_content` on earlier messages, and output tokens held to
- * `maxTokens`. Everything else, including `reasoning_details` the client echoes
- * back, passes through.
- *
- * Claude caches a prompt only where the request marks it, and DeepSeek, which
- * the client writes for, caches without marks. So a Claude request marks the
- * first system message, reused by every turn, and asks OpenRouter to mark the
- * end of the conversation too, reused by the next round of the same turn.
- */
-export function toOpenRouterBody(
+/** Convert the client's DeepSeek request into a server-controlled Gateway request. */
+export function toAiGatewayBody(
   body: Record<string, unknown>,
-  route: Extract<OfficialRoute, { upstream: 'openrouter' }>,
+  route: Extract<OfficialRoute, { upstream: 'gateway' }>,
   maxTokens?: number,
 ): Record<string, unknown> {
-  const { thinking, reasoning_effort: effort, temperature: _temperature, messages, ...rest } = body;
+  const {
+    thinking, reasoning_effort: effort, temperature: _temperature, messages,
+    models: _models, provider: _provider, providerOptions: _providerOptions, provider_options: _providerOptionsSnake,
+    reasoning: _reasoning, cache_control: _cache, ...rest
+  } = body;
   if (maxTokens !== undefined) {
     const asked = typeof rest.max_tokens === 'number' ? rest.max_tokens : Infinity;
-    rest.max_tokens = Math.min(asked, maxTokens);
+    const completionAsked = typeof rest.max_completion_tokens === 'number' ? rest.max_completion_tokens : Infinity;
+    rest.max_tokens = Math.min(asked, completionAsked, maxTokens);
     delete rest.max_completion_tokens;
   }
   const type = (thinking as { type?: unknown } | undefined)?.type;
   const reasoning = type === 'disabled'
-    ? { enabled: false }
+    ? { effort: 'none' }
     : type === 'enabled' || effort !== undefined
       ? { effort: EFFORT[String(effort)] ?? 'medium' }
       : undefined;
-  const claude = route.model.startsWith('anthropic/');
-  let systemMarked = false;
   return {
     ...rest,
     model: route.model,
@@ -142,15 +127,10 @@ export function toOpenRouterBody(
       messages: messages.map(message => {
         if (!message || typeof message !== 'object') return message;
         const { reasoning_content: _dropped, ...kept } = message as Record<string, unknown>;
-        if (claude && !systemMarked && kept.role === 'system' && typeof kept.content === 'string') {
-          systemMarked = true;
-          return { ...kept, content: [{ type: 'text', text: kept.content, cache_control: CACHE }] };
-        }
-        return 'reasoning_content' in message ? kept : message;
+        return kept;
       }),
     }),
-    ...(claude && { cache_control: CACHE }),
     ...(reasoning && { reasoning }),
-    ...(route.providers && { provider: { order: route.providers, allow_fallbacks: false } }),
+    ...gatewayProviderOptions(route.providers, route.model.startsWith('anthropic/')),
   };
 }

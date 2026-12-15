@@ -1,13 +1,14 @@
+import { AI_GATEWAY_BASE_URL } from './ai-gateway.js';
 // A short check that a model works the way the agent uses it, run by the
 // console before a model is saved: several rounds of tool calls with the
 // model's reasoning sent back each round, through the same request rewrite the
 // proxy uses. It runs on the server, so it also shows whether the model can be
 // reached from the deployment's region.
 
-import { toOpenRouterBody, type OfficialRoute } from './official-model-route.js';
+import { toAiGatewayBody, type OfficialRoute } from './official-model-route.js';
 
 const DEEPSEEK_URL = 'https://api.deepseek.com/v1/chat/completions';
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const AI_GATEWAY_URL = AI_GATEWAY_BASE_URL + '/chat/completions';
 const PROBE_TIMEOUT_MS = 150_000;
 const MAX_ROUNDS = 7;
 
@@ -27,7 +28,7 @@ export interface ProbeRound {
   toolCalls: string[];
   /** Whether the model returned reasoning this round. */
   reasoned: boolean;
-  /** Reasoning pieces returned to be sent back (OpenRouter). */
+  /** Reasoning pieces returned to be sent back (AI Gateway). */
   details: number;
 }
 
@@ -43,13 +44,13 @@ type Message = Record<string, unknown>;
 
 export async function probeModel(
   route: OfficialRoute,
-  keys: { openrouter?: string; deepseek?: string },
+  keys: { gateway?: string; deepseek?: string },
   send: typeof fetch = fetch,
 ): Promise<ProbeResult> {
   const started = Date.now();
   const rounds: ProbeRound[] = [];
-  const key = route.upstream === 'openrouter' ? keys.openrouter : keys.deepseek;
-  if (!key) return { ok: false, durationMs: 0, rounds, error: `${route.upstream === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OFFICIAL_API_KEY'} is not configured` };
+  const key = route.upstream === 'gateway' ? keys.gateway : keys.deepseek;
+  if (!key) return { ok: false, durationMs: 0, rounds, error: `${route.upstream === 'gateway' ? 'AI_GATEWAY_API_KEY' : 'OFFICIAL_API_KEY'} is not configured` };
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   const messages: Message[] = [{ role: 'system', content: PROMPT }, { role: 'user', content: 'Go.' }];
   try {
@@ -59,8 +60,8 @@ export async function probeModel(
         model: route.model ?? 'deepseek-flash', messages, tools: TOOLS, tool_choice: 'auto', stream: false,
         max_tokens: 8000, thinking: { type: 'enabled' }, reasoning_effort: 'low',
       };
-      const body = route.upstream === 'openrouter' ? toOpenRouterBody(asSent, route, 8000) : asSent;
-      const response = await send(route.upstream === 'openrouter' ? OPENROUTER_URL : DEEPSEEK_URL, {
+      const body = route.upstream === 'gateway' ? toAiGatewayBody(asSent, route, 8000) : asSent;
+      const response = await send(route.upstream === 'gateway' ? AI_GATEWAY_URL : DEEPSEEK_URL, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

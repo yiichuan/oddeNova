@@ -36,11 +36,11 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
-const openrouter = { baseUrl: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' };
+const gateway = { baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: process.env.AI_GATEWAY_API_KEY || '' };
 const MODEL = process.env.EVAL_MODEL || 'deepseek/deepseek-v4.1-flash-1017';
-const enabled = process.env.EVAL_REAL === '1' && Boolean(openrouter.apiKey);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(gateway.apiKey);
 const label = process.env.EVAL_LABEL || `score-sync-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}`;
 const out = path.resolve('scripts/eval/real/score-sync/out', label);
 const pick = process.env.EVAL_SCENARIOS?.split(',').map(item => item.trim());
@@ -55,7 +55,7 @@ interface Turn {
 }
 
 function caller(): LLMCaller {
-  const base = createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 65536, omitTemperature: true, openrouterReasoning: { effort: 'medium' } });
+  const base = createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 65536, omitTemperature: true, gatewayReasoning: { effort: 'medium' } });
   return {
     async chatWithTools(...args) {
       for (let attempt = 0; ; attempt++) {
@@ -90,7 +90,7 @@ async function turn(instruction: string, code: string, scoreSource: ScoreSource 
     delegated: true,
     llm: recording,
     sounding: soundingEvents,
-    sampleSearch: createSampleRetriever(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' } })),
+    sampleSearch: createSampleRetriever(createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 8000, gatewayReasoning: { effort: 'low' } })),
     enableThinking: true,
     thinkingRounds: 'all',
     thinkingLevel: 'medium',

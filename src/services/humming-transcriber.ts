@@ -40,7 +40,7 @@ export function melodyFromReport(report: Pick<HummingReport, 'notes'>): HummingM
 /**
  * A model reads the frame measurements of a recording into notes. The result
  * names the model that answered, which on the official route the server
- * chooses (GPT-6.2 Sol on OpenRouter, or DeepSeek when that cannot answer).
+ * chooses (GPT-6.2 Sol on AI Gateway, or DeepSeek when that cannot answer).
  */
 export async function transcribeHumming(
   { durationSeconds, ...evidence }: HummingMeasurement,
@@ -55,7 +55,7 @@ export async function transcribeHumming(
     { role: 'user', content: formatHummingEvidenceMessage(durationSeconds, evidence) },
   ];
   // Low thinking: the frame tables need reading against each other (onsets,
-  // peaks, f0), and the official proxy carries the level to an OpenRouter
+  // peaks, f0), and the official proxy carries the level to an AI Gateway
   // model as its own low reasoning effort.
   const response = await llm.chatWithTools(messages, [hummingWaveformTool], undefined, undefined, signal, true, 'low');
   const [submission] = response.toolCalls;

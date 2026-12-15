@@ -1,6 +1,6 @@
 // A minimal OpenAI-protocol LLMCaller for the real-prompt eval, using fetch so
 // it runs in Node without the app's browser-only provider plumbing.
-// Works with OpenRouter and any OpenAI-compatible /chat/completions endpoint.
+// Works with AI Gateway and any OpenAI-compatible /chat/completions endpoint.
 
 import type { ChatMsg, LLMCaller, LLMUsage } from '../../../src/agent/loop';
 import { Agent, fetch } from 'undici';
@@ -33,13 +33,13 @@ export interface OpenAICallerOptions {
   /** Leave temperature out: Kimi and OpenAI reasoning models reject a caller-set one. */
   omitTemperature?: boolean;
   /**
-   * OpenRouter's unified reasoning switch: `reasoning: { effort }` on thinking
-   * rounds, `reasoning: { enabled: false }` otherwise. The reasoning_details a
+   * AI Gateway's unified reasoning switch: `reasoning: { effort }` on thinking
+   * rounds, `reasoning: { effort: 'none' }` otherwise. The reasoning_details a
    * response carries are sent back on that assistant message in later rounds,
-   * which is how OpenRouter preserves reasoning across tool calls.
+   * which is how AI Gateway preserves reasoning across tool calls.
    */
-  openrouterReasoning?: { effort: 'low' | 'medium' | 'high' };
-  /** Called with the upstream provider OpenRouter routed each request to. */
+  gatewayReasoning?: { effort: 'low' | 'medium' | 'high' };
+  /** Called with the upstream provider AI Gateway routed each request to. */
   onProvider?: (provider: string) => void;
 }
 
@@ -55,10 +55,10 @@ function toWire(message: ChatMsg): Record<string, unknown> {
 
 export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
   const url = `${options.baseUrl.replace(/\/$/, '')}/chat/completions`;
-  // OpenRouter: reasoning_details by the first tool call id of the message that carried them.
+  // AI Gateway: reasoning_details by the first tool call id of the message that carried them.
   const reasoningDetails = new Map<string, unknown>();
-  const openrouterWire = (wire: Record<string, unknown>) => {
-    if (!options.openrouterReasoning || wire.role !== 'assistant') return wire;
+  const gatewayWire = (wire: Record<string, unknown>) => {
+    if (!options.gatewayReasoning || wire.role !== 'assistant') return wire;
     const { reasoning_content: _reasoning, ...rest } = wire;
     const calls = wire.tool_calls as { id: string }[] | undefined;
     const details = calls?.length ? reasoningDetails.get(calls[0].id) : undefined;
@@ -66,8 +66,8 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
   };
   return {
     async chatWithTools(messages, tools, _onText, _onReasoning, signal, enableThinking = true) {
-      const thinking = options.openrouterReasoning
-        ? { reasoning: enableThinking ? { effort: options.openrouterReasoning.effort } : { enabled: false } }
+      const thinking = options.gatewayReasoning
+        ? { reasoning: enableThinking ? { effort: options.gatewayReasoning.effort } : { effort: 'none' } }
         : options.deepseekThinking
         ? enableThinking
           ? { thinking: { type: 'enabled' }, reasoning_effort: options.deepseekThinking.effort }
@@ -83,7 +83,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
           // DeepSeek's thinking mode wants reasoning_content on every assistant
           // message of the turn, including rounds that ran without thinking.
           messages: messages.map(toWire).map(wire => options.deepseekThinking && enableThinking && wire.role === 'assistant'
-            && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire).map(openrouterWire),
+            && wire.reasoning_content == null ? { ...wire, reasoning_content: '' } : wire).map(gatewayWire),
           tools: tools.length ? tools : undefined,
           ...(options.omitTemperature ? {} : { temperature: options.temperature ?? 0.7 }),
           max_tokens: options.maxTokens ?? 8192,
@@ -108,7 +108,7 @@ export function createOpenAICaller(options: OpenAICallerOptions): LLMCaller {
       } : undefined;
       if (usage) options.onUsage?.(usage);
       if (json.provider) options.onProvider?.(json.provider);
-      if (options.openrouterReasoning && message.reasoning_details?.length && message.tool_calls?.length) {
+      if (options.gatewayReasoning && message.reasoning_details?.length && message.tool_calls?.length) {
         reasoningDetails.set(message.tool_calls[0].id, message.reasoning_details);
       }
       return {

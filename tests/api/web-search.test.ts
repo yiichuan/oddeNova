@@ -24,7 +24,7 @@ function run(signal = new AbortController().signal, allowedDomains: string[] = [
 }
 
 beforeEach(() => {
-  vi.stubEnv('OPENROUTER_API_KEY', 'test-openrouter');
+  vi.stubEnv('AI_GATEWAY_API_KEY', 'test-gateway');
   vi.stubEnv('OFFICIAL_API_KEY', 'test-deepseek');
   vi.stubEnv('OFFICIAL_SEARCH_MODEL', undefined);
 });
@@ -41,14 +41,14 @@ describe('GPT-first web search', () => {
     vi.stubGlobal('fetch', send);
     await expect(run(undefined, ['example.org'])).resolves.toMatchObject({
       result: { query, sources: [{ url: 'https://example.org/tower', title: 'Tower history' }] },
-      attempts: [{ backend: 'openrouter', outcome: 'completed',
+      attempts: [{ backend: 'gateway', outcome: 'completed',
         usage: { inputTokens: 400, outputTokens: 20, cachedInputTokens: 200 } }],
     });
     expect(send).toHaveBeenCalledOnce();
-    expect(String(send.mock.calls[0][0])).toBe('https://openrouter.ai/api/v1/responses');
+    expect(String(send.mock.calls[0][0])).toBe('https://ai-gateway.vercel.sh/v1/responses');
     expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toMatchObject({
-      model: 'openai/gpt-5.2', provider: { only: ['openai'], allow_fallbacks: false },
-      tools: [{ type: 'openrouter:web_search', parameters: { engine: 'native', allowed_domains: ['example.org'] } }],
+      model: 'openai/gpt-5.2', providerOptions: { gateway: { only: ['openai'] } },
+      tools: [{ type: 'web_search', filters: { allowed_domains: ['example.org'] } }],
     });
   });
 
@@ -60,21 +60,21 @@ describe('GPT-first web search', () => {
   });
 
   it.each([
-    ['connection', () => Promise.reject(new TypeError('fetch failed')), 'openrouter_connection_failed'],
-    ['rate limited', () => Promise.resolve(Response.json({}, { status: 429 })), 'openrouter_rate_limited'],
+    ['connection', () => Promise.reject(new TypeError('fetch failed')), 'gateway_connection_failed'],
+    ['rate limited', () => Promise.resolve(Response.json({}, { status: 429 })), 'gateway_rate_limited'],
     ['region unavailable', () => Promise.resolve(Response.json({ error: { message: 'This model is not available in your region.' } },
       { status: 403 })), 'native_search_unavailable'],
     ['missing native endpoint', () => Promise.resolve(Response.json({ error: { message: 'No endpoints found' } },
       { status: 404 })), 'native_search_unavailable'],
     ['failed search in a successful HTTP response', () => Promise.resolve(Response.json({
       output: [{ type: 'web_search_call', status: 'failed' }],
-    })), 'openrouter_search_not_completed'],
+    })), 'gateway_search_not_completed'],
   ] as const)('falls back once when GPT is %s', async (_case, first, reason) => {
     const send = vi.fn<typeof fetch>().mockImplementationOnce(first).mockResolvedValueOnce(deepSeekResponse());
     vi.stubGlobal('fetch', send);
     await expect(run(undefined, ['example.org'])).resolves.toMatchObject({
       result: { query, sources: [{ url: 'https://archive.example.org/tower', title: 'Archive' }] },
-      attempts: [{ backend: 'openrouter', outcome: 'failed', reason },
+      attempts: [{ backend: 'gateway', outcome: 'failed', reason },
         { backend: 'deepseek', outcome: 'completed', usage: { inputTokens: 300, outputTokens: 30, cachedInputTokens: 250 } }],
     });
     expect(send).toHaveBeenCalledTimes(2);
@@ -94,7 +94,7 @@ describe('GPT-first web search', () => {
     }).mockResolvedValueOnce(deepSeekResponse());
     vi.stubGlobal('fetch', send);
     await expect(run()).resolves.toMatchObject({
-      attempts: [{ outcome: 'failed', reason: 'openrouter_timeout' }, { outcome: 'completed' }],
+      attempts: [{ outcome: 'failed', reason: 'gateway_timeout' }, { outcome: 'completed' }],
     });
     expect(timeout.mock.calls.map(([ms]) => ms).slice(0, 2)).toEqual([40_000, 30_000]);
     expect(send.mock.calls[0][1]?.signal?.aborted).toBe(true);
@@ -116,7 +116,7 @@ describe('GPT-first web search', () => {
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: { message: 'Rejected' } }, { status }));
     vi.stubGlobal('fetch', send);
     await expect(run()).rejects.toMatchObject({
-      status, attempts: [{ backend: 'openrouter', status, outcome: 'failed' }],
+      status, attempts: [{ backend: 'gateway', status, outcome: 'failed' }],
     });
     expect(send).toHaveBeenCalledOnce();
   });
@@ -127,22 +127,22 @@ describe('GPT-first web search', () => {
     vi.stubGlobal('fetch', send);
     await expect(run()).rejects.toMatchObject({
       status: 402, code: 'deepseek_balance_insufficient',
-      attempts: [{ backend: 'openrouter', status: 503 }, { backend: 'deepseek', status: 402 }],
+      attempts: [{ backend: 'gateway', status: 503 }, { backend: 'deepseek', status: 402 }],
     });
     expect(send).toHaveBeenCalledTimes(2);
   });
 
-  it('preserves DeepSeek search when OpenRouter is unconfigured or over the app quota', async () => {
+  it('preserves DeepSeek search when AI Gateway is unconfigured or over the app quota', async () => {
     const send = vi.fn<typeof fetch>().mockImplementation(async () => deepSeekResponse());
     vi.stubGlobal('fetch', send);
     const takePrimaryRequest = vi.fn().mockResolvedValue(false);
     const input = { query, allowedDomains: [], signal: new AbortController().signal, takePrimaryRequest };
     await expect(searchWeb(input)).resolves.toMatchObject({
-      attempts: [{ outcome: 'skipped', reason: 'openrouter_search_quota_reached' }, { outcome: 'completed' }],
+      attempts: [{ outcome: 'skipped', reason: 'gateway_search_quota_reached' }, { outcome: 'completed' }],
     });
-    vi.stubEnv('OPENROUTER_API_KEY', undefined);
+    vi.stubEnv('AI_GATEWAY_API_KEY', undefined);
     await expect(searchWeb(input)).resolves.toMatchObject({
-      attempts: [{ outcome: 'skipped', reason: 'openrouter_key_missing' }, { outcome: 'completed' }],
+      attempts: [{ outcome: 'skipped', reason: 'gateway_key_missing' }, { outcome: 'completed' }],
     });
     expect(send).toHaveBeenCalledTimes(2);
     expect(takePrimaryRequest).toHaveBeenCalledOnce();

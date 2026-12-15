@@ -12,7 +12,7 @@ export interface ConsoleState {
   officialVisionConfigured: boolean;
   hummingAudio: { model: string; configured: boolean };
   storeConfigured: boolean;
-  openRouterConfigured: boolean;
+  aiGatewayConfigured: boolean;
   roles: {
     role: ConsoleRole;
     fallback?: boolean;

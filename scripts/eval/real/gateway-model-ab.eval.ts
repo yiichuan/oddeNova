@@ -1,19 +1,19 @@
-// Model A/B through OpenRouter: which model writes the better music with the
+// Model A/B through AI Gateway: which model writes the better music with the
 // same prompt, without any provider's official key.
 //
-//   EVAL_REAL=1 npx vitest run --config vitest.eval.config.ts scripts/eval/real/openrouter-model-ab.eval.ts
+//   EVAL_REAL=1 npx vitest run --config vitest.eval.config.ts scripts/eval/real/gateway-model-ab.eval.ts
 //   (EVAL_BRIEFS=piano-relaxed and EVAL_ARMS=D,G narrow the run; EVAL_LABEL names the output
 //   folder; EVAL_RUNS=2 writes each model more than once)
 //
 // Every arm runs the production Session as the app runs a Router task: the
 // active execution-only system prompt plus SESSION_EXECUTION_PROMPT and the real
-// tools, thinking in every round at OpenRouter's unified reasoning effort
+// tools, thinking in every round at AI Gateway's unified reasoning effort
 // "medium", temperature left to each model's default. Sample search runs on the
 // same DeepSeek model for every arm, so only the music model differs. The key is
-// OPENROUTER_API_KEY in .env.local.
+// AI_GATEWAY_API_KEY in .env.local.
 // Output: scripts/eval/real/score-first/out/<label>/ with blind clip ids, a
 // listening sheet with strudel.cc links, metrics.md (time per run and the
-// upstream providers OpenRouter routed to) and key.json (read after listening).
+// upstream providers AI Gateway routed to) and key.json (read after listening).
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -33,17 +33,17 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
-const label = process.env.EVAL_LABEL || `openrouter-ab-${new Date().toISOString().slice(0, 10)}`;
+const label = process.env.EVAL_LABEL || `gateway-ab-${new Date().toISOString().slice(0, 10)}`;
 const root = path.resolve('scripts/eval/real/score-first');
-const openrouter = { baseUrl: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' };
+const gateway = { baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: process.env.AI_GATEWAY_API_KEY || '' };
 const only = (list: string | undefined) => list?.split(',').map(item => item.trim()).filter(Boolean);
 
-// The newest model of each family on OpenRouter as of 2026-12-06.
+// The newest model of each family on AI Gateway as of 2026-12-06.
 const ALL_ARMS = [
   { id: 'D', name: 'DeepSeek-V4.1-Flash (1017)', model: 'deepseek/deepseek-v4.1-flash-1017' },
-  { id: 'G', name: 'GLM-5.4', model: 'z-ai/glm-5.4' },
+  { id: 'G', name: 'GLM-5.4', model: 'zai/glm-5.4' },
   { id: 'K', name: 'Kimi K3.1 Pro', model: 'moonshotai/kimi-k3.1-pro' },
   { id: 'M', name: 'MiniMax-M4', model: 'minimax/minimax-m4' },
 ] as const;
@@ -52,7 +52,7 @@ type Arm = typeof ALL_ARMS[number];
 const RUNS_PER_ARM = Math.max(1, Number(process.env.EVAL_RUNS) || 1);
 const SEARCH_MODEL = 'deepseek/deepseek-v4.1-flash-1017';
 
-const enabled = process.env.EVAL_REAL === '1' && Boolean(openrouter.apiKey);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(gateway.apiKey);
 
 // The user's words, given to every model unchanged.
 const ALL_BRIEFS = [
@@ -92,8 +92,8 @@ async function runSession(brief: typeof BRIEFS[number], arm: Arm, take: number):
   let retries = 0;
   const providers = new Set<string>();
   const base = createOpenAICaller({
-    ...openrouter, model: arm.model, maxTokens: 131072, omitTemperature: true,
-    openrouterReasoning: { effort: 'medium' }, onProvider: provider => providers.add(provider),
+    ...gateway, model: arm.model, maxTokens: 131072, omitTemperature: true,
+    gatewayReasoning: { effort: 'medium' }, onProvider: provider => providers.add(provider),
   });
   // Retry rate limits and upstream failures; the retried request's time stays in the total.
   const music: LLMCaller = {
@@ -125,7 +125,7 @@ async function runSession(brief: typeof BRIEFS[number], arm: Arm, take: number):
       delegated: true,
       llm: music,
       sampleSearch: createSampleRetriever(createOpenAICaller({
-        ...openrouter, model: SEARCH_MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' },
+        ...gateway, model: SEARCH_MODEL, maxTokens: 8000, gatewayReasoning: { effort: 'low' },
       })),
       enableThinking: true,
       thinkingRounds: 'all',
@@ -173,7 +173,7 @@ function shuffle<T>(items: T[]): T[] {
   return copy;
 }
 
-describe.skipIf(!enabled)('model A/B through OpenRouter', () => {
+describe.skipIf(!enabled)('model A/B through AI Gateway', () => {
   beforeAll(async () => {
     const { evalScope } = await import('@strudel/core');
     await evalScope(import('@strudel/core'), import('@strudel/mini'), import('@strudel/tonal'));
@@ -223,7 +223,7 @@ describe.skipIf(!enabled)('model A/B through OpenRouter', () => {
       ...ARMS.map(arm => `- ${arm.id}：${arm.name}（\`${arm.model}\`）`),
       `- 选样检索：\`${SEARCH_MODEL}\`（所有组相同）`,
       '',
-      '| 任务 | 组 | 编号 | 耗时 s | 轮数 | 输出 token | 可播放 | 工具报错 | 重试 | OpenRouter 上游 |',
+      '| 任务 | 组 | 编号 | 耗时 s | 轮数 | 输出 token | 可播放 | 工具报错 | 重试 | AI Gateway 上游 |',
       '|---|---|---|---|---|---|---|---|---|---|',
       ...runs.slice().sort((a, b) => a.arm.localeCompare(b.arm) || a.take - b.take).map(row),
     ].join('\n'));

@@ -30,10 +30,10 @@ function readEnv(file: string, keys?: string[]) {
   }
 }
 readEnv(path.resolve('scripts/eval/.env'));
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
-const apiKey = process.env.EVAL_API_KEY || process.env.OPENROUTER_API_KEY || '';
-const baseUrl = process.env.EVAL_BASE_URL || 'https://openrouter.ai/api/v1';
+const apiKey = process.env.EVAL_API_KEY || process.env.AI_GATEWAY_API_KEY || '';
+const baseUrl = process.env.EVAL_BASE_URL || 'https://ai-gateway.vercel.sh/v1';
 const model = process.env.EVAL_MODEL || 'deepseek/deepseek-v4-flash';
 const version = process.env.EVAL_VERSION || 'v31';
 const label = process.env.EVAL_LABEL || `score-first-${new Date().toISOString().slice(0, 10)}`;
