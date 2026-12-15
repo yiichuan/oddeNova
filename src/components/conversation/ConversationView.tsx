@@ -19,6 +19,7 @@ import { parseStepwiseChoice, visibleReplyText } from '../../services/suggestion
 import { SampleSearchSummary } from './SampleSearchSummary';
 import { useStreamBatch } from './useStreamBatch';
 import { revealStreamBatch } from './reveal-stream-batch';
+import { withoutMusicPreviewLinks } from '../../lib/music-preview-links';
 import { streamMarkdownBlocks } from './stream-markdown';
 import { MusicText, rehypeMusicText } from './music-text';
 import { BarSeekContext, barTimingOf, CandidateSoundPlayContext, ChordPlayContext, NotePlayContext, rehypeBarTimes, SoundPlayContext, type BarTiming } from './bar-time-keys';
@@ -293,7 +294,8 @@ export const MarkdownText = memo(function MarkdownText({ content, tone = 'defaul
   const footnotePrefix = `oddenova-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}-`;
   const remarkRehypeOptions = useMemo(() => ({ clobberPrefix: footnotePrefix }), [footnotePrefix]);
   const components = useMemo(() => createMarkdownComponents(tone, footnotePrefix), [tone, footnotePrefix]);
-  const markdown = completeBlocksOnly ? content.slice(0, content.lastIndexOf('\n') + 1) : content;
+  // Filter after assembling deltas so a link split across chunks is also hidden in live and archived replies.
+  const markdown = withoutMusicPreviewLinks(completeBlocksOnly ? content.slice(0, content.lastIndexOf('\n') + 1) : content);
   const rehypePlugins = useMemo(() => {
     const plugins = barTiming ? [rehypeBarTimes(barTiming), ...markdownRehypePlugins] : markdownRehypePlugins;
     return completeBlocksOnly ? [streamMarkdownBlocks(markdown), ...plugins] : plugins;

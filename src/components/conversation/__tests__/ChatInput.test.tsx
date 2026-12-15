@@ -1154,3 +1154,20 @@ describe('ChatInput humming recording controls', () => {
     expect(humming.discard).not.toHaveBeenCalled();
   });
 });
+
+it.each([true, false])('marks local Codex and hides unsupported tools (mobile %s)', mobile => {
+  const previous = window.location.href;
+  window.history.replaceState(null, '', '/?agent=codex');
+  mobileState.value = mobile;
+  const { container, root } = renderChatInput();
+  try {
+    expect(container.querySelector('[data-local-codex]')?.textContent).toContain('Codex');
+    expect(container.querySelector('button[aria-pressed]')).toBeNull();
+    expect(container.querySelector('textarea')).toBeTruthy();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    mobileState.value = false;
+    window.history.replaceState(null, '', previous);
+  }
+});

@@ -2,6 +2,7 @@ import { CircleCheck, Cog, Ear, FileCheck, FileMusic, FilePenLine, Glasses, Glob
 import { useState, type ReactNode } from 'react';
 import { ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
+import { readableMusicDetail } from '../../lib/codex-progress';
 import { t, zh } from '../../lib/i18n';
 import { ChevronRightIcon } from '../icons';
 import { handleExternalLinkClick } from '../../lib/open-external';
@@ -37,6 +38,13 @@ const knownToolIcons = new Map<string, ToolIconName>([
   ['setCode', 'write'],
   ['editCode', 'write'],
   ['writeScore', 'write'],
+  ['nova-edit', 'write'],
+  ['nova-score', 'score'],
+  ['nova-inspect', 'score'],
+  ['nova-render', 'humming'],
+  ['nova-listen', 'humming'],
+  ['nova-analyze', 'humming'],
+  ['nova-validate', 'validate'],
   ['validate', 'validate'],
   ['validate final draft', 'validate'],
   ['commit', 'commit'],
@@ -145,7 +153,7 @@ export default function RouterProgressView({ entry, live = false, durationLabel 
   const plain = entry.kind === 'plan' || entry.kind === 'operation';
   const strategy = entry.kind === 'strategy';
   const label = strategy ? [t('reasoningTitle'), durationLabel].filter(Boolean).join(' · ') : entry.title;
-  const detail = entry.detail ?? '';
+  const detail = readableMusicDetail(entry.toolAction, entry.detail ?? '');
   const toolText = entry.kind === 'tool' ? [detail, entry.application].filter(Boolean).join(' ') : '';
   if (plain) {
     return (

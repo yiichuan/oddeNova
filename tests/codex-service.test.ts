@@ -1,0 +1,211 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, rm, writeFile, readFile, unlink, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once, EventEmitter } from 'node:events';
+import { MusicService, type RequestTurn, type Update } from '../server/codex/service';
+import type { Runtime } from '../server/codex/runtime';
+import { listen } from '../server/codex/http';
+import { Project } from '../server/codex/project';
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+const base: RequestTurn = {
+  sessionId: 'owner/session',
+  messageId: 'm1',
+  code: 'original',
+  revisionId: 'manual',
+  text: 'new',
+};
+async function setup(acceptTimeout = 5000) {
+  const root = await mkdtemp(join(tmpdir(), 'odde-music-'));
+  roots.push(root);
+  const project = new Project(root, base.sessionId);
+  const history: string[] = [];
+  const note = join(project.cwd, 'plan.md');
+  let online = true;
+  let seq = 0;
+  const runtime = (cwd: string): Runtime => ({
+    async open(id) {
+      if (!online) throw Error('offline');
+      return id ?? 'thread';
+    },
+    async latest() {
+      return history.at(-1);
+    },
+    async close() {},
+    async revert(id) {
+      history.splice(history.indexOf(id));
+    },
+    async run(text, signal, start, emit) {
+      const id = 'turn-' + ++seq;
+      history.push(id);
+      await start(id);
+      emit({ type: 'text', delta: 'working' });
+      if (text === 'chat') return 'reply';
+      if (text === 'delete') await unlink(note);
+      else await writeFile(note, text);
+      if (text === 'link') {
+        await unlink(project.file);
+        await symlink(note, project.file);
+      } else await writeFile(join(cwd, 'music.strudel'), text);
+      if (text === 'fail') throw Error('failed');
+      if (text === 'disconnect') {
+        online = false;
+        throw Error('disconnected');
+      }
+      if (text === 'pause') {
+        signal.throwIfAborted();
+        await once(signal, 'abort');
+        signal.throwIfAborted();
+      }
+      return 'changed';
+    },
+  });
+  const create = () =>
+    new MusicService(root, {
+      runtime,
+      acceptTimeout,
+      async validate(code) {
+        if (code === 'invalid') throw Error('invalid');
+      },
+    });
+  const service = create();
+  const accept = (input: RequestTurn) => (e: Update) => {
+    if (e.type === 'candidate')
+      service.accept(input.sessionId, input.messageId, { ...input, token: e.token });
+  };
+  return {
+    service,
+    accept,
+    history,
+    project,
+    note,
+    create,
+    reconnect() {
+      online = true;
+    },
+  };
+}
+
+describe('Codex music service with actual Git workspaces', () => {
+  it('resumes, checkpoints manual edits, and reverts chat plus files before the selected message', async () => {
+    const { service, history, accept, project, note, create } = await setup();
+    const first = await service.turn(base, accept(base));
+    expect(first.before).not.toBe(first.after);
+    const manual = { ...base, code: 'my edit', revisionId: 'manual-2', messageId: 'm2', text: 'chat' };
+    const chat = await service.turn(manual, accept(manual));
+    expect(chat.changed).toBe(false);
+    expect(chat.before).toBe(chat.after);
+    expect(chat.before).not.toBe(first.after);
+    const last = { ...manual, messageId: 'm3', text: 'delete' };
+    await service.turn(last, accept(last));
+    await expect(readFile(note)).rejects.toThrow('ENOENT');
+    await expect(service.rewind(base.sessionId, 'm2', 'm2')).rejects.toThrow(/版本/);
+    await expect(service.rewind(base.sessionId, 'm2', 'm3', 'old-turn')).rejects.toThrow(/版本/);
+    expect(await create().rewind(base.sessionId, 'm2', 'm3')).toEqual({
+      code: 'my edit',
+      revisionId: 'manual-2',
+      latestMessageId: 'm1',
+    });
+    expect(await project.code()).toBe('my edit');
+    expect(await readFile(note, 'utf8')).toBe('new');
+    expect(history).toEqual(['turn-1']);
+    await service.rewind(base.sessionId, 'm1', 'm1');
+    expect(history).toEqual([]);
+    expect(await project.code()).toBe('original');
+    await expect(readFile(note)).rejects.toThrow('ENOENT');
+  });
+  it.each(['invalid', 'fail', 'link', ''])('restores the baseline after %s', async (text) => {
+    const { service, project, history, note } = await setup();
+    await expect(service.turn({ ...base, text }, () => {})).rejects.toThrow();
+    expect(await project.code()).toBe('original');
+    expect(history).toEqual([]);
+    await expect(readFile(note)).rejects.toThrow('ENOENT');
+  });
+  it('recovers an interrupted journal after a process restart', async () => {
+    const { service, create, reconnect, project, history } = await setup();
+    await expect(service.turn({ ...base, text: 'disconnect' }, () => {})).rejects.toThrow('offline');
+    expect(await project.code()).toBe('original');
+    reconnect();
+    expect((await create().status(base.sessionId)).latest).toBeNull();
+    expect(history).toEqual([]);
+  });
+  it('rejects duplicates, stale approval and client changes', async () => {
+    const { service, project, history, accept } = await setup();
+    await service.turn(base, accept(base));
+    await expect(service.turn(base, accept(base))).rejects.toThrow(/消息已处理/);
+    const next = { ...base, code: 'new', messageId: 'm2', text: 'another' };
+    await expect(
+      service.turn(next, (e) => {
+        if (e.type !== 'candidate') return;
+        expect(() => service.accept(base.sessionId, 'm2', { ...next, token: 'stale' })).toThrow(/失效/);
+        expect(() =>
+          service.accept(base.sessionId, 'm2', { ...next, code: 'manual', token: e.token }),
+        ).toThrow(/变化/);
+      }),
+    ).rejects.toThrow(/变化/);
+    expect(await project.code()).toBe('new');
+    expect(history).toEqual(['turn-1']);
+  });
+  it('serializes a session and interrupts only the matching turn', async () => {
+    const { service, project, history } = await setup();
+    const ready = new EventEmitter();
+    const running = service.turn({ ...base, text: 'pause', webTurnId: 'new' }, (e) => {
+      if (e.type === 'started') ready.emit('start');
+    });
+    await once(ready, 'start');
+    await expect(service.turn(base, () => {})).rejects.toThrow(/正在处理/);
+    expect(service.cancel(base.sessionId, 'stale')).toBe(false);
+    expect(service.cancel(base.sessionId, 'm1', 'old')).toBe(false);
+    expect(service.cancel(base.sessionId, 'm1', 'new')).toBe(true);
+    await expect(running).rejects.toThrow(/取消/);
+    expect(await project.code()).toBe(base.code);
+    expect(history).toEqual([]);
+  });
+  it('discards unconfirmed work on timeout', async () => {
+    const { service, history, project } = await setup(15);
+    await expect(service.turn(base, () => {})).rejects.toThrow();
+    expect(history).toEqual([]);
+    expect(await project.code()).toBe(base.code);
+  });
+  it('serves authenticated NDJSON with a separate acknowledgement', async () => {
+    const { service } = await setup();
+    const api = await listen(service);
+    const post = (route: string, body: object, extra: Record<string, string> = {}) =>
+      fetch(api.url + route, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', authorization: 'Bearer ' + api.token, ...extra },
+        body: JSON.stringify(body),
+      });
+    try {
+      expect((await post('/turn', base, { authorization: 'bad' })).status).toBe(403);
+      expect((await post('/turn', base, { origin: 'https://example.com' })).status).toBe(403);
+      expect((await post('/turn', { ...base, revisionId: 42 })).status).toBe(400);
+      const response = await post('/turn', base);
+      const stream = response.body!.pipeThrough(new TextDecoderStream());
+      const events: string[] = [];
+      let pending = '';
+      for await (const text of stream) {
+        pending += text;
+        const lines = pending.split('\n');
+        pending = lines.pop()!;
+        for (const line of lines) {
+          const e = JSON.parse(line);
+          events.push(e.type);
+          if (e.type === 'candidate')
+            expect((await post('/accept', { ...base, token: e.token })).ok).toBe(true);
+        }
+      }
+      expect(events).toEqual(['started', 'text', 'musicStep', 'validating', 'candidate', 'completed']);
+      expect((await (await post('/status', base)).json()).code).toBe('new');
+      expect((await (await post('/rewind', { ...base, latestMessageId: 'm1' })).json()).code).toBe(
+        'original',
+      );
+    } finally {
+      await api.close();
+    }
+  });
+});

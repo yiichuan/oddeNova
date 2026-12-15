@@ -1,0 +1,3 @@
+#!/usr/bin/env -S node --disable-warning=DEP0205
+import 'tsx/esm'
+await import('./cli/main.ts')

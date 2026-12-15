@@ -17,6 +17,7 @@ import { MUSIC_UNDERSTANDING_PATH } from './shared/music-understanding'
 import { WEB_READER_PATH } from './shared/web-reader'
 import { privacyRouteMiddleware } from './server/privacy-route'
 import { sampleAnnotationEditor } from './server/sample-annotation-editor'
+import { localCodex } from './server/codex-proxy'
 import { localDevTools } from './server/local-dev-tools'
 import { vcslProxyHandler } from './server/vcsl-proxy'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
@@ -592,7 +593,7 @@ export default defineConfig(({ command, isPreview, mode }) => {
       'import.meta.env.VITE_APP_ENVIRONMENT': JSON.stringify(process.env.VERCEL_ENV || (command === 'serve' ? 'development' : 'production')),
     },
     cacheDir: `node_modules/.vite/${mode}-${patchHash.digest('hex').slice(0, 12)}`,
-    plugins: [localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware()],
+    plugins: [localCodex(), localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware()],
     build: {
       // Manifest powers scripts/report-bundle-size.mjs (analyze:bundle) so the
       // entry-asset closure can be measured reproducibly. No runtime cost.

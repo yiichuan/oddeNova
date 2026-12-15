@@ -655,3 +655,67 @@ describe('routed turns', () => {
     expect(deps.play).not.toHaveBeenCalled();
   });
 });
+
+describe('local Codex turns', () => {
+  async function simulate(mode: 'music' | 'chat' | 'edit' | 'reject' | 'lost') {
+    const routes: string[] = [];
+    let editor = 'CURRENT';
+    const router = makeRouter({ getLiveEditorCode: () => editor });
+    if (mode === 'reject') vi.mocked(router.commit).mockResolvedValue(null);
+    const progress = vi.fn();
+    const deps = makeDeps({ codex: true, router, makeProgressHandler: () => progress });
+    const changed = mode !== 'chat';
+    vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+      const route = path.split('/').at(-1)!;
+      routes.push(route);
+      const { messageId, webTurnId } = JSON.parse(String(options.body));
+      const turnId = 'native';
+      if (route === 'status') return Response.json({ latest: { messageId: 'message-1', turnId } });
+      if (route !== 'turn') return Response.json({});
+      if (mode === 'edit') editor = 'my edit';
+      const events = [
+        { type: 'started', turnId, threadId: 'thread' },
+        { type: 'activity', kind: 'commandExecution', stage: 'started', command: 'nova samples private' },
+        { type: 'candidate', token: 'ticket', changed, code: changed ? 'NEW' : editor, answer: '音乐' },
+        ...(mode === 'lost' ? [] : [{ type: 'completed', messageId, turnId, changed, revisionId: changed ? 'rev-' + webTurnId : null }]),
+      ];
+      return new Response(events.map(e => JSON.stringify(e)).join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } });
+    });
+    try {
+      await runAgentTurn(makeInput(), deps);
+      expect(router.run).not.toHaveBeenCalled();
+      expect(JSON.stringify(progress.mock.calls)).not.toContain('private');
+      return { routes, router, deps, progress };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it('commits the streamed candidate and records playback', async () => {
+    const { routes, router, deps, progress } = await simulate('music');
+    expect(routes).toEqual(['turn', 'accept']);
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'router_progress' }));
+    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ code: 'NEW', summary: '音乐' }), expect.any(Function));
+    expect(deps.play).toHaveBeenCalledOnce();
+    expect(router.updateReceipt).toHaveBeenCalled();
+  });
+
+  it('confirms chat without a music revision', async () => {
+    const { routes, router, deps } = await simulate('chat');
+    expect(routes).toEqual(['turn', 'accept']);
+    expect(router.commit).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('音乐', 'S1', expect.anything());
+  });
+
+  it.each([
+    ['edit', ['turn', 'cancel']],
+    ['reject', ['turn', 'accept', 'rewind']],
+    ['lost', ['turn', 'accept', 'status', 'rewind']],
+  ] as const)('protects editor changes on %s', async (mode, expected) => {
+    const { routes, router, deps } = await simulate(mode);
+    expect(routes).toEqual(expected);
+    expect(router.setEditorCode).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+  });
+});

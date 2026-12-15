@@ -1779,6 +1779,8 @@ export class StrudelService {
     beginCycle: number;
     endCycle: number;
     sampleRate: number;
+    /** Optional local WAV consumer, in place of a browser download. */
+    onWav?: (bytes: ArrayBuffer) => void;
     format?: 'wav' | 'mp3' | 'm4a';
     onProgress?: (progress: number) => void;
     signal?: AbortSignal;
@@ -2005,6 +2007,8 @@ export class StrudelService {
         const mp3 = await audioBufferToMp3(renderedBuffer, (p) => onProgress?.(0.85 + p * 0.15), signal);
         signal?.throwIfAborted();
         download(mp3);
+      } else if (params.onWav) {
+        params.onWav(audioBufferToWav16(renderedBuffer));
       } else {
         download(new Blob([audioBufferToWav16(renderedBuffer)], { type: 'audio/wav' }));
         trackWavExportCompleted();

@@ -1040,6 +1040,25 @@ describe('ConversationView chat streaming', () => {
     expect(container.textContent).toContain('<script>alert(1)</script>');
   });
 
+  it.each([false, true])('hides local scratch WAV links and keeps external audio references (mobile %s)', mobile => {
+    setMobileViewport(mobile);
+    const { container, root } = renderConversationView([{
+      id: 'song', role: 'assistant', timestamp: 1,
+      content: [
+        '写好了，取名 **《檐下迟书》**。',
+        '[试听《檐下迟书》](../audio-M9vx42/song.wav)',
+        '[Preview](http://127.0.0.1:5173/audio-M9vx42/song.wav)',
+        '[参考录音](https://example.com/audio-M9vx42/song.wav)',
+      ].join('\n\n'),
+    }]);
+    roots.push(root);
+    expect(container.textContent).toContain('《檐下迟书》');
+    expect(container.textContent).not.toContain('试听');
+    expect(container.textContent).not.toContain('Preview');
+    expect(container.querySelectorAll('[data-markdown-text] a')).toHaveLength(1);
+    expect(container.querySelector('[data-markdown-text] a')?.textContent).toBe('参考录音');
+  });
+
   it('sets the options aside while a hand edit is showing, and brings them back when it is undone', () => {
     setMobileViewport(false);
     vi.useFakeTimers();

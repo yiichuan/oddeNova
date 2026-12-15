@@ -36,6 +36,7 @@ import { createBatchedAgentProgressHandler } from './lib/agent-progress-handler'
 import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/demo-config';
 import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
 import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
+import { isCodexMode } from './lib/codex-mode';
 import { isLoopbackHost } from './lib/routes';
 import { chatOnce } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
@@ -210,6 +211,7 @@ interface FavoriteNotice {
 }
 
 export default function App() {
+  const codexMode = isCodexMode();
   const strudel = useStrudel();
   const auth = useAuth();
   useAccountActivity(auth.user?.id ?? null, auth.loading);
@@ -1154,10 +1156,11 @@ export default function App() {
   useEffect(() => {
     if (localTraceEnabled) return maintainLocalAgentTraces();
   }, [localTraceEnabled]);
-  const runTurn = useAgentRunner({
+  const runAgent = useAgentRunner({
+    codex: codexMode,
     analyticsOwnerKey: ownerKey,
     beginLocalTrace: localTraceEnabled
-      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, getActiveModelConfig().apiKey)
+      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, codexMode ? '' : getActiveModelConfig().apiKey)
       : undefined,
     strudel,
     sessions,
@@ -1171,6 +1174,17 @@ export default function App() {
     setRollbackPrefill: (value) => { setRollbackPrefill(value); if (!value) setRollbackImageDraft(undefined); },
     makeProgressHandler: makeAgentProgressHandler,
   });
+
+  const codexRuns = useRef(new Map<string, Promise<void>>());
+  const runTurn = useCallback((input: Parameters<typeof runAgent>[0]) => {
+    const id = sessions.currentId;
+    if (!codexMode || !id) return runAgent(input);
+    const pending = runAgent(input).finally(() => {
+      if (codexRuns.current.get(id) === pending) codexRuns.current.delete(id);
+    });
+    codexRuns.current.set(id, pending);
+    return pending;
+  }, [codexMode, runAgent, sessions.currentId]);
 
   const imageScopeRef = useRef('');
   const agentTraceSessionId = sessions.currentId;
@@ -1249,6 +1263,9 @@ export default function App() {
       images?: ImageAttachment[];
       humming?: HummingAttachment;
     }) => {
+      if (codexMode && (options?.images?.length || options?.humming)) {
+        throw new Error(zh ? '本地 Codex 暂只支持文字。' : 'Local Codex currently supports text only.');
+      }
       if (isDemoMode() && activeSet[demoStep]?.prompt === text) {
         setDemoStep((s) => s + 1);
       }
@@ -1262,7 +1279,7 @@ export default function App() {
 
       const scope = imageScopeRef.current;
       const source = sessions.currentSession?.externalSource;
-      if (source && (options?.images?.length || sessions.currentSession?.messages.some(message => message.images?.length))) {
+      if (!codexMode && source && (options?.images?.length || sessions.currentSession?.messages.some(message => message.images?.length))) {
         if (!source.baseUrl) throw new Error('请升级桥接 helper 后使用图片输入');
         const response = await fetch(`${source.baseUrl.replace(/\/$/, '')}/v2/health`);
         const health = response.ok ? await response.json() as { capabilities?: string[] } : undefined;
@@ -1273,6 +1290,7 @@ export default function App() {
       const sessionBeforeMessage = sessions.sessions.find((session) => session.id === sessionId);
       const shouldGenerateTitle = Boolean(
         sessionId
+        && !codexMode
         && !options?.skipAddMessage
         && !isDemoMode()
         && text.trim()
@@ -1280,7 +1298,7 @@ export default function App() {
         && !sessionBeforeMessage.messages.some((message) => message.role === 'user'),
       );
       const fallbackTitle = deriveSessionTitle(text, t('newSessionTitle'));
-      const sharedImages = (sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []).filter(image => image.publicUrl);
+      const sharedImages = codexMode ? [] : (sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []).filter(image => image.publicUrl);
       const replacements = new Map<string, ImageAttachment>();
       for (const image of sharedImages) replacements.set(image.id, await ownImage(image));
       if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
@@ -1315,6 +1333,7 @@ export default function App() {
     },
     [
       runTurn,
+      codexMode,
       demoStep,
       activeSet,
       exitPreview,
@@ -1476,18 +1495,33 @@ export default function App() {
     sidebarCollapsed,
   ]);
 
+  const prepareCodexRewind = useCallback(async (messageId: string) => {
+    if (!import.meta.env.DEV) return;
+    const session = sessions.currentSession;
+    if (!session || !session.messages.some(m => m.id === messageId)) throw new Error(t('agentRevisionStale'));
+    const scope = imageScopeRef.current;
+    const draft = () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode();
+    const before = draft();
+    const stillCurrent = () => scope === imageScopeRef.current && draft() === before;
+    const { rewindCodex } = await import('./services/codex-client');
+    if (!stillCurrent()) throw new Error(t('agentRevisionStale'));
+    const code = await rewindCodex(ownerKey, session.id, session.messages, messageId, stillCurrent);
+    if (!stillCurrent()) throw new Error(t('agentRevisionStale'));
+    return code;
+  }, [ownerKey, sessions.currentSession]);
+
   // Abort any in-progress run and rewind strudel/session code state to before messageId was sent.
   // Shared by handleResend (edit + resend) and handleRollback (rewind only);
   // they diverge only in what they do after the rewind (overwrite + resend vs. prefill input).
   const rewindBeforeMessage = useCallback(
-    (messageId: string) => {
+    (messageId: string, restoredCode?: string) => {
       const currentSessionId = sessions.currentId;
       const session = sessions.currentSession;
       const allMessages = session?.messages ?? [];
       const target = allMessages.find((m) => m.id === messageId);
       // What the editor held when this message was sent — including a script
       // pasted into an empty session, which no message carries.
-      const previousCode = codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
+      const previousCode = restoredCode ?? codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
       if (!target || previousCode === null) return null;
 
       const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
@@ -1531,7 +1565,11 @@ export default function App() {
           context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
           const history = conversationHistoryBefore(allMessages, messageId);
 
-          const rewound = rewindBeforeMessage(messageId);
+          if (codexMode && (allMessages[targetIndex]?.images?.length || allMessages[targetIndex]?.humming)) {
+            throw new Error(zh ? '本地 Codex 暂只支持文字。' : 'Local Codex currently supports text only.');
+          }
+          const restored = codexMode ? await prepareCodexRewind(messageId) : undefined;
+          const rewound = rewindBeforeMessage(messageId, restored);
           emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
           if (!rewound) return;
 
@@ -1551,23 +1589,23 @@ export default function App() {
         if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
       }
     },
-    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail]
+    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail, codexMode, prepareCodexRewind]
   );
 
-  const handleRollback = useCallback(
-    (messageId: string) => {
+  const applyRollback = useCallback(
+    (messageId: string, restoredCode?: string) => {
       const currentSessionId = sessions.currentId;
       const context = analyticsContext();
       const messages = sessions.currentSession?.messages ?? [];
       const index = messages.findIndex(message => message.id === messageId);
       const followingReply = index < 0 ? undefined : messages[index + 1];
       context.turn_id = analyticsMessageTurn(currentSessionId, followingReply?.id ?? messageId);
-      const rewound = rewindBeforeMessage(messageId);
+      const rewound = rewindBeforeMessage(messageId, restoredCode);
       emitTelemetry('creation_action', { action: 'rollback', outcome: rewound ? 'success' : 'invalid_target' }, context);
       if (!rewound) return;
 
       sessions.truncate(messageId);
-      if (rewound.target.humming) {
+      if (!codexMode && rewound.target.humming) {
         void restoreHummingAttachment(rewound.target.humming);
       }
 
@@ -1576,7 +1614,7 @@ export default function App() {
       // cloud round trip: a signed-in user pressed rollback and watched the
       // messages go before their own text arrived to type over.
       setRollbackPrefill(rewound.target.selectedChoice ? '' : rewound.target.content);
-      setRollbackImageDraft({ scope: imageScopeRef.current, images: rewound.target.images ?? [] });
+      setRollbackImageDraft({ scope: imageScopeRef.current, images: codexMode ? [] : rewound.target.images ?? [] });
       setInputFocusTrigger((n) => n + 1);
 
       // The checkpoint still goes out, just not in front of the user. Its
@@ -1587,8 +1625,34 @@ export default function App() {
         void sessions.checkpointSession(currentSessionId);
       }
     },
-    [restoreHummingAttachment, sessions, rewindBeforeMessage]
+    [codexMode, restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
+
+  const handleRollback = useCallback((messageId: string) => {
+    if (!codexMode) return applyRollback(messageId);
+    const scope = imageScopeRef.current;
+    const id = sessions.currentId;
+    if (!id) return;
+    const run = codexRuns.current.get(id);
+    const rewind = async () => {
+      if (scope !== imageScopeRef.current) return;
+      const restored = await prepareCodexRewind(messageId);
+      applyRollback(messageId, restored);
+    };
+    const rollback = async () => {
+      if (run) {
+        abortControllersRef.current.get(id)?.abort();
+        await run;
+      }
+      if (scope !== imageScopeRef.current) return;
+      // A stopped turn has just appended an interruption receipt. Its old render
+      // is no longer a valid baseline for the cross-tab lock.
+      await withSessionTurnLock(ownerKey, run ? await readCachedDetail(id) : sessions.currentSession, readCachedDetail, rewind);
+    };
+    void rollback().catch(error => {
+      if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+    });
+  }, [applyRollback, codexMode, ownerKey, prepareCodexRewind, readCachedDetail, sessions.currentId, sessions.currentSession]);
 
   const handleRetry = useCallback(
     async (assistantMessageId: string) => {
@@ -2099,7 +2163,7 @@ export default function App() {
     setCommitSuggestions(null);
   }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
   const focusChatInput = useCallback(() => setInputFocusTrigger((n) => n + 1), []);
-  const guideEnabled = isTopWindow && !isVideoMode && !isDemoMode();
+  const guideEnabled = !codexMode && isTopWindow && !isVideoMode && !isDemoMode();
   const guideCanAutoInvite = !arrivedForTask
     && !auth.loading
     && !auth.recoveringPassword
@@ -2825,7 +2889,7 @@ export default function App() {
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
               onSendText={handleChatInstruction}
-              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
+              humming={!codexMode && !isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onReinitEngine={strudel.reinit}
               prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
@@ -3178,7 +3242,7 @@ export default function App() {
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal
               onSendText={handleChatInstruction}
-              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
+              humming={!codexMode && !isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onNewSession={handleNewSession}
               onMoodGenerate={handleMoodInstruction}

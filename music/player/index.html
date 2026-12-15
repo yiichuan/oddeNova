@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>oddeNova · 试听</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #121411;
+        color: #f4f1e7;
+        min-height: 100svh;
+        display: grid;
+        place-items: center;
+        font:
+          15px 'PingFang SC',
+          sans-serif;
+      }
+      main {
+        width: min(88vw, 680px);
+        padding: 3rem 0;
+      }
+      header,
+      footer,
+      .times {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      header {
+        border-top: 1px solid #6a6e60;
+        padding-top: 18px;
+      }
+      b {
+        font:
+          italic 26px Georgia,
+          serif;
+      }
+      small,
+      .times,
+      output {
+        font:
+          12px ui-monospace,
+          monospace;
+        color: #b7bdac;
+        letter-spacing: 0.04em;
+      }
+      h1 {
+        font:
+          normal clamp(32px, 7vw, 64px) Georgia,
+          'Songti SC',
+          serif;
+        letter-spacing: -0.04em;
+        overflow-wrap: anywhere;
+        margin: 54px 0 8px;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 160px;
+        margin: 20px 0 10px;
+      }
+      input {
+        width: 100%;
+        margin: 0;
+        accent-color: #d5fb77;
+        cursor: pointer;
+      }
+      .times {
+        margin: 7px 0 32px;
+      }
+      button {
+        cursor: pointer;
+        border: 1px solid #66695c;
+        color: inherit;
+        background: none;
+        border-radius: 40px;
+        padding: 14px 24px;
+        font: inherit;
+      }
+      button:hover {
+        border-color: #d5fb77;
+      }
+      button:disabled {
+        opacity: 0.48;
+        cursor: wait;
+      }
+      #toggle {
+        background: #d5fb77;
+        color: #171a13;
+        font-weight: 600;
+        min-width: 116px;
+        border: 0;
+      }
+      output {
+        display: block;
+        margin-top: 24px;
+        line-height: 1.6;
+        overflow-wrap: anywhere;
+        min-height: 3.2em;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="player">
+      <header><b>oddeNova</b><small>LOCAL / 01</small></header>
+      <h1 id="title">music.strudel</h1>
+      <small id="meta"></small>
+      <canvas width="1080" height="240" aria-hidden="true"></canvas>
+      <input type="range" min="0" max="1000" value="0" aria-label="播放进度" disabled />
+      <div class="times"><span id="elapsed">00:00</span><span id="duration">--:--</span></div>
+      <footer>
+        <button id="toggle" disabled>播放</button><button id="reload" disabled>重新载入</button>
+      </footer>
+      <output>正在准备音频引擎…</output>
+    </main>
+    <div hidden id="engine"></div>
+    <script type="module" src="/nova.js"></script>
+  </body>
+</html>

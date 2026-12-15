@@ -4,6 +4,7 @@ import { useCallback, useLayoutEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { useStrudel } from './useStrudel';
 import type { useSessions, AgentRevisionCommit, PlaybackStatus, Session } from './useSessions';
+import type { CodexResult } from '../services/codex-client';
 import { runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
@@ -69,6 +70,8 @@ export interface AgentTurnInput {
  * are imported directly rather than injected.
  */
 export interface AgentTurnDeps {
+  codex?: boolean;
+  liveSession?: (id: string) => Session | undefined;
   beginLocalTrace?: (sessionId: string) => LocalAgentTrace;
   router: {
     run: typeof runConversationTurn;
@@ -208,6 +211,7 @@ async function applyRoutedExecution(
   onPreparingPlayback: () => void,
   onPlayed: () => void,
   trace?: AgentTraceSink,
+  codexSummary?: string,
 ): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string }> {
   const { result, synthesize, created, status } = routed;
   if (status !== 'candidate') {
@@ -228,7 +232,7 @@ async function applyRoutedExecution(
     };
   }
 
-  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
+  const summary = codexSummary || formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
   // Session's next steps become the input field's suggestions for this version, without the recommended mark.
   const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
@@ -402,6 +406,8 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     has_existing_code: beforeCode.trim().length > 0,
     has_history: Boolean(history?.length),
   } as const;
+  let codexResult: CodexResult | undefined;
+  let acceptedLocally = false;
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
   let requestRetryCount = 0;
@@ -448,7 +454,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       if (event.kind === 'router_progress' || event.kind === 'router_stage' || event.kind === 'code_draft'
         || event.kind === 'router_reply_delta' || event.kind === 'router_reply_complete' || event.kind === 'router_reply_reset') onProgress(event);
     };
-    const routed = await router.run({
+    const request: ConversationRequest = {
       ref,
       text: input.text,
       entryPoint: input.entryPoint,
@@ -465,7 +471,19 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       onHummingRead: (messageId, read) => router.saveFindings?.({ ...ref, messageId }, { humming: read }),
       onProgress: reportProgress,
       trace,
-    });
+    };
+    const expectedRevisionId = input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id;
+    if (import.meta.env.DEV && deps.codex) {
+      const { runCodexTurn } = await import('../services/codex-client');
+      codexResult = await runCodexTurn(request, { code: beforeCode, revisionId: expectedRevisionId ?? null }, () => {
+        if (!ownsTurn() || signal.aborted) return false;
+        if (deps.isCurrentSession(sessionId) && router.getLiveEditorCode() !== editorCode) return false;
+        const live = deps.liveSession?.(sessionId);
+        return !deps.liveSession || (live?.messages.findLast(m => m.role === 'user')?.id === ref.messageId
+          && live?.revisions?.at(-1)?.id === expectedRevisionId);
+      });
+    }
+    const routed = codexResult?.routed ?? await router.run(request);
     if (routed.kind === 'reply') {
       if (signal.aborted || !ownsTurn()) {
         outcome = 'aborted';
@@ -477,6 +495,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       outcome = 'answered';
       terminationReason = routed.route === 'inspect' ? 'session_inspection' : 'text_reply';
       publishRouterAnswer(deps, routed.text, ref);
+      acceptedLocally = true;
       return;
     }
     const { result } = routed;
@@ -498,12 +517,12 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     const completion = await applyRoutedExecution(router, deps, routed, ref, {
       beforeCode,
       expectedCode: input.initialCode ?? snapshot?.code ?? beforeCode,
-      expectedRevisionId: input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id,
+      expectedRevisionId,
       editorCode,
     }, ownsTurn, signal, context,
-    () => { routerMetrics.first_answer_ms = Date.now() - startedAt; },
+    () => { acceptedLocally = true; routerMetrics.first_answer_ms = Date.now() - startedAt; },
     () => reportProgress({ kind: 'router_stage', stage: 'playback' }),
-    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace);
+    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace, codexResult?.summary);
     outcome = completion.outcome;
     terminationReason = completion.terminationReason ?? terminationReason;
     if (outcome === 'playback_failed') failure = {
@@ -530,9 +549,17 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      deps.finalizeLastAssistantMessage(t('agentResponseFailed'), sessionId, context.turn_id);
+      deps.finalizeLastAssistantMessage(deps.codex ? errMsg : t('agentResponseFailed'), sessionId, context.turn_id);
     }
   } finally {
+    if (codexResult && !acceptedLocally) {
+      try {
+        await codexResult.undo();
+      } catch (error) {
+        trace?.({ from: 'client', label: 'Codex 回退失败', failed: true, data: traceError(error) });
+        if (ownsTurn()) deps.finalizeLastAssistantMessage(t('agentTurnChangedInAnotherTab'), sessionId, context.turn_id);
+      }
+    }
     trace?.({ from: 'client', label: '回合结束', durationMs: Date.now() - startedAt,
       failed: outcome === 'agent_failed' || outcome === 'playback_failed',
       data: { outcome, terminationReason, iterations, requestRetryCount, toolFailureCount, failure } });
@@ -567,6 +594,8 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
 // ── React hook wrapper ───────────────────────────────────────────────────────
 
 export interface UseAgentRunnerConfig {
+  codex?: boolean;
+  liveSession?: AgentTurnDeps['liveSession'];
   localDiagnostics?: boolean;
   beginLocalTrace?: AgentTurnDeps['beginLocalTrace'];
   analyticsOwnerKey?: string;
@@ -596,6 +625,8 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
   } = cfg;
 
   return {
+    codex: cfg.codex,
+    liveSession: cfg.liveSession,
     beginLocalTrace: cfg.beginLocalTrace,
     analyticsOwnerKey: cfg.analyticsOwnerKey,
     router: {
@@ -648,6 +679,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     setCommitSuggestions: (steps) => setCommitSuggestions(steps),
     clearRollbackPrefill: () => setRollbackPrefill(''),
     getModelConfig: () => {
+      if (cfg.codex) return { provider: 'openai', model: 'codex-local' };
       const c = getActiveModelConfig();
       return { provider: c.provider, model: c.model };
     },
@@ -663,6 +695,8 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
 export function useAgentRunner(cfg: UseAgentRunnerConfig): (input: AgentTurnInput) => Promise<void> {
   const { analyticsOwnerKey } = cfg;
   const ownerScope = useRef(analyticsOwnerKey);
+  const latest = useRef(cfg.sessions.sessions);
+  useLayoutEffect(() => { latest.current = cfg.sessions.sessions; });
   const { abortControllersRef, setLoadingSessions } = cfg;
   const { updateLiveRouterProgress } = cfg.sessions;
   useLayoutEffect(() => {
@@ -683,6 +717,7 @@ export function useAgentRunner(cfg: UseAgentRunnerConfig): (input: AgentTurnInpu
 
   return useCallback((input: AgentTurnInput) => runAgentTurn(input, createAgentTurnDeps({
     ...cfg,
+    liveSession: id => latest.current.find(session => session.id === id),
     isOwnerActive: () => ownerScope.current === cfg.analyticsOwnerKey,
   })), [cfg]);
 }
