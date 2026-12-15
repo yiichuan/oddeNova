@@ -312,7 +312,9 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   return value.humming === undefined || projectHummingAttachment(value.humming) !== null;
 }
 
-export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
+export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage {
+  // A failure record is local-only diagnostics; it is dropped, not refused.
+  const { failure: _failure, ...value } = message;
   if (!isSafeChatMessageTransfer(value)) {
     throw new Error('Unsafe or unsupported chat message in external transfer');
   }

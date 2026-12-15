@@ -74,6 +74,10 @@ describe('Vercel API layout', () => {
         destination: '/api/sessions?id=:id',
       },
       {
+        source: '/api/feedback',
+        destination: '/api/onboarding?resource=feedback',
+      },
+      {
         source: '/_nova/static/:path(.*)',
         destination: 'https://us-assets.i.posthog.com/static/:path',
       },

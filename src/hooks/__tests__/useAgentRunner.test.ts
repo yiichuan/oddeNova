@@ -206,7 +206,11 @@ describe('runAgentTurn', () => {
 
     await runAgentTurn(makeInput(), deps);
 
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('agentResponseFailed'), 'S1', expect.any(String));
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+      t('agentResponseFailed'), 'S1', expect.any(String), undefined, expect.objectContaining({
+        kind: 'agent', errorName: 'Error', errorMessage: 'boom', provider: 'p', model: 'm', sessionId: 'S1',
+      }),
+    );
     expect(consoleError).toHaveBeenCalledWith('[agent] Request failed', {
       provider: 'p',
       model: 'm',

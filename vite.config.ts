@@ -452,6 +452,19 @@ function onboardingDevMiddleware(): Plugin {
       server.middlewares.use('/api/onboarding', async (req, res) => {
         await runVercelHandler(onboardingHandler, req, res)
       })
+      // Mirrors vercel.json's /api/feedback rewrite onto the same function.
+      server.middlewares.use('/api/feedback', async (req, res) => {
+        let body: unknown
+        try {
+          body = req.method === 'POST' ? await readJsonBody(req) : undefined
+        } catch {
+          res.statusCode = 400
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: 'Invalid report' }))
+          return
+        }
+        await runVercelHandler(onboardingHandler, req, res, { resource: 'feedback' }, body)
+      })
     },
   }
 }

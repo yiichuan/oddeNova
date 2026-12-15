@@ -1,11 +1,16 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { requireUser } from '../server/session-utils.js';
+import { getStringQuery, requireUser } from '../server/session-utils.js';
+import { handleIssueReport } from '../server/issue-report.js';
 
 function setPrivateNoStore(res: VercelResponse): void {
   res.setHeader('Cache-Control', 'private, no-store');
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  // /api/feedback rewrites here: the project is at Vercel Hobby's function
+  // limit, so problem reports share this small function.
+  if (getStringQuery(req, 'resource') === 'feedback') return handleIssueReport(req, res);
+
   setPrivateNoStore(res);
 
   if (req.method !== 'GET' && req.method !== 'PUT') {
