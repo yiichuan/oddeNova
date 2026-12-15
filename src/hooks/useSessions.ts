@@ -51,6 +51,7 @@ import {
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
 import { deleteHummingDataForSession } from '../lib/humming-storage';
 import { draftBaseCode } from '../lib/draft-diff';
+import type { IssueFailure } from '../../shared/issue-report';
 
 async function deleteLocalSessionAndHummingData(
   id: string,
@@ -1527,7 +1528,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const finalizeLastAssistantMessage = useCallback(
-    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode): void => {
+    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure): void => {
       const apply = getApply(sessionId);
       apply((s) => {
         const updated = applyFinalizeLastAssistantMessage(
@@ -1536,9 +1537,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
         const message = updated.messages.at(-1);
         if (!message) return updated;
         rememberAnalyticsMessage(s.id, message.id, turnId);
-        return inputMode
-          ? { ...updated, inputMode, messages: [...updated.messages.slice(0, -1), { ...message, inputMode }] }
-          : updated;
+        if (!inputMode && !failure) return updated;
+        const finished = { ...message, ...(inputMode ? { inputMode } : {}), ...(failure ? { failure } : {}) };
+        return {
+          ...updated,
+          ...(inputMode ? { inputMode } : {}),
+          messages: [...updated.messages.slice(0, -1), finished],
+        };
       });
     },
     [getApply]

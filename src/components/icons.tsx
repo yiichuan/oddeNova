@@ -32,6 +32,7 @@ import {
   Repeat,
   ArrowRightToLine,
   Split,
+  MessageSquareWarning,
   SquareArrowOutUpRight,
   Star,
   Volume2,
@@ -173,6 +174,8 @@ export const LoopPlaybackIcon = ({ size = 16, className }: IconProps) => <Repeat
 export const SinglePlaybackIcon = ({ size = 16, className }: IconProps) => <ArrowRightToLine size={size} className={className} />;
 export const UpdateIcon = ({ size = 16, className }: IconProps) => <RefreshCw size={size} className={className} />;
 export const GitBranchIcon = ({ size = 16, className }: IconProps) => <Split size={size} className={className} />;
+// Under a reply that failed: tell the maintainers what went wrong.
+export const IssueReportIcon = ({ size = 16, className }: IconProps) => <MessageSquareWarning size={size} className={className} />;
 export const OpenInStudioIcon = ({ size = 16, className }: IconProps) => (
   <SquareArrowOutUpRight size={size} className={className} strokeWidth={1.7} />
 );

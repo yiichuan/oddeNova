@@ -11,7 +11,7 @@ import type { ChatMessage } from '../../hooks/useChat';
 import type { CodeRevision } from '../../hooks/useSessions';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { Undo2 } from 'lucide-react';
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, PauseIcon, PlayIcon, PlayOutlineIcon, PlayStartingMark, RetryIcon, StopIcon } from '../icons';
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, IssueReportIcon, PauseIcon, PlayIcon, PlayOutlineIcon, PlayStartingMark, RetryIcon, StopIcon } from '../icons';
 import { t, zh } from '../../lib/i18n';
 import { DRAFT_SEGMENT_ID, draftBaseCode, manualEditRevisions } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
@@ -26,6 +26,7 @@ import { BarTimeKey } from './BarTimeKey';
 import { CandidateSoundKey, ChordKey, NoteKey, SoundKey } from './NoteKey';
 import type { CandidateSound } from '../../lib/conversation-sounds';
 import StepwiseChoices from './StepwiseChoices';
+import IssueReportDialog from './IssueReportDialog';
 import AgentStageIndicator from './AgentStageIndicator';
 import SoftBlurText from './SoftBlurText';
 import HummingAudioPlayer from './HummingAudioPlayer';
@@ -640,6 +641,7 @@ function useSettledDraft(
 }
 
 const DRAFT_DIFF_SETTLE_MS = 180;
+const TURN_ACTION_BUTTON_CLASS = 'flex h-[22px] w-[22px] items-center justify-center rounded-[6px] transition-none hover:bg-surface-hover';
 
 export default function ConversationView({
   messages: sessionMessages,
@@ -693,6 +695,10 @@ export default function ConversationView({
     ? [...batch.messages, { id: pendingHumming.id, role: 'user', content: pendingHumming.text, timestamp: pendingHumming.timestamp }]
     : batch.messages, [batch.messages, pendingHumming]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [reportingIssueId, setReportingIssueId] = useState<string | null>(null);
+  const [issueReportStates, setIssueReportStates] = useState<ReadonlyMap<string, 'opened' | 'sent'>>(() => new Map());
+  const reportingIndex = reportingIssueId ? messages.findIndex(m => m.id === reportingIssueId) : -1;
+  const reportingFailure = reportingIndex >= 0 ? messages[reportingIndex].failure : undefined;
   const liveRevealOverlayRef = useRef<HTMLDivElement>(null);
   const previousLiveText = useRef(new WeakMap<HTMLElement, string>());
   const liveStatusRef = useRef<HTMLDivElement>(null);
@@ -1955,6 +1961,7 @@ export default function ConversationView({
         // as a dead gap between paragraphs.
         const isLiveAssistant = loadingTurnAssistantIds.has(msg.id);
         const showsTurnActions = turnFinalAssistantIds.has(msg.id) && !isLiveAssistant;
+        const issueReportState = issueReportStates.get(msg.id);
         const replyCode = isLiveAssistant ? undefined : msg.code;
         // Keys wait for the reply to land: mid-stream text is still changing.
         const replyVersion = isLiveAssistant ? undefined : replyVersionOf(msg.id);
@@ -2120,18 +2127,43 @@ export default function ConversationView({
                 >
                   <button
                     onClick={() => onRetry(msg.id)}
-                    className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] text-icon-idle transition-colors hover:bg-surface-hover"
+                    className={`${TURN_ACTION_BUTTON_CLASS} text-icon-idle`}
                     title={t('retry')}
                   >
                     <RetryIcon size={markSize} />
                   </button>
                   <button
                     onClick={() => onBranch(msg.id)}
-                    className="flex h-[22px] w-[22px] items-center justify-center rounded-[6px] text-icon-idle transition-colors hover:bg-surface-hover"
+                    className={`${TURN_ACTION_BUTTON_CLASS} text-icon-idle`}
                     title={t('branchFrom')}
                   >
                     <GitBranchIcon size={markSize} />
                   </button>
+                  {msg.failure && (
+                    issueReportState === 'sent' ? (
+                      <span
+                        role="status"
+                        className="flex h-[22px] w-[22px] items-center justify-center text-icon-idle"
+                        title={t('issueReported')}
+                        aria-label={t('issueReported')}
+                      >
+                        <CheckIcon size={markSize} />
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIssueReportStates(previous => previous.has(msg.id) ? previous : new Map(previous).set(msg.id, 'opened'));
+                          setReportingIssueId(msg.id);
+                        }}
+                        className={`${TURN_ACTION_BUTTON_CLASS} ${issueReportState === 'opened' ? 'text-icon-idle' : 'text-error'}`}
+                        title={t('issueReport')}
+                        aria-label={t('issueReport')}
+                      >
+                        <IssueReportIcon size={markSize} />
+                      </button>
+                    )
+                  )}
                 </div>
               )}
             </div>
@@ -2259,6 +2291,18 @@ export default function ConversationView({
         >
           <ChevronDownIcon size={18} />
         </button>
+      )}
+      {reportingIssueId && reportingFailure && (
+        <IssueReportDialog
+          failure={reportingFailure}
+          messages={messages.slice(0, reportingIndex + 1)}
+          onClose={() => setReportingIssueId(null)}
+          onSent={() => {
+            const id = reportingIssueId;
+            setIssueReportStates(previous => new Map(previous).set(id, 'sent'));
+            setReportingIssueId(null);
+          }}
+        />
       )}
     </div>
   );

@@ -28,6 +28,7 @@ import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, t
 import { isAbortError } from '../lib/errors';
 import { projectHummingAttachment } from '../lib/humming-transfer';
 import type { HummingAttachment } from '../types/humming';
+import type { IssueFailure } from '../../shared/issue-report';
 
 // ── Pure agent-turn logic (testable in isolation) ────────────────────────────
 //
@@ -103,7 +104,9 @@ export interface AgentTurnDeps {
   } | undefined;
   /** Save a hand edit as a version of its own; see `useSessions.recordManualEdit`. */
   recordManualEdit?: (sessionId: string, beforeCode: string, afterCode: string) => { revisionId: string; messageId: string };
-  finalizeLastAssistantMessage: (text: string, sessionId: string, turnId?: string, inputMode?: InputMode) => void;
+  finalizeLastAssistantMessage: (
+    text: string, sessionId: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure,
+  ) => void;
   checkpointSession: (sessionId: string) => Promise<void>;
 
   // loading / abort lifecycle (owned by App's controller map + loading set)
@@ -530,7 +533,18 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      deps.finalizeLastAssistantMessage(t('agentResponseFailed'), sessionId, context.turn_id);
+      deps.finalizeLastAssistantMessage(t('agentResponseFailed'), sessionId, context.turn_id, undefined, {
+        kind: 'agent',
+        stage,
+        errorCode: failure.error_code,
+        errorName: e instanceof Error ? e.name : typeof e,
+        errorMessage: errMsg.slice(0, 1000),
+        provider,
+        model,
+        turnId: context.turn_id,
+        sessionId,
+        at: Date.now(),
+      });
     }
   } finally {
     trace?.({ from: 'client', label: '回合结束', durationMs: Date.now() - startedAt,
@@ -618,9 +632,11 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
     addUserMessage: sessions.addUserMessage,
     recordManualEdit: (id, before, after) => sessions.recordManualEdit(id, before, after, t('manualEditReceipt')),
-    finalizeLastAssistantMessage: (text, id, turnId, mode) => mode
-      ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
-      : sessions.finalizeLastAssistantMessage(text, id, turnId),
+    finalizeLastAssistantMessage: (text, id, turnId, mode, failure) => failure
+      ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode, failure)
+      : mode
+        ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
+        : sessions.finalizeLastAssistantMessage(text, id, turnId),
     checkpointSession: (id) => sessions.checkpointSession(id),
     beginLoading: (id) => {
       sessions.updateLiveRouterProgress?.(id);
