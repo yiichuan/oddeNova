@@ -14,6 +14,7 @@
     {"source": "/api/favorites/:id", "destination": "/api/sessions?resource=favorites&id=:id"},
     {"source": "/api/favorites", "destination": "/api/sessions?resource=favorites"},
     {"source": "/api/sessions/:id", "destination": "/api/sessions?id=:id"},
+    {"source": "/api/feedback", "destination": "/api/onboarding?resource=feedback"},
     {"source": "/_nova/static/:path(.*)", "destination": "https://us-assets.i.posthog.com/static/:path"},
     {"source": "/_nova/array/:path(.*)", "destination": "https://us-assets.i.posthog.com/array/:path"},
     {"source": "/_nova/:path(.*)", "destination": "https://us.i.posthog.com/:path"},

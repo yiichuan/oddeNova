@@ -8,6 +8,7 @@ import { isWebImages, isWebResearchList, isWebSources } from './web-research.js'
 import { isImageReadingList } from './image-readings.js';
 import {
   BASIC_PITCH_MODEL_VERSION,
+  HUMMING_AGENT_FRAME_PREPROCESSING_VERSION,
   HUMMING_AGENT_PREPROCESSING_VERSION,
   HUMMING_LLM_MODEL_VERSION,
   HUMMING_LLM_PREPROCESSING_VERSION,
@@ -227,6 +228,7 @@ function projectMelody(value: Record<string, unknown>, recordingDurationSeconds:
         && typeof transcription.modelVersion === 'string'
         && /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(transcription.modelVersion)
         && (transcription.preprocessingVersion === HUMMING_AGENT_PREPROCESSING_VERSION
+          || transcription.preprocessingVersion === HUMMING_AGENT_FRAME_PREPROCESSING_VERSION
           || (transcription.preprocessingVersion === HUMMING_LLM_PREPROCESSING_VERSION
             && transcription.modelVersion === HUMMING_LLM_MODEL_VERSION))
         && modelRhythm
@@ -310,7 +312,9 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   return value.humming === undefined || projectHummingAttachment(value.humming) !== null;
 }
 
-export function projectChatMessageForTransfer(value: ChatMessage): ChatMessage {
+export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage {
+  // A failure record is local-only diagnostics; it is dropped, not refused.
+  const { failure: _failure, ...value } = message;
   if (!isSafeChatMessageTransfer(value)) {
     throw new Error('Unsafe or unsupported chat message in external transfer');
   }

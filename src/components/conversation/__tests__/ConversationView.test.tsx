@@ -839,6 +839,27 @@ describe('ConversationView chat streaming', () => {
     expect(branchButtons).toHaveLength(1);
   });
 
+  it('restores the report icon color on click and keeps it restored after closing the dialog', () => {
+    setMobileViewport(false);
+    const { container, root } = renderConversationView([
+      { id: 'u1', role: 'user', content: 'Make a drum loop', timestamp: 1 },
+      { id: 'a1', role: 'assistant', content: 'Network error', timestamp: 2, failure: { kind: 'agent', at: 2 } },
+    ]);
+    roots.push(root);
+
+    const reportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('issueReport')}"]`)!;
+    expect(reportButton.classList.contains('text-error')).toBe(true);
+    act(() => reportButton.click());
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(reportButton.classList.contains('text-icon-idle')).toBe(true);
+
+    const cancelButton = [...dialog!.querySelectorAll('button')].find(button => button.textContent === t('cancel'))!;
+    act(() => cancelButton.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(reportButton.classList.contains('text-icon-idle')).toBe(true);
+  });
+
   it('shows retry/branch only on the final assistant message of a turn, not on intermediate narration', () => {
     setMobileViewport(false);
     // One turn where the model narrates mid-loop (an intermediate assistant

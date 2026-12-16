@@ -9,6 +9,7 @@ import type { ImageAttachment } from '../lib/image-types.js';
 import type { HummingAttachment } from '../types/humming.js';
 import type { WebResearch } from '../lib/web-research.js';
 import type { ImageReading } from '../lib/image-readings.js';
+import type { IssueFailure } from '../../shared/issue-report.js';
 
 export type ChatRole = 'user' | 'assistant' | 'progress';
 export type InputMode = 'normal' | 'choice';
@@ -62,6 +63,12 @@ export interface ChatMessage {
   scoreSource?: ScoreSource;
   /** Present only while an LLM stream attempt is incomplete. */
   agentAttemptId?: string;
+  /**
+   * For an assistant reply that ended the turn in failure: what went wrong,
+   * sent with a problem report from its feedback button. Local only: never
+   * leaves the device with a cloud session or a share.
+   */
+  failure?: IssueFailure;
   timestamp: number;
   // For role === 'progress':
   progressKind?: ProgressKind;

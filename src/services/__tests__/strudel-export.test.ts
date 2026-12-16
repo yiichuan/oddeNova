@@ -319,4 +319,144 @@ describe('audio export context recovery', () => {
     await expect(instance.exportAudio(params)).rejects.toThrow('Document is not fully active');
     expect(current?.state).toBe('running');
   });
+
+  describe('separate tracks', () => {
+    const CODE = `stack(
+  /* @layer KICK */
+  s("bd").duckorbit(2).duckdepth(.8),
+  /* @layer BASS */
+  s("sawtooth").orbit(2)
+)`;
+    const stem = (name: string) => ({ name, tracks: [name] });
+    const duck = vi.fn();
+    let contexts: OfflineContext[];
+    let downloads: string[];
+
+    beforeEach(async () => {
+      duck.mockReset();
+      contexts = [];
+      downloads = [];
+      const { evalScope } = await import('@strudel/core');
+      await evalScope(import('@strudel/core'), import('@strudel/mini'));
+      vi.stubGlobal('OfflineAudioContext', class extends OfflineContext {
+        constructor() {
+          super();
+          contexts.push(this);
+        }
+      });
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push(this.download);
+      });
+    });
+
+    /** A service whose editor holds CODE and has compiled it, as the REPL would. */
+    async function trackService() {
+      const { stack, s } = await import('@strudel/core');
+      const mix = stack(s('bd').duckorbit(2).duckdepth(0.8), s('sawtooth').orbit(2));
+      const instance = await service((begin, end) => mix.queryArc(begin, end));
+      Object.assign((instance as unknown as { editorInstance: object }).editorInstance, { code: CODE });
+      return instance;
+    }
+
+    const lastBlob = () => vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob;
+    async function sounded() {
+      const { superdough } = await import('superdough');
+      return vi.mocked(superdough).mock.calls.map((call: unknown[]) => (call[0] as { s: string }).s);
+    }
+
+    it('downloads one chosen track as plain audio (C2)', async () => {
+      const instance = await trackService();
+      await instance.exportAudio({ ...params, filename: 'song.wav', stems: [stem('BASS')] });
+      expect(await sounded()).toEqual(['sawtooth']);
+      expect(contexts).toHaveLength(1);
+      expect(downloads).toEqual(['song - BASS.wav']);
+      expect(lastBlob().type).toBe('audio/wav');
+      expect(current?.state).toBe('running');
+    });
+
+    it('renders each track in its own context and downloads one ZIP (C3)', async () => {
+      const instance = await trackService();
+      await instance.exportAudio({ ...params, stems: [stem('KICK'), stem('BASS')] });
+      expect(await sounded()).toEqual(['bd', 'sawtooth']);
+      expect(contexts).toHaveLength(2);
+      expect(downloads).toEqual(['song.zip']);
+      const { unzipSync } = await import('fflate');
+      const files = unzipSync(new Uint8Array(await lastBlob().arrayBuffer()));
+      expect(Object.keys(files)).toEqual(['song - KICK.wav', 'song - BASS.wav']);
+      for (const file of Object.values(files)) expect(new TextDecoder().decode(file.slice(0, 4))).toBe('RIFF');
+    });
+
+    it('mixes a group of tracks into one file (C9)', async () => {
+      const instance = await trackService();
+      await instance.exportAudio({ ...params, stems: [{ name: 'Drums', tracks: ['KICK', 'BASS'] }, stem('BASS')] });
+      expect(await sounded()).toEqual(['bd', 'sawtooth', 'sawtooth']);
+      expect(contexts).toHaveLength(2);
+      const { unzipSync } = await import('fflate');
+      expect(Object.keys(unzipSync(new Uint8Array(await lastBlob().arrayBuffer()))))
+        .toEqual(['song - Drums.wav', 'song - BASS.wav']);
+    });
+
+    it('reports progress across all tracks without going back (C4)', async () => {
+      mp3.mockImplementation(async (_buffer, onProgress: (p: number) => void) => {
+        onProgress(0);
+        onProgress(1);
+        return new Blob(['mp3']);
+      });
+      const progress: number[] = [];
+      const instance = await trackService();
+      await instance.exportAudio({
+        ...params, format: 'mp3', stems: [stem('KICK'), stem('BASS')], onProgress: (p) => progress.push(p),
+      });
+      expect(progress).toEqual([0.425, 0.5, 0.925, 1, 1]);
+    });
+
+    it('downloads nothing when cancelled during the second track (C5)', async () => {
+      const controller = new AbortController();
+      const instance = await trackService();
+      const render = OfflineContext.prototype.startRendering;
+      vi.spyOn(OfflineContext.prototype, 'startRendering').mockImplementation(function (this: OfflineContext) {
+        if (contexts.length < 2) return render.call(this);
+        controller.abort();
+        return new Promise(() => {});
+      });
+      await expect(instance.exportAudio({ ...params, stems: [stem('KICK'), stem('BASS')], signal: controller.signal }))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      expect(contexts).toHaveLength(2);
+      expect(downloads).toEqual([]);
+      expect(current?.state).toBe('running');
+    });
+
+    it('downloads no partial archive when the second track fails, and can retry (C6)', async () => {
+      const instance = await trackService();
+      mp3.mockResolvedValueOnce(new Blob(['ok'])).mockRejectedValueOnce(new Error('encoding failed'));
+      const job = { ...params, format: 'mp3' as const, stems: [stem('KICK'), stem('BASS')] };
+      await expect(instance.exportAudio(job)).rejects.toThrow('encoding failed');
+      expect(downloads).toEqual([]);
+      expect(current?.state).toBe('running');
+      await instance.exportAudio(job);
+      expect(downloads).toEqual(['song.zip']);
+    });
+
+    it('refuses a track the code no longer has (C7)', async () => {
+      const { t } = await import('../../lib/i18n');
+      const instance = await trackService();
+      await expect(instance.exportAudio({ ...params, stems: [stem('GONE')] })).rejects.toThrow(t('exportTrackMissing'));
+      expect(contexts).toHaveLength(0);
+      expect(downloads).toEqual([]);
+    });
+
+    it('still ducks a track whose trigger is in another one (C8)', async () => {
+      const module = await import('superdough');
+      const getController = module.getSuperdoughAudioController;
+      vi.spyOn(module, 'getSuperdoughAudioController').mockImplementation(() => (
+        current instanceof OfflineContext
+          ? { nodes: { 2: {} }, duck } as unknown as ReturnType<typeof getController>
+          : getController()
+      ));
+      const instance = await trackService();
+      await instance.exportAudio({ ...params, stems: [stem('BASS')] });
+      expect(await sounded()).toEqual(['sawtooth']);
+      expect(duck.mock.calls).toEqual([[2, 0, undefined, undefined, 0.8]]);
+    });
+  });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
+import type { ExportStem } from '../lib/export-tracks';
 
 export interface ExportParams {
   filename: string;
@@ -6,6 +7,8 @@ export interface ExportParams {
   endCycle: number;
   sampleRate: number;
   format?: 'wav' | 'mp3' | 'm4a';
+  /** The files to export; omitted for the whole piece in one. */
+  stems?: ExportStem[];
   signal?: AbortSignal;
 }
 
