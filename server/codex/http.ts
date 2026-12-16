@@ -1,3 +1,5 @@
+import { isPieceIntent } from '../../src/agent/piece-form';
+import { isScoreSource } from '../../src/agent/score-source-schema';
 import { createServer, type IncomingMessage } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
@@ -10,7 +12,7 @@ async function read(req: IncomingMessage) {
   let size = 0;
   for await (const part of req) {
     size += part.length;
-    if (size > 3_000_000) throw Error('消息过长');
+    if (size > 6_000_000) throw Error('消息过长');
     buffers.push(part);
   }
   const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
@@ -22,6 +24,11 @@ async function read(req: IncomingMessage) {
   }
   return {
     field,
+    score: () => {
+      if (body.intent !== undefined && !isPieceIntent(body.intent)) throw Error('无效曲式');
+      if (body.scoreSource !== undefined && !isScoreSource(body.scoreSource)) throw Error('无效谱子');
+      return { intent: body.intent, scoreSource: body.scoreSource };
+    },
     optional: (name: string) => (body[name] === undefined ? undefined : field(name)),
     revision: () => (body.revisionId === null ? null : field('revisionId')),
   };
@@ -43,7 +50,7 @@ export async function listen(service: MusicService, port = 0, token = randomByte
         res.writeHead(405).end();
         return;
       }
-      const { field, revision, optional } = await read(req);
+      const { field, revision, optional, score } = await read(req);
       const sessionId = field('sessionId');
       if (req.url === '/status') {
         try {
@@ -74,6 +81,8 @@ export async function listen(service: MusicService, port = 0, token = randomByte
           break;
         case '/turn': {
           const input = {
+            ...score(),
+            locale: optional('locale') === 'en' ? 'en' as const : 'zh' as const,
             sessionId,
             messageId,
             text: field('text', 100000),

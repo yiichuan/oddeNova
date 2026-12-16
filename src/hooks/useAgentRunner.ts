@@ -250,6 +250,7 @@ async function applyRoutedExecution(
     beforeCode: baseline.beforeCode,
     code: result.code,
     summary,
+    ...(deps.codex && { completionTitle: t('agentRevisionSaved') }),
     layerNotes: result.layerNotes,
     intent: result.intent,
     scoreSource: result.scoreSource,

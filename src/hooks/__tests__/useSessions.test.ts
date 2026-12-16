@@ -166,7 +166,7 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).toHaveBeenCalledTimes(writes);
   });
 
-  it('commits one revision, receipt and code together and ignores duplicate or stale writes', async () => {
+  it.each([undefined, 'Saved'])('commits one revision, receipt and code together and ignores duplicate or stale writes (completion %s)', async completionTitle => {
     const session = makeSession({
       code: 's("bd")',
       messages: [{ id: 'user-1', role: 'user', content: 'Quieter drums', timestamp: 1 }],
@@ -181,6 +181,7 @@ describe('useSessions', () => {
       beforeCode: session.code,
       code: 's("bd").gain(0.5)',
       summary: 'Lowered the kick',
+      completionTitle,
       inputMode: 'normal' as const,
       suggestions: ['Add bass'],
     };
@@ -207,7 +208,10 @@ describe('useSessions', () => {
     await expect(pending).resolves.toBeNull();
     await expect(stale).resolves.toBeNull();
     expect(getHook().currentSession?.revisions).toEqual([expect.objectContaining({ id: 'rev-turn-1', playbackStatus: 'failed' })]);
-    expect(getHook().currentSession?.messages).toHaveLength(2);
+    expect(getHook().currentSession?.messages).toHaveLength(completionTitle ? 3 : 2);
+    if (completionTitle) expect(getHook().currentSession?.messages[1]).toMatchObject({
+      role: 'progress', routerProgress: { kind: 'tool', toolAction: 'commit', title: completionTitle },
+    });
     expect(getHook().currentSession?.messages.at(-1)?.content).toBe('Saved, playback failed');
   });
 

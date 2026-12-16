@@ -1,17 +1,27 @@
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
-import { musicStepDetail, type MusicStep } from '../lib/codex-progress';
+import { changedPartNotes, draftChanges, musicCommentary, musicStepDetail, type Arrangement, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
 import type { ConversationRequest, ConversationResult } from './llm';
 import { t, zh } from '../lib/i18n';
+import type { RouterStage } from '../agent/progress';
 import type { ChatMessage } from '../hooks/useChat';
 
 type Progress =
+  | ScoreEvent
   | MusicStep
   | { type: 'commentary'; text: string }
   | { type: 'started'; threadId: string; turnId: string }
   | { type: 'text'; delta: string }
-  | { type: 'activity'; stage: string; kind: string; command?: string; files?: string[] }
+  | { type: 'activity'; stage: string; kind: string; sampleSearch?: boolean; command?: string; files?: string[] }
   | { type: 'validating' };
-type Candidate = { type: 'candidate'; changed: boolean; answer: string; code: string; token: string };
+type Candidate = Pick<ConversationRequest['current'], 'intent' | 'scoreSource'> & {
+  layerNotes?: Record<string, string>;
+  suggestions?: string[];
+  type: 'candidate';
+  changed: boolean;
+  answer: string;
+  code: string;
+  token: string;
+};
 type Event =
   | Progress
   | Candidate
@@ -80,80 +90,168 @@ async function* readEvents(response: Response) {
   }
 }
 
-function progress(request: ConversationRequest, event: Progress) {
-  const send = request.onProgress;
-  if (event.type === 'text') {
-    send?.({ kind: 'router_reply_delta', delta: event.delta });
-    return;
-  }
-  if (event.type === 'validating') {
-    send?.({ kind: 'router_stage', stage: 'validation' });
-    return;
-  }
-  if (event.type === 'started') {
-    request.trace?.({ from: 'client', label: 'Codex Thread', data: event });
-    return;
-  }
-  if (event.type === 'commentary') {
-    send?.({ kind: 'router_reply_reset' });
-    const title = withoutMusicPreviewLinks(event.text);
-    if (title) send?.({ kind: 'router_progress', entry: { kind: 'plan', title } });
-    return;
-  }
-  if (event.type === 'activity') {
-    if (event.stage !== 'started') return;
-    const action = event.command?.match(/\bnova\s+(samples|score|validate|inspect|render|analyze|listen)\b/)?.[1];
-    if (action === 'listen') return; // The queue reports the actual interval.
-    const starting: Record<string, string> = {
-      samples: t('searchingSamples'),
-      score: zh ? '正在转译乐谱' : 'Compiling score',
-      validate: t('validateCode'),
-      inspect: zh ? '正在检查编曲结构' : 'Inspecting arrangement',
-      render: zh ? '正在渲染音频' : 'Rendering audio',
-      analyze: zh ? '正在分析音频' : 'Analyzing audio',
+function createProgress(request: ConversationRequest, base: Base) {
+  let previous = base.code;
+  let repairing = false;
+  let phase: RouterStage = base.code.trim() ? 'analysis' : 'structure';
+  let searches = 0;
+  let samplesReported = false;
+  let arrangements: Arrangement[] = [];
+  let audition = 0;
+  const explained = new Set<string>();
+  const stage = (value: RouterStage) => request.onProgress?.({ kind: 'router_stage', stage: value });
+  return (event: Progress | Candidate) => {
+    if (event.type === 'candidate') {
+      if (!event.changed || !event.layerNotes || audition) return;
+      const remaining = Object.fromEntries(Object.entries(event.layerNotes).filter(([name]) => !explained.has(name)));
+      const notes = changedPartNotes(base.code, event.code, remaining);
+      if (notes.length) request.onProgress?.({ kind: 'router_progress', entry: {
+        kind: 'operation', toolAction: 'nova-arrange', title: zh ? '声部配合' : 'How the parts fit together',
+        detail: notes.join('\n'), summary: notes[0],
+      } });
+      return;
+    }
+    const send = request.onProgress;
+    // Deltas have no phase and may be commentary. Publish the classified
+    // message only, keeping delivery text out of the draft and repair stages.
+    if (event.type === 'text') return;
+    if (event.type === 'form') {
+      phase = 'scoring';
+      const sections = event.form.map(({ name, from, to, about }) => {
+        const span = from === to ? String(from) : from + '–' + to;
+        return (zh ? '第 ' + span + ' 小节 · ' : 'Bars ' + span + ' · ') + name + (about ? ' · ' + about : '');
+      }).join('\n');
+      send?.({ kind: 'router_progress', entry: {
+        kind: 'strategy', title: t('reasoningTitle'), detail: [event.rationale, sections].filter(Boolean).join('\n\n'), summary: event.summary || event.form.map(s => s.name).join(' → '),
+      } });
+      stage(phase);
+      return;
+    }
+    if (event.type === 'scoreRead' || event.type === 'scoreWritten') {
+      const read = event.type === 'scoreRead';
+      if (read && !previous.trim()) return;
+      if (!read) {
+        phase = 'composition';
+        arrangements = event.arrangements ?? [];
+        repairing = false;
+      }
+      stage(phase);
+      send?.({ kind: 'router_progress', entry: {
+        kind: 'tool', toolAction: read ? 'inspect score versions' : 'writeScore',
+        title: read ? (zh ? '读取当前编曲' : 'Read the current arrangement') : (zh ? '写入声部' : 'Wrote parts'),
+      } });
+      return;
+    }
+    if (event.type === 'draft') {
+      phase = 'composition';
+      stage(repairing ? 'repair' : phase);
+      send?.({ kind: 'code_draft', draft: { code: event.code, baseline: previous || undefined, phase: repairing ? 'repair' : 'writing' } });
+      const changes = draftChanges(previous, event.code, zh);
+      const toolAction = audition ? 'nova-review-change' : 'nova-arrange';
+      for (const row of arrangements) {
+        row.layers.forEach(layer => explained.add(layer));
+        send?.({ kind: 'router_progress', entry: {
+          kind: 'operation', toolAction, title: row.title, summary: row.summary, detail: row.detail,
+        } });
+      }
+      if (changes.length && (!arrangements.length || audition)) {
+        const title = changes.length === 1 && !audition ? changes[0]
+          : zh ? '查看实际改动' : 'View changes';
+        send?.({ kind: 'router_progress', entry: {
+          kind: 'operation', toolAction: audition ? 'nova-review-diff' : toolAction, title,
+          detail: title === changes[0] ? undefined : changes.join('\n'),
+        } });
+      }
+      arrangements = [];
+      previous = event.code;
+      return;
+    }
+    if (event.type === 'feedback') {
+      if (event.auditionId === audition) send?.({ kind: 'router_progress', entry: {
+        kind: 'operation', toolAction: 'nova-review-feedback', title: zh ? '听感与取舍' : 'Listening notes',
+        detail: event.observation + '\n' + event.decision, summary: event.decision,
+      } });
+      return;
+    }
+    if (event.type === 'validating') {
+      send?.({ kind: 'router_stage', stage: 'validation' });
+      return;
+    }
+    if (event.type === 'started') {
+      request.trace?.({ from: 'client', label: 'Codex Thread', data: event });
+      return;
+    }
+    if (event.type === 'commentary') {
+      send?.({ kind: 'router_reply_reset' });
+      const title = musicCommentary(withoutMusicPreviewLinks(event.text));
+      if (title) {
+        send?.({ kind: 'router_progress', entry: { kind: 'plan', title } });
+        if (!base.code.trim() && phase === 'structure') stage(phase);
+      }
+      return;
+    }
+    if (event.type === 'activity') {
+      // A command can contain a whole shell script. The score and audio
+      // services report actual writes and renders independently.
+      if (event.sampleSearch) {
+        if (event.stage === 'started') {
+          searches++;
+          if (searches === 1) stage('search');
+        } else {
+          searches = Math.max(0, searches - 1);
+          if (!searches) stage(phase);
+        }
+      }
+      return;
+    }
+    const labels: Record<MusicStep['action'], string> = {
+      style: zh ? '查阅风格资料' : 'Read the style guide',
+      samples: zh ? '检索音色库' : 'Searched the sound library',
+      score: zh ? '转译乐谱' : 'Compiled the score',
+      validate: zh ? '代码校验通过' : 'Code validation passed',
+      inspect: zh ? '检查编曲结构' : 'Inspected the arrangement',
+      listen: zh ? '生成试听片段' : 'Rendered listening excerpt',
+      render: zh ? '完成音频渲染' : 'Rendered audio',
+      analyze: zh ? '分析音频电平' : 'Analyzed audio levels',
+      edit: zh ? '更新乐曲草稿' : 'Updated the music draft',
+      failed: zh ? '工具执行失败' : 'Tool execution failed',
     };
-    const title = action
-      ? starting[action]
-      : event.kind === 'fileChange'
-        ? t('arrangeMusic')
-        : zh
-          ? '执行工程命令'
-          : 'Running a project command';
-    send?.({
-      kind: 'router_progress',
-      entry: { kind: 'tool', title, toolAction: action === 'samples' ? 'searchSamples' : 'codex' },
-    });
-    return;
-  }
-  const labels: Record<MusicStep['action'], string> = {
-    composition: zh ? '查阅作曲与编曲指南' : 'Read the composition and arrangement guide',
-    strudel: zh ? '查阅 Strudel 编写指南' : 'Read the Strudel guide',
-    reference: zh ? '查阅 Strudel 函数参考' : 'Checked the Strudel function reference',
-    help: zh ? '查看可用的音乐工具' : 'Checked available music tools',
-    samples: zh ? '检索音色库' : 'Searched the sound library',
-    score: zh ? '转译乐谱' : 'Compiled the score',
-    validate: zh ? '代码校验通过' : 'Code validation passed',
-    inspect: zh ? '检查编曲结构' : 'Inspected the arrangement',
-    listen: zh ? '生成试听片段' : 'Rendered listening excerpt',
-    render: zh ? '完成音频渲染' : 'Rendered audio',
-    analyze: zh ? '分析音频电平' : 'Analyzed audio levels',
-    edit: zh ? '更新乐曲草稿' : 'Updated the music draft',
-    failed: zh ? '工具执行失败' : 'Tool execution failed',
+    const { action } = event;
+    // A still-running service can send retired help and reference events.
+    if (!Object.hasOwn(labels, action)) return;
+    if (action === 'failed' && event.repair) repairing = true;
+    if (action === 'validate' && !event.started) repairing = false;
+    if (event.started) {
+      stage(action === 'listen' ? 'preview' : action === 'render' ? 'rendering'
+        : action === 'validate' ? 'validation' : 'analysis');
+      return;
+    }
+    if (action === 'listen' && event.auditionId) phase = 'analysis';
+    if (action === 'samples') {
+      if (samplesReported) return;
+      samplesReported = true;
+    } else if (action === 'failed' || ['listen', 'render', 'inspect', 'validate'].includes(action)) {
+      stage(repairing ? 'repair' : searches ? 'search' : phase);
+    }
+    if (action === 'failed') {
+      request.trace?.({ from: 'tool', label: labels.failed, data: event });
+      return;
+    }
+    if (action === 'listen' && event.auditionId) {
+      audition = event.auditionId;
+      send?.({ kind: 'router_progress', entry: {
+        kind: 'tool', toolAction: 'nova-review-clip',
+        title: event.replayOf ? (zh ? '复听片段' : 'Comparison excerpt') : (zh ? '试听片段' : 'Listening excerpt'),
+        detail: musicStepDetail(event, zh), application: event.purpose,
+      } });
+      return;
+    }
+    const detail = musicStepDetail(event, zh);
+    const title = labels[action];
+    const toolAction = action === 'samples' ? 'searchSamples' : action === 'style' ? 'styleGuide' : 'nova-' + action;
+    request.trace?.({ from: 'tool', label: title, data: event });
+    send?.({ kind: 'router_progress', entry: { kind: 'tool', title, detail, toolAction } });
   };
-  const { action } = event;
-  const detail = musicStepDetail(event, zh);
-  const title = labels[action];
-  const toolAction =
-    (
-      {
-        samples: 'searchSamples',
-        composition: 'styleGuide',
-        strudel: 'strudelDocs',
-        reference: 'strudelDocs',
-      } as Record<string, string>
-    )[action] ?? 'nova-' + action;
-  request.trace?.({ from: 'tool', label: title, data: event });
-  send?.({ kind: 'router_progress', entry: { kind: 'tool', title, detail, toolAction } });
 }
 
 async function rewind(sessionId: string, messageId: string, latestMessageId: string, latestTurnId: string) {
@@ -204,12 +302,16 @@ export async function runCodexTurn(
   const input = {
     ...ids,
     ...base,
+    locale: zh ? 'zh' : 'en',
+    intent: request.current?.intent,
+    scoreSource: request.current?.scoreSource,
     webTurnId: ref.turnId,
     text: [request.text, request.moodContext].filter(Boolean).join('\n\n'),
   };
   const controller = new AbortController();
   let nativeId: string | undefined;
   let streamReady = false;
+  let inspected = false;
   const cancel = () => void post('cancel', { ...ids, webTurnId: ref.turnId }).catch(() => controller.abort());
   let stopped = false,
     stale = false,
@@ -224,7 +326,8 @@ export async function runCodexTurn(
     if (streamReady) cancel();
   };
   signal.addEventListener('abort', stop, { once: true });
-  request.onProgress?.({ kind: 'router_stage', stage: 'composition' });
+  const progress = createProgress(request, base);
+  request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
   try {
     const stream = await post(
       'turn',
@@ -244,7 +347,7 @@ export async function runCodexTurn(
           stop();
           continue;
         }
-        request.onProgress?.({ kind: 'router_reply_complete', text: candidate.answer });
+        progress(candidate);
         await post('accept', { ...ids, ...base, token: event.token });
         accepted = true;
         continue;
@@ -268,11 +371,15 @@ export async function runCodexTurn(
           await undo();
           throw Error(t('agentRevisionStale'));
         }
-        if (!changed)
+        const { intent, scoreSource, layerNotes, suggestions } = candidate;
+        if (!changed) {
+          request.onProgress?.({ kind: 'router_stage', stage: 'reply' });
+          request.onProgress?.({ kind: 'router_reply_complete', text: answer });
           return {
             undo,
-            routed: { kind: 'reply', route: 'reply', text: answer || t('agentRouterNoChange') },
+            routed: { kind: 'reply', route: inspected ? 'inspect' : 'reply', text: answer || t('agentRouterNoChange') },
           };
+        }
         return {
           undo,
           summary: answer,
@@ -280,11 +387,12 @@ export async function runCodexTurn(
             kind: 'execute',
             created: !base.code.trim(),
             status: 'candidate',
-            result: { code, iterations: 1, committed: true, terminationReason: 'committed' },
+            result: { code, intent, scoreSource, layerNotes, suggestions, iterations: 1, committed: true, terminationReason: 'committed' },
           },
         };
       }
-      if (!stopped) progress(request, event);
+      if (event.type === 'scoreRead' || (event.type === 'musicStep' && event.action === 'inspect')) inspected = true;
+      if (!stopped) progress(event);
     }
     throw Error(unavailable());
   } catch (error) {
@@ -313,6 +421,7 @@ export async function runCodexTurn(
     if (error instanceof TypeError) throw Error(unavailable());
     throw error;
   } finally {
+    request.onProgress?.({ kind: 'code_draft' });
     clearTimeout(timeout);
     signal.removeEventListener('abort', stop);
   }

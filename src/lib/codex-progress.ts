@@ -1,9 +1,10 @@
+import { parseScore } from '../agent/parser';
+import { normalizeTrack } from '../agent/score-integrity';
+
 export type MusicStep = {
   type: 'musicStep';
   action:
-    | 'composition'
-    | 'strudel'
-    | 'reference'
+    | 'style'
     | 'samples'
     | 'score'
     | 'analyze'
@@ -12,13 +13,17 @@ export type MusicStep = {
     | 'listen'
     | 'render'
     | 'edit'
-    | 'help'
     | 'failed';
+  purpose?: string;
+  auditionId?: number;
+  replayOf?: number;
   start?: number;
   seconds?: number;
   cycles?: number;
   tracks?: number;
   lines?: number;
+  repair?: boolean;
+  started?: boolean;
   peak?: number;
   clipping?: boolean;
 };
@@ -104,4 +109,76 @@ export function readableMusicDetail(tool: string | undefined, detail: string): s
       );
   }
   return detail;
+}
+
+export type Arrangement = { layers: string[]; title: string; summary: string; detail: string };
+export type ScoreEvent =
+  | { type: 'feedback'; auditionId: number; observation: string; decision: string }
+  | { type: 'scoreRead' }
+  | { type: 'scoreWritten'; arrangements?: Arrangement[] }
+  | { type: 'form'; summary?: string; rationale?: string; form: import('../agent/piece-form').FormSection[] }
+  | { type: 'draft'; code: string };
+
+function readParts(code: string) {
+  const { layers, bpm } = parseScore(code);
+  return { bpm, tracks: new Map(layers.map(l => [l.name, normalizeTrack(l.source)])) };
+}
+
+export function changedPartNotes(before: string, after: string, notes: Record<string, string>): string[] {
+  const old = readParts(before).tracks;
+  const descriptions = new Set<string>();
+  for (const [name, body] of readParts(after).tracks) {
+    if (old.get(name) !== body && Object.hasOwn(notes, name) && notes[name])
+      descriptions.add(notes[name]);
+  }
+  return [...descriptions];
+}
+
+// Describe only observed draft differences. Decisions and listening notes
+// come from the composer and must not be inferred from an edit.
+export function draftChanges(before: string, after: string, zh: boolean): string[] {
+  if (before === after) return [];
+  const { bpm: from, tracks: old } = readParts(before);
+  const { bpm: to, tracks: next } = readParts(after);
+  const changes: string[] = [];
+  const added = [...next.keys()].filter(name => !old.has(name));
+  if (to && from && to !== from)
+    changes.push((zh ? '调整速度' : 'Changed tempo') + ' · ' + from + ' → ' + to + ' BPM');
+  for (const name of new Set([...old.keys(), ...next.keys()])) {
+    const previous = old.get(name);
+    const current = next.get(name);
+    if (previous === current) continue;
+    const action = !old.has(name) ? (zh ? '加入' : 'Added')
+      : !next.has(name) ? (zh ? '移除' : 'Removed') : (zh ? '调整' : 'Updated');
+    if (!old.has(name) && added.length > 1) {
+      if (name === added[0]) changes.push(zh ? `加入 ${added.length} 个声部` : `Added ${added.length} parts`);
+      continue;
+    }
+    const facts = [action + ' ' + name.slice(0, 100)];
+    if (current) {
+      const settings: [string, RegExp, boolean][] = [
+        [zh ? '音色' : 'Sound', /\.s(?:ound)?\(\s*['"]([\w:-]{1,64})['"]\s*\)/, true],
+        [zh ? '增益' : 'Gain', /\.gain\(\s*([\d.]+)\s*\)/, false],
+      ];
+      for (const [label, pattern, showOnAdd] of settings) {
+        const a = previous?.match(pattern)?.[1];
+        const b = current.match(pattern)?.[1];
+        if (b && a !== b && (previous || showOnAdd))
+          facts.push(label + ' ' + (a ? a + ' → ' : '') + b);
+      }
+    }
+    changes.push(facts.join(' · '));
+  }
+  return changes.length ? changes : [zh ? '更新作品草稿' : 'Updated the draft'];
+}
+
+// Older Threads can still mention the retired guides. Keep the surrounding
+// musical commentary. Never rewrite the user's request or the final answer.
+export function musicCommentary(text: string): string {
+  return text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s|$)/)
+    .filter(sentence => {
+      if (/(?:\.agents\/skills\/|\.nova-knowledge\/|\bSKILL\.md\b|\bnova\s+(?:knowledge|--help)\b)/i.test(sentence)) return false;
+      const internalName = /\b(?:composition|score|sound-design|strudel|samples|styles)\b/i;
+      return !internalName.test(sentence) || !/(?:技能|\bskills?\b)/i.test(sentence);
+    }).join('').trim();
 }

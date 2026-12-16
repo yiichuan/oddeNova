@@ -13,7 +13,13 @@ codex
 
 setup 将音频运行环境构建到 node_modules/.nova，并在当前 Node 可执行文件旁创建指向本 checkout 的 nova 链接，不覆盖同名命令。切换 Node 版本后重新 setup。也可只运行 npm run nova:build 并将本仓库 music 目录加入 PATH。重装依赖、修改浏览器运行环境或播放器逻辑后重新构建。删除 checkout 前可以用 readlink 确认链接归属再移除该链接。
 
-init 只接受尚不存在的目录。每首作品有自己的 Git 仓库、AGENTS.md、六个 Skills 和参考资料快照，入口初始为空。请在可信的本地工程里启动 Codex，确认项目指令已加载，使用工作区写入沙箱。CLI 本身不启动 Codex，也不替外部终端设置权限。当前版本不做自动提交、历史回滚和网页会话同步。
+init 只接受尚不存在的目录。每首作品有自己的 Git 仓库、AGENTS.md 和初始为空的 music.strudel。请在可信的本地工程里启动 Codex，确认项目指令已加载，使用工作区写入沙箱。CLI 本身不启动 Codex，也不替外部终端设置权限。独立工程没有自动提交、历史回滚和网页会话同步。
+
+## 音乐资料与旧工程
+
+同一 checkout 的作品共享只读目录 `node_modules/.nova-knowledge`。用 `nova knowledge` 查看路径，脚本可用 `nova knowledge --json`。资料涵盖编曲、风格、ABC 与鼓谱、采样、音色设计和 Strudel。每首作品的 AGENTS.md 只保留创作原则、工作流程和资料索引。
+
+旧版独立工程可在作品目录运行 `nova refresh`，然后重新启动 Codex。命令只升级能识别的内置模板，遇到自定义 AGENTS.md 会跳过。原版 Skill 的入口文件内容匹配时，整个对应目录会移入作品旁的 `nova-legacy-*` 备份，备份位置见命令输出。修改过入口文件的 Skill 和其他自定义 Skill 留在原处。
 
 ## 试听和检查
 
@@ -42,6 +48,6 @@ nova analyze preview.wav
 
 - npm run nova:check 检查 CLI 与浏览器代码类型。
 - npx vitest run tests/nova.test.ts 验证转译、检索、参考资料和音频分析。
-- npm run nova:smoke 从写谱 Skill 读取示例，在临时工程中验证、检查、渲染、复查 WAV，并检查错误路径。要求本机 Chrome，不调用模型。
+- npm run nova:smoke 从共享目录的 notation/example.md 读取示例，在临时工程中验证、检查、渲染、复查 WAV，并检查错误路径。要求本机 Chrome，不调用模型。
 
-中文 Skill 入口在 music/skills。初始化时从原有中文人格、编曲和音色模块、函数注释、主题和风格目录生成资料。风格索引中的 ID 可用于选样，有单独资料的条目列出文件名。修改指令后检查实际新建工程里的文件，既有工程不会被覆盖。
+资料源文件在 music/knowledge。构建、初始化或服务首次使用时，会结合编曲和音色模块、函数注释、主题和风格目录生成共享资料。修改资料后可运行 `npm run nova:build` 重新生成。风格索引中的 ID 可用于选样，有单独资料的条目列出文件名。

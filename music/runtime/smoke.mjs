@@ -17,8 +17,9 @@ async function run(...args) {
 }
 try {
   await run('init', cwd);
-  const skill = await readFile(join(cwd, '.agents/skills/score/SKILL.md'), 'utf8');
-  const [melody, grid] = [...skill.matchAll(/~~~\w+\n([^~]+)~~~/g)].map((m) => m[1]);
+  const { directory } = await run('knowledge');
+  const example = await readFile(join(directory, 'notation/example.md'), 'utf8');
+  const [melody, grid] = [...example.matchAll(/~~~\w+\n([^~]+)~~~/g)].map((m) => m[1]);
   await writeFile(join(cwd, 'melody.abc'), melody);
   await writeFile(join(cwd, 'beat.txt'), grid);
   const score = await run('score', 'compile', 'melody.abc', '--drums', 'beat.txt');

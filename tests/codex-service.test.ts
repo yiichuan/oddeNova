@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, rm, writeFile, readFile, unlink, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, unlink, symlink, mkdir, realpath, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once, EventEmitter } from 'node:events';
@@ -27,8 +27,10 @@ async function setup(acceptTimeout = 5000) {
   const note = join(project.cwd, 'plan.md');
   let online = true;
   let seq = 0;
+  let score: Parameters<Runtime['open']>[1];
   const runtime = (cwd: string): Runtime => ({
-    async open(id) {
+    async open(id, draft) {
+      score = draft;
       if (!online) throw Error('offline');
       return id ?? 'thread';
     },
@@ -45,6 +47,11 @@ async function setup(acceptTimeout = 5000) {
       await start(id);
       emit({ type: 'text', delta: 'working' });
       if (text === 'chat') return 'reply';
+      if (text === 'compose') {
+        await score!.command({ mode: 'plan', plan: { form: [{ name: 'A', bars: 1 }] } });
+        await score!.command({ mode: 'write', abc: 'M:4/4\nL:1/4\nQ:1/4=96\nK:C\nV:keys sound=triangle\nC D E F |' });
+        return '四个音逐步上行';
+      }
       if (text === 'delete') await unlink(note);
       else await writeFile(note, text);
       if (text === 'link') {
@@ -91,6 +98,59 @@ async function setup(acceptTimeout = 5000) {
 }
 
 describe('Codex music service with actual Git workspaces', () => {
+  it('retires only bundled skills before a turn and again after restoring an old Git snapshot', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'nova-migration-')));
+    roots.push(root);
+    const song = new Project(root, 'legacy');
+    await song.load(true);
+    const skills = join(song.cwd, '.agents/skills');
+    const builtIn = join(skills, 'styles/SKILL.md');
+    const custom = join(skills, 'score/SKILL.md');
+    await mkdir(join(skills, 'styles'), { recursive: true });
+    await mkdir(join(skills, 'score'));
+    const legacy = `---
+name: styles
+description: 按曲风查阅风格资料、配器手法和谱例，或为音色查询选择风格 ID。
+---
+
+# 风格
+
+在 references/index.md 按中英文名和别名找风格。标有资料路径的条目有详细风格卡。谱例用来分析动机、律动与配器怎样互相支撑。混合风格时，先辨认哪种风格提供律动骨架，再从另一种借和声或音色，让各层共享重音。
+`;
+    await writeFile(builtIn, legacy);
+    await writeFile(custom, 'user-defined score guide');
+    await song.replaceCode('s("hh")');
+    const before = await song.snapshot('old workspace');
+    await song.sync('s("hh")', 'en');
+    expect(await readFile(join(song.cwd, 'AGENTS.md'), 'utf8')).toContain('## References');
+    await expect(readFile(builtIn)).rejects.toThrow('ENOENT');
+    const backup = (await readdir(song.dir)).find(f => f.startsWith('nova-legacy-'))!;
+    expect(await readFile(join(song.dir, backup, 'styles/SKILL.md'), 'utf8')).toBe(legacy);
+    expect(await song.restore(before)).toBe('s("hh")');
+    await expect(readFile(builtIn)).rejects.toThrow('ENOENT');
+    expect(await readFile(custom, 'utf8')).toBe('user-defined score guide');
+    await writeFile(join(song.cwd, 'AGENTS.md'), 'custom instructions');
+    await song.sync('s("hh")', 'zh');
+    expect(await readFile(join(song.cwd, 'AGENTS.md'), 'utf8')).toBe('custom instructions');
+  });
+  it('returns score metadata with a real workspace snapshot and rolls back an edit to the generated body', async () => {
+    const { service, accept, history, project } = await setup();
+    const first = { ...base, code: '', text: 'compose', revisionId: null };
+    const events: Update[] = [];
+    await service.turn(first, event => {
+      events.push(event);
+      accept(first)(event);
+    });
+    const candidate = events.find(e => e.type === 'candidate')!;
+    expect(candidate.intent?.form).toEqual([{ name: 'A', from: 1, to: 1 }]);
+    expect(candidate.scoreSource?.voices.KEYS).toContain('C D E F');
+    expect(events.map(e => e.type)).toEqual(['started', 'text', 'form', 'scoreWritten', 'draft', 'validating', 'candidate']);
+    const edit = { ...base, messageId: 'm2', code: candidate.code, scoreSource: candidate.scoreSource,
+      text: candidate.code.replace('D4', 'G4'), revisionId: 'rev-m1' };
+    await expect(service.turn(edit, accept(edit))).rejects.toThrow(/KEYS/);
+    expect(await project.code()).toBe(candidate.code);
+    expect(history).toEqual(['turn-1']);
+  });
   it('resumes, checkpoints manual edits, and reverts chat plus files before the selected message', async () => {
     const { service, history, accept, project, note, create } = await setup();
     const first = await service.turn(base, accept(base));
@@ -184,6 +244,8 @@ describe('Codex music service with actual Git workspaces', () => {
       expect((await post('/turn', base, { authorization: 'bad' })).status).toBe(403);
       expect((await post('/turn', base, { origin: 'https://example.com' })).status).toBe(403);
       expect((await post('/turn', { ...base, revisionId: 42 })).status).toBe(400);
+      expect((await post('/turn', { ...base, scoreSource: { voices: 17 } })).status).toBe(400);
+      expect((await post('/turn', { ...base, intent: { form: 'bad' } })).status).toBe(400);
       const response = await post('/turn', base);
       const stream = response.body!.pipeThrough(new TextDecoderStream());
       const events: string[] = [];
@@ -199,7 +261,7 @@ describe('Codex music service with actual Git workspaces', () => {
             expect((await post('/accept', { ...base, token: e.token })).ok).toBe(true);
         }
       }
-      expect(events).toEqual(['started', 'text', 'musicStep', 'validating', 'candidate', 'completed']);
+      expect(events).toEqual(['started', 'text', 'draft', 'validating', 'candidate', 'completed']);
       expect((await (await post('/status', base)).json()).code).toBe('new');
       expect((await (await post('/rewind', { ...base, latestMessageId: 'm1' })).json()).code).toBe(
         'original',

@@ -1,6 +1,10 @@
 import { build } from 'vite';
 import { resolve } from 'node:path';
 
+import 'tsx/esm';
+const { ensureKnowledge } = await import('../workspace/init.ts');
+await ensureKnowledge();
+
 const root = resolve(import.meta.dirname, '../..');
 await build({
   root,

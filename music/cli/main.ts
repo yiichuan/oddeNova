@@ -4,23 +4,34 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { analyze } from './analyze';
 import { compile } from './score';
 import { samples } from './samples';
-import { init } from '../workspace/init';
+import { init, knowledgeRoot } from '../workspace/init';
 import { serve } from '../runtime/host';
 
 const help = `nova · 当前工程默认入口 music.strudel
-  init <新目录>                         初始化 Git 工程、人格和六个 Skills
+  init <新目录>                         初始化 Git 工程、人格和创作指导
+  refresh                              升级当前独立工程的内置指导，保留自定义文件
+  knowledge                            输出共享只读音乐资料的根目录路径
   samples list                         列出音色库
   samples search [关键词] [--instrument 名称] [--character 听感] [--style 风格]
   samples info <变体 ID 或音色名>       以上三项可用 --offset 0 --limit 10（最多 100）
+  网页会话专用，以下四项作用于本轮 music.strudel
+  score show                            读取同步后的 abc、drums、曲式、谱子生成的声部和手写声部
+  score plan 计划.json                  记录曲式，下一次 write 采用。form 是 {name,bars,about?} 数组，bars 为小节数，about 写听感与取舍。可加 summary（听感目标）、rationale（给听众的创作理由）、harmony（字符串，如 "| Fm | Db |"）、lead（voice、可选 anchors 数组，每项 bar 和 note）、motif（voice 和起始小节数组 bars）。小节从 1 起
+  score write [文件.abc] [--drums 鼓谱]  至少一项，按 V: 替换或新增声部，保留其他层、附加效果和未改小节的单音设置。返回读数与警告，失败时修正后重交
+    --notes 说明.json                   可附 {"arrangements":[{"layers":["BASS","KICK"],"title":"鼓与低音","summary":"反拍推进","detail":"低音在鼓点之间弹起。"}]}。layers 只列本批声部。可同时附 feedback
+  score finish 说明.json                记录当前草稿的 layerNotes（{layer,note} 数组，每声部一句听感）和 suggestions（最多三条下一步短句）。可附 feedback，再修改后需重新记录
+  独立转译，不更新网页的乐谱记录
   score compile [文件.abc] [--drums 鼓谱] [--output 文件.strudel]
   validate [文件]                       语法、运行时与网页结构校验
   inspect [文件]                        结构、音层和音符，最多检查 64 cycles
   render [文件] [--seconds 秒] [--output preview.wav]  默认一轮，最多 300 秒
   listen [文件] [--start 秒] [--seconds 秒]  从第 0 秒起取 ${defaultSeconds} 秒，长度 0.1–${maxSeconds} 秒，终点 ≤ ${maxEnd} 秒。输出 MP3 data URL，仅供 audio() 输入
+    --purpose "听感目标"               网页试听时说明要判断的音乐问题
+  listen feedback 说明.json            单独提交最近一次试听的 {"observation":"实际听到的现象","decision":"取舍"}。也可把同一对象作为 feedback 附在 write --notes 或 finish 中
   analyze [preview.wav]                 PCM16 峰值、RMS、满幅、静音及频带能量
   play [文件] [--no-open]               本地网页播放器，Ctrl+C 停止
 输出 --json 获取 JSON。写文件默认拒绝覆盖，可显式加 --force。`;
@@ -37,6 +48,8 @@ async function main() {
       start: { type: 'string' },
       seconds: { type: 'string' },
       drums: { type: 'string' },
+      notes: { type: 'string' },
+      purpose: { type: 'string' },
       limit: { type: 'string' },
       offset: { type: 'string' },
       instrument: { type: 'string' },
@@ -48,19 +61,22 @@ async function main() {
   if (!action || action === 'help' || v.help) return console.log(help);
   const allowed: Record<string, string[]> = {
     init: [],
+    knowledge: [],
+    refresh: [],
     samples: ['instrument', 'style', 'character', 'limit', 'offset'],
-    score: ['drums', 'output', 'force'],
+    score: ['notes', 'drums', 'output', 'force'],
     validate: [],
     inspect: [],
     analyze: [],
-    listen: ['start', 'seconds'],
+    listen: ['start', 'seconds', 'purpose'],
     play: ['no-open'],
     render: ['seconds', 'output', 'force'],
   };
   if (!Object.hasOwn(allowed, action)) throw Error('未知命令，请运行 nova --help');
   for (const name of Object.keys(v))
     if (name !== 'json' && !allowed[action].includes(name)) throw Error('命令不支持 --' + name);
-  if (rest.length && action !== 'samples' && !(action === 'score' && rest.length === 1))
+  if (v.notes && arg !== 'write') throw Error('--notes 仅用于 score write');
+  if (rest.length && !(action === 'listen' && arg === 'feedback' && rest.length === 1) && action !== 'samples' && !(action === 'score' && rest.length === 1))
     throw Error('参数过多');
   const print = (result: unknown) => console.log(JSON.stringify(result, null, v.json ? 0 : 2));
   const save = async (file: string, bytes: string | Buffer, ext: string) => {
@@ -73,6 +89,15 @@ async function main() {
         (v.force ? constants.O_TRUNC : constants.O_EXCL),
     });
   };
+  if (action === 'refresh') {
+    if (arg || process.env.NOVA_AUDIO_QUEUE) throw Error('请在独立工程目录运行 nova refresh');
+    const { refresh } = await import('../workspace/refresh');
+    return print(await refresh(process.cwd(), dirname(process.cwd())));
+  }
+  if (action === 'knowledge') {
+    if (arg) throw Error('knowledge 不接受参数');
+    return v.json ? print({ directory: knowledgeRoot }) : console.log(knowledgeRoot);
+  }
   if (action === 'init') {
     if (!arg) throw Error('需要新工程目录');
     return print(await init(resolve(arg)));
@@ -84,7 +109,31 @@ async function main() {
       throw Error('分页参数无效');
     return print(await samples(arg, rest.join(' '), { ...v, limit, offset }));
   }
+  const queue = process.env.NOVA_AUDIO_QUEUE;
+  if (action === 'listen' && arg === 'feedback') {
+    if (!queue || !rest[0]) throw Error('网页试听反馈需要 JSON 文件');
+    const { request } = await import('./relay');
+    const input = { mode: 'feedback', feedback: JSON.parse(await readFile(rest[0], 'utf8')) };
+    return print((await request(queue, { action: 'score', input })).result);
+  }
   if (action === 'score') {
+    if (arg && ['show', 'plan', 'write', 'finish'].includes(arg)) {
+      if (!queue) throw Error('该命令仅在网页音乐会话中可用');
+      if (v.output || v.force || (arg !== 'write' && v.drums)) throw Error('不支持该参数');
+      if (arg === 'show' && rest.length) throw Error('show 不接受文件');
+      if ((arg === 'plan' || arg === 'finish') && !rest[0]) throw Error('请提供 JSON 文件');
+      const file = rest[0] ? await readFile(rest[0], 'utf8') : undefined;
+      const input = {
+        mode: arg,
+        notes: v.notes ? JSON.parse(await readFile(v.notes, 'utf8')) : undefined,
+        plan: arg === 'plan' ? JSON.parse(file!) : undefined,
+        details: arg === 'finish' ? JSON.parse(file!) : undefined,
+        abc: arg === 'write' ? file : undefined,
+        drums: v.drums ? await readFile(v.drums, 'utf8') : undefined,
+      };
+      const { request } = await import('./relay');
+      return print((await request(queue, { action: 'score', input })).result);
+    }
     if (arg !== 'compile') throw Error('请使用 score compile');
     const { code, ...meta } = compile(
       rest[0] ? await readFile(rest[0], 'utf8') : undefined,
@@ -114,19 +163,21 @@ async function main() {
   const seconds = v.seconds === undefined ? undefined : Number(v.seconds);
   if (seconds !== undefined && !(seconds >= 0.01 && seconds <= 300))
     throw Error('--seconds 范围为 0.01 至 300');
-  const queue = process.env.NOVA_AUDIO_QUEUE;
   if (action === 'listen') {
     const start = Number(v.start ?? 0);
     const length = seconds ?? defaultSeconds;
     const end = listenRange(start, length);
-    const { wav } = queue
-      ? await (await import('./relay')).relay(queue, code, 'listen', length, start)
+    const response = queue
+      ? await (await import('./relay')).request(queue, { code, action, duration: length, start, purpose: v.purpose, entry: file === resolve('music.strudel') })
       : await (await import('../runtime/headless')).execute(code, 'render', end);
+    const audio = (response.result as { audio?: string })?.audio;
+    if (audio) return process.stdout.write(audio);
+    const { wav } = response;
     if (!wav) throw Error('未获得试听音频');
     return process.stdout.write('data:audio/mpeg;base64,' + excerpt(wav, start, length).toString('base64'));
   }
   const { result, wav } = queue
-    ? await (await import('./relay')).relay(queue, code, action, seconds)
+    ? await (await import('./relay')).relay(queue, code, action, seconds, undefined, file === resolve('music.strudel'))
     : await (await import('../runtime/headless')).execute(code, action, seconds);
   if (!wav) return print(result);
   const output = v.output ?? 'preview.wav';

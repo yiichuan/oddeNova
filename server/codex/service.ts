@@ -1,3 +1,6 @@
+import { ScoreTurn } from './score';
+import type { PieceIntent } from '../../src/agent/piece-form';
+import type { ScoreSource } from '../../src/agent/score-source-schema';
 import { mkdir, realpath } from 'node:fs/promises';
 import { setTimeout as waitFor } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
@@ -10,10 +13,13 @@ export interface RequestTurn {
   webTurnId?: string;
   messageId: string;
   text: string;
+  locale?: 'zh' | 'en';
+  intent?: PieceIntent;
+  scoreSource?: ScoreSource;
   code: string;
   revisionId: string | null;
 }
-export type Candidate = { type: 'candidate'; token: string; answer: string; code: string; changed: boolean };
+export type Candidate = Partial<ReturnType<ScoreTurn['check']>> & { type: 'candidate'; token: string; answer: string; code: string; changed: boolean };
 export type Update =
   Progress | Candidate | { type: 'started'; threadId: string; turnId: string } | { type: 'validating' };
 type Receipt = { token: string; code: string; revisionId: string | null };
@@ -159,12 +165,13 @@ export class MusicService {
       const state = project.state;
       if (state.entries.some((e) => e.messageId === messageId)) throw Error('消息已处理');
       signal.throwIfAborted();
-      const before = await project.sync(code);
+      const before = await project.sync(code, input.locale);
       const pending: NonNullable<typeof state.pending> = { before, keep: state.entries.length };
+      const score = new ScoreTurn(project, input, emit);
       const rt = this.runtime(project.cwd);
       let answer: string;
       try {
-        const threadId = await rt.open(state.threadId);
+        const threadId = await rt.open(state.threadId, score, input.locale);
         if (state.threadId && (await rt.latest()) !== state.entries.at(-1)?.turnId)
           throw Error('Codex 历史与会话不一致');
         state.pending = pending;
@@ -188,11 +195,14 @@ export class MusicService {
       signal.throwIfAborted();
       const next = await project.code();
       const changed = code !== next;
+      let metadata;
       if (changed) {
         if (!next.trim()) throw Error('音乐作品为空');
-        emit({ type: 'musicStep', action: 'edit', lines: next.trimEnd().split('\n').length });
+        metadata = score.check(next);
+        score.preview(next);
         emit({ type: 'validating' });
         await this.validate(next, signal);
+        if (await project.code() !== next) throw Error('校验期间作品已变化');
       }
       if (!pending.turnId) throw Error('未收到 Codex 轮次标识');
       const after = await project.snapshot('Complete music turn');
@@ -214,7 +224,7 @@ export class MusicService {
         ready.resolve();
       };
       try {
-        emit({ type: 'candidate', token, answer, code: next, changed });
+        emit({ type: 'candidate', token, answer, code: next, changed, ...metadata });
         await ready.promise;
         wait.throwIfAborted();
       } finally {

@@ -10,6 +10,9 @@ export const routerStageLabels: Record<RouterStage, string> = {
   search: 'searchingSamples',
   analysis: 'routerStageAnalysis',
   composition: 'routerStageComposition',
+  preview: 'routerStagePreview',
+  rendering: 'routerStageRendering',
+  scoring: 'routerStageScoring',
   structure: 'routerStageStructure',
   validation: 'routerStageValidation',
   repair: 'routerStageRepair',
@@ -85,7 +88,38 @@ export function isCodeMaintenanceText(text: string): boolean {
 
 export function isCompletionTool(entry: RouterProgress): boolean {
   if (entry.kind !== 'tool') return false;
-  if (entry.toolAction !== undefined) return ['setCode', 'editCode', 'writeScore', 'validate', 'commit', 'validate final draft'].includes(entry.toolAction);
+  if (entry.toolAction !== undefined) return ['setCode', 'editCode', 'writeScore', 'validate', 'commit', 'validate final draft', 'nova-edit', 'nova-score', 'nova-validate'].includes(entry.toolAction);
   // Saved before tool identifiers were carried through Router.
   return isCodeMaintenanceText(entry.title) || /(?:校验|验证|提交|(?:检查|写入|生成|编写).{0,12}(?:代码|草稿)|代码检查|(?:check|validat\w*|writ\w*)\s+(?:the\s+)?(?:strudel|code|draft)|\b(?:validat\w*|commit\w*)\b)/i.test(entry.title);
+}
+
+// Group only consecutive music events. A review must stay after the clip
+// that prompted it, even when another score write follows.
+export function musicGroups(messages: readonly ChatMessage[], start = 0) {
+  type Group = { kind: 'arrangement' | 'review'; entries: RouterProgress[] };
+  const rows = new Map<string, Group | null>();
+  let current: Group | undefined;
+  for (let i = start; i < messages.length; i++) {
+    const { id, routerProgress: entry } = messages[i];
+    if (entry && isCompletionTool(entry)) continue;
+    if (current && entry?.kind === 'plan') {
+      current.entries.push(entry);
+      rows.set(id, null);
+      continue;
+    }
+    const action = entry?.toolAction;
+    const kind = action === 'nova-arrange' ? 'arrangement' : action?.startsWith('nova-review-') ? 'review' : undefined;
+    if (!entry || !kind) {
+      current = undefined;
+      continue;
+    }
+    if (current?.kind === kind) {
+      current.entries.push(entry);
+      rows.set(id, null);
+    } else {
+      current = { kind, entries: [entry] };
+      rows.set(id, current);
+    }
+  }
+  return rows;
 }

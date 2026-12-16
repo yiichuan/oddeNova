@@ -1,5 +1,5 @@
 {
   "extends":"../../music/tsconfig.json",
   "compilerOptions":{"lib":["ES2024","DOM","DOM.Iterable"]},
-  "include":["**/*.ts","../../src/**/*.d.ts","../../scripts/subset-font.d.ts","../../tests/codex-service.test.ts"]
+  "include":["**/*.ts","../../src/**/*.d.ts","../../scripts/subset-font.d.ts","../../tests/codex-service.test.ts","../../tests/codex-score.test.ts"]
 }

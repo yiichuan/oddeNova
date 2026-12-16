@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir, readFile, rename, writeFile, open, realpath, lstat, mkdtemp, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
+import { refresh } from '../../music/workspace/refresh';
 import { init } from '../../music/workspace/init';
 
 export type Entry = {
@@ -101,12 +102,15 @@ export class Project {
       await file.close();
     }
   }
-  async sync(code: string) {
-    if ((await this.code()) !== code) {
-      const temp = join(this.dir, randomUUID() + '.strudel');
-      await writeFile(temp, code, { flag: 'wx' });
-      await rename(temp, this.file);
-    }
+  async replaceCode(code: string) {
+    if (Buffer.byteLength(code) > 2_000_000) throw Error('音乐入口文件过大');
+    const temp = join(this.dir, randomUUID() + '.strudel');
+    await writeFile(temp, code, { flag: 'wx', mode: 0o600 });
+    await rename(temp, this.file);
+  }
+  async sync(code: string, locale?: 'zh' | 'en') {
+    await refresh(this.cwd, this.dir, locale);
+    if ((await this.code()) !== code) await this.replaceCode(code);
     return this.snapshot('Sync editor before turn');
   }
   async snapshot(label: string) {
@@ -122,6 +126,8 @@ export class Project {
     await this.git('add', '-A', '--', '.');
     await this.git('restore', '--source=' + hash, '--staged', '--worktree', '--', '.');
     await this.git('update-ref', 'HEAD', hash);
+    // A rewind can restore a pre-migration snapshot before thread/resume.
+    await refresh(this.cwd, this.dir);
     return this.code();
   }
 }

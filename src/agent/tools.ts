@@ -12,7 +12,6 @@ import { applyScoreEdits, type ScoreEdits } from './score-edits';
 import { describeEditTargets } from './score-layout';
 import { codeTopComment, parseScore } from './parser';
 import { analyzeScore, trackViewIssues, type TrackViewIssue } from './score-model';
-import { validateCodeRuntime, validateCodeTranspiler, normalizeCode, inspectTracks } from '../services/strudel';
 import { wrapMiniStrings } from '../lib/mini-string-format';
 import { STACCATO_RATIO, articulationRatio, flatSwingWarning, staccatoWarning, swingIsFlat, swingSlices } from './performance-warnings';
 import { describeCodeWarning, findCodeWarnings } from './code-warnings';
@@ -31,6 +30,9 @@ import { recordScore, type NoteOverride, type ScoreSource } from './score-source
 import { carryOverrides } from './abc-writeback';
 import { describePlacement, lowestAtDownbeats, mergeDownbeats, type SoundingLayers } from './groove';
 import { describeSoundingChanges } from './sounding-diff';
+
+// Keep score editing usable by the local music service without loading WebAudio.
+const audioEngine = () => import('../services/strudel');
 
 export interface AgentState {
   selectedSound?: CandidateSound;
@@ -190,6 +192,7 @@ async function findFailingLayers(code: string, errorMessage: string): Promise<st
   const score = parseScore(code);
   if (score.layers.length < 2) return [];
   const matches: string[] = [];
+  const { validateCodeRuntime } = await audioEngine();
   for (const [index, layer] of score.layers.entries()) {
     const isolated = isolateTrack(code, index);
     if (isolated === null) return [];
@@ -223,6 +226,7 @@ function describeTrackViewIssue(issue: TrackViewIssue, zh: boolean): string {
 }
 
 async function validateCurrentCode(code: string, zh: boolean): Promise<ToolResult> {
+  const { validateCodeRuntime, validateCodeTranspiler } = await audioEngine();
   const runtime = await validateCodeRuntime(code);
   if (!runtime.ok) {
     if (runtime.kind === 'syntax') {
@@ -294,6 +298,7 @@ async function reviewCode(code: string, zh: boolean, inspect: boolean) {
   let previews: Record<string, string> | undefined;
   try {
     const cycles = Math.min(INSPECT_MAX_CYCLES, Math.max(4, getStrudelLoopCycles(code)));
+    const { inspectTracks } = await audioEngine();
     const tracks = await inspectTracks(code, cycles);
     const score = parseScore(code);
     const cps = score.cps != null && score.cps > 0 ? score.cps : 0.5;
@@ -336,6 +341,7 @@ async function validateState(state: AgentState, zh: boolean): Promise<ToolResult
     const selected = state.selectedSound;
     const layers = layersByName(state.code);
     const sameShared = state.baselineShared === sharedCode(state.code);
+    const { inspectTracks } = await audioEngine();
     const tracks = await inspectTracks(state.code, Math.max(1, getStrudelLoopCycles(state.code)));
     const applied = tracks.some(track => track.sounds?.some(played => matchesCandidateSound(played, selected))
       && !(sameShared && layers[track.track] !== undefined
@@ -1082,6 +1088,7 @@ export const TOOLS: ToolDef[] = [
       // code blob, which would bypass setcps and other accumulated edits.
       // Lay out long or multi-line mini-notation as aligned backtick strings,
       // then collapse what remains multi-line so Strudel's evaluator doesn't choke.
+      const { normalizeCode } = await audioEngine();
       const normalized = normalizeCode(wrapMiniStrings(ctx.state.code));
       throw new CommitSignal(normalized);
     },

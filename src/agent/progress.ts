@@ -21,7 +21,7 @@ export interface SessionProgress {
 }
 
 export type RouterStage = 'routing' | 'image' | 'humming' | 'web' | 'webpage' | 'search' | 'analysis'
-  | 'composition' | 'structure' | 'validation' | 'repair' | 'playback' | 'reply';
+  | 'composition' | 'structure' | 'preview' | 'rendering' | 'scoring' | 'validation' | 'repair' | 'playback' | 'reply';
 
 export interface LiveCodeDraft {
   code: string;

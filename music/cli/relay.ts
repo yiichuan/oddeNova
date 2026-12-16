@@ -3,11 +3,15 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 
-// Sandboxed CLI cannot launch a browser. Only text and bounded render options
+// Sandboxed CLI cannot launch a browser. Only notation, code and bounded render options
 // cross this boundary. All file selection and output writes stay in the CLI.
-export async function relay(dir: string, code: string, action: string, duration?: number, start?: number) {
+export async function relay(dir: string, code: string, action: string, duration?: number, start?: number, entry = false) {
+  return request(dir, { code, action, duration, start, entry });
+}
+
+export async function request(dir: string, job: object) {
   const key = join(dir, randomUUID());
-  await writeFile(key + '.tmp', JSON.stringify({ code, action, duration, start }), { flag: 'wx' });
+  await writeFile(key + '.tmp', JSON.stringify(job), { flag: 'wx' });
   await rename(key + '.tmp', key + '.in');
   const deadline = Date.now() + 200000;
   while (Date.now() < deadline) {

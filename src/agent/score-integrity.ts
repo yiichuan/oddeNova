@@ -213,3 +213,8 @@ export function describeIntegrityIssue(issue: IntegrityIssue, zh: boolean): stri
         : `@layer ${issue.track} writes drums directly in Strudel: put the drums in writeScore's drums grid, which the runtime translates, so meter, bars and groove line up with the score and are checked.`;
   }
 }
+
+/** Recognizable pitched patterns and drum hits in a newly added code layer. */
+export function needsNotation(source: string): boolean {
+  return /\b(?:note|n|chord|freq|scale)\s*\(/.test(scan(source).outside) || playsDrums(source);
+}

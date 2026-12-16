@@ -7,7 +7,7 @@ import { t, zh } from '../../lib/i18n';
 import { ChevronRightIcon } from '../icons';
 import { handleExternalLinkClick } from '../../lib/open-external';
 import { MusicText } from './music-text';
-import { isCompletionTool, routerStrategySeconds, type RouterProcess } from './router-progress-display';
+import { musicGroups, isCompletionTool, routerStrategySeconds, type RouterProcess } from './router-progress-display';
 
 const icons = {
   image: Glasses,
@@ -93,7 +93,7 @@ function Disclosure({ kind, label, live = false, children }: {
   children: ReactNode;
 }) {
   return (
-    <details open={live} className="group/router min-w-0 px-2 text-sm text-text-secondary [@media(max-width:460px)]:text-base"
+    <details open={live} className="peer group/router min-w-0 px-2 text-sm text-text-secondary [@media(max-width:460px)]:text-base"
       data-router-progress={kind} data-live-router-progress={live || undefined}>
       <summary
         className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded py-0.5 hover:text-text-primary [&::-webkit-details-marker]:hidden"
@@ -143,6 +143,43 @@ function ProgressList({ kind, label, entries }: { kind: string; label: string; e
   const summaries = [...new Set(entries.map(entry => entry.summary || entry.title))]
     .map(text => /[.!?。！？]$/.test(text) ? text : text + (zh ? '。' : '.'));
   return <div>{disclosure}<ProgressSummary text={summaries.join(zh ? '' : ' ')} /></div>;
+}
+
+export function MusicGroup({ kind, entries, live = false }: {
+  kind: 'arrangement' | 'review'; entries: RouterProgress[]; live?: boolean;
+}) {
+  const last = entries.at(-1)!;
+  if (kind === 'arrangement' && entries.length === 1 && !last.detail)
+    return <RouterProgressView entry={last} live={live} />;
+  const label = kind === 'review' ? t('routerReview') : t('routerArrangement');
+  const summary = kind === 'review'
+    ? last.summary || last.application || last.title
+    : [...new Set(entries.filter(e => e.kind !== 'plan').map(e => e.summary || e.title))].join(' ');
+  return <div data-music-group={kind}>
+    <Disclosure kind={kind} label={label} live={live}>
+      <div className={`${detailClass} space-y-3`}>
+        {entries.map((entry, i) => {
+          if (entry.kind === 'plan') return <p key={i}><MusicText text={entry.title} /></p>;
+          const clip = entry.toolAction === 'nova-review-clip';
+          if (entry.toolAction === 'nova-review-diff') return (
+            <details key={i} className="text-xs">
+              <summary className="cursor-pointer">{entry.title}</summary>
+              <div className="mt-1 font-mono">{entry.detail}</div>
+            </details>
+          );
+          return <div key={i}>
+            <div className="flex items-center gap-1.5 font-medium text-text-primary">
+              {clip && <Ear size={14} className="shrink-0" />}
+              <MusicText text={entry.title} />
+            </div>
+            {entry.application && <div><MusicText text={entry.application} /></div>}
+            {entry.detail && <div><MusicText text={entry.detail} /></div>}
+          </div>;
+        })}
+      </div>
+    </Disclosure>
+    {!live && <div className="peer-open:hidden"><ProgressSummary text={summary} /></div>}
+  </div>;
 }
 
 export default function RouterProgressView({ entry, live = false, durationLabel }: {
@@ -246,9 +283,14 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
   renderNarration: (content: string) => ReactNode;
 }) {
   const progress = process.entries.flatMap(message => message.routerProgress ? [message.routerProgress] : []);
-  const operations = progress.filter(entry => entry.kind === 'operation');
-  const completion = progress.filter(isCompletionTool);
-  const firstOperationId = process.entries.find(message => message.routerProgress?.kind === 'operation')?.id;
+  const groups = musicGroups(process.entries);
+  const operations = progress.filter(entry => entry.kind === 'operation' && !entry.toolAction?.startsWith('nova-'));
+  const completed = progress.filter(isCompletionTool);
+  const completion = groups.size && completed.some(e => e.toolAction === 'nova-validate')
+    ? completed.filter((entry, index) => entry.toolAction === 'commit'
+      || (entry.toolAction === 'nova-validate' && index === completed.findLastIndex(e => e.toolAction === 'nova-validate')))
+    : completed;
+  const firstOperationId = process.entries.find(message => message.routerProgress?.kind === 'operation' && !message.routerProgress.toolAction?.startsWith('nova-'))?.id;
   return (
     <div className="animate-fade-in" style={{
       marginBlockEnd: expanded ? 'var(--spacing-action-expanded-content-gap)' : 'var(--spacing-action-divider-to-body)',
@@ -262,6 +304,9 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
               {renderNarration(content)}
             </div>;
             if (isCompletionTool(entry)) return null;
+            const group = groups.get(id);
+            if (group === null) return null;
+            if (group) return <MusicGroup key={id} {...group} />;
             if (entry.kind === 'operation') {
               if (id !== firstOperationId) return null;
               return <ProgressList key={id} kind="arrangement" label={t('routerArrangement')} entries={operations} />;

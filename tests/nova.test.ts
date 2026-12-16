@@ -1,12 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { excerpt, listenRange, maxSeconds } from '../music/cli/listen';
 import { analyze } from '../music/cli/analyze';
 import { samples } from '../music/cli/samples';
 import { compile } from '../music/cli/score';
-import { init } from '../music/workspace/init';
+import { init, projectInstructions } from '../music/workspace/init';
 import { encodeWav16 } from '../src/lib/wav';
 
 const abc = 'M:4/4\nL:1/8\nQ:1/4=96\nK:C\nV:keys sound=triangle gain=0.3\nC2 E2 G3 z |';
@@ -75,22 +75,36 @@ describe('nova local music tools', () => {
     expect((await samples('search', 'x'.repeat(4096), options)).total).toBe(0);
     await expect(samples('search', '', { ...options, style: 'unknown' })).rejects.toThrow();
   });
-  it('initializes a self-contained project without overwriting existing work', async () => {
+  it('shares read-only knowledge and initializes independent projects without skills', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'nova-'));
     const dir = join(parent, 'song');
     try {
       const result = await init(dir);
       expect(result.functions).toBeGreaterThan(300);
-      const root = join(dir, '.agents/skills');
-      expect(await readdir(root)).toHaveLength(6);
-      for (const name of await readdir(root)) {
-        expect(await readFile(join(root, name, 'SKILL.md'), 'utf8')).toContain('name: ' + name + '\n');
+      const other = join(parent, 'second');
+      const root = result.knowledge;
+      expect((await init(other)).knowledge).toBe(root);
+      for (const song of [dir, other]) {
+        expect(await readdir(song)).not.toContain('.agents');
+        expect(await readFile(join(song, 'AGENTS.md'), 'utf8')).toBe(await projectInstructions());
       }
-      expect(await readFile(join(dir, 'AGENTS.md'), 'utf8')).not.toContain('{{');
-      expect(await readFile(join(root, 'styles/references/city-pop.md'), 'utf8')).toContain('### 配器');
-      expect(await readFile(join(root, 'strudel/references/functions.jsonl'), 'utf8')).toContain(
-        '"name":"stack"',
-      );
+      for (const lang of ['zh', 'en'] as const) {
+        const agent = await projectInstructions(lang);
+        expect(agent).not.toMatch(/\{\{|skills?|技能|\.agents/i);
+        expect(agent).toContain('nova knowledge');
+        const links = [...agent.matchAll(/[a-z-]+\/[a-z-]+\.md/g)].map(m => m[0]);
+        expect(new Set(links.map(link => link.split('/')[0])).size).toBe(6);
+        for (const link of links) {
+          const path = join(root, link);
+          expect((await stat(path)).mode & 0o222).toBe(0);
+          expect(await readFile(path, 'utf8')).not.toMatch(/SKILL\.md|references\/|\bSkill\b/);
+        }
+      }
+      expect(await readFile(join(root, 'styles/city-pop.md'), 'utf8')).toContain('### 配器');
+      expect(await readFile(join(root, 'strudel/functions.jsonl'), 'utf8')).toContain('"name":"stack"');
+      const example = await readFile(join(root, 'notation/example.md'), 'utf8');
+      const [melody, beat] = [...example.matchAll(/~~~\w+\n([^~]+)~~~/g)].map(m => m[1]);
+      expect(compile(melody, beat).tracks).toHaveLength(2);
       await expect(init(dir)).rejects.toThrow(/EEXIST/);
     } finally {
       await rm(parent, { recursive: true, force: true });

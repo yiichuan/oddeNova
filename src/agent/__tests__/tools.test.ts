@@ -776,3 +776,18 @@ describe('strudelDocs', () => {
     expect((await docs({}, makeCtx(''))).ok).toBe(false);
   });
 });
+
+it('keeps the shared score writer independent of browser audio when no audition is requested', async () => {
+  const ctx = makeCtx('');
+  const calls = vi.mocked(validateCodeRuntime).mock.calls.length;
+  const inspections = vi.mocked(inspectTracks).mock.calls.length;
+  const result = await getHandler('writeScore')({
+    plan: { form: [{ name: 'A', bars: 1 }] },
+    abc: 'M:4/4\nL:1/4\nQ:1/4=96\nK:C\nV:lead sound=triangle\nC D E F |',
+  }, ctx);
+  expect(result.ok).toBe(true);
+  expect(ctx.state.scoreSource?.voices.LEAD).toContain('C D E F');
+  expect(ctx.state.intent?.form).toEqual([{ name: 'A', from: 1, to: 1 }]);
+  expect(validateCodeRuntime).toHaveBeenCalledTimes(calls);
+  expect(inspectTracks).toHaveBeenCalledTimes(inspections);
+});

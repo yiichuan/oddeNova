@@ -1,11 +1,12 @@
+import type { ScoreTurn } from './score';
 import type { MusicStep } from '../../src/lib/codex-progress';
 import { mkdtemp, open, readdir, rename, rm, writeFile, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { listenRange } from '../../music/cli/listen';
+import { excerpt, listenRange } from '../../music/cli/listen';
 import { execute } from '../../music/runtime/headless';
 
-async function handle(path: string, signal: AbortSignal, report: (step: MusicStep) => void) {
+async function handle(path: string, signal: AbortSignal, report: (step: MusicStep) => void, score?: ScoreTurn) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const job = await (async () => {
     try {
@@ -17,6 +18,14 @@ async function handle(path: string, signal: AbortSignal, report: (step: MusicSte
     }
   })();
   const { code, action, duration, start } = job;
+  if (action === 'score' && score) {
+    try {
+      return { result: await score.command(job.input) };
+    } catch (error) {
+      report({ type: 'musicStep', action: 'failed', repair: job.input?.mode === 'write' });
+      throw error;
+    }
+  }
   if (
     typeof code !== 'string' ||
     !['validate', 'render', 'inspect', 'listen'].includes(action) ||
@@ -26,23 +35,34 @@ async function handle(path: string, signal: AbortSignal, report: (step: MusicSte
   const listen = action === 'listen';
   if (listen && (typeof start !== 'number' || typeof duration !== 'number')) throw Error('无效的试听范围');
   const end = listen ? listenRange(start, duration) : duration;
-  const { result, wav } = await execute(code, listen ? 'render' : action, end, signal).catch((error) => {
-    report({ type: 'musicStep', action: 'failed' });
+  const audition = listen && score ? await score.auditions.begin(code, start, duration, job.purpose) : undefined;
+  const run = async () => {
+    if (listen && score && job.entry === true) await score.checkEntry(code);
+    if (action === 'validate' && score && job.entry === true) await score.checkEntry(code);
+    report({ type: 'musicStep', action, started: true, ...audition?.meta });
+    return execute(code, listen ? 'render' : action, end, signal);
+  };
+  const { result, wav } = await run().catch(error => {
+    report({ type: 'musicStep', action: 'failed', repair: action === 'validate' });
     throw error;
   });
+  const audio = audition && wav ? 'data:audio/mpeg;base64,' + excerpt(wav, start, duration).toString('base64') : undefined;
+  if (audio) audition?.rendered(audio);
   const stats = result as { seconds: number; requestedSeconds?: number; cycles: number; tracks?: unknown[] };
   report({
     type: 'musicStep',
     action,
+    ...audition?.meta,
     start: listen ? start : undefined,
     seconds: listen ? duration : (stats.requestedSeconds ?? stats.seconds),
     cycles: listen || action === 'render' ? undefined : stats.cycles,
     tracks: stats.tracks?.length,
   });
+  if (audio) return { result: { audio } };
   return { result, wav: wav?.toString('base64') };
 }
 
-export async function audioQueue(cwd: string, report: (step: MusicStep) => void) {
+export async function audioQueue(cwd: string, report: (step: MusicStep) => void, score?: ScoreTurn) {
   const dir = await mkdtemp(join(dirname(cwd), 'audio-'));
   const controller = new AbortController();
   let busy: Promise<void> | undefined;
@@ -50,7 +70,7 @@ export async function audioQueue(cwd: string, report: (step: MusicStep) => void)
     const name = (await readdir(dir)).find((x) => /^[a-f0-9-]{36}\.in$/.test(x));
     if (!name) return;
     const key = join(dir, name.slice(0, -3));
-    const response = await handle(key + '.in', controller.signal, report).catch((e) => ({
+    const response = await handle(key + '.in', controller.signal, report, score).catch((e) => ({
       error: e.message,
     }));
     await unlink(key + '.in');

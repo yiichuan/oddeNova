@@ -680,7 +680,10 @@ describe('local Codex turns', () => {
       const events = [
         { type: 'started', turnId, threadId: 'thread' },
         { type: 'activity', kind: 'commandExecution', stage: 'started', command: 'nova samples private' },
-        { type: 'candidate', token: 'ticket', changed, code: changed ? 'NEW' : editor, answer: '音乐' },
+        { type: 'musicStep', action: 'samples' },
+        { type: 'candidate', token: 'ticket', changed, code: changed ? 'NEW' : editor, answer: '音乐',
+          intent: { form: [{ name: 'A', from: 1, to: 4 }] }, layerNotes: { KEYS: '电钢' },
+          scoreSource: { header: {}, voices: {}, generated: {} }, suggestions: ['加鼓'] },
         ...(mode === 'lost' ? [] : [{ type: 'completed', messageId, turnId, changed, revisionId: changed ? 'rev-' + webTurnId : null }]),
       ];
       return new Response(events.map(e => JSON.stringify(e)).join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } });
@@ -699,7 +702,11 @@ describe('local Codex turns', () => {
     const { routes, router, deps, progress } = await simulate('music');
     expect(routes).toEqual(['turn', 'accept']);
     expect(progress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'router_progress' }));
-    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ code: 'NEW', summary: '音乐' }), expect.any(Function));
+    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({
+      code: 'NEW', summary: '音乐', completionTitle: t('agentRevisionSaved'), layerNotes: { KEYS: '电钢' },
+      intent: { form: [{ name: 'A', from: 1, to: 4 }] }, suggestions: ['加鼓'],
+      scoreSource: { header: {}, voices: {}, generated: {} },
+    }), expect.any(Function));
     expect(deps.play).toHaveBeenCalledOnce();
     expect(router.updateReceipt).toHaveBeenCalled();
   });

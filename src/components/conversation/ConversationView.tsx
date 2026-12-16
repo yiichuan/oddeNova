@@ -1,5 +1,5 @@
-import RouterProgressView, { ActionProcessHeader, RouterProcessView } from './RouterProgressView';
-import { groupRouterProcess, isCodeMaintenanceText, isCompletionTool, routerStageLabels, routerStrategySeconds } from './router-progress-display';
+import RouterProgressView, { MusicGroup, ActionProcessHeader, RouterProcessView } from './RouterProgressView';
+import { musicGroups, groupRouterProcess, isCodeMaintenanceText, isCompletionTool, routerStageLabels, routerStrategySeconds } from './router-progress-display';
 import type { LiveRouterProgress } from '../../agent/progress';
 import MessageImages from './MessageImages';
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
@@ -1252,6 +1252,11 @@ export default function ConversationView({
         if (!turnJustStarted && !preEl && status.height > 0 && status.top - viewportTop >= 48) {
           target = Math.max(target, Math.min(bottomPin, el.scrollTop));
         }
+        // The turn filler reserves a viewport for the opening prompt. Keep
+        // context above a short status when the live rows wrap or collapse.
+        if (!preEl && !liveReply && el.querySelector('[data-music-group], [data-live-router-progress="strategy"]')) {
+          target = Math.min(target, Math.max(0, statusTop - el.clientHeight * 0.82));
+        }
         const moving = liveStatusContentRef.current;
         if (moving) {
           const contentTop = statusTop + moving.offsetTop;
@@ -1585,6 +1590,8 @@ export default function ConversationView({
   const liveStatusLabel = batch.operation
     ?? (stage ? t(routerStageLabels[stage])
       : isSearchingSamples ? t('searchingSamples') : liveStatus?.content ?? t('thinking'));
+  const liveMusic = useMemo(() => isLoading ? musicGroups(messages, lastUserIndex + 1) : undefined,
+    [messages, isLoading, lastUserIndex]);
   const routerProcess = useMemo(
     () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),
     [messages, isLoading, lastUserIndex],
@@ -1832,6 +1839,9 @@ export default function ConversationView({
             const live = isLoading && messageIndex > lastUserIndex;
             if (live && (isCompletionTool(msg.routerProgress)
               || (msg.routerProgress.kind !== 'operation' && isCodeMaintenanceText(msg.routerProgress.title)))) return null;
+            const group = liveMusic?.get(msg.id);
+            if (group === null) return null;
+            if (group) return <MusicGroup key={msg.id} {...group} live />;
             const duration = routerStrategySeconds(msg.routerProgress);
             return <RouterProgressView key={msg.id} entry={msg.routerProgress}
               live={live}
