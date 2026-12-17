@@ -47,7 +47,7 @@ export function userWebUrls(text: string): string[] {
 }
 
 export interface WebSearchAttempt {
-  backend: 'openrouter' | 'deepseek';
+  backend: 'gateway' | 'deepseek';
   model: string;
   outcome: 'completed' | 'failed' | 'skipped';
   durationMs: number;

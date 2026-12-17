@@ -5,11 +5,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebSearchResponse } from '../../shared/web-reader';
 import handler from '../../api/official/v1/tools/web-reader';
 import { authenticateUser } from '../../server/session-utils';
-import { takeOpenRouterRequest } from '../../server/console-store';
+import { takeAiGatewayRequest } from '../../server/console-store';
 import { searchWeb, SearchFailure } from '../../server/web-search';
 
 vi.mock('../../server/session-utils', () => ({ authenticateUser: vi.fn() }));
-vi.mock('../../server/console-store', () => ({ readConsoleSettings: vi.fn().mockResolvedValue(undefined), takeOpenRouterRequest: vi.fn() }));
+vi.mock('../../server/console-store', () => ({ readConsoleSettings: vi.fn().mockResolvedValue(undefined), takeAiGatewayRequest: vi.fn() }));
 vi.mock('../../server/web-search', async importOriginal => ({
   ...await importOriginal<typeof import('../../server/web-search')>(), searchWeb: vi.fn(),
 }));
@@ -27,7 +27,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(authenticateUser).mockResolvedValue({ user: { id: 'owner-1' } } as
     NonNullable<Awaited<ReturnType<typeof authenticateUser>>>);
-  vi.mocked(takeOpenRouterRequest).mockResolvedValue(true);
+  vi.mocked(takeAiGatewayRequest).mockResolvedValue(true);
 });
 
 describe('web reader search action', () => {
@@ -42,7 +42,7 @@ describe('web reader search action', () => {
       });
     }
     expect(searchWeb).not.toHaveBeenCalled();
-    expect(takeOpenRouterRequest).not.toHaveBeenCalled();
+    expect(takeAiGatewayRequest).not.toHaveBeenCalled();
   });
 
   it('normalizes search input and charges the authenticated user for the primary request', async () => {
@@ -54,8 +54,8 @@ describe('web reader search action', () => {
     await expect(request({ action: 'search', query: ' Topic ', allowedDomains: ['Example.ORG', 'example.org'] }))
       .resolves.toEqual({ status: 200, body: result });
     expect(searchWeb).toHaveBeenCalledWith(expect.objectContaining({ query: 'Topic', allowedDomains: ['example.org'] }));
-    expect(takeOpenRouterRequest).toHaveBeenCalledOnce();
-    expect(takeOpenRouterRequest).toHaveBeenCalledWith('owner-1', expect.any(Number));
+    expect(takeAiGatewayRequest).toHaveBeenCalledOnce();
+    expect(takeAiGatewayRequest).toHaveBeenCalledWith('owner-1', expect.any(Number));
   });
 
   it('returns an account error with the attempt details', async () => {

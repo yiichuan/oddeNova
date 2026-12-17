@@ -10,7 +10,7 @@
 // real tools and loop, thinking in writing rounds at medium effort. The brief
 // carries the user's words unchanged (no Router), so the prompt version is the
 // only difference between arms. Session and sample search run on
-// DeepSeek-V4.1-Flash through OpenRouter (OPENROUTER_API_KEY in .env.local).
+// DeepSeek-V4.1-Flash through AI Gateway (AI_GATEWAY_API_KEY in .env.local).
 // Output: scripts/eval/real/score-first/out/<label>/ with blind clip ids, a
 // listening sheet with strudel.cc links, metrics.md and key.json (read after
 // listening).
@@ -33,15 +33,15 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
 const MODEL = 'deepseek/deepseek-v4.1-flash-1017';
-const openrouter = { baseUrl: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' };
+const gateway = { baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: process.env.AI_GATEWAY_API_KEY || '' };
 const versions = (process.env.EVAL_VERSIONS || 'v34,v35').split(',').map(v => v.trim()).filter(Boolean);
 const task = process.env.EVAL_TASK || '写一首 16 秒的钢琴曲，主题是“乐园”';
 const runsPerVersion = Math.max(1, Number(process.env.EVAL_RUNS) || 3);
 const label = process.env.EVAL_LABEL || `prompt-ab-${versions.join('-')}-${new Date().toISOString().slice(0, 10)}`;
-const enabled = process.env.EVAL_REAL === '1' && Boolean(openrouter.apiKey);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(gateway.apiKey);
 
 type PromptVersion = { AGENT_SYSTEM_PROMPT_OPENAI: (persona: string, name: string) => string; PLAN_SHAPE?: PlanShape };
 const promptModules = import.meta.glob<PromptVersion>('../../../src/prompts/versions/v*.ts');
@@ -91,7 +91,7 @@ async function runSession(version: string, take: number): Promise<Omit<Run, 'id'
   let retries = 0;
   let plan: unknown;
   let lastWriteScore: string | undefined;
-  const base = createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 65536, openrouterReasoning: { effort: 'medium' } });
+  const base = createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 65536, gatewayReasoning: { effort: 'medium' } });
   const music: LLMCaller = {
     async chatWithTools(messages, ...rest) {
       const answers = messages.filter((message: ChatMsg) => message.role === 'tool' && message.name === 'writeScore');
@@ -130,7 +130,7 @@ async function runSession(version: string, take: number): Promise<Omit<Run, 'id'
       ...await promptVersion(version),
       delegated: true,
       llm: music,
-      sampleSearch: createSampleRetriever(createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 8000, openrouterReasoning: { effort: 'low' } })),
+      sampleSearch: createSampleRetriever(createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 8000, gatewayReasoning: { effort: 'low' } })),
       enableThinking: true,
       thinkingRounds: 'writing',
       thinkingLevel: 'medium',

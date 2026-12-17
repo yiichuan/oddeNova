@@ -13,7 +13,7 @@ import { understandHumming } from './music-understanding';
 /**
  * Reads the melody of one hummed take from its recording on this device. The
  * frame measurements are made here and a model reads them into notes: GPT-6.2
- * Sol on OpenRouter by default, DeepSeek when OpenRouter cannot answer (the
+ * Sol on AI Gateway by default, DeepSeek when AI Gateway cannot answer (the
  * official route decides; see server/official-model-route.ts). Qwen hears the
  * recording meanwhile and describes the style. A take read before is returned
  * as it is.

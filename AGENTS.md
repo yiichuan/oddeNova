@@ -132,9 +132,9 @@ Key modules:
   `api/official/v1/chat/completions.ts` (Vercel serverless / Vite dev
   middleware) using a server-side key; a request naming its role
   (`?role=session`) goes to the model `OFFICIAL_<ROLE>_MODEL` sets
-  (`server/official-model-route.ts`), on DeepSeek or OpenRouter; the
+  (`server/official-model-route.ts`), on DeepSeek or AI Gateway; the
   administrators' console at `/console` (`server/model-console.ts`, settings in
-  Supabase) sets the same and the OpenRouter limits, and wins over the
+  Supabase) sets the same and the AI Gateway limits, and wins over the
   variables. Kimi's `/api/kimi/v1/chat/completions`
   route rewrites to that shared Vercel function with the Moonshot provider
   selected; Vite dev middleware handles it locally and forwards the user's

@@ -11,7 +11,7 @@ import { SESSION_EXECUTION_PROMPT } from '../../../src/prompts/session-execution
 import { createOpenAICaller } from './openai-caller';
 
 if (existsSync('.env.local')) process.loadEnvFile('.env.local');
-const key = process.env.OPENROUTER_API_KEY;
+const key = process.env.AI_GATEWAY_API_KEY;
 
 function baselineSessionPrompt(ref: string): string {
   const path = 'src/prompts/session-execution.ts';
@@ -47,9 +47,9 @@ it.runIf(process.env.EVAL_REAL === '1' && Boolean(key))('compares an incorrect R
     const calls: string[] = [];
     const result = await runAgentLoop({
       llm: createOpenAICaller({
-        baseUrl: 'https://openrouter.ai/api/v1', apiKey: key!,
+        baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: key!,
         model: process.env.EVAL_MODEL ?? 'deepseek/deepseek-v4.1-flash',
-        temperature: 0, maxTokens: 2500, openrouterReasoning: { effort: 'low' },
+        temperature: 0, maxTokens: 2500, gatewayReasoning: { effort: 'low' },
       }),
       initialCode, instruction: JSON.stringify(input), delegated: true, locale: 'en',
       systemPrompt: `${basePrompt}\n${executionPrompt}`,

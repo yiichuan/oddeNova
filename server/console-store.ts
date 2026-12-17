@@ -1,10 +1,11 @@
-// The model console's settings and the OpenRouter usage count, in Supabase
+import { gatewayProviders, normalizeGatewaySpec } from './ai-gateway.js';
+// The model console's settings and the AI Gateway usage count, in Supabase
 // (supabase/migrations/*_official_model_console.sql), reached only with the
 // service-role key and only from this module.
 //
 // A deployment without the key or the tables keeps working: settings read as
 // empty, so every role falls back to its environment variable, and usage is
-// not counted (the OpenRouter key's own spending limit still applies).
+// not counted (the AI Gateway key's own spending limit still applies).
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { OFFICIAL_ROLES, type OfficialRole } from './official-model-route.js';
@@ -25,9 +26,9 @@ export interface RoleSetting {
 export interface ConsoleSettings {
   models: Partial<Record<ConsoleRole, RoleSetting>>;
   visionFallbacks?: Partial<Record<VisionRole, RoleSetting>>;
-  /** OpenRouter calls one user may make in a UTC day. */
+  /** AI Gateway calls one user may make in a UTC day. */
   dailyRequests?: number;
-  /** The most output tokens one OpenRouter call may ask for. */
+  /** The most output tokens one AI Gateway call may ask for. */
   maxTokens?: number;
   /** When and by whom each key was last written. */
   changes: Record<string, { at: string; by?: string }>;
@@ -69,9 +70,11 @@ function positive(value: unknown): number | undefined {
 function roleSetting(value: unknown, allowed: RegExp): RoleSetting | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { model, providers } = value as Record<string, unknown>;
-  if (typeof model !== 'string' || !allowed.test(model)) return undefined;
+  if (typeof model !== 'string') return undefined;
+  const normalized = normalizeGatewaySpec(model);
+  if (!allowed.test(normalized)) return undefined;
   const list = Array.isArray(providers) ? providers.filter((item): item is string => typeof item === 'string' && item.length > 0) : [];
-  return { model, ...(list.length && { providers: list }) };
+  return { model: normalized, ...(list.length && { providers: normalized.startsWith('gateway:') ? gatewayProviders(list) : list }) };
 }
 
 /** The settings as stored, read at most every 30 seconds; empty when they cannot be read. */
@@ -102,7 +105,7 @@ export async function readConsoleSettings({ fresh = false } = {}): Promise<Conso
       if (role && setting) (settings.visionFallbacks ??= {})[role] = setting;
     } else {
       const role = [...OFFICIAL_ROLES, ...VISION_ROLES].find(item => SETTING_KEYS.model(item) === key);
-      const setting = role && roleSetting(row.value, role === 'image' ? /^openrouter:\S+$/ : /^(openrouter|deepseek):\S+$/);
+      const setting = role && roleSetting(row.value, role === 'image' ? /^gateway:\S+$/ : /^(gateway|deepseek):\S+$/);
       if (role && setting) settings.models[role] = setting;
     }
   }
@@ -123,11 +126,11 @@ export async function writeConsoleSetting(key: string, value: unknown, userId: s
 }
 
 /**
- * Counts one OpenRouter call for the user, unless today's limit is reached.
+ * Counts one AI Gateway call for the user, unless today's limit is reached.
  * True when the call may go ahead. Without a store nothing can be counted, so
  * the call goes ahead; when the store fails, it does not.
  */
-export async function takeOpenRouterRequest(userId: string, limit: number): Promise<boolean> {
+export async function takeAiGatewayRequest(userId: string, limit: number): Promise<boolean> {
   if (limit <= 0) return false;
   const supabase = consoleClient();
   if (!supabase) return true;
@@ -136,7 +139,7 @@ export async function takeOpenRouterRequest(userId: string, limit: number): Prom
   });
   // A store that is there but fails says nothing about the limit: the call goes to DeepSeek instead.
   if (error) {
-    console.warn('[console] OpenRouter usage could not be counted', { code: error.code });
+    console.warn('[console] AI Gateway usage could not be counted', { code: error.code });
     return false;
   }
   return data === true;

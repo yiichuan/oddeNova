@@ -14,7 +14,7 @@ Check the fundamental against the spacing and integer ratios of spectral peaks, 
 Start with the onset table. At each candidate, inspect nearby frames for renewed sound and use supported attacks as note boundaries, including attacks at the same pitch during continuous voicing. Keep a continuous slide or vibrato together unless an independent attack or a sustained new pitch supports a boundary.
 Follow the lead voice through overlapping sound. When its pitch or boundary is ambiguous, choose the interpretation best supported by nearby frames and mark that note uncertain. Leave breath and silence out of the melody.`;
 
-/** For the model that reads the measurements: GPT-6.2 Sol on OpenRouter by default, DeepSeek when it cannot answer. */
+/** For the model that reads the measurements: GPT-6.2 Sol on AI Gateway by default, DeepSeek when it cannot answer. */
 export const HUMMING_TRANSCRIPTION_INSTRUCTIONS = `Transcribe the lead humming voice for the music agent. Preserve sung pitches, attacks and timing.
 ${EVIDENCE_GUIDE}`;
 

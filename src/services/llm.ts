@@ -314,7 +314,7 @@ export type CallerRole = 'router' | 'session' | 'samples' | 'humming';
 
 /**
  * Per-request options for the official proxy: the role, and the signed-in
- * user's token, which a role routed to OpenRouter requires.
+ * user's token, which a role routed to AI Gateway requires.
  */
 async function officialRequestOptions(role: CallerRole | undefined): Promise<{ query?: Record<string, string>; headers?: Record<string, string> }> {
   if (getActiveModelConfig().provider !== 'official') return {};
@@ -465,7 +465,7 @@ function createOpenAILLMCaller({ disableDeepSeekThinking = false, role }: { disa
       const toolCallBuffers = new Map<number, { id: string; name: string; args: string }>();
       let streamUsage: ReturnType<typeof openAIUsage> | undefined;
       // The official proxy may send a role to a model other than the one asked
-      // for; each chunk names the model that answered (OpenRouter adds its provider).
+      // for; each chunk names the model that answered.
       let servedBy: ServedBy | undefined;
 
       for await (const chunk of stream) {
