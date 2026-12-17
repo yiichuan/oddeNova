@@ -4,6 +4,7 @@ export { PROMPT_EDITOR_PATH };
 /** Path routing shared by every entry; no UI, audio or storage dependencies. */
 export const LEARN_PATH_PREFIX = '/learn';
 export const LOCAL_TOOLS_PATH = '/local-tools';
+export const CODEX_ENVIRONMENT_PATH = LOCAL_TOOLS_PATH + '/codex-environment';
 export const AGENT_WORKFLOW_PATH = LOCAL_TOOLS_PATH + '/agent-workflow';
 export const CONVERSATION_PREVIEW_PATH = LOCAL_TOOLS_PATH + '/conversation-preview';
 export const CONSOLE_PATH = '/console';

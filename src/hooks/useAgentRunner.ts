@@ -477,7 +477,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       trace,
     };
     const expectedRevisionId = input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id;
-    if (import.meta.env.DEV && deps.codex) {
+    if (deps.codex) {
       const { runCodexTurn } = await import('../services/codex-client');
       codexResult = await runCodexTurn(request, { code: beforeCode, revisionId: expectedRevisionId ?? null }, () => {
         if (!ownsTurn() || signal.aborted) return false;
@@ -696,7 +696,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     setCommitSuggestions: (steps) => setCommitSuggestions(steps),
     clearRollbackPrefill: () => setRollbackPrefill(''),
     getModelConfig: () => {
-      if (cfg.codex) return { provider: 'openai', model: 'codex-local' };
+      if (cfg.codex) return { provider: 'openai', model: import.meta.env.DEV ? 'codex-local' : 'codex-cloud' };
       const c = getActiveModelConfig();
       return { provider: c.provider, model: c.model };
     },

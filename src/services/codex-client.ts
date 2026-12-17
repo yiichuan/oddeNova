@@ -1,3 +1,5 @@
+import { cloudCodex } from '../lib/codex-mode';
+import { codexMaterials, playableAnswer } from './codex-materials';
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
 import { changedPartNotes, draftChanges, musicCommentary, musicStepDetail, type Arrangement, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
 import type { ConversationRequest, ConversationResult } from './llm';
@@ -30,8 +32,9 @@ type Event =
 type Base = { code: string; revisionId: string | null };
 export type CodexResult = { routed: ConversationResult; summary?: string; undo: () => Promise<void> };
 const key = (owner: string | undefined, id: string) => JSON.stringify([owner ?? 'guest', id]);
-const unavailable = () =>
-  zh
+const unavailable = () => cloudCodex
+  ? (zh ? '云端 Codex 无法连接，请在 /console 检查 ChatGPT 登录状态。' : 'Cloud Codex is unavailable. Check your ChatGPT connection at /console.')
+  : zh
     ? '本地 Codex 无法连接，请检查 codex login 和开发服务器终端。'
     : 'Local Codex is unavailable. Check codex login and the dev server terminal.';
 
@@ -49,6 +52,10 @@ function localError(reason: unknown) {
   if (reason === busy) return Error(t('agentTurnChangedInAnotherTab'));
   if (typeof reason === 'string' && /编辑器版本已变化|确认标识已失效|消息已处理/.test(reason))
     return Error(t('agentRevisionStale'));
+  if (cloudCodex && reason === 'chatgpt_required')
+    return Error(zh ? '请在 /console 连接 ChatGPT 后再创作。' : 'Connect ChatGPT at /console before composing.');
+  if (cloudCodex && typeof reason === 'string' && reason !== 'codex_unavailable')
+    return Error(zh ? '云端 Codex 未能完成本轮，请重试。' : 'Cloud Codex could not complete this turn. Please retry.');
   if (reason === 'codex_unavailable' || !reason) return Error(unavailable());
   return Error(
     zh ? '本地 Codex 未能完成本轮，请重试。' : 'Local Codex could not complete this turn. Please retry.',
@@ -56,7 +63,9 @@ function localError(reason: unknown) {
 }
 
 async function post(route: string, body: object, signal = AbortSignal.timeout(120000)) {
-  const response = await fetch('/api/local/codex/' + route, {
+  const response = cloudCodex
+    ? await (await import('./cloud-codex')).cloudPost(route, body, signal)
+    : await fetch('/api/local/codex/' + route, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Nova-Client': 'studio' },
     body: JSON.stringify(body),
@@ -205,6 +214,9 @@ function createProgress(request: ConversationRequest, base: Base) {
       return;
     }
     const labels: Record<MusicStep['action'], string> = {
+      web: zh ? '联网搜索' : 'Web search',
+      webpage: zh ? '查阅网页' : 'Read web page',
+      piece: zh ? '查询作品' : 'Read the piece',
       style: zh ? '查阅风格资料' : 'Read the style guide',
       samples: zh ? '检索音色库' : 'Searched the sound library',
       score: zh ? '转译乐谱' : 'Compiled the score',
@@ -219,6 +231,17 @@ function createProgress(request: ConversationRequest, base: Base) {
     const { action } = event;
     // A still-running service can send retired help and reference events.
     if (!Object.hasOwn(labels, action)) return;
+    if (action === 'web' || action === 'webpage' || action === 'piece') {
+      stage(event.started ? (action === 'piece' ? 'analysis' : action) : phase);
+      if (!event.started) {
+        const url = action === 'webpage' && event.purpose && /^https?:\/\//i.test(event.purpose) ? event.purpose : undefined;
+        send?.({ kind: 'router_progress', entry: {
+          kind: 'tool', title: labels[action], toolAction: action === 'web' ? 'webSearch' : action === 'webpage' ? 'readWebPage' : 'nova-inspect',
+          detail: url ? undefined : event.purpose, sources: url ? [{ title: url.slice(0, 200), url }] : undefined,
+        } });
+      }
+      return;
+    }
     if (action === 'failed' && event.repair) repairing = true;
     if (action === 'validate' && !event.started) repairing = false;
     if (event.started) {
@@ -297,9 +320,10 @@ export async function runCodexTurn(
   const { ref, signal } = request;
   const ids = { sessionId: key(request.ownerKey, ref.sessionId), messageId: ref.messageId };
   signal.throwIfAborted();
-  if (request.images?.length || request.humming)
-    throw Error(zh ? '本地 Codex 暂只支持文字。' : 'Local Codex currently supports text only.');
+  const media = await codexMaterials(request);
+  signal.throwIfAborted();
   const input = {
+    ...media,
     ...ids,
     ...base,
     locale: zh ? 'zh' : 'en',
@@ -327,7 +351,7 @@ export async function runCodexTurn(
   };
   signal.addEventListener('abort', stop, { once: true });
   const progress = createProgress(request, base);
-  request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
+  request.onProgress?.({ kind: 'router_stage', stage: media.recordings.length ? 'humming' : media.images.length ? 'image' : 'routing' });
   try {
     const stream = await post(
       'turn',
@@ -337,11 +361,19 @@ export async function runCodexTurn(
     streamReady = true;
     if (stopped) cancel();
     for await (const event of readEvents(stream)) {
-      if (event.type === 'started') nativeId = event.turnId;
+      if (event.type === 'started') {
+        nativeId = event.turnId;
+        for (const [toolAction, count, title] of [
+          ['readImage', media.images.length, zh ? '接收图片' : 'Received images'],
+          ['readHumming', media.recordings.length, zh ? '接收哼唱' : 'Received recordings'],
+        ] as const) {
+          if (count) request.onProgress?.({ kind: 'router_progress', entry: { kind: 'tool', toolAction, title: title + ' × ' + count } });
+        }
+      }
       if (event.type === 'error') throw localError(event.error);
       if (event.type === 'candidate') {
         if (candidate || !nativeId) throw Error(unavailable());
-        candidate = { ...event, answer: withoutMusicPreviewLinks(event.answer) };
+        candidate = { ...event, answer: await playableAnswer(withoutMusicPreviewLinks(event.answer)) };
         if (stopped || !canAccept()) {
           stale = true;
           stop();

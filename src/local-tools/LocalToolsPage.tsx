@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AGENT_WORKFLOW_PATH, CONVERSATION_PREVIEW_PATH, PROMPT_EDITOR_PATH, isLoopbackHost } from '../lib/routes';
+import { AGENT_WORKFLOW_PATH, CODEX_ENVIRONMENT_PATH, CONVERSATION_PREVIEW_PATH, PROMPT_EDITOR_PATH, isLoopbackHost } from '../lib/routes';
 import './local-tools.css';
 
 type PromptVersions = { versions: string[]; active: string | null };
@@ -25,6 +25,10 @@ const tools = [
     href: '/local-tools/prompt-compare',
   },
   ...(isLoopbackHost(window.location.hostname) ? [{
+    title: 'Codex Agent 运行环境',
+    description: '浏览会话文件、共享知识库和工具，查看 Codex 运行信息。',
+    href: CODEX_ENVIRONMENT_PATH,
+  }, {
     title: '双 Agent 工作流',
     description: '发送真实测试消息，对照对话、路由决策和音乐执行记录。',
     href: AGENT_WORKFLOW_PATH,

@@ -27,7 +27,7 @@ export function consoleAdmins(env: Record<string, string | undefined> = process.
   return new Set((env.CONSOLE_ADMIN_USER_IDS ?? '').split(',').map(item => item.trim()).filter(Boolean));
 }
 
-async function admin(req: VercelRequest): Promise<{ id: string } | 'unavailable' | null> {
+export async function admin(req: VercelRequest): Promise<{ id: string } | 'unavailable' | null> {
   const admins = consoleAdmins();
   if (!admins.size) return null;
   try {

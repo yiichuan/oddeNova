@@ -1,6 +1,7 @@
 import {
   strudelService as engine,
   inspectTracks,
+  soundingEvents,
   validateCodeRuntime,
   validateCodeTranspiler,
 } from '../../src/services/strudel';
@@ -48,6 +49,11 @@ async function run(code: string, action: string, duration?: number) {
   await initialize();
   const stats = await check(code);
   if (action === 'validate') return stats;
+  if (action === 'piece') {
+    const bars = Math.max(1, Math.ceil(stats.cycles));
+    return { bars, layers: await soundingEvents(code, bars) };
+  }
+  if (action === 'verifySound') return { ...stats, tracks: await inspectTracks(code, Math.max(1, stats.cycles)) };
   if (action === 'inspect') {
     const inspectedCycles = Math.min(64, stats.cycles);
     return { ...stats, inspectedCycles, tracks: await inspectTracks(code, inspectedCycles) };

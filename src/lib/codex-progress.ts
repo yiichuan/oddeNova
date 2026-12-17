@@ -4,6 +4,9 @@ import { normalizeTrack } from '../agent/score-integrity';
 export type MusicStep = {
   type: 'musicStep';
   action:
+    | 'web'
+    | 'webpage'
+    | 'piece'
     | 'style'
     | 'samples'
     | 'score'

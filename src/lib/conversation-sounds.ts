@@ -32,6 +32,10 @@ export function hasCandidateSoundMarker(text: string): boolean {
   return candidateSoundMarker.test(text);
 }
 
+export function candidateSoundIds(text: string): string[] {
+  return Array.from(text.matchAll(candidateSoundMarker), m => m[2]).filter(isValidCandidateSoundId);
+}
+
 export function containsCandidateSoundId(text: string, id: string): boolean {
   for (const match of text.matchAll(candidateSoundMarker)) {
     if (match[2] === id) return true;

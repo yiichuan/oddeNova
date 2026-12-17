@@ -1,6 +1,7 @@
+import { materials } from './materials';
 import { isPieceIntent } from '../../src/agent/piece-form';
 import { isScoreSource } from '../../src/agent/score-source-schema';
-import { createServer, type IncomingMessage } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { MissingProject } from './project';
@@ -12,7 +13,8 @@ async function read(req: IncomingMessage) {
   let size = 0;
   for await (const part of req) {
     size += part.length;
-    if (size > 6_000_000) throw Error('消息过长');
+    // Ten 2 MiB JPEGs and eight 31s mono WAVs, base64 encoded, plus the original 6 MB score budget.
+    if (size > (req.url === '/turn' ? 43_000_000 : 6_000_000)) throw Error('消息过长');
     buffers.push(part);
   }
   const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
@@ -25,9 +27,11 @@ async function read(req: IncomingMessage) {
   return {
     field,
     score: () => {
+      const attachments = materials(body);
+      if (!attachments.images.length && !attachments.recordings.length) field('text', 100000);
       if (body.intent !== undefined && !isPieceIntent(body.intent)) throw Error('无效曲式');
       if (body.scoreSource !== undefined && !isScoreSource(body.scoreSource)) throw Error('无效谱子');
-      return { intent: body.intent, scoreSource: body.scoreSource };
+      return { ...attachments, intent: body.intent, scoreSource: body.scoreSource };
     },
     optional: (name: string) => (body[name] === undefined ? undefined : field(name)),
     revision: () => (body.revisionId === null ? null : field('revisionId')),
@@ -35,7 +39,10 @@ async function read(req: IncomingMessage) {
 }
 
 // A trusted local proxy (phase 4) owns this capability. Never hand it to browser code.
-export async function listen(service: MusicService, port = 0, token = randomBytes(32).toString('hex')) {
+export async function listen(
+  service: MusicService, port = 0, token = randomBytes(32).toString('hex'),
+  gate?: (path: string, res: ServerResponse) => Promise<boolean>,
+) {
   if (token.length < 32) throw Error('本机服务密钥过短');
   const server = createServer(async (req, res) => {
     if (req.headers.origin || req.headers.host !== host || req.headers.authorization !== 'Bearer ' + token) {
@@ -50,6 +57,7 @@ export async function listen(service: MusicService, port = 0, token = randomByte
         res.writeHead(405).end();
         return;
       }
+      if (gate && !(await gate(req.url ?? '', res))) return;
       const { field, revision, optional, score } = await read(req);
       const sessionId = field('sessionId');
       if (req.url === '/status') {
@@ -85,7 +93,7 @@ export async function listen(service: MusicService, port = 0, token = randomByte
             locale: optional('locale') === 'en' ? 'en' as const : 'zh' as const,
             sessionId,
             messageId,
-            text: field('text', 100000),
+            text: field('text', 100000, true),
             webTurnId: optional('webTurnId'),
             code: field('code', 2000000, true),
             revisionId: revision(),

@@ -1,7 +1,30 @@
+import { agentTools } from '../../shared/codex-files';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter, once } from 'node:events';
 import { resolve, dirname } from 'node:path';
+import { lstat, mkdir } from 'node:fs/promises';
+
+export function codexCommand() {
+  // Vercel's non-root user inherits capabilities that bubblewrap refuses.
+  // Drop them before Codex runs, including for every subprocess it starts.
+  const args = ['app-server', '--stdio'];
+  return process.env.NOVA_CHATGPT_ONLY === '1'
+    ? { cmd: '/usr/bin/setpriv', args: ['--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all', '--no-new-privs',
+        resolve(import.meta.dirname, '../../.tools/node_modules/.bin/codex'), ...args] }
+    : { cmd: 'codex', args };
+}
+
+export async function prepareCloudWorkspace(cwd: string) {
+  if (process.env.NOVA_CHATGPT_ONLY !== '1') return;
+  // Give the deny mount a real directory, including on pre-upgrade projects.
+  const path = resolve(cwd, '.codex');
+  try {
+    await mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await lstat(path)).isDirectory()) throw error;
+  }
+}
 
 type Message = Record<string, unknown>;
 type Pending = { resolve: (data: unknown) => void; reject: (err: Error) => void };
@@ -12,13 +35,14 @@ export class Rpc extends EventEmitter {
   private child;
   constructor(cwd: string) {
     super();
-    const bin = resolve(import.meta.dirname, '../../music');
+    const bin = resolve(import.meta.dirname, '../..', agentTools);
     const env = {
       ...process.env,
       PATH: [bin, dirname(process.execPath), process.env.PATH].join(':'),
     } as NodeJS.ProcessEnv;
     delete env.NOVA_TOKEN;
-    this.child = spawn('codex', ['app-server', '--stdio'], { cwd, env });
+    const { cmd, args } = codexCommand();
+    this.child = spawn(cmd, args, { cwd, env });
     const fail = (err: Error) => {
       if (this.failure) return;
       this.failure = err;
@@ -67,15 +91,23 @@ export class Rpc extends EventEmitter {
       this.pending.delete(id);
     }
   }
-  async initialize() {
+  async connect() {
     await this.request('initialize', {
       clientInfo: { name: 'nova_music', version: '1.0' },
       capabilities: { experimentalApi: true },
     });
     this.send({ method: 'initialized', params: {} });
-    const { account } = await this.request<{ account: { type: string } | null }>('account/read', {
+  }
+  async account() {
+    const { account } = await this.request<{ account: { type: string; email?: string; planType?: string } | null }>('account/read', {
       refreshToken: false,
     });
+    return account;
+  }
+  async initialize() {
+    await this.connect();
+    const account = await this.account();
+    if (process.env.NOVA_CHATGPT_ONLY === '1' && account?.type !== 'chatgpt') throw Error('chatgpt_required');
     if (!account || !['chatgpt', 'apiKey'].includes(account.type))
       throw Error('请先使用 codex login 登录 OpenAI');
     return account.type;

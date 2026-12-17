@@ -1263,9 +1263,6 @@ export default function App() {
       images?: ImageAttachment[];
       humming?: HummingAttachment;
     }) => {
-      if (codexMode && (options?.images?.length || options?.humming)) {
-        throw new Error(zh ? '本地 Codex 暂只支持文字。' : 'Local Codex currently supports text only.');
-      }
       if (isDemoMode() && activeSet[demoStep]?.prompt === text) {
         setDemoStep((s) => s + 1);
       }
@@ -1496,7 +1493,6 @@ export default function App() {
   ]);
 
   const prepareCodexRewind = useCallback(async (messageId: string) => {
-    if (!import.meta.env.DEV) return;
     const session = sessions.currentSession;
     if (!session || !session.messages.some(m => m.id === messageId)) throw new Error(t('agentRevisionStale'));
     const scope = imageScopeRef.current;
@@ -1565,9 +1561,6 @@ export default function App() {
           context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
           const history = conversationHistoryBefore(allMessages, messageId);
 
-          if (codexMode && (allMessages[targetIndex]?.images?.length || allMessages[targetIndex]?.humming)) {
-            throw new Error(zh ? '本地 Codex 暂只支持文字。' : 'Local Codex currently supports text only.');
-          }
           const restored = codexMode ? await prepareCodexRewind(messageId) : undefined;
           const rewound = rewindBeforeMessage(messageId, restored);
           emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
@@ -1605,7 +1598,7 @@ export default function App() {
       if (!rewound) return;
 
       sessions.truncate(messageId);
-      if (!codexMode && rewound.target.humming) {
+      if (rewound.target.humming) {
         void restoreHummingAttachment(rewound.target.humming);
       }
 
@@ -1614,7 +1607,7 @@ export default function App() {
       // cloud round trip: a signed-in user pressed rollback and watched the
       // messages go before their own text arrived to type over.
       setRollbackPrefill(rewound.target.selectedChoice ? '' : rewound.target.content);
-      setRollbackImageDraft({ scope: imageScopeRef.current, images: codexMode ? [] : rewound.target.images ?? [] });
+      setRollbackImageDraft({ scope: imageScopeRef.current, images: rewound.target.images ?? [] });
       setInputFocusTrigger((n) => n + 1);
 
       // The checkpoint still goes out, just not in front of the user. Its
@@ -1625,7 +1618,7 @@ export default function App() {
         void sessions.checkpointSession(currentSessionId);
       }
     },
-    [codexMode, restoreHummingAttachment, sessions, rewindBeforeMessage]
+    [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
 
   const handleRollback = useCallback((messageId: string) => {
@@ -2889,7 +2882,7 @@ export default function App() {
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
               onSendText={handleChatInstruction}
-              humming={!codexMode && !isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onReinitEngine={strudel.reinit}
               prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
@@ -3242,7 +3235,7 @@ export default function App() {
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal
               onSendText={handleChatInstruction}
-              humming={!codexMode && !isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onNewSession={handleNewSession}
               onMoodGenerate={handleMoodInstruction}

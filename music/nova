@@ -1,3 +1,4 @@
 #!/usr/bin/env -S node --disable-warning=DEP0205
 import 'tsx/esm'
-await import('./cli/main.ts')
+const { run } = await import('./cli/main.ts')
+await run(await import('./cli/standalone.ts'))

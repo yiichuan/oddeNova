@@ -1,10 +1,12 @@
+import { homedir } from 'node:os';
+import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
 import { request, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { Plugin } from 'vite';
 
 type Target = { url: string; token: string };
-const routes = new Set(['/turn', '/accept', '/cancel', '/rewind', '/status']);
+const routes = new Set(['/turn', '/accept', '/cancel', '/rewind', '/status', '/environment']);
 const prefix = '/api/local/codex';
 
 function permitted(req: IncomingMessage) {
@@ -20,12 +22,16 @@ function permitted(req: IncomingMessage) {
   );
 }
 
-export function codexProxy(target: () => Promise<Target>) {
+export function codexProxy(target: () => Promise<Target>, project?: string) {
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!req.url?.startsWith(prefix + '/')) return next();
     const path = req.url.slice(prefix.length);
-    if (!permitted(req) || !routes.has(path)) {
+    if (!permitted(req) || (!routes.has(path) && !(project && path === '/files'))) {
       res.writeHead(403).end();
+      return;
+    }
+    if (project && path === '/files') {
+      await serveCodexFiles(req, res, project, join(homedir(), '.oddenova', 'workspaces'));
       return;
     }
     const fail = () => {
@@ -125,7 +131,7 @@ export function localCodex(): Plugin {
           });
         }));
       }
-      server.middlewares.use(codexProxy(start));
+      server.middlewares.use(codexProxy(start, server.config.root));
       server.httpServer?.once('close', () => child?.kill());
     },
   };

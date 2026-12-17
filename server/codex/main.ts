@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { mkdir, symlink, unlink, readlink } from 'node:fs/promises';
 import { MusicService } from './service';
 import { listen } from './http';
+import { AppRuntime, localEnvironment } from './runtime';
 import { Rpc } from './rpc';
 
 const root = join(homedir(), '.oddenova', 'workspaces');
@@ -26,13 +27,20 @@ try {
 }
 try {
   const rpc = new Rpc(root);
+  let login: string;
   try {
-    console.log('Codex 登录方式', await rpc.initialize());
+    login = await rpc.initialize();
+    console.log('Codex 登录方式', login);
   } finally {
     await rpc.close();
   }
-  const service = new MusicService(root);
-  const api = await listen(service, Number(process.env.NOVA_PORT ?? 0), process.env.NOVA_TOKEN);
+  const environment = localEnvironment(root, login);
+  const service = new MusicService(root, { runtime: cwd => new AppRuntime(cwd, environment.opened) });
+  const api = await listen(service, Number(process.env.NOVA_PORT ?? 0), process.env.NOVA_TOKEN, async (path, res) => {
+    if (path !== '/environment') return true;
+    res.end(JSON.stringify(environment.read()));
+    return false;
+  });
   console.log('nova local', api.url);
   if (process.send) process.send({ url: api.url, token: api.token });
   else if (!process.env.NOVA_TOKEN) console.log('本机临时令牌，请勿分享', api.token);

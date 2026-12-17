@@ -1155,14 +1155,15 @@ describe('ChatInput humming recording controls', () => {
   });
 });
 
-it.each([true, false])('marks local Codex and hides unsupported tools (mobile %s)', mobile => {
+it.each([true, false])('shows web and image controls without a provider label in Codex mode (mobile %s)', mobile => {
   const previous = window.location.href;
   window.history.replaceState(null, '', '/?agent=codex');
   mobileState.value = mobile;
   const { container, root } = renderChatInput();
   try {
-    expect(container.querySelector('[data-local-codex]')?.textContent).toContain('Codex');
-    expect(container.querySelector('button[aria-pressed]')).toBeNull();
+    expect(container.textContent).not.toMatch(/本地 Codex|Local Codex/);
+    expect(container.querySelector('button[aria-pressed]')).toBeTruthy();
+    expect(container.querySelector('input[type="file"]')).toBeTruthy();
     expect(container.querySelector('textarea')).toBeTruthy();
   } finally {
     act(() => root.unmount());

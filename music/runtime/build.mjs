@@ -1,3 +1,4 @@
+import { buildAgent } from './build-agent.mjs';
 import { build } from 'vite';
 import { resolve } from 'node:path';
 
@@ -20,3 +21,4 @@ await build({
     lib: { entry: resolve(root, 'music/runtime/browser.ts'), formats: ['es'], fileName: () => 'nova.js' },
   },
 });
+await buildAgent();

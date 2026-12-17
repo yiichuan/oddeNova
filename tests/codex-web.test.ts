@@ -38,7 +38,7 @@ it('isolates the proxy, streams a candidate and rewinds the correct native turn'
   };
   const api = await listen(service as unknown as MusicService);
   const target = vi.fn(async () => api);
-  const proxy = codexProxy(target);
+  const proxy = codexProxy(target, process.cwd());
   const server = createServer((q, s) => void proxy(q, s, () => s.writeHead(404).end()));
   const origin = await serve(server);
   const native = globalThis.fetch;
@@ -47,6 +47,7 @@ it('isolates the proxy, streams a candidate and rewinds the correct native turn'
     for (const [path, extra] of [
       ['turn', { Origin: 'https://example.com' }],
       ['status', { 'X-Nova-Client': '' }],
+      ['files', { Origin: 'https://example.com' }],
       ['unknown', {}],
     ] as const) {
       const response = await native(origin + '/api/local/codex/' + path, {
@@ -55,6 +56,11 @@ it('isolates the proxy, streams a candidate and rewinds the correct native turn'
       });
       expect(response.status).toBe(403);
     }
+    const files = await native(origin + '/api/local/codex/files', {
+      method: 'POST', headers, body: JSON.stringify(['samples', 'guide.json']),
+    });
+    expect(files.headers.get('cache-control')).toBe('no-store');
+    expect(await files.json()).toMatchObject({ content: expect.any(String), truncated: false });
     expect(target).not.toHaveBeenCalled();
     vi.stubGlobal('fetch', (path: string, opts: RequestInit) =>
       native(origin + path, { ...opts, headers: { ...opts.headers, Origin: origin } }),

@@ -112,6 +112,11 @@ async function sendOpenRouter(payload: unknown, key: string): Promise<Response> 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   // The model console's API shares this function (Vercel Hobby allows 12): /api/console rewrites here.
   if (req.query?.resource === 'console') {
+    if (req.query.codex !== undefined) {
+      const { default: handleCodex } = await import('../../../../server/codex-gateway.js');
+      await handleCodex(req, res);
+      return;
+    }
     await handleConsoleRequest(req, res);
     return;
   }

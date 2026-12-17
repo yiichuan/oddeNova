@@ -1,4 +1,3 @@
-import { isCodexMode } from '../../lib/codex-mode';
 import { uploadImage, SIGN_IN_REQUIRED_MESSAGE, type ImageAttachment } from '../../lib/image-attachments';
 import MessageImages from './MessageImages';
 import { rememberUploadedImagePreview } from '../../lib/image-preview-memory';
@@ -200,7 +199,6 @@ export default function ChatInput({
   humming,
   recordingScope,
 }: ChatInputProps) {
-  const codexMode = isCodexMode();
   const [text, setText] = useState('');
   const webSearchEnabled = useSyncExternalStore(subscribeToWebSearchPreference, isWebSearchEnabled);
   const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
@@ -265,7 +263,6 @@ export default function ChatInput({
   const imageCountRef = useRef(0);
   const addImages = async (files: File[]) => {
     if (sendingImages || isLoading || presetLock || isVideoMode || !files.length) return;
-    if (codexMode) { setImageError(zh ? '本地 Codex 暂不支持图片。' : 'Local Codex does not support images yet.'); return; }
     if (!signedIn) { setImageError(''); setImageNeedsSignIn(true); return; }
     if (files.length + imageCountRef.current > MAX_MESSAGE_IMAGES) { setImageError(`每条消息最多 ${MAX_MESSAGE_IMAGES} 张图片`); return; }
     setImageError('');
@@ -1037,12 +1034,7 @@ export default function ChatInput({
           {/* Footer row — attachments and status on the left, send on the right.
               Real layout, always visible regardless of textarea scroll state. */}
           <div className="relative z-20 flex items-center gap-2 px-2 pt-1 pb-2">
-            {codexMode && !presetLock && !isVideoMode && replayValue === undefined && (
-              <span className="ml-2 shrink-0 text-xs font-medium text-brand-accent" data-local-codex>
-                {zh ? '本地 Codex' : 'Local Codex'}
-              </span>
-            )}
-            {!codexMode && !presetLock && !isVideoMode && replayValue === undefined && (
+            {!presetLock && !isVideoMode && replayValue === undefined && (
               <ControlHoverButton
                 label={t('addImage')}
                 disabled={sendingImages || inputDisabled || images.length + pendingImages.length >= MAX_MESSAGE_IMAGES}
@@ -1080,7 +1072,7 @@ export default function ChatInput({
                       </div>
                     ) : null}
                   </div>
-                  {!codexMode && replayValue === undefined && !presetLock && (
+                  {replayValue === undefined && !presetLock && (
                     <ControlHoverButton
                       disabled={inputDisabled}
                       label={t('webSearch')}

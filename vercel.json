@@ -1,7 +1,7 @@
 {
   "buildCommand": "vite build",
   "functions": {
-    "api/official/v1/chat/completions.ts": { "maxDuration": 180 },
+    "api/official/v1/chat/completions.ts": { "maxDuration": 300 },
     "api/official/v1/tools/web-reader.ts": { "maxDuration": 120 }
   },
   "rewrites": [

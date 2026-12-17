@@ -1,9 +1,12 @@
+import { agentTools, agentKnowledge, agentSamples, sampleFiles } from '../../shared/codex-files';
+import type { CodexEnvironment } from '../../shared/codex-environment';
+import { materialGuidance, turnInput, type Materials } from './materials';
 import type { ScoreTurn } from './score';
 import type { MusicStep, ScoreEvent } from '../../src/lib/codex-progress';
 import { toolSteps } from './progress';
 import { dirname, resolve } from 'node:path';
 import { audioQueue } from './audio';
-import { Rpc } from './rpc';
+import { prepareCloudWorkspace, Rpc } from './rpc';
 
 export type Progress =
   | ScoreEvent
@@ -12,19 +15,22 @@ export type Progress =
   | { type: 'text'; delta: string }
   | { type: 'activity'; kind: string; stage: 'started' | 'completed'; sampleSearch?: boolean; command?: string; files?: string[] };
 export interface Runtime {
-  open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en'): Promise<string>;
+  open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean): Promise<string>;
   latest(): Promise<string | undefined>;
   run(
     text: string,
     signal: AbortSignal,
     started: (id: string) => Promise<void>,
     emit: (event: Progress) => void,
+    media?: Materials,
   ): Promise<string>;
   revert(turnId: string): Promise<void>;
   close(): Promise<void>;
 }
 type Item = {
   type: string;
+  action?: { type: string; url?: string; query?: string };
+  query?: string;
   output?: unknown;
   phase?: string;
   text?: string;
@@ -71,15 +77,29 @@ For a new piece or a new form, use nova score plan on its own so the listener se
 After nova validate passes, deliver precise parameter edits such as a requested tempo directly. For arrangement changes use nova score finish for suggestions and layer notes. Name the instrument or role in everyday language and explain how each part sounds and what it contributes. Describe audible changes and unmet requests. The studio confirms saving and playback afterwards.`,
 };
 
-async function profile(rpc: Rpc, cwd: string, queue: string, locale: 'zh' | 'en' = 'zh') {
+async function profile(rpc: Rpc, cwd: string, queue: string, locale: 'zh' | 'en' = 'zh', web = false) {
   const { config } = await rpc.request<{ config: { mcp_servers?: object; plugins?: object } }>(
     'config/read',
     { includeLayers: false },
   );
   const disabled = (entries?: object) =>
     Object.fromEntries(Object.keys(entries ?? {}).map((key) => [key, { enabled: false }]));
+  const settings = launchSettings(cwd, queue);
+  return {
+    ...settings,
+    developerInstructions: webWorkflow[locale] + '\n\n' + listeningInstructions[locale] + '\n\n' + materialGuidance[locale],
+    config: {
+      ...settings.config,
+      web_search: web ? 'live' : 'disabled',
+      mcp_servers: disabled(config.mcp_servers),
+      plugins: disabled(config.plugins),
+    },
+  };
+}
+
+export function launchSettings(cwd: string, queue: string) {
   const bin = dirname(process.execPath);
-  const filesystem: Record<string, unknown> = {
+  const filesystem: Record<string, string | Record<string, string>> = {
     ':minimal': 'read',
     ':workspace_roots': {
       '.': 'write',
@@ -91,34 +111,26 @@ async function profile(rpc: Rpc, cwd: string, queue: string, locale: 'zh' | 'en'
     },
     [bin]: 'read',
     [queue]: 'write',
+    // bubblewrap re-executes Codex's bundled helper inside the restricted filesystem.
+    ...(process.env.NOVA_CHATGPT_ONLY === '1' ? { [resolve(root, '.tools/node_modules/@openai')]: 'read' } : {}),
     ...(process.platform === 'darwin' ? { '/System/Library/OpenSSL/openssl.cnf': 'read' } : {}),
   };
-  for (const path of [
-    'music',
-    'src',
-    'node_modules',
-    'public/sample-annotations',
-    'package.json',
-    'tsconfig.json',
-    'server/vcsl-proxy.ts',
-  ])
+  for (const path of [agentTools, agentKnowledge, ...sampleFiles.map(name => agentSamples + '/' + name)])
     filesystem[resolve(root, path)] = 'read';
   return {
     cwd,
     modelProvider: 'openai',
-    developerInstructions: webWorkflow[locale] + '\n\n' + listeningInstructions[locale],
     permissions: 'nova',
     approvalPolicy: 'never',
     config: {
+      // ChatGPT reloads the retained config without the thread's permission override.
+      default_permissions: 'nova',
       permissions: { nova: { filesystem, network: { enabled: false } } },
-      web_search: 'disabled',
       features: { apps: false, multi_agent: false, file_backed_tool_audio: true },
-      mcp_servers: disabled(config.mcp_servers),
-      plugins: disabled(config.plugins),
       shell_environment_policy: {
         inherit: 'none',
         set: {
-          PATH: [resolve(root, 'music'), bin, '/usr/bin', '/bin', '/usr/sbin'].join(':'),
+          PATH: [resolve(root, agentTools), bin, '/usr/bin', '/bin', '/usr/sbin'].join(':'),
           NOVA_AUDIO_QUEUE: queue,
           HOME: cwd,
           TMPDIR: queue,
@@ -129,23 +141,57 @@ async function profile(rpc: Rpc, cwd: string, queue: string, locale: 'zh' | 'en'
   };
 }
 
+function describeSettings(settings: ReturnType<typeof launchSettings>) {
+  const { config, cwd, modelProvider, permissions, approvalPolicy } = settings;
+  const { filesystem, network } = config.permissions.nova;
+  const { PATH, HOME, LANG, TMPDIR, NOVA_AUDIO_QUEUE } = config.shell_environment_policy.set;
+  const paths: Record<string, string> = {};
+  for (const [path, access] of Object.entries(filesystem)) {
+    if (typeof access === 'string') paths[path] = access;
+    else for (const [name, mode] of Object.entries(access)) paths[resolve(cwd, name)] = mode;
+  }
+  return {
+    cwd, provider: modelProvider, permissions, approval: approvalPolicy, network: network.enabled,
+    shell: { PATH, HOME, LANG, TMPDIR, NOVA_AUDIO_QUEUE }, filesystem: paths,
+  };
+}
+
+export function localEnvironment(workspaceRoot: string, login: string) {
+  const host = { host: process.platform + ' / ' + process.arch, node: process.version, workspaceRoot, login };
+  let latest: CodexEnvironment | undefined;
+  return {
+    read: () => latest ?? {
+      ...host, ...describeSettings(launchSettings(resolve(workspaceRoot, '<会话哈希>/song'), '<临时队列>')),
+    },
+    opened(settings: ReturnType<typeof launchSettings>, thread: NonNullable<CodexEnvironment['thread']>) {
+      latest = { ...host, ...describeSettings(settings), thread };
+      return () => { thread.closedAt = Date.now(); };
+    },
+  };
+}
+
 export class AppRuntime implements Runtime {
   private rpc: Rpc;
   private report?: (step: MusicStep) => void;
   private id = '';
   private queue?: Awaited<ReturnType<typeof audioQueue>>;
   private readonly cwd: string;
-  constructor(cwd: string) {
+  private readonly observe?: ReturnType<typeof localEnvironment>['opened'];
+  private markClosed?: () => void;
+  constructor(cwd: string, observe?: ReturnType<typeof localEnvironment>['opened']) {
+    this.observe = observe;
     this.cwd = cwd;
     this.rpc = new Rpc(cwd);
   }
-  async open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en') {
+  async open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean) {
+    await prepareCloudWorkspace(this.cwd);
     await this.rpc.initialize();
     this.queue = await audioQueue(this.cwd, (step) => this.report?.(step), score);
-    const params = await profile(this.rpc, this.cwd, this.queue.dir, locale);
+    const params = await profile(this.rpc, this.cwd, this.queue.dir, locale, web);
     const r = await this.rpc.request<{
       thread: { id: string; historyMode: string; path?: string };
       cwd: string;
+      model?: string;
       modelProvider: string;
       approvalPolicy: string;
       activePermissionProfile?: { id: string };
@@ -168,6 +214,9 @@ export class AppRuntime implements Runtime {
       !r.instructionSources.includes(resolve(this.cwd, 'AGENTS.md'))
     )
       throw Error('Codex 未加载指定工程、权限或历史模式');
+    this.markClosed = this.observe?.(params, {
+      openedAt: Date.now(), model: r.model, instructions: r.instructionSources, webSearch: params.config.web_search,
+    });
     if (score) score.auditions.path = r.thread.path;
     this.id = r.thread.id;
     return this.id;
@@ -189,9 +238,11 @@ export class AppRuntime implements Runtime {
     signal: AbortSignal,
     started: (id: string) => Promise<void>,
     emit: (event: Progress) => void,
+    media?: Materials,
   ) {
     signal.throwIfAborted();
     this.report = emit;
+    this.queue?.setMessage(text);
     const done = Promise.withResolvers<Turn>();
     // Disconnection may race the response to turn/start.
     void done.promise.catch(() => {});
@@ -215,6 +266,11 @@ export class AppRuntime implements Runtime {
         }
         fallback = item.text;
         if (item.phase === 'final_answer') answer = item.text;
+      }
+      if (item.type === 'webSearch') {
+        const page = item.action?.type === 'openPage' || item.action?.type === 'findInPage';
+        emit({ type: 'musicStep', action: page ? 'webpage' : 'web', started: method === 'item/started',
+          purpose: (page ? item.action?.url : item.action?.query ?? item.query)?.slice(0, page ? 2000 : 256) });
       }
       if (item.type === 'functionCallOutput' && method === 'item/completed') {
         for (const step of toolSteps(item.output)) emit(step);
@@ -243,7 +299,7 @@ export class AppRuntime implements Runtime {
     try {
       const { turn } = await this.rpc.request<{ turn: Turn }>('turn/start', {
         threadId: this.id,
-        input: [{ type: 'text', text, text_elements: [] }],
+        input: turnInput(text, media ?? {}),
       });
       id = turn.id;
       signal.addEventListener('abort', stop, { once: true });
@@ -272,6 +328,7 @@ export class AppRuntime implements Runtime {
     try {
       await this.rpc.close();
     } finally {
+      this.markClosed?.();
       await this.queue?.close();
     }
   }

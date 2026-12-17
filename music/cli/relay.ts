@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 
-// Sandboxed CLI cannot launch a browser. Only notation, code and bounded render options
-// cross this boundary. All file selection and output writes stay in the CLI.
+// The host validates each request against the current turn. File selection
+// and output writes stay in the sandboxed CLI.
 export async function relay(dir: string, code: string, action: string, duration?: number, start?: number, entry = false) {
   return request(dir, { code, action, duration, start, entry });
 }

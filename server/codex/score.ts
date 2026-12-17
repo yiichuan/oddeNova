@@ -1,3 +1,6 @@
+import { samples } from '../../music/cli/samples';
+import { queryPiece } from '../../music/cli/piece';
+import { candidateSoundFromPlayback, formatScoreVoiceSound, matchesCandidateSound, type PlayedSound } from '../../src/lib/conversation-sounds';
 import { syncScore } from '../../src/agent/abc-writeback';
 import { isPieceIntent, pieceIntent, type PieceIntent } from '../../src/agent/piece-form';
 import { parsePlan } from '../../src/agent/score-plan';
@@ -11,7 +14,7 @@ import type { Project } from './project';
 import { Auditions, prose } from './auditions';
 import type { Arrangement, ScoreEvent } from '../../src/lib/codex-progress';
 
-type Baseline = { code: string; intent?: PieceIntent; scoreSource?: ScoreSource };
+type Baseline = { choices?: string[]; locale?: 'zh' | 'en'; code: string; intent?: PieceIntent; scoreSource?: ScoreSource };
 type Details = { layerNotes: Record<string, string>; suggestions: string[] };
 
 function fields(value: unknown) {
@@ -33,8 +36,11 @@ export class ScoreTurn {
   private readonly project: Pick<Project, 'code' | 'replaceCode'>;
   private readonly emit: (event: ScoreEvent) => void;
 
+  private readonly base: Baseline;
+
   constructor(project: ScoreTurn['project'], base: Baseline, emit: ScoreTurn['emit']) {
     this.project = project;
+    this.base = base;
     this.emit = emit;
     this.displayed = base.code;
     this.fresh = !base.code.trim();
@@ -47,6 +53,33 @@ export class ScoreTurn {
       scoreTracks: { ...source?.generated },
       baselineLayers: layersByName(base.code), baselineShared: sharedCode(base.code),
     };
+  }
+
+  async query(mode: string, args: Record<string, unknown>, signal: AbortSignal) {
+    return queryPiece(await this.project.code(), mode, args, signal, this.state.intent, this.base.locale !== 'en');
+  }
+
+  async choose(index: number) {
+    const id = this.base.choices?.[index - 1];
+    if (!Number.isInteger(index) || !id) throw Error('找不到这个候选序号，请核对最近的试听列表');
+    const { results } = await samples('info', id, { limit: 100, offset: 0 });
+    const hit = results.find(row => 'id' in row && row.id === id);
+    const sound = hit && 'playback' in hit && candidateSoundFromPlayback(hit.playback);
+    if (!sound) throw Error('找不到可播放的候选音色');
+    this.state.selectedSound = sound;
+    return { id, playback: sound.playback, scoreVoiceSound: formatScoreVoiceSound(sound) };
+  }
+
+  get validationAction() { return this.state.selectedSound ? 'verifySound' : 'validate'; }
+
+  verifySound(code: string, result: { tracks?: { track: string; sounds?: PlayedSound[] }[] }) {
+    const selected = this.state.selectedSound;
+    if (!selected) return;
+    const layers = layersByName(code);
+    const sharedChanged = this.state.baselineShared !== sharedCode(code);
+    if (!result.tracks?.some(t => t.sounds?.some(s => matchesCandidateSound(s, selected))
+      && (sharedChanged || layers[t.track] === undefined || this.state.baselineLayers?.[t.track] !== layers[t.track])))
+      throw Error('修改的声部未演奏所选音色，请保留变体编号 ' + formatScoreVoiceSound(selected));
   }
 
   preview(code: string) {

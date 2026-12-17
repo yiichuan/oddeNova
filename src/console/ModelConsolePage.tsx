@@ -4,6 +4,8 @@
 // effect within about 30 seconds, with no redeploy.
 
 import { Fragment, useEffect, useState } from 'react';
+import { cloudCodex } from '../lib/codex-mode';
+import { CodexAccount } from './CodexAccount';
 import { zh } from '../lib/i18n';
 import { consoleApi, ConsoleError, type ConsoleRole, type ConsoleState, type ProbeResult, type SettingSource } from './console-api';
 
@@ -248,6 +250,7 @@ export default function ModelConsolePage() {
           {text('选好模型先点“测试”，测试从服务器发出，通过后才能保存。保存后约 30 秒内生效，不用重新部署。走 OpenRouter 的角色只对已登录用户开放。联网搜索固定用 DeepSeek，不在这里设置。',
             'Test a model before saving it; the test runs from the server. A save takes effect within about 30 seconds, with no redeploy. Roles on OpenRouter serve signed-in users only. Web search always uses DeepSeek.')}
         </p>
+        {cloudCodex && <CodexAccount />}
         <section className="mt-4">
           {roles.map(entry => (
             <Fragment key={`${entry.role}:${entry.fallback}:${entry.source}:${entry.model}`}>

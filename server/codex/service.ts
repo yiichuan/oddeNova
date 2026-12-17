@@ -1,4 +1,5 @@
 import { ScoreTurn } from './score';
+import type { Materials } from './materials';
 import type { PieceIntent } from '../../src/agent/piece-form';
 import type { ScoreSource } from '../../src/agent/score-source-schema';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { execute } from '../../music/runtime/headless';
 import { AppRuntime, type Runtime, type Progress } from './runtime';
 import { Project } from './project';
 
-export interface RequestTurn {
+export interface RequestTurn extends Materials {
   sessionId: string;
   webTurnId?: string;
   messageId: string;
@@ -171,7 +172,7 @@ export class MusicService {
       const rt = this.runtime(project.cwd);
       let answer: string;
       try {
-        const threadId = await rt.open(state.threadId, score, input.locale);
+        const threadId = await rt.open(state.threadId, score, input.locale, input.web);
         if (state.threadId && (await rt.latest()) !== state.entries.at(-1)?.turnId)
           throw Error('Codex 历史与会话不一致');
         state.pending = pending;
@@ -188,6 +189,7 @@ export class MusicService {
             emit({ type: 'started', threadId, turnId: id });
           },
           emit,
+          input,
         );
       } finally {
         await rt.close();
@@ -201,7 +203,10 @@ export class MusicService {
         metadata = score.check(next);
         score.preview(next);
         emit({ type: 'validating' });
-        await this.validate(next, signal);
+        if (score.validationAction === 'verifySound') {
+          const { result } = await execute(next, score.validationAction, undefined, signal);
+          score.verifySound(next, result);
+        } else await this.validate(next, signal);
         if (await project.code() !== next) throw Error('校验期间作品已变化');
       }
       if (!pending.turnId) throw Error('未收到 Codex 轮次标识');

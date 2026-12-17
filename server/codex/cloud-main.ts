@@ -1,0 +1,21 @@
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+import { accountGate } from './cloud-account';
+import { listen } from './http';
+import { Rpc } from './rpc';
+import { MusicService } from './service';
+
+process.umask(0o077);
+process.env.PATH = join(process.cwd(), '.tools/node_modules/.bin') + ':' + process.env.PATH;
+process.env.NOVA_CHATGPT_ONLY = '1';
+process.env.NOVA_CHROME = chromium.executablePath();
+process.env.CODEX_HOME = join(homedir(), '.nova-codex');
+const root = join(homedir(), '.oddenova', 'workspaces');
+await mkdir(root, { recursive: true });
+await mkdir(process.env.CODEX_HOME, { recursive: true });
+const api = await listen(new MusicService(root), 0, undefined, accountGate(() => new Rpc(root)));
+const file = join(homedir(), '.nova-endpoint');
+await writeFile(file + '.new', JSON.stringify({ url: api.url, token: api.token }));
+await rename(file + '.new', file);

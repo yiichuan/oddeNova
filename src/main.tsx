@@ -1,5 +1,5 @@
 import './index.css'
-import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isPromptEditorPath, isSampleLibraryPath } from './lib/routes';
+import { CODEX_ENVIRONMENT_PATH, isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isPromptEditorPath, isSampleLibraryPath } from './lib/routes';
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
@@ -7,6 +7,7 @@ import { analyticsError } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { installAppErrorTelemetry } from './lib/app-error-telemetry';
 import { initializeAnalytics } from './lib/analytics';
+import { cloudCodex, isCodexMode } from './lib/codex-mode';
 import { zh } from './lib/i18n';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
 import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
@@ -17,11 +18,13 @@ import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-vi
 loadAppearancePreferences()
 loadEditorPreferences()
 consumeOddeNovaBridgeBootstrapHash()
+const localCodexEnvironment = import.meta.env.DEV && isLoopbackHost(window.location.hostname)
+  && [CODEX_ENVIRONMENT_PATH, CODEX_ENVIRONMENT_PATH + '/'].includes(window.location.pathname);
 const localAgentWorkflow = import.meta.env.DEV && isAgentWorkflowPath() && isLoopbackHost(window.location.hostname);
 const localConversationPreview = import.meta.env.DEV && isConversationPreviewPath() && isLoopbackHost(window.location.hostname);
 const localPromptEditor = import.meta.env.DEV && isPromptEditorPath() && isLoopbackHost(window.location.hostname);
 const modelConsole = isConsolePath();
-if (!localAgentWorkflow && !localConversationPreview && !localPromptEditor && !modelConsole) {
+if (!localCodexEnvironment && !localAgentWorkflow && !localConversationPreview && !localPromptEditor && !modelConsole) {
   initializeAnalytics(zh ? 'zh-CN' : 'en');
   installAppErrorTelemetry();
 }
@@ -31,6 +34,12 @@ if (modelConsole) {
   const root = mountEntryRoot();
   root.render(entryLoadingView());
   void import('./console/ModelConsolePage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localCodexEnvironment) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./local-tools/CodexEnvironmentPage')
     .then(module => root.render(<module.default />))
     .catch(error => root.render(entryErrorView(error)));
 } else if (localConversationPreview) {
@@ -90,8 +99,19 @@ if (modelConsole) {
     console.error('[entry] persona initialisation failed; continuing with defaults.', error);
     return undefined as unknown as void;
   });
-  void Promise.all([personaReady, appReady])
-    .then(([, appModule]) => {
+  const access = cloudCodex && isCodexMode()
+    ? import('./services/cloud-codex').then(async ({ cloudPost }) =>
+        (await cloudPost('access', {}, AbortSignal.timeout(15000))).ok).catch(() => false)
+    : true;
+  void Promise.all([personaReady, appReady, access])
+    .then(([, appModule, allowed]) => {
+      if (!allowed) {
+        root.render(<main className="p-8">
+          {zh ? '请先使用管理员账号登录，并检查云端 Codex 是否已启用。' : 'Sign in as an administrator and check that cloud Codex is enabled.'}
+          {' '}<a className="underline" href="/">{zh ? '回到首页' : 'Home'}</a>
+        </main>);
+        return;
+      }
       root.render(<appModule.default />)
     })
     .catch((error) => {

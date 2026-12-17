@@ -246,6 +246,8 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
       expect((await post('/turn', { ...base, revisionId: 42 })).status).toBe(400);
       expect((await post('/turn', { ...base, scoreSource: { voices: 17 } })).status).toBe(400);
       expect((await post('/turn', { ...base, intent: { form: 'bad' } })).status).toBe(400);
+      for (const extra of [{ web: 'true' }, { images: ['file:///photo.jpg'] }, { recordings: ['broken'] }, { text: '' }])
+        expect((await post('/turn', { ...base, ...extra })).status).toBe(400);
       const response = await post('/turn', base);
       const stream = response.body!.pipeThrough(new TextDecoderStream());
       const events: string[] = [];

@@ -16,6 +16,7 @@ function logError(message: string, error: unknown) {
 }
 const toolPaths = new Set([
   PROMPT_EDITOR_PATH, PROMPT_EDITOR_PATH + '/',
+  '/local-tools/codex-environment', '/local-tools/codex-environment/',
   '/local-tools', '/local-tools/',
   '/local-tools/prompt-compare', '/local-tools/prompt-compare/',
   '/local-tools/conversation-preview', '/local-tools/conversation-preview/',

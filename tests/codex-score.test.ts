@@ -1,7 +1,7 @@
 import { it, expect } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { ScoreTurn } from '../server/codex/score';
@@ -83,10 +83,27 @@ it('connects the real nova CLI and queue to the web score writer', async () => {
     code: () => readFile(file, 'utf8'), replaceCode: code => writeFile(file, code),
   }, { code: '' }, e => events.push(e));
   const queue = await audioQueue(dir, () => {}, turn);
-  const nova = async (...args: string[]) => (await promisify(execFile)(resolve('music/nova'), args,
-    { cwd: dir, env: { ...process.env, NOVA_AUDIO_QUEUE: queue.dir } })).stdout;
+  // Run the same bundle as the web agent in a tree with no checkout or installed packages.
+  const exec = promisify(execFile);
+  const nova = async (...args: string[]) => (await exec('nova', args, {
+    cwd: dir, env: { PATH: join(dir, 'node_modules/.nova-agent') + ':' + dirname(process.execPath) + ':/bin:/usr/bin',
+      NOVA_AUDIO_QUEUE: queue.dir, HOME: dir, TMPDIR: queue.dir },
+  })).stdout;
   try {
+    await exec(process.execPath, ['--input-type=module', '-e',
+      "import { buildAgent } from './music/runtime/build-agent.mjs'; await buildAgent(process.argv[1])", dir]);
     const help = await nova('--help');
+    expect(help).not.toMatch(/score compile|\n {2}(init|refresh|play) /);
+    for (const args of [['init', 'other'], ['refresh'], ['play'], ['score', 'compile']]) {
+      await expect(nova(...args)).rejects.toThrow(/未知/);
+    }
+    expect((await nova('knowledge')).trim()).toBe(join(await realpath(dir), 'node_modules/.nova-knowledge'));
+    const samples = join(dir, 'public/sample-annotations');
+    await mkdir(samples, { recursive: true });
+    for (const name of ['catalog.json', 'guide.json', 'genres.json'])
+      await copyFile(join('public/sample-annotations', name), join(samples, name));
+    expect(JSON.parse(await nova('samples', 'search', 'gm_epiano1')).results[0].key).toBe('gm_epiano1');
+    expect(JSON.parse(await nova('samples', 'info', 'gm_epiano1')).total).toBeGreaterThan(0);
     for (const mode of ['show', 'plan', 'write', 'finish']) {
       expect(help).toContain('score ' + mode);
       for (const instructions of Object.values(webWorkflow)) expect(instructions).toContain('nova score ' + mode);
@@ -140,4 +157,21 @@ it('requires a new matching tool audio for each review and a changed draft for r
     expect((await turn.auditions.begin('next', 0, 3, '')).meta.replayOf).toBeUndefined();
     expect((await turn.auditions.begin('next', 1, 3, '')).meta.replayOf).toBe(1);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('only lets the page reader use links from the current message and blocks private addresses', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nova-links-'));
+  const queue = await audioQueue(dir, () => {});
+  try {
+    const { request } = await import('../music/cli/relay');
+    const read = (url: string) => request(queue.dir, { action: 'page', url });
+    queue.setMessage('只读 https://example.com/ 和 http://127.0.0.1/');
+    await expect(read('https://other.example/')).rejects.toThrow(/本条消息/);
+    await expect(read('http://127.0.0.1/')).rejects.toThrow(/blocked_host/);
+    queue.setMessage('下一轮');
+    await expect(read('https://example.com/')).rejects.toThrow(/本条消息/);
+  } finally {
+    await queue.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
