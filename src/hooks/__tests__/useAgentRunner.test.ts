@@ -97,16 +97,17 @@ describe('runAgentTurn', () => {
     expect(deps.addUserMessage).toHaveBeenCalledWith(text, { selectedChoice: true, codeAtSend: 'CURRENT' });
   });
 
-  it('hands a humming batch to Router with the user text', async () => {
+  it('hands images and a humming batch to Router with the user text', async () => {
     const deps = makeDeps();
     const first = hummingAttachment();
     const second = { ...first, id: '22222222-2222-4222-8222-222222222222' };
 
-    await runAgentTurn(makeInput({ text: 'arrange both takes', humming: { ...first, additionalTakes: [second] } }), deps);
+    const images = [{ id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 }];
+    await runAgentTurn(makeInput({ text: 'arrange both takes', images, humming: { ...first, additionalTakes: [second] } }), deps);
 
     expect(deps.router.run).toHaveBeenCalledOnce();
     expect(routerRequest(deps)).toMatchObject({
-      text: 'arrange both takes',
+      text: 'arrange both takes', images,
       humming: { id: first.id, additionalTakes: [expect.objectContaining({ id: second.id })] },
     });
   });

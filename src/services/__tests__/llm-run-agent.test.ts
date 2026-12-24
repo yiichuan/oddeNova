@@ -581,6 +581,35 @@ describe('Router and Session integration', () => {
     anthropicStreamMock.mockReset();
   });
 
+  it.each([
+    ['Lower the kick', 'en'],
+    ['Make a song inspired by 江南', 'en'],
+    ['Make a song with 中国风', 'en'],
+    ['Add more bass，增强节奏感', 'en'],
+    ['Please arrange 《夜空中最亮的星》', 'en'],
+    ['把 bass 和 kick 调轻一点', 'zh'],
+    ['帮我做一首 Lo-fi hip hop 音乐', 'zh'],
+    ['请改编 “Fly Me to the Moon”', 'zh'],
+  ])('uses the main language of %s for routing, arrangement and reply', async (text, expected) => {
+    vi.mocked(isZh).mockReturnValue(expected === 'en');
+    try {
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+        .mockReturnValueOnce(respond('Done.'));
+      const input = request(text, {
+        history: [{ role: 'assistant', content: '之前的回复' }],
+      });
+      const turn = await runConversationTurn(input);
+      if (turn.kind !== 'execute' || !turn.synthesize) throw new Error('Expected synthesis');
+      await turn.synthesize({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+      const [route, reply] = anthropicStreamMock.mock.calls.map(([payload]) => payload.system);
+      expect(route).toContain(expected === 'en' ? 'Stepwise composition' : '分步创作');
+      expect(runAgentLoopMock.mock.calls[0][0].locale).toBe(expected);
+      expect(reply).toContain(expected === 'en' ? 'in English' : '回应什么取决于用户的消息');
+    } finally {
+      vi.mocked(isZh).mockReturnValue(false);
+    }
+  });
+
   it('styles a direct reply after neutral routing and never calls the music loop', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('The melody would feel closer.'))
       .mockReturnValueOnce(respond('The melody would feel closer.'));

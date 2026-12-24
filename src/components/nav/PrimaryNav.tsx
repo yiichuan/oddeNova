@@ -16,6 +16,7 @@ import {
   Home,
   PanelLeft,
   Settings,
+  ShieldCheck,
   Star,
   User,
   type LucideIcon,
@@ -507,8 +508,8 @@ function MoreMenu({
           {...getTooltipTriggerProps(t('privacyPolicy'))}
           className={linkClass}
         >
-          <span className="flex size-10 shrink-0 items-center justify-center text-[21px] leading-none" aria-hidden="true">
-            §
+          <span className="flex size-10 shrink-0 items-center justify-center">
+            <ShieldCheck size={21} strokeWidth={1.6} aria-hidden="true" />
           </span>
           <span aria-hidden={!expanded} className={expanded ? 'ml-2 whitespace-nowrap text-sm' : 'sr-only'}>
             {t('privacyPolicy')}

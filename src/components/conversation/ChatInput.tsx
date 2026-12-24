@@ -229,7 +229,7 @@ export default function ChatInput({
     }
   }, [images, localPreviews, pendingImages]);
   const sendingImages = pendingSend === 'message';
-  const imageBusy = sendingImages || pendingImages.length > 0;
+  const imageBusy = sendingImages || pendingImages.length > 0 || Boolean(humming?.isSubmitting);
   const [imageError, setImageError] = useState('');
   // Sign-in is one notice for the whole batch, not one per file.
   const [imageNeedsSignIn, setImageNeedsSignIn] = useState(false);
@@ -262,7 +262,7 @@ export default function ChatInput({
   }, []);
   const imageCountRef = useRef(0);
   const addImages = async (files: File[]) => {
-    if (sendingImages || isLoading || presetLock || isVideoMode || !files.length) return;
+    if (sendingImages || humming?.isSubmitting || isLoading || presetLock || isVideoMode || !files.length) return;
     if (!signedIn) { setImageError(''); setImageNeedsSignIn(true); return; }
     if (files.length + imageCountRef.current > MAX_MESSAGE_IMAGES) { setImageError(`每条消息最多 ${MAX_MESSAGE_IMAGES} 张图片`); return; }
     setImageError('');
@@ -610,16 +610,20 @@ export default function ChatInput({
       || humming?.isSavingReplacement
       || humming?.replacementCandidate
     ) return;
-    if (!value && !images.length && !humming?.draft) return;
+    if (pendingSend || imageBusy || (!value && !images.length && !humming?.draft)) return;
     const pickedOffered = !starterSuggestions && adoptedSuggestionRef.current === value;
     const hummingEntryPoint = pickedOffered ? 'suggestion' : 'text';
     if (humming?.draft) {
-      void humming.submit(value || t('hummingDefaultInstruction'), hummingEntryPoint).then((accepted) => {
-        if (accepted) setText('');
+      void humming.submit(value || t('hummingDefaultInstruction'), hummingEntryPoint, images.length ? images : undefined).then((accepted) => {
+        if (!accepted) return;
+        adoptedSuggestionRef.current = null;
+        setText('');
+        imageCountRef.current = 0;
+        setImages([]);
+        setLocalPreviews({});
       });
       return;
     }
-    if ((!value && !images.length && !humming?.draft) || isLoading || pendingSend || imageBusy) return;
     const sendMood = moodSuggestionActive && value === moodSuggestion;
     if (!beginSend(sendMood ? 'mood' : 'message')) return;
     const entryPoint: ChatEntryPoint = pickedOffered ? 'suggestion' : 'text';

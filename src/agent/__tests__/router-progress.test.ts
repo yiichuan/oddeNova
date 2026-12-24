@@ -155,3 +155,25 @@ it('keeps the score images a step found or read, http(s) only', () => {
   ] })).toEqual([{ url: 'https://a.example.com/1.png', title: '江南 第 1 页' }, { url: 'https://a.example.com/2.png' }]);
   expect(webImagesOf({})).toEqual([]);
 });
+
+it.each(['', '[]', 'invalid JSON', '[{"index":"0","title":"Plan","detail":"Read"}]'])(
+  'skips unusable progress output %s', async content => {
+    const publish = vi.fn();
+    const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content });
+    const progress = createRouterProgress({ chatWithTools }, 'Lower the kick', { name: 'Test' }, new AbortController().signal, publish);
+    progress.add({ kind: 'operation', facts: {} });
+    await progress.finish();
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
+it('bounds long English arrangement summaries and details', async () => {
+  const publish = vi.fn();
+  const content = JSON.stringify([{ index: 0, title: 'Drums', summary: 's'.repeat(300), detail: 'd'.repeat(2000) }]);
+  const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content });
+  const progress = createRouterProgress({ chatWithTools }, 'Lower the kick', { name: 'Test' }, new AbortController().signal, publish);
+  progress.add({ kind: 'operation', facts: {} });
+  await progress.finish();
+  expect(publish.mock.calls[0][0].summary).toHaveLength(240);
+  expect(publish.mock.calls[0][0].detail).toHaveLength(1800);
+});

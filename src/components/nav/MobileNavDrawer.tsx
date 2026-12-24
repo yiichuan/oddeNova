@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, Disc3, Star } from 'lucide-react';
+import { ChevronRight, Disc3, ShieldCheck, Star } from 'lucide-react';
 import type { SessionSummary } from '../../../shared/session-api';
 import type { Session } from '../../hooks/useSessions';
 import { t } from '../../lib/i18n';
@@ -583,10 +583,6 @@ export default function MobileNavDrawer({
                   onClick={onClose}
                   className={`${SUB_ROW_CLASS} ${ROW_TEXT}`}
                 >
-                  {/* The same cut-out invertocat the desktop column carries. A
-                      branch glyph is a version-control mark, not GitHub's, and
-                      the two navs should not be naming the same destination
-                      with different marks. */}
                   <span className="primary-nav-github-logo size-4" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">GitHub</span>
                 </a>
@@ -607,7 +603,7 @@ export default function MobileNavDrawer({
                   onClick={onClose}
                   className={`${SUB_ROW_CLASS} ${ROW_TEXT}`}
                 >
-                  <span className="flex w-4 shrink-0 justify-center text-base leading-none" aria-hidden="true">§</span>
+                  <ShieldCheck size={16} className="shrink-0" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">{t('privacyPolicy')}</span>
                 </a>
               </div>

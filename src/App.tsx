@@ -1448,7 +1448,7 @@ export default function App() {
     sessionId: sessions.currentId,
     busy: isLoading || isReplaying || isVideoMode || isDemoMode(),
     pauseTransport: strudel.pause,
-    onSend: (text, entryPoint, attachment) => handleChatInstruction(text, entryPoint, undefined, attachment),
+    onSend: handleChatInstruction,
   });
   const {
     stopRecording: stopHummingRecording,

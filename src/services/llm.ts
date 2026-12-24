@@ -62,6 +62,7 @@ import {
 import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { isZh } from '../lib/i18n';
+import { replyLanguage } from '../lib/reply-language';
 import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
@@ -613,6 +614,7 @@ const ROUTER_OPENING_NOTES = 64;
 const ROUTER_IMAGE_READING_CHARS = 4000;
 
 interface MusicRequest {
+  locale: 'zh' | 'en';
   selectedSound?: CandidateSound;
   readers?: ReadTools;
   demoInstruction?: string;
@@ -634,10 +636,9 @@ interface MusicRequest {
 async function executeMusic({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
   onProgress, moodContext, signal, conversationHistory, trace, demoInstruction, selectedSound, readers,
-  scoreSource,
+  scoreSource, locale,
 }: MusicRequest): Promise<RunAgentResult> {
   signal?.throwIfAborted();
-  const locale = isZh() ? 'zh' : 'en';
   const musicPrompt = buildSystemPrompt({
     moodContext,
     executionOnly: true,
@@ -779,7 +780,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   trace?.({ from: 'client', label: '准备用户输入', data: {
     imageIds: images?.map(image => image.id), humming: Boolean(humming), historyTurns: history?.length ?? 0,
   } });
-  const locale = isZh() ? 'zh' : 'en';
+  // Decide once from the current message, before adding history or the Router brief.
+  const locale = replyLanguage(text, isZh() ? 'zh' : 'en');
   const persona = resolvePersonaBlock(getActivePersonaSync(), locale);
   const voice = { name: persona.name, prompt: persona.block };
   const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
@@ -821,7 +823,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
-        ? (isZh() ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
+        ? (locale === 'zh' ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
         : answer);
       if (onProgress) {
         onProgress({ kind: 'router_reply_complete', text: reply });
@@ -993,7 +995,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         const { observation, missing } = await readOnce(imageCache, key,
           () => describeImages(chosen.map(image => image.attachment), focus, signal));
         signal.throwIfAborted();
-        if (!observation) throw new Error(isZh() ? '图片已过期或无法找到。' : 'The images have expired or could not be found.');
+        if (!observation) throw new Error(locale === 'zh' ? '图片已过期或无法找到。' : 'The images have expired or could not be found.');
         const reading = { focus, images: chosen.map(image => image.attachment.id), observation };
         if (!imageReadings.some(prior => prior.focus === focus && JSON.stringify(prior.images) === JSON.stringify(reading.images))) {
           imageReadings.push(reading);
@@ -1142,7 +1144,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
       const soundCandidates = decision.includeSoundCandidates
-        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), isZh())
+        ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), locale === 'zh')
         : undefined;
       signal.throwIfAborted();
       const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
@@ -1181,7 +1183,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const candidate = resolvedCandidateId ? await findCandidateSound(resolvedCandidateId).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if (candidateId && !candidate) {
-      return { kind: 'reply', route: 'reply', text: isZh()
+      return { kind: 'reply', route: 'reply', text: locale === 'zh'
         ? '这个候选音色暂时无法确认。你想用刚才提到的哪一个音色？'
         : 'I couldn’t verify that sound. Which of the earlier sounds did you want to use?' };
     }
@@ -1223,6 +1225,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
     const { explanation, ...result } = await executeMusic({
+      locale,
       selectedSound: candidate,
       readers: isDemoMode() ? undefined : createReadTools(readCallbacks('session'), locale),
       instruction: brief,

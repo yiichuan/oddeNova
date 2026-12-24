@@ -144,10 +144,11 @@ describe('useHummingInput resets', () => {
     expect(getHook().earlierTakes.map(take => take.draft.id)).toEqual([first.id]);
     expect(mocks.saveHummingDraft).toHaveBeenCalledWith(second, true);
 
-    await act(async () => { expect(await getHook().submit('', 'text')).toBe(true); });
+    const images = [{ id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 }];
+    await act(async () => { expect(await getHook().submit('', 'text', images)).toBe(true); });
     expect(mocks.transcribeHumming).not.toHaveBeenCalled();
     expect(mocks.understandHumming).not.toHaveBeenCalled();
-    expect(onSend).toHaveBeenCalledWith('', 'text', {
+    expect(onSend).toHaveBeenCalledWith('', 'text', images, {
       kind: 'humming', schemaVersion: 1, id: first.id, recordingDurationSeconds: first.durationSeconds,
       additionalTakes: [{ kind: 'humming', schemaVersion: 1, id: second.id, recordingDurationSeconds: 4.5 }],
     });

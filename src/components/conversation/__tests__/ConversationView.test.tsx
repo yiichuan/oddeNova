@@ -13,6 +13,7 @@ import { findCandidateSound } from '../../../lib/conversation-sounds';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+vi.mock('../../../lib/image-preview-memory', () => ({ uploadedImagePreview: () => '/favicon.svg' }));
 const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
 vi.mock('../../../lib/humming-storage', () => hummingMocks);
 vi.mock('../../../lib/conversation-sounds', async importOriginal => ({
@@ -2877,12 +2878,14 @@ describe('ConversationView humming attachments', () => {
     const { container, root, render } = renderConversationView([], vi.fn(), false, undefined, {
       pendingHumming: {
         id: 'pending', text: 'Arrange this', timestamp: 1,
+        images: [{ id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 }],
         takes: [{ id: 'take', audioUrl: 'blob:take', durationSeconds: 2 }],
       },
     });
     roots.push(root);
     const pending = container.querySelector('[data-rollback-bubble="pending"]')!;
     expect(pending.querySelector('.bg-message-user')?.textContent).toBe('Arrange this');
+    expect(pending.querySelector('[data-image-thumbnail="img"]')).not.toBeNull();
     expect(pending.querySelector('audio')?.getAttribute('src')).toBe('blob:take');
 
     // A take Router has not read has no melody to summarize.

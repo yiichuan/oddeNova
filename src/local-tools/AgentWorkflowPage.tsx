@@ -164,7 +164,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
 
   const humming = useHummingInput({
     ownerKey, sessionId, busy, pauseTransport: strudel.pause,
-    onSend: (text, entryPoint, attachment) => send(text, entryPoint, undefined, attachment),
+    onSend: send,
   });
   const defaults = useDailySuggestions(zh);
   const { suggestions, startersOnly } = useSuggestions({

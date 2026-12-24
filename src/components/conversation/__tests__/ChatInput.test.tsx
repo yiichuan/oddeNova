@@ -1086,6 +1086,19 @@ describe('ChatInput humming recording controls', () => {
     }
   });
 
+  it('submits the image with the humming draft and clears it only on acceptance', async () => {
+    const image = { id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 };
+    const submit = vi.fn<HummingInputController['submit']>().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const humming = controller({ draft: hummingDraft(), audioUrl: 'blob:draft', canRecord: false, submit });
+    const { container, root } = renderChatInput({ humming, prefill: '', prefillImages: [image], focusTrigger: 1 });
+    roots.push(root);
+    for (const accepted of [false, true]) {
+      await act(async () => { getSubmitButton(container).click(); });
+      expect(submit).toHaveBeenLastCalledWith('Write out this melody', 'text', [image]);
+      expect(container.textContent?.includes('Remove score.jpg')).toBe(!accepted);
+    }
+  });
+
   it('shows a compact recording above the text field and sends it through the existing attachment path', () => {
     const humming = controller({ draft: hummingDraft(), audioUrl: 'blob:draft', canRecord: false });
     const { container, root } = renderChatInput({ humming });
@@ -1099,7 +1112,7 @@ describe('ChatInput humming recording controls', () => {
     expect([...container.querySelectorAll('button')].map(button => button.textContent?.trim()))
       .not.toContain('Analyze');
     act(() => getSubmitButton(container).click());
-    expect(humming.submit).toHaveBeenCalledWith('Write out this melody', 'text');
+    expect(humming.submit).toHaveBeenCalledWith('Write out this melody', 'text', undefined);
   });
 
   it('keeps recognition progress and cancellation on the recording card', () => {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ImageAttachment } from '../lib/image-types';
 import type { AgentEntryPoint } from '../lib/analytics';
 import {
   clearHummingDraft,
@@ -23,6 +24,7 @@ import {
 export type HummingInstructionSender = (
   text: string,
   entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
+  images: ImageAttachment[] | undefined,
   attachment: HummingAttachment,
 ) => boolean | void | Promise<boolean | void>;
 
@@ -30,6 +32,7 @@ export interface PendingHummingSubmission {
   id: string;
   text: string;
   timestamp: number;
+  images?: ImageAttachment[];
   takes: { id: string; durationSeconds: number; audioUrl: string | null }[];
 }
 
@@ -66,6 +69,7 @@ export interface HummingInputController {
   submit(
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
+    images?: ImageAttachment[],
   ): Promise<boolean>;
 }
 
@@ -701,6 +705,7 @@ export function useHummingInput({
   const submit = useCallback(async (
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
+    images?: ImageAttachment[],
   ): Promise<boolean> => {
     const primaryDraft = visibleState.draft;
     if (
@@ -728,6 +733,7 @@ export function useHummingInput({
         id: `pending-humming-${primaryDraft.id}-${generation}`,
         text,
         timestamp: Date.now(),
+        images,
         takes: [
           ...current.earlierTakes.map(({ draft, audioUrl }) => ({ id: draft.id, durationSeconds: draft.durationSeconds, audioUrl })),
           { id: primaryDraft.id, durationSeconds: primaryDraft.durationSeconds, audioUrl: current.audioUrl },
@@ -766,7 +772,7 @@ export function useHummingInput({
       const outgoing = projectHummingAttachment(additionalTakes.length ? { ...first, additionalTakes } : first);
       if (!outgoing) throw new Error('invalid_attachment');
       setForScope(scopeKey, current => ({ ...current, pendingSubmission: null }));
-      const accepted = await onSend(text, entryPoint, outgoing);
+      const accepted = await onSend(text, entryPoint, images, outgoing);
       if (accepted === false) return false;
       try {
         await clearHummingDraft(ownerKey, sessionId);

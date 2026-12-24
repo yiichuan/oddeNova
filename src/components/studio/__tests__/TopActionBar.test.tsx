@@ -114,12 +114,22 @@ describe('TopActionBar mobile menu', () => {
       act(() => root.unmount());
     }
     document.body.innerHTML = '';
+    viewport.mobile = false;
     vi.restoreAllMocks();
     uploadShareMock.mockReset();
     shareUrlMock.mockReset();
     trackShareCompletedMock.mockReset();
     nativeShareMock.mockReset();
     Reflect.deleteProperty(navigator, 'share');
+  });
+
+  it('uses the GitHub brand mark in the mobile menu', () => {
+    viewport.mobile = true;
+    const { root, container } = renderShareBar(makeSession());
+    roots.push(root);
+    act(() => container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!.click());
+    const github = container.querySelector<HTMLAnchorElement>('[role="menuitem"][href*="github.com"]')!;
+    expect(github.querySelector('.primary-nav-github-logo')).not.toBeNull();
   });
 
   it('keeps the requested mobile menu actions in order', () => {

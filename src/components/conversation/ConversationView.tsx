@@ -692,7 +692,7 @@ export default function ConversationView({
   const turnInProgress = isLoading || Boolean(pendingHumming);
   const onlyCompleteLiveBlocks = !batch.replyComplete && !isVideoMode;
   const messages = useMemo<ChatMessage[]>(() => pendingHumming
-    ? [...batch.messages, { id: pendingHumming.id, role: 'user', content: pendingHumming.text, timestamp: pendingHumming.timestamp }]
+    ? [...batch.messages, { id: pendingHumming.id, role: 'user', content: pendingHumming.text, images: pendingHumming.images, timestamp: pendingHumming.timestamp }]
     : batch.messages, [batch.messages, pendingHumming]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [reportingIssueId, setReportingIssueId] = useState<string | null>(null);

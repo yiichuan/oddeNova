@@ -151,6 +151,7 @@ describe('PrimaryNav', () => {
     const github = menu?.querySelector<HTMLAnchorElement>(`a[href="${GITHUB_URL}"]`);
     expect(learn?.getAttribute('aria-label')).toBe(t('navLearnStrudel'));
     expect(github?.querySelector('.primary-nav-github-logo')).not.toBeNull();
+    expect(menu?.querySelector('a[href="/privacy"] .lucide-shield-check')).not.toBeNull();
     expect(learn?.target).toBe('_blank');
     expect(github?.target).toBe('_blank');
     expect(learn?.getAttribute('rel')).toBe('noopener noreferrer');
