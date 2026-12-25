@@ -2,14 +2,15 @@
 // eligible. Never include .git, local config, credentials or user projects.
 import { execFileSync } from 'node:child_process';
 import { Sandbox } from '@vercel/sandbox';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const files = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'music', 'src', 'shared', 'server', 'patches',
   'public/sample-annotations', 'public/sample-index', 'tsconfig*.json', 'package*.json'], { encoding: 'utf8' })
-  .split('\0').filter(path => path === 'music/nova' || /\.(?:tsx?|m?js|json|patch|md|html)$/.test(path));
-for (const required of ['server/codex/cloud-main.ts', 'server/codex/cloud-relay.mjs', 'music/cli/piece.ts', 'server/codex/materials.ts']) {
+  .split('\0').filter(path => existsSync(path) && /\.(?:tsx?|m?js|json|patch|md|html)$/.test(path));
+for (const required of ['server/codex/cloud-main.ts', 'server/codex/native-router.ts', 'server/codex/music-tools.ts', 'music/mcp/agent.ts', 'server/codex/studio-settings.ts', 'shared/studio-agent.ts', 'server/codex/cloud-relay.mjs', 'music/mcp/piece.ts', 'server/codex/materials.ts']) {
   if (!files.includes(required)) throw Error('Missing runtime file: ' + required);
 }
 
@@ -31,7 +32,6 @@ try {
       path, content: await readFile(path),
     }))));
   }
-  await run('chmod', '755', 'music/nova');
   await run('bash', '-ec', 'test "$(id -u)" != 0; git --version; flock --version');
   await run('node', '-e', "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)");
   await run('env', 'HUSKY=0', 'npm', 'ci', '--include=dev', '--no-audit', '--no-fund');

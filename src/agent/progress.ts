@@ -2,6 +2,10 @@ export type RouterProgressKind = 'plan' | 'tool' | 'strategy' | 'operation';
 
 export interface RouterProgress {
   kind: RouterProgressKind;
+  studio?: boolean;
+  showForm?: boolean;
+  formBars?: number;
+  bpm?: number;
   title: string;
   detail?: string;
   summary?: string;
@@ -17,11 +21,26 @@ export interface RouterProgress {
 export interface SessionProgress {
   kind: RouterProgressKind;
   facts: unknown;
+  /** Local icon and grouping for a narrated studio row. Never sent to the narrator. */
+  studioToolAction?: string;
+  /** Keep exact draft changes under the narrated title. */
+  studioDetail?: string;
+  /** Publish the opening plan separately from the first search result. */
+  immediate?: boolean;
+  /** Preserve the original form if the narrator omits the strategy. */
+  fallback?: RouterProgress;
   durationMs?: number;
 }
 
+export function sampleSearchPlan(queries: unknown): SessionProgress {
+  return { kind: 'plan', facts: {
+    nextStep: 'look for sounds that fit the requested expression and musical roles',
+    queries,
+  } };
+}
+
 export type RouterStage = 'routing' | 'image' | 'humming' | 'web' | 'webpage' | 'search' | 'analysis'
-  | 'composition' | 'structure' | 'preview' | 'rendering' | 'scoring' | 'validation' | 'repair' | 'playback' | 'reply';
+  | 'composition' | 'adjusting' | 'mixing' | 'structure' | 'preview' | 'scoring' | 'validation' | 'repair' | 'playback' | 'reply';
 
 export interface LiveCodeDraft {
   code: string;

@@ -581,6 +581,100 @@ describe('Router and Session integration', () => {
     anthropicStreamMock.mockReset();
   });
 
+  it('shows native Studio sources in ordinary progress, persists refs, and hides the duplicate search schema', async () => {
+    const { StudioResearch } = await import('../studio-research');
+    const visible = vi.fn();
+    const save = vi.fn();
+    const onFindings = vi.fn();
+    const sources = [{ url: 'https://example.com/2', title: 'Second' }, { url: 'https://example.com/1', title: 'First' }];
+    const record = { query: '江南', sources, answer: 'Two scores.' };
+    const id = 'a'.repeat(64);
+    const input = request('Find sheet music online', {
+      onProgress: visible, onFindings,
+      nativeRouter: phase => ({ managesRouterRequest: true, async chatWithTools(_messages, tools) {
+        if (phase === 'decision') {
+          const names = tools.map(tool => tool.function.name);
+          expect(names).toEqual(expect.arrayContaining(['readWebPage', 'readImage', 'readResearch']));
+          expect(names).not.toContain('webSearch');
+          input.studioResearch!.receive({ type: 'researchStatus', action: 'search', phase: 'started' }, 'router');
+          for (const cached of [false, true]) input.studioResearch!.receive({
+            type: 'research', action: 'search', record, cached, id, durationMs: 10,
+          }, 'router');
+        }
+        return { toolCalls: [], content: phase === 'progress'
+          ? '[{"index":0,"title":"Search","detail":"Two scores."}]' : 'Found two scores.' };
+      } }),
+    });
+    input.studioResearch = new StudioResearch(input, [], save);
+    input.studioResearch.scope.web = true;
+    await runConversationTurn(input);
+    expect(visible).toHaveBeenCalledWith({ kind: 'router_stage', stage: 'web' });
+    expect(visible).toHaveBeenCalledWith({ kind: 'router_progress', entry: expect.objectContaining({ sources }) });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith([{ id, sessionId: input.ref.sessionId }]);
+    expect(onFindings).toHaveBeenCalledWith({ webResearch: [record] });
+  });
+
+  it('wakes the native Router while Session is still writing and hands it the actual receipt', async () => {
+    const phases: string[] = [];
+    const visible = vi.fn();
+    const input = request('Quieter kick please', {
+      onProgress: visible,
+      nativeRouter: phase => ({ async chatWithTools(messages) {
+        phases.push(phase);
+        if (phase === 'decision') return { content: null, toolCalls: [
+          { name: 'executeSession', id: 'delegate', arguments: JSON.stringify(editTask()) },
+        ] };
+        const payload = JSON.parse(String(messages.at(-1)?.content));
+        if (phase === 'progress') {
+          expect(payload.events[0].facts).toEqual({ action: 'kick lowered' });
+          return { toolCalls: [], content: '[{"index":0,"title":"Kick","detail":"Softer kick."}]' };
+        }
+        expect(payload.sessionResult).toMatchObject({ playback: 'played', implementationNote: 'Reduced gain.' });
+        return { toolCalls: [], content: 'Done.' };
+      } }),
+      executeSession: async ({ onProgress }) => {
+        onProgress?.({ kind: 'session_progress', entry: { kind: 'operation', facts: { action: 'kick lowered' } } });
+        await vi.waitFor(() => expect(visible).toHaveBeenCalledWith({
+          kind: 'router_progress', entry: expect.objectContaining({ detail: 'Softer kick.' }),
+        }));
+        return { code: 's("bd").gain(0.4)', committed: true, iterations: 1, explanation: 'Reduced gain.' };
+      },
+    });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const result = await runConversationTurn(input).then(turn => {
+      // One narration batch and one shared deadline for finishing the turn.
+      expect(timeout).toHaveBeenCalledWith(5500);
+      expect(timeout).toHaveBeenCalledWith(6000);
+      return turn;
+    }).finally(() => timeout.mockRestore());
+    if (result.kind !== 'execute' || !result.synthesize) throw Error('Missing Router synthesis');
+    expect(phases).toEqual(['decision', 'progress']);
+    expect(await result.synthesize({ ref: input.ref, status: 'saved', playback: 'played' })).toBe('Done.');
+    expect(phases).toEqual(['decision', 'progress', 'delivery']);
+    expect(anthropicStreamMock).not.toHaveBeenCalled();
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('delegates only the music step and synthesizes from the native handoff and actual receipt', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValueOnce(respond('The kick is softer.'));
+    const executeSession = vi.fn().mockResolvedValue({ code: 's("bd").gain(0.4)', committed: true,
+      iterations: 1, explanation: 'Kick gain reduced.' });
+    const result = await runConversationTurn(request('Quieter kick please', { executeSession }));
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+    expect(executeSession).toHaveBeenCalledOnce();
+    expect(JSON.parse(executeSession.mock.calls[0][0].instruction)).toMatchObject({
+      task: editTask().instruction, userRequest: 'Quieter kick please', baselineRevision: 'rev-current',
+    });
+    if (result.kind !== 'execute' || !result.synthesize) throw Error('Missing Router synthesis');
+    expect(result.status).toBe('candidate');
+    expect(anthropicStreamMock).toHaveBeenCalledOnce();
+    expect(await result.synthesize({ ref: request('').ref, status: 'saved', playback: 'played' })).toBe('The kick is softer.');
+    const payload = JSON.parse(anthropicStreamMock.mock.calls.at(-1)![0].messages.at(-1).content);
+    expect(payload.sessionResult).toMatchObject({ implementationNote: 'Kick gain reduced.', playback: 'played' });
+  });
+
   it('styles a direct reply after neutral routing and never calls the music loop', async () => {
     anthropicStreamMock.mockReturnValueOnce(respond('The melody would feel closer.'))
       .mockReturnValueOnce(respond('The melody would feel closer.'));
@@ -592,6 +686,42 @@ describe('Router and Session integration', () => {
     expect(anthropicStreamMock.mock.calls[1][0].system).toContain('Nocturne');
     expect(anthropicStreamMock.mock.calls[1][0].system).toContain('CUSTOM_PERSONA');
     expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('renders the selected order directly and carries only the latest preview menu into another batch', async () => {
+    const candidates = [{ variantId: 'abc123', sound: 'keys:2', label: 'Warm', reason: 'Wooden attack' },
+      { variantId: 'abc456', sound: 'keys:1', label: 'Bright' }];
+    const auditionSession = vi.fn(async () => ({ status: 'ready' as const, candidates }));
+    const phases: string[] = [];
+    const result = await runConversationTurn(request('More like these', {
+      current: { code: 'note("c3 e3 g3")' }, auditionSession,
+      history: [{ role: 'assistant', content: '{Old@sample:old}' },
+        { role: 'user', content: 'Show me acoustic pianos' },
+        { role: 'assistant', content: '{First@sample:p1} {Second@sample:p2}' }],
+      nativeRouter: phase => ({ async chatWithTools() {
+        phases.push(phase);
+        return { content: null, toolCalls: [
+          { name: 'inspectSession', id: 'preview', arguments: JSON.stringify({ question: 'keys', includeSoundCandidates: true,
+            different: true, useCurrentPiece: true }) },
+        ] };
+      } }),
+    }));
+    expect(phases).toEqual(['decision']);
+    expect(auditionSession).toHaveBeenCalledOnce();
+    expect(auditionSession).toHaveBeenCalledWith(expect.objectContaining({
+      userRequest: 'More like these', previous: ['p1', 'p2'], targetMidi: 52,
+      evidence: expect.objectContaining({ previousRequest: 'Show me acoustic pianos' }),
+      query: { different: true, useCurrentPiece: true },
+    }));
+    expect(result).toMatchObject({ kind: 'reply', text: '1. {Warm@sample:abc123} — Wooden attack\n2. {Bright@sample:abc456}' });
+  });
+
+  it('keeps ordinary Studio inspections out of the picker', async () => {
+    const auditionSession = vi.fn();
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'inspectSession', { question: 'Compare versions' }))
+      .mockReturnValueOnce(respond('Quieter.'));
+    await runConversationTurn(request('Compare', { auditionSession }));
+    expect(auditionSession).not.toHaveBeenCalled();
   });
 
   it('routes an ungrounded audition draft through the catalog before replying', async () => {
@@ -701,6 +831,66 @@ describe('Router and Session integration', () => {
       expect(answer).toContain('hummingReadings');
       expect(answer).not.toContain('start_seconds');
       expect(runAgentLoopMock).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('reports native waveform estimates once unless already transcribed (read=%s)', async read => {
+      const onProgress = vi.fn();
+      const facts: unknown[] = [];
+      let decisions = 0;
+      await runConversationTurn(request('Play my humming', {
+        ownerKey: 'user:me', humming: recording, onProgress,
+        earlierHumming: [{ messageId: 'previous', humming: { ...recording, id: 'earlier' } }],
+        nativeRouter: phase => ({ async chatWithTools(messages) {
+          if (phase === 'progress') {
+            const { events } = JSON.parse(String(messages.at(-1)?.content));
+            for (const event of events) facts.push(event.facts);
+            return { content: '[{"index":0,"title":"识别哼唱","detail":"音高有些不确定。"}]', toolCalls: [] };
+          }
+          return { content: null, toolCalls: [read && decisions++ === 0
+            ? { name: 'readHumming', id: 'read', arguments: '{"takes":[2]}' }
+            : { name: 'executeSession', id: 'write', arguments: JSON.stringify(editTask()) }] };
+        } }),
+        executeSession: async ({ onProgress }) => {
+          onProgress?.({ kind: 'humming_waveform', takes: [{ recordingSeconds: 4.4, estimate: {
+            startSeconds: 0.89, lowestMidi: 43, highestMidi: 47, openingMidi: [43, 45, 47], uncertain: true,
+          } }] });
+          return { code: 's("piano")', committed: true, iterations: 1, explanation: 'Piano' };
+        },
+      }));
+      expect(readHummingTakeMock).toHaveBeenCalledTimes(read ? 1 : 0);
+      expect(facts).toHaveLength(1);
+      expect(facts[0]).toMatchObject(read ? { action: 'transcribe humming' } : {
+        action: 'analyzeHummingWaveform', takes: [{ take: 2, recordingSeconds: 4.4, waveformEstimate: {
+          openingPitches: ['G2', 'A2', 'B2'], lowestPitch: 'G2', highestPitch: 'B2', startSeconds: 0.89, uncertain: true,
+        } }],
+      });
+      expect(onProgress).toHaveBeenCalledWith({ kind: 'router_progress', entry: expect.objectContaining({
+        toolAction: read ? 'transcribe humming' : 'analyzeHummingWaveform',
+      }) });
+    });
+
+    it('shares one transcription across the native Router, Session brief and repeated Session reads', async () => {
+      let decisions = 0;
+      const onHummingRead = vi.fn();
+      const result = await runConversationTurn(request('Arrange my earlier melody', {
+        ownerKey: 'user:me', earlierHumming: [{ messageId: 'previous', humming: recording }], onHummingRead,
+        nativeRouter: () => ({ async chatWithTools() {
+          return { content: null, toolCalls: [decisions++ === 0
+            ? { name: 'readHumming', id: 'read', arguments: '{"takes":[1]}' }
+            : { name: 'executeSession', id: 'write', arguments: JSON.stringify(editTask()) }] };
+        } }),
+        executeSession: async ({ instruction, readers }) => {
+          const brief = JSON.parse(instruction);
+          expect(brief.hummingReadings.takes[0]).toMatchObject({ take: 1, notes: [{ pitch: 'C#4' }] });
+          const read = () => readers!.read('readHumming', { takes: [1] }).then(JSON.parse);
+          expect(await Promise.all([read(), read()])).toEqual([brief.hummingReadings, brief.hummingReadings]);
+          return { code: 's("bd")', committed: true, iterations: 1, explanation: 'Added drums.' };
+        },
+      }));
+      expect(result.kind).toBe('execute');
+      expect(onHummingRead).toHaveBeenCalledOnce();
+      expect(onHummingRead).toHaveBeenCalledWith('previous', humming);
+      expect(readHummingTakeMock).toHaveBeenCalledOnce();
     });
 
     it('lets Session read the full take when Router delegates without reading', async () => {

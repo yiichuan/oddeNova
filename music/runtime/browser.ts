@@ -7,7 +7,7 @@ import {
 } from '../../src/services/strudel';
 import { analyzeScore, trackViewIssues } from '../../src/agent/score-model';
 import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../src/lib/strudel-timing';
-import { mountPlayer } from '../player/controls';
+import { frameAt } from '../mcp/listen-range';
 
 async function initialize() {
   await engine.attach(document.getElementById('engine')!);
@@ -60,12 +60,14 @@ async function run(code: string, action: string, duration?: number) {
   }
   engine.setCode(code);
   const seconds = duration ?? stats.seconds;
-  if (seconds > 300) throw Error('单次最多渲染 300 秒，可用 --seconds 指定片段');
+  if (seconds > 300) throw Error('单次最多渲染 300 秒，可用 seconds 指定时长');
+  const sampleRate = 48000;
   await engine.exportAudio({
     filename: 'nova',
     beginCycle: 0,
     endCycle: (seconds * stats.cycles) / stats.seconds,
-    sampleRate: 48000,
+    sampleRate,
+    frameCount: frameAt(seconds, sampleRate),
     onWav(bytes) {
       Object.assign(window, { novaWav: new Uint8Array(bytes) });
     },
@@ -74,6 +76,3 @@ async function run(code: string, action: string, duration?: number) {
 }
 
 Object.assign(window, { novaRun: run });
-if (document.getElementById('player')) {
-  mountPlayer(engine, initialize, check);
-}

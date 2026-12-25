@@ -180,7 +180,21 @@ export function createSampleGuide(catalog: SearchCatalog, overviews: ReadonlyMap
       }
       const genreMatches = Object.fromEntries([...styleMatches].map(([style, names]) =>
         [style, Object.fromEntries(names)]));
+      // Both the browser retriever and native Picker use the same file evidence.
+      function filesFor(name: string) {
+        const group = details.get(name);
+        if (!group?.length) return;
+        return {
+          heading: detailHeading(group[0].row.sample, map),
+          rows: group.map(({ id, row, text }) => {
+            const genres = recommendations.get(id);
+            return { id, row, text: recommendations.size ? text + '|' + cell(genres && JSON.stringify(genres)) : text };
+          }),
+        };
+      }
       return {
+        filesFor,
+        legend: detailLegend(recommendations.size > 0),
         allowed,
         genreMatches,
         read(args: unknown) {
@@ -190,16 +204,15 @@ export function createSampleGuide(catalog: SearchCatalog, overviews: ReadonlyMap
           }
           const lines: string[] = [];
           for (const name of new Set<string>(names)) {
-            const group = details.get(name);
-            if (!group?.length) lines.push(`Unknown sound name or no files: ${cell(name)}`);
+            const group = filesFor(name);
+            if (!group) lines.push(`Unknown sound name or no files: ${cell(name)}`);
             else if (loaded.has(name)) lines.push(`Already opened: ${cell(name)}. Its full details are in an earlier tool message; use them directly.`);
             else {
               if (!loaded.size) lines.push(detailLegend(recommendations.size > 0));
-              lines.push(detailHeading(group[0].row.sample, map));
-              for (const { id, row, text } of group) {
+              lines.push(group.heading);
+              for (const { id, row, text } of group.rows) {
                 allowed[id] = row;
-                const genres = recommendations.get(id);
-                lines.push(recommendations.size ? text + '|' + cell(genres && JSON.stringify(genres)) : text);
+                lines.push(text);
               }
               loaded.add(name);
             }

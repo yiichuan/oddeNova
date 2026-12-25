@@ -10,7 +10,7 @@ import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt } from '../agent/router-presentation';
-import type { ConversationRequest, ConversationResult, EarlierHumming } from '../services/llm';
+import type { ConversationRequest, ConversationResult, EarlierHumming, StudioTask } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
 import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
@@ -214,7 +214,6 @@ async function applyRoutedExecution(
   onPreparingPlayback: () => void,
   onPlayed: () => void,
   trace?: AgentTraceSink,
-  codexSummary?: string,
 ): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string }> {
   const { result, synthesize, created, status } = routed;
   if (status !== 'candidate') {
@@ -235,7 +234,7 @@ async function applyRoutedExecution(
     };
   }
 
-  const summary = codexSummary || formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
+  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
   // Session's next steps become the input field's suggestions for this version, without the recommended mark.
   const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
@@ -250,7 +249,6 @@ async function applyRoutedExecution(
     beforeCode: baseline.beforeCode,
     code: result.code,
     summary,
-    ...(deps.codex && { completionTitle: t('agentRevisionSaved') }),
     layerNotes: result.layerNotes,
     intent: result.intent,
     scoreSource: result.scoreSource,
@@ -478,16 +476,42 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     };
     const expectedRevisionId = input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id;
     if (deps.codex) {
-      const { runCodexTurn } = await import('../services/codex-client');
-      codexResult = await runCodexTurn(request, { code: beforeCode, revisionId: expectedRevisionId ?? null }, () => {
-        if (!ownsTurn() || signal.aborted) return false;
-        if (deps.isCurrentSession(sessionId) && router.getLiveEditorCode() !== editorCode) return false;
-        const live = deps.liveSession?.(sessionId);
-        return !deps.liveSession || (live?.messages.findLast(m => m.role === 'user')?.id === ref.messageId
-          && live?.revisions?.at(-1)?.id === expectedRevisionId);
-      });
+      const { createStudioRouter } = await import('../services/studio-router');
+      const { StudioResearch } = await import('../services/studio-research');
+      const prior = snapshot?.messages ?? [];
+      const cut = prior.findIndex(m => m.id === ref.messageId);
+      request.studioResearch = new StudioResearch(request,
+        (cut < 0 ? prior : prior.slice(0, cut)).flatMap(m => m.studioResearch ?? []),
+        refs => router.saveFindings?.(ref, { studioResearch: refs }));
+      let deepSeekSession = false;
+      const studioRouter = createStudioRouter(request, value => { deepSeekSession = value; });
+      request.nativeRouter = studioRouter;
+      request.auditionSession = studioRouter.audition;
+      const runStudio = async ({ instruction, onProgress, readers, selectedId }: StudioTask) => {
+        const readHumming = deepSeekSession && readers?.schemas.some(s => s.function.name === 'readHumming')
+          ? (takes?: number[]) => readers.read('readHumming', { takes }) : undefined;
+        if (request.studioResearch && readers) request.studioResearch.reader = readers.read;
+        const { runCodexTurn } = await import('../services/codex-client');
+        codexResult = await runCodexTurn({ ...request, onProgress }, {
+          sessionTitle: snapshot?.title, code: beforeCode, revisionId: expectedRevisionId ?? null,
+        }, () => {
+          if (!ownsTurn() || signal.aborted) return false;
+          if (deps.isCurrentSession(sessionId) && router.getLiveEditorCode() !== editorCode) return false;
+          const live = deps.liveSession?.(sessionId);
+          return !deps.liveSession || (live?.messages.findLast(m => m.role === 'user')?.id === ref.messageId
+            && (live?.revisions?.at(-1)?.id === expectedRevisionId));
+        }, instruction, readHumming, 'compose', selectedId);
+        return codexResult;
+      };
+      request.executeSession = async task => {
+        const { routed, summary } = await runStudio(task);
+        if (routed.kind === 'reply') {
+          return { code: beforeCode, explanation: routed.text, committed: false, iterations: 1, terminationReason: 'text_reply' };
+        }
+        return { ...routed.result, explanation: summary ?? '' };
+      };
     }
-    const routed = codexResult?.routed ?? await router.run(request);
+    const routed = await router.run(request);
     if (routed.kind === 'reply') {
       if (signal.aborted || !ownsTurn()) {
         outcome = 'aborted';
@@ -526,7 +550,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     }, ownsTurn, signal, context,
     () => { acceptedLocally = true; routerMetrics.first_answer_ms = Date.now() - startedAt; },
     () => reportProgress({ kind: 'router_stage', stage: 'playback' }),
-    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace, codexResult?.summary);
+    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace);
+    // A no-change Session is still a confirmed native turn when Router delivered it.
+    if (completion.outcome === 'not_committed' && routed.status === 'no_change') acceptedLocally = true;
     outcome = completion.outcome;
     terminationReason = completion.terminationReason ?? terminationReason;
     if (outcome === 'playback_failed') failure = {
@@ -600,7 +626,11 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     const shouldCheckpoint = ownsTurn();
     deps.endLoading(sessionId, controller);
     if (shouldCheckpoint) {
-      await deps.checkpointSession(sessionId);
+      // The Codex workspace has already settled. Release the composer and
+      // cross-tab turn lock after local persistence, even on a slow cloud save.
+      const checkpoint = deps.checkpointSession(sessionId);
+      if (deps.codex) void checkpoint.catch(() => {});
+      else await checkpoint;
       if (ref) await router.flushLocalWrites(sessionId);
     }
   }

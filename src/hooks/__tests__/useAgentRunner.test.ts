@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createReadTools } from '../../agent/read-tools';
 import { createAgentTurnDeps, runAgentTurn } from '../useAgentRunner';
 import type { AgentTurnDeps, AgentTurnInput, UseAgentRunnerConfig } from '../useAgentRunner';
 import type { RunAgentResult, ConversationTurn } from '../../services/llm';
@@ -661,24 +662,64 @@ describe('routed turns', () => {
 });
 
 describe('local Codex turns', () => {
-  async function simulate(mode: 'music' | 'chat' | 'edit' | 'reject' | 'lost') {
+  async function simulate(mode: 'music' | 'audition' | 'humming' | 'chat' | 'unchanged' | 'edit' | 'reject' | 'lost') {
     const routes: string[] = [];
+    const readHumming = vi.fn(async () => '{"takes":[{"take":2}]}');
+    const sessionProgress = vi.fn();
     let editor = 'CURRENT';
     const router = makeRouter({ getLiveEditorCode: () => editor });
+    vi.mocked(router.run).mockImplementation(async request => {
+      if (mode === 'chat') return { kind: 'reply', route: 'reply', text: '音乐' };
+      if (mode === 'humming' || mode === 'audition') await request.nativeRouter!('decision').chatWithTools([], []);
+      const brief = JSON.stringify({ userRequest: request.text, task: 'Write a beat' });
+      if (mode === 'audition') {
+        const preview = await request.auditionSession!({ userRequest: request.text, task: 'keys', query: {}, previous: [], persona: '' });
+        expect(preview).toEqual({ status: 'ready', candidates: [{ variantId: '123456789abc', sound: 'keys:2' }] });
+        return { kind: 'reply', route: 'inspect', text: '试听' };
+      }
+      const { explanation, ...result } = await request.executeSession!({
+        instruction: brief, preparedUserContent: brief, currentCode: request.current.code,
+        enableThinking: true, preparedHistory: [],
+        readers: mode === 'humming' ? createReadTools({ readHumming }) : undefined,
+        onProgress: event => {
+          if (event.kind === 'session_progress') sessionProgress(event.entry);
+          else request.onProgress?.(event);
+        },
+      });
+      return { kind: 'execute', result, created: false, status: result.committed ? 'candidate' : 'no_change',
+        synthesize: async receipt => 'Router ' + explanation + ' ' + receipt.playback };
+    });
     if (mode === 'reject') vi.mocked(router.commit).mockResolvedValue(null);
     const progress = vi.fn();
     const deps = makeDeps({ codex: true, router, makeProgressHandler: () => progress });
-    const changed = mode !== 'chat';
+    // A slow cloud checkpoint must not hold the next Codex retry or send.
+    if (mode === 'chat') vi.mocked(deps.checkpointSession).mockReturnValueOnce(new Promise<void>(() => {}));
+    const changed = mode !== 'unchanged' && mode !== 'audition';
     vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+      if (path === '/sample-annotations/catalog.json') return Response.json({ schemaVersion: 1,
+        samples: [{ variants: [{ id: '123456789abc', playback: 's("keys:2")' }] }] });
       const route = path.split('/').at(-1)!;
       routes.push(route);
       const { messageId, webTurnId } = JSON.parse(String(options.body));
       const turnId = 'native';
+      if (route === 'router' && JSON.parse(String(options.body)).phase === 'delivery') {
+        expect(JSON.parse(JSON.parse(String(options.body)).input).audition.task).toBe('keys');
+        const text = JSON.stringify({ status: 'ready', candidates: [
+          { variantId: '123456789abc', sound: 'keys:2' }, { variantId: 'invalid', sound: 'other' },
+        ] });
+        return new Response(JSON.stringify({ type: 'result', text }) + '\n', { headers: { 'Content-Type': 'application/x-ndjson' } });
+      }
+      if (route === 'router') return new Response(JSON.stringify({ type: 'result', text: '{"reply":"ok"}', deepSeekSession: true }) + '\n',
+        { headers: { 'Content-Type': 'application/x-ndjson' } });
+      if (route === 'humming') expect(JSON.parse(String(options.body))).toMatchObject({ token: 'read', result: '{"takes":[{"take":2}]}' });
       if (route === 'status') return Response.json({ latest: { messageId: 'message-1', turnId } });
       if (route !== 'turn') return Response.json({});
+      expect(JSON.parse(JSON.parse(String(options.body)).sessionBrief)).toEqual({ userRequest: 'make a beat', task: 'Write a beat' });
+      if (mode === 'humming') expect(JSON.parse(String(options.body))).toMatchObject({ recordings: [], hummingReader: true });
       if (mode === 'edit') editor = 'my edit';
       const events = [
         { type: 'started', turnId, threadId: 'thread' },
+        ...(mode === 'humming' ? [{ type: 'readHumming', token: 'read', takes: [2] }] : []),
         { type: 'activity', kind: 'commandExecution', stage: 'started', command: 'nova samples private' },
         { type: 'musicStep', action: 'samples' },
         { type: 'candidate', token: 'ticket', changed, code: changed ? 'NEW' : editor, answer: '音乐',
@@ -689,31 +730,57 @@ describe('local Codex turns', () => {
       return new Response(events.map(e => JSON.stringify(e)).join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } });
     });
     try {
-      await runAgentTurn(makeInput(), deps);
-      expect(router.run).not.toHaveBeenCalled();
+      await runAgentTurn(makeInput(mode === 'humming' ? { humming: hummingRecording() } : {}), deps);
+      expect(router.run).toHaveBeenCalledOnce();
       expect(JSON.stringify(progress.mock.calls)).not.toContain('private');
-      return { routes, router, deps, progress };
+      return { routes, router, deps, progress, readHumming, sessionProgress };
     } finally {
       vi.unstubAllGlobals();
     }
   }
 
+  it('confirms verified audition results without playback, a revision or a draft', async () => {
+    const { routes, router, deps, progress } = await simulate('audition');
+    expect(routes).toEqual(['router', 'router']);
+    expect(router.commit).not.toHaveBeenCalled();
+    expect(router.setEditorCode).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('试听', 'S1', expect.anything());
+    expect(progress).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'code_draft' }));
+  });
+
+  it('routes a DeepSeek tool request back to the delegated Session reader', async () => {
+    const { routes, readHumming } = await simulate('humming');
+    expect(routes).toEqual(['router', 'turn', 'humming', 'accept']);
+    expect(readHumming.mock.calls).toEqual([[[2]]]);
+  });
+
   it('commits the streamed candidate and records playback', async () => {
-    const { routes, router, deps, progress } = await simulate('music');
+    const { routes, router, deps, sessionProgress } = await simulate('music');
     expect(routes).toEqual(['turn', 'accept']);
-    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'router_progress' }));
+    // The injected Router receives Session facts and bypasses narration.
+    expect(sessionProgress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'tool', studioToolAction: 'searchSamples' }));
     expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({
-      code: 'NEW', summary: '音乐', completionTitle: t('agentRevisionSaved'), layerNotes: { KEYS: '电钢' },
+      code: 'NEW', summary: t('agentRevisionSaved'), layerNotes: { KEYS: '电钢' },
       intent: { form: [{ name: 'A', from: 1, to: 4 }] }, suggestions: ['加鼓'],
       scoreSource: { header: {}, voices: {}, generated: {} },
     }), expect.any(Function));
     expect(deps.play).toHaveBeenCalledOnce();
-    expect(router.updateReceipt).toHaveBeenCalled();
+    expect(router.updateReceipt).toHaveBeenLastCalledWith('S1', 'revision-1', 'played', 'Router 音乐 played', expect.anything());
+  });
+
+  it('lets Router deliver a no-change handoff without reverting the confirmed native turn', async () => {
+    const { routes, router, deps, progress } = await simulate('unchanged');
+    expect(routes).toEqual(['turn', 'accept']);
+    expect(router.commit).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('Router 音乐 not_attempted', 'S1', expect.anything());
+    expect(progress).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'router_reply_complete' }));
   });
 
   it('confirms chat without a music revision', async () => {
     const { routes, router, deps } = await simulate('chat');
-    expect(routes).toEqual(['turn', 'accept']);
+    expect(routes).toEqual([]);
     expect(router.commit).not.toHaveBeenCalled();
     expect(deps.play).not.toHaveBeenCalled();
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('音乐', 'S1', expect.anything());

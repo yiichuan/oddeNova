@@ -19,6 +19,7 @@ import { privacyRouteMiddleware } from './server/privacy-route'
 import { sampleAnnotationEditor } from './server/sample-annotation-editor'
 import { localCodex } from './server/codex-proxy'
 import { localDevTools } from './server/local-dev-tools'
+import { fetchLocalSample } from './server/local-vcsl'
 import { vcslProxyHandler } from './server/vcsl-proxy'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
 
@@ -249,7 +250,7 @@ function vcslDevMiddleware(): Plugin {
       server.middlewares.use('/api/vcsl', (req: IncomingMessage & { originalUrl?: string }, res: ServerResponse) => {
         // Connect strips the mount path; the handler reads the query off the full URL.
         req.url = req.originalUrl ?? req.url
-        vcslProxyHandler(req, res).catch(() => {
+        vcslProxyHandler(req, res, fetchLocalSample).catch(() => {
           if (!res.headersSent) res.statusCode = 502
           res.end()
         })
@@ -596,7 +597,7 @@ export default defineConfig(({ command, isPreview, mode }) => {
   }
   // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_OPENROUTER_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
   const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS|FALLBACK_MODEL)$|^OFFICIAL_OPENROUTER_|^CONSOLE_/.test(key))
-  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
+  for (const key of ['DEEPSEEK_API_KEY', 'OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'OPENROUTER_API_KEY', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 

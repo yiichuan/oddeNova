@@ -44,6 +44,7 @@ describe('local Agent trace export', () => {
 
     expect(await exportLocalAgentTrace('owner-a', 'session-a', () => false)).toBe(false);
     expect(await exportLocalAgentTrace('owner-a', 'session-a', () => true)).toBe(true);
+    expect((await getReport()).active).toBe(true);
     expect((await getReport()).turns).toContainEqual(expect.objectContaining({ finishedAt: null }));
     second.finish();
     expect(await exportLocalAgentTrace('owner-a', 'session-a', () => true)).toBe(true);
@@ -52,6 +53,7 @@ describe('local Agent trace export', () => {
     const reloaded = await import('../local-agent-trace');
     expect(await reloaded.exportLocalAgentTrace('owner-a', 'session-a', () => true)).toBe(true);
     const report = await getReport();
+    expect(report.active).toBeUndefined();
     expect(report.turns).toHaveLength(2);
     expect((await reloaded.readLocalAgentTrace('owner-a', 'session-a', () => true))?.turns).toEqual(report.turns);
     for (const turn of report.turns) expect(turn.finishedAt).toEqual(expect.any(Number));

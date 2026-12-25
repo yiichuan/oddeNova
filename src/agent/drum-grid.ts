@@ -134,6 +134,15 @@ function parseBars(voice: DrumVoice, meter: Meter): (string | null)[][][] {
   return bars;
 }
 
+/** Expand a recorded V: block with the same rest and repeat rules as playback. */
+export function drumVoiceBars(block: string, meter: Meter): string[] {
+  const [header, ...grid] = block.split('\n');
+  const voice = parseVoiceLine(header.slice(2));
+  voice.grid = grid;
+  return parseBars(voice, meter).map(bar =>
+    bar.map(beat => beat.map(cell => cell ?? '.').join('')).join(' '));
+}
+
 function trackCode(voice: DrumVoice, name: string, bars: (string | null)[][][]): string {
   const rows: { hits: string; velocity: string; count: number }[] = [];
   for (const bar of bars) {

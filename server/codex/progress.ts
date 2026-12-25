@@ -23,15 +23,6 @@ export function toolSteps(output: unknown): MusicStep[] {
   if (/(?:^|\n)# 风格资料 · [a-z0-9-]+(?:\r?\n|$)/i.test(text)) add('style');
   if (/"total"\s*:\s*\d+,\s*"results"\s*:\s*\[/.test(text)) add('samples');
   if (!/"voices"\s*:/.test(text) && /"warnings"\s*:\s*\[/.test(text) && /"bars"\s*:/.test(text)) add('score');
-  const peak = text.match(/"peakDbFS"\s*:\s*(-?\d+(?:\.\d+)?|null)/);
-  const clipping = text.match(/"possibleClipping"\s*:\s*(true|false)/);
-  if (peak && clipping)
-    steps.push({
-      type: 'musicStep',
-      action: 'analyze',
-      peak: peak[1] === 'null' ? undefined : Number(peak[1]),
-      clipping: clipping[1] === 'true',
-    });
   if (/"exit_code"\s*:\s*[1-9]/.test(text)) add('failed');
   return steps;
 }

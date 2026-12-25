@@ -158,7 +158,7 @@ export async function fetchPublic(raw: string, options: {
   allowedUrls?: ReadonlySet<string>;
   maxBytes: number;
   signal: AbortSignal;
-}): Promise<{ url: URL; contentType: string; bytes: Uint8Array }> {
+}): Promise<{ url: URL; contentType: string; bytes: Uint8Array; cacheable: boolean }> {
   let url = parsePublicUrl(raw);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     requireAllowedUrl(url.href, options.allowedUrls);
@@ -192,6 +192,7 @@ export async function fetchPublic(raw: string, options: {
     }
     return {
       url,
+      cacheable: !/\b(?:no-store|private)\b/i.test(response.headers.get('cache-control') ?? ''),
       contentType: response.headers.get('content-type') ?? '',
       bytes: await readLimited(response, options.maxBytes),
     };
@@ -335,6 +336,7 @@ export async function readWebPage(raw: string, signal: AbortSignal, allowedUrls?
 }
 
 export async function readWebImage(input: {
+  cacheImage?: (data: string) => void;
   url: string;
   page?: string;
   focus: string;
@@ -352,16 +354,18 @@ export async function readWebImage(input: {
       referer = undefined;
     }
   }
-  const { contentType, bytes } = await fetchPublic(input.url, {
+  const { contentType, bytes, cacheable } = await fetchPublic(input.url, {
     accept: 'image/webp,image/png,image/jpeg,image/*;q=0.8', referer, maxBytes: MAX_IMAGE_BYTES, signal: input.signal,
     allowedUrls: input.allowedUrls,
   });
   const type = imageType(bytes, contentType);
   if (!type) throw new WebReaderError('not_image');
+  const data = `data:${type};base64,${Buffer.from(bytes).toString('base64')}`;
+  if (cacheable && bytes.length <= 2 * 1024 * 1024) input.cacheImage?.(data);
   return runOfficialVision({
     role: 'image', settings: input.settings, signal: input.signal, maxTokens: 8192,
     messages: [{ role: 'system', content: VISION_SYSTEM_PROMPT }, { role: 'user', content: [
-      { type: 'image_url', image_url: { url: `data:${type};base64,${Buffer.from(bytes).toString('base64')}` } },
+      { type: 'image_url', image_url: { url: data } },
       { type: 'text', text: input.focus },
     ] }],
   });

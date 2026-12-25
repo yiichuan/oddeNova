@@ -4,8 +4,11 @@ import { mkdir, symlink, unlink, readlink } from 'node:fs/promises';
 import { MusicService } from './service';
 import { listen } from './http';
 import { AppRuntime, localEnvironment } from './runtime';
+import { defaultAgent } from './studio-settings';
 import { Rpc } from './rpc';
 
+const deepSeekKey = process.env.DEEPSEEK_API_KEY?.trim();
+delete process.env.DEEPSEEK_API_KEY;
 const root = join(homedir(), '.oddenova', 'workspaces');
 await mkdir(root, { recursive: true, mode: 0o700 });
 const lock = join(root, '.service');
@@ -31,11 +34,17 @@ try {
   try {
     login = await rpc.initialize();
     console.log('Codex 登录方式', login);
+  } catch {
+    login = 'unavailable';
   } finally {
     await rpc.close();
   }
   const environment = localEnvironment(root, login);
-  const service = new MusicService(root, { runtime: cwd => new AppRuntime(cwd, environment.opened) });
+  const service = new MusicService(root, {
+    deepSeekKey,
+    runtime: (cwd, ds) => new AppRuntime(cwd, environment.opened, undefined, ds),
+    defaultAgent,
+  });
   const api = await listen(service, Number(process.env.NOVA_PORT ?? 0), process.env.NOVA_TOKEN, async (path, res) => {
     if (path !== '/environment') return true;
     res.end(JSON.stringify(environment.read()));

@@ -43,6 +43,11 @@ export default function AgentTraceDialog({ read, onClose }: {
   }, [read, request]);
 
   const report = result?.report;
+  useEffect(() => {
+    if (!report?.active || result?.request !== request) return;
+    const timer = window.setTimeout(() => setRequest(value => value + 1), 1500);
+    return () => window.clearTimeout(timer);
+  }, [report, request, result?.request]);
   const turns = useMemo(() => report?.turns.map((turn, index) => ({
     id: turn.id,
     title: turnTitle(turn, index + 1),

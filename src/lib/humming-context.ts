@@ -10,7 +10,7 @@ export const HUMMING_GRID_GUIDANCE = [
   'Before committing, check that note and rest weights match the chosen grid and that the phrase still sounds like the recording.',
 ].join(' ');
 
-function midiToNoteName(midi: number): string {
+export function midiToNoteName(midi: number): string {
   return `${NOTE_NAMES[midi % 12]}${Math.floor(midi / 12) - 1}`;
 }
 

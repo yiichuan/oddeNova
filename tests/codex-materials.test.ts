@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { materials, turnInput } from '../server/codex/materials';
 import { ScoreTurn } from '../server/codex/score';
 import { encodeWav16 } from '../src/lib/wav';
-import { samples } from '../music/cli/samples';
-import { queryPiece } from '../music/cli/piece';
+import { samples } from '../music/mcp/samples';
+import { queryPiece } from '../music/mcp/piece';
 import { execute } from '../music/runtime/headless';
 import { playableAnswer, codexMaterials } from '../src/services/codex-materials';
 import { setWebSearchEnabled } from '../src/lib/web-search-preference';
@@ -18,12 +18,25 @@ it('sends ordered native media with measured pitches, including a silent take', 
     Float32Array.from({ length: 12000 }, (_, i) => i > 2000 && i < 9000 ? Math.sin(2 * Math.PI * hz * i / 12000) * .5 : 0),
   ], 12000)).toString('base64');
   const recordings = [wav(440), wav(0)];
-  const input = turnInput('听一下', materials({ images: [image], recordings }));
+  const report = vi.fn();
+  const input = turnInput('听一下', materials({ images: [image], recordings }), report);
+  expect(report).toHaveBeenCalledOnce();
+  expect(report).toHaveBeenCalledWith({ type: 'hummingWaveform', takes: [
+    { recordingSeconds: 1, estimate: { startSeconds: expect.any(Number), openingMidi: [69],
+      lowestMidi: 69, highestMidi: 69, uncertain: expect.any(Boolean) } },
+    { recordingSeconds: 1, estimate: null },
+  ] });
   expect(input.map(x => x.type)).toEqual(['text', 'image', 'audio', 'audio', 'text']);
   expect(input[2]).toMatchObject({ url: recordings[0] });
   expect(input[4]).toMatchObject({ text: expect.stringContaining('[[69,') });
   expect(input[4]).toMatchObject({ text: expect.stringContaining('"take":2,"notes":null') });
-  expect(turnInput('hello', materials({}))).toHaveLength(1);
+  expect(turnInput('hello', materials({}), report)).toHaveLength(1);
+  turnInput('read', { hummingReader: true }, report);
+  expect(report).toHaveBeenCalledOnce();
+  const sessionBrief = JSON.stringify({ userRequest: '听一下', task: 'Keep the original rhythm' });
+  const delegated = turnInput('听一下', { ...materials({ images: [image] }), sessionBrief });
+  expect(delegated[0]).toMatchObject({ type: 'text', text: sessionBrief });
+  expect(delegated[1]).toMatchObject({ type: 'image', url: image });
 });
 
 it('rejects remote inputs, malformed data, excess attachments and invalid sound IDs', () => {

@@ -7,10 +7,10 @@ type Runtime = Window & {
   novaRun: (code: string, action: string, duration?: number) => Promise<object>;
   novaWav: Uint8Array;
 };
-export async function execute(code: string, action: string, duration?: number, signal?: AbortSignal) {
+export async function execute(code: string, action: string, duration?: number, signal?: AbortSignal, failedSamples?: Map<string, string>) {
   signal?.throwIfAborted();
   await access(resolve(import.meta.dirname, '../../node_modules/.nova/nova.js'));
-  const server = await serve();
+  const server = await serve(failedSamples);
   try {
     const browser = await chromium.launch({
       ...(process.env.NOVA_CHROME ? { executablePath: process.env.NOVA_CHROME } : { channel: 'chrome' }),
@@ -32,10 +32,13 @@ export async function execute(code: string, action: string, duration?: number, s
       });
       await page.goto(server.url);
       if (errors.length) throw Error(errors.join('\n'));
-      const result = await page.evaluate(
-        ([code, action, seconds]) => (window as unknown as Runtime).novaRun(code, action, seconds),
-        [code, action, duration] as const,
-      );
+      const result = await Promise.race([
+        server.sampleFailure.then(error => { throw error; }),
+        page.evaluate(
+          ([code, action, seconds]) => (window as unknown as Runtime).novaRun(code, action, seconds),
+          [code, action, duration] as const,
+        ),
+      ]);
       if (errors.length) throw Error(errors.join('\n'));
       if (action !== 'render') return { result };
       const length = await page.evaluate(() => (window as unknown as Runtime).novaWav.length);

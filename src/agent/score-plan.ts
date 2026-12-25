@@ -80,6 +80,7 @@ export class PlanError extends Error {}
 const text = (value: unknown): value is string => typeof value === 'string' && Boolean(value.trim());
 const absent = (value: unknown) => value === undefined || value === null;
 
+const normalizeAccidentals = (value: string) => value.replaceAll('♭', 'b').replaceAll('♯', '#');
 const PITCH = /^[A-G](#|b)?\d$/;
 const EMPTY_CELL = (cell: string) => cell === '-' || /^n\.?c\.?$/i.test(cell);
 
@@ -87,11 +88,12 @@ function parseMelody(raw: unknown): PlanLead | undefined {
   if (absent(raw)) return undefined;
   const m = raw as Record<string, unknown>;
   if (!text(m.voice) || !text(m.outline)) throw new PlanError('plan.melody needs voice (the V: id that carries the line) and outline.');
-  const bad = harmonyCells(m.outline).flatMap(cell => cell.split(/\s+/)).filter(token => !EMPTY_CELL(token) && !PITCH.test(token));
+  const outline = normalizeAccidentals(m.outline.trim());
+  const bad = harmonyCells(outline).flatMap(cell => cell.split(/\s+/)).filter(token => !EMPTY_CELL(token) && !PITCH.test(token));
   if (bad.length) {
     throw new PlanError(`plan.melody.outline: ${bad.slice(0, 3).join(', ')} cannot be read; write pitch names with their octave (E5, Bb4, F#4), one or more per bar, "-" for a bar without one.`);
   }
-  return { voice: m.voice.trim(), outline: m.outline.trim() };
+  return { voice: m.voice.trim(), outline };
 }
 
 function parseLead(raw: unknown): PlanLead | undefined {
@@ -102,7 +104,7 @@ function parseLead(raw: unknown): PlanLead | undefined {
   if (!Array.isArray(l.anchors)) throw new PlanError('plan.lead.anchors is a list of { bar, note }, e.g. [{ "bar": 6, "note": "A5" }].');
   const anchors = l.anchors.map((anchor, index): PlanAnchor => {
     const a = (anchor ?? {}) as Record<string, unknown>;
-    const note = typeof a.note === 'string' ? a.note.trim() : '';
+    const note = typeof a.note === 'string' ? normalizeAccidentals(a.note.trim()) : '';
     if (!Number.isInteger(a.bar) || (a.bar as number) < 1 || !PITCH.test(note)) {
       throw new PlanError(`plan.lead.anchors[${index}]: write { bar, note } with a whole bar number (a pickup is bar 1) and the note with its octave (E5, Bb4, F#4).`);
     }
@@ -153,29 +155,40 @@ function parseSectionsPlan(raw: Record<string, unknown>): ScorePlan {
     shape: 'sections',
     motif: { contour: (m.contour as string).trim(), rhythm: (m.rhythm as string).trim(), ...(text(m.character) ? { character: m.character.trim() } : {}) },
     sections: parsed,
-    harmony: harmony.trim(),
+    harmony: normalizeAccidentals(harmony.trim()),
     ...(outline && { melody: outline }),
   };
 }
 
 /** The form shape: form with lengths and the composer's own words, optional harmony, optional lead with anchors. */
-function parseFormPlan(raw: Record<string, unknown>): ScorePlan {
+export function parseFormPlan(raw: Record<string, unknown>): ScorePlan {
   const { form, harmony, lead, motif } = raw;
-  if (!Array.isArray(form) || !form.length) throw new PlanError('plan.form needs at least one section or phrase.');
-  const parsed = form.map((section, index): PlanSection => {
+  // These fields are independent. Report them together before a caller resends the score.
+  const errors: string[] = [];
+  const parsed: PlanSection[] = [];
+  if (!Array.isArray(form) || !form.length) errors.push('plan.form needs at least one section or phrase.');
+  else form.forEach((section, index) => {
     const s = (section ?? {}) as Record<string, unknown>;
     const where = `plan.form[${index}]`;
-    if (!text(s.name)) throw new PlanError(`${where} needs a name.`);
-    if (!Number.isInteger(s.bars) || (s.bars as number) < 1) throw new PlanError(`${where} (${s.name}): bars must be a whole number of bars.`);
-    return { name: (s.name as string).trim(), bars: s.bars as number, ...(text(s.about) ? { about: s.about.trim() } : {}) };
+    if (!text(s.name)) errors.push(`${where} needs a name.`);
+    if (!Number.isInteger(s.bars) || (s.bars as number) < 1)
+      errors.push(`${where}: bars must be a whole number of bars.`);
+    if (text(s.name)) parsed.push({ name: s.name.trim(), bars: s.bars as number, ...(text(s.about) ? { about: s.about.trim() } : {}) });
   });
-  if (!absent(harmony) && typeof harmony !== 'string') throw new PlanError('plan.harmony is the chords bar by bar as text, e.g. "| Am | F | C G | E7 |".');
-  const parsedLead = parseLead(lead);
-  const placement = parseMotifPlacement(motif);
+  if (!absent(harmony) && typeof harmony !== 'string') errors.push('plan.harmony is the chords bar by bar as text, e.g. "| Am | F | C G | E7 |".');
+  function collect<T>(parse: () => T) {
+    try { return parse(); } catch (error) {
+      if (!(error instanceof PlanError)) throw error;
+      errors.push(error.message);
+    }
+  }
+  const parsedLead = collect(() => parseLead(lead));
+  const placement = collect(() => parseMotifPlacement(motif));
+  if (errors.length) throw new PlanError(errors.join('\n'));
   return {
     shape: 'form',
     sections: parsed,
-    ...(text(harmony) && { harmony: harmony.trim() }),
+    ...(text(harmony) && { harmony: normalizeAccidentals(harmony.trim()) }),
     ...(parsedLead && { melody: parsedLead }),
     ...(placement && { motifPlacement: placement }),
   };

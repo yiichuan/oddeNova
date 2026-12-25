@@ -1,4 +1,5 @@
-import { agentTools } from '../../shared/codex-files';
+import { mkdirSync } from 'node:fs';
+import type { CodexDeepSeek } from '../../shared/studio-agent';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter, once } from 'node:events';
@@ -28,20 +29,44 @@ export async function prepareCloudWorkspace(cwd: string) {
 
 type Message = Record<string, unknown>;
 type Pending = { resolve: (data: unknown) => void; reject: (err: Error) => void };
+export type DeepSeekRuntime = Pick<CodexDeepSeek, 'model' | 'options'> & { key?: string; home?: string; relay?: { url: string; token: string } };
+export interface ToolRequest {
+  threadId: string;
+  turnId: string;
+  tool: string;
+  namespace?: string | null;
+  arguments: Record<string, unknown>;
+}
+export type ToolResponse = { success: boolean; text: string };
+
 export class Rpc extends EventEmitter {
+  onTool?: (request: ToolRequest) => Promise<ToolResponse>;
   private seq = 0;
   private pending = new Map<number, Pending>();
   private failure?: Error;
   private child;
-  constructor(cwd: string) {
+  constructor(cwd: string, deepSeek?: DeepSeekRuntime) {
     super();
-    const bin = resolve(import.meta.dirname, '../..', agentTools);
     const env = {
       ...process.env,
-      PATH: [bin, dirname(process.execPath), process.env.PATH].join(':'),
+      PATH: [dirname(process.execPath), process.env.PATH].join(':'),
     } as NodeJS.ProcessEnv;
     delete env.NOVA_TOKEN;
+    delete env.DEEPSEEK_API_KEY;
     const { cmd, args } = codexCommand();
+    if (deepSeek) {
+      // Keep provider history and credentials separate from the user's ChatGPT profile.
+      env.CODEX_HOME = deepSeek.home ?? resolve(cwd, '../codex-deepseek');
+      mkdirSync(env.CODEX_HOME, { recursive: true, mode: 0o700 });
+      delete env.OPENAI_API_KEY;
+      delete env.CODEX_API_KEY;
+      delete env.OPENAI_BASE_URL;
+      // Reopening history for a rollback never starts a model turn.
+      env.DEEPSEEK_API_KEY = deepSeek.relay?.token ?? deepSeek.key ?? 'offline-rewind';
+      args.push('-c', 'model_provider="deepseek"', '-c', 'model="' + deepSeek.model + '"',
+        '-c', `model_providers.deepseek={ name="DeepSeek", base_url="${deepSeek.relay?.url ?? 'https://api.deepseek.com/'}", wire_api="responses", env_key="DEEPSEEK_API_KEY", supports_standalone_web_search=true }`,
+        '-c', 'features.standalone_web_search=true');
+    }
     this.child = spawn(cmd, args, { cwd, env });
     const fail = (err: Error) => {
       if (this.failure) return;
@@ -59,7 +84,16 @@ export class Rpc extends EventEmitter {
         const msg = JSON.parse(line);
         if (msg.method) {
           if (msg.id != null) {
-            // No interactive permissions or external integrations in the music service.
+            if (msg.method === 'item/tool/call' && this.onTool) {
+              const respond = ({ success, text }: ToolResponse) => {
+                if (!this.failure && this.child.stdin.writable) this.send({
+                  id: msg.id, result: { success, contentItems: [{ type: 'inputText', text }] },
+                });
+              };
+              void this.onTool(msg.params).then(respond, () => respond({ success: false, text: 'Tool unavailable' }));
+              return;
+            }
+            // Reject interactive permissions and unrelated server requests.
             this.send({ id: msg.id, error: { code: -32601, message: 'Unsupported request' } });
           } else this.emit('event', msg.method, msg.params);
           return;
@@ -80,12 +114,11 @@ export class Rpc extends EventEmitter {
   async request<T>(method: string, params: Message = {}): Promise<T> {
     if (this.failure) throw this.failure;
     const id = ++this.seq;
-    const op = Promise.withResolvers<unknown>();
-    this.pending.set(id, op);
-    const timer = setTimeout(() => op.reject(Error('Codex RPC 超时 ' + method)), 45_000);
+    const result = new Promise<unknown>((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    const timer = setTimeout(() => this.pending.get(id)?.reject(Error('Codex RPC 超时 ' + method)), 45_000);
     try {
       this.send({ id, method, params });
-      return (await op.promise) as T;
+      return (await result) as T;
     } finally {
       clearTimeout(timer);
       this.pending.delete(id);

@@ -155,4 +155,24 @@ describe('LocalToolsBubble', () => {
     act(() => dialog.querySelector<HTMLButtonElement>('button[aria-label="' + t('close') + '"]')?.click());
     expect(document.querySelector('dialog')).toBeNull();
   });
+
+  it('refreshes a running trace and stops when the turn finishes', async () => {
+    vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) { this.open = true; });
+    const report = { version: 1, sessionId: 'live', exportedAt: 0, retentionDays: 7, recordedFrom: 0,
+      recordedThrough: 0, lastRecordsRemovedAt: null, turns: [] };
+    const read = vi.fn(async () => ({ ...report, active: false })).mockResolvedValueOnce({ ...report, active: true });
+    vi.useFakeTimers();
+    try {
+      const { container } = renderBubble({ read });
+      act(() => trigger(container).click());
+      await act(async () => container.querySelector<HTMLButtonElement>('section button')!.click());
+      expect(read).toHaveBeenCalledOnce();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

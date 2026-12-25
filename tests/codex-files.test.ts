@@ -42,17 +42,40 @@ it('handles empty, binary, and long UTF-8 previews', async () => {
   expect(await read('knowledge', 'binary')).toMatchObject({ content: null });
   const result = await read('knowledge', 'large');
   expect(result).toMatchObject({ truncated: true });
-  expect('content' in result && result.content?.length).toBe(Math.floor(512 * 1024 / 3));
+  if (!('content' in result) || !result.nextOffset) throw Error('Missing next page');
+  expect(result.content?.length).toBe(Math.floor(512 * 1024 / 3));
+  const next = await browseCodexFiles(base, base, ['knowledge', 'large'], result.nextOffset);
+  expect('content' in next && result.content! + next.content).toBe('谱'.repeat(200000));
+  await expect(browseCodexFiles(base, base, ['knowledge', 'large'], -1)).rejects.toThrow();
 });
 
 it('restricts project browsing to runtime assets', async () => {
   for (const dir of ['src', 'music', 'public/sample-annotations', 'node_modules/.nova-agent'])
     await mkdir(join(base, dir), { recursive: true });
   for (const area of ['src', 'music', 'node_modules']) await expect(read(area)).rejects.toThrow();
-  await writeFile(join(base, 'node_modules/.nova-agent/nova'), 'tool');
-  expect(await read('tools', 'nova')).toMatchObject({ content: 'tool' });
+  await writeFile(join(base, 'node_modules/.nova-agent/codex-openai.json'), 'tool');
+  expect(await read('tools', 'codex-openai.json')).toMatchObject({ content: 'tool' });
   await writeFile(join(base, 'public/sample-annotations/catalog.json'), '{}');
   await writeFile(join(base, 'public/sample-annotations/other.json'), '{}');
   expect(await read('samples')).toMatchObject({ entries: [{ name: 'catalog.json' }] });
   await expect(read('samples', 'other.json')).rejects.toThrow();
+});
+
+it('labels session folders from their own ledger without exposing private fields or following links', async () => {
+  const project = join(base, 'projects', hash);
+  const ledger = join(project, 'ledger.json');
+  const agent = { engine: 'codex', provider: 'deepseek', model: 'deepseek-flash' };
+  await writeFile(ledger, JSON.stringify({ agent: { ...agent, secret: 'private' }, threadId: 'hidden' }));
+  const listing = await read('songs');
+  expect(listing).toMatchObject({ entries: [{ name: hash, agent }] });
+  expect(JSON.stringify(listing)).not.toMatch(/private|hidden/);
+  await expect(read('songs', hash, '..', 'ledger.json')).rejects.toThrow();
+  await writeFile(ledger, JSON.stringify({ threadId: 'legacy', entries: [] }));
+  expect(await read('songs')).toMatchObject({ entries: [{ agent: { engine: 'codex' } }] });
+  await writeFile(ledger, JSON.stringify({ agent: { ...agent, model: 'unknown' } }));
+  expect((await read('songs'))).not.toHaveProperty('entries.0.agent');
+  await rm(ledger);
+  await writeFile(join(base, 'other'), JSON.stringify({ agent }));
+  await symlink(join(base, 'other'), ledger);
+  expect(await read('songs')).not.toHaveProperty('entries.0.agent');
 });

@@ -23,6 +23,10 @@ export function readWebPage(url: string, signal?: AbortSignal, allowedUrls?: str
   return call<WebPage>({ action: 'page', url, allowedUrls }, signal);
 }
 
+export function readWebImageWithCache(input: { url: string; page?: string; focus: string; allowedUrls?: string[] }, signal: AbortSignal) {
+  return call<{ observation: string; image?: string }>({ action: 'image', ...input, cacheImage: true }, signal);
+}
+
 export async function readWebImage(input: { url: string; page?: string; focus: string; allowedUrls?: string[] }, signal?: AbortSignal): Promise<string> {
   const { observation } = await call<{ observation: string }>({ action: 'image', ...input }, signal);
   return observation;

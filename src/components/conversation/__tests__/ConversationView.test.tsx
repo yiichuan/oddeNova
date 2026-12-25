@@ -133,6 +133,117 @@ function renderConversationView(
   return { container, root, render };
 }
 
+it.each([true, false])('keeps studio notes readable across completion on mobile=%s', mobile => {
+  setMobileViewport(mobile);
+  vi.useFakeTimers();
+  const progress = (id: string, entry: NonNullable<ChatMessage['routerProgress']>): ChatMessage => ({
+    id, role: 'progress', progressKind: 'router_progress', content: entry.title, timestamp: 2,
+    routerProgress: { ...entry, studio: true },
+  });
+  const messages: ChatMessage[] = [
+    { id: 'u', role: 'user', content: 'CityPop', timestamp: 1 },
+    progress('tools', { kind: 'tool', toolAction: 'searchSamples', title: 'Catalog lookup' }),
+    progress('plan', { kind: 'plan', title: 'Guitar takes the lead.' }),
+    progress('form', { kind: 'strategy', title: 'Form', durationMs: 48900, formBars: 16, bpm: 84, showForm: true,
+      summary: 'A quiet bridge', detail: 'Dm9 | G13' }),
+    progress('mix', { kind: 'operation', toolAction: 'nova-arrange', title: 'Layer notes', summary: 'Soft backbeat', detail: 'Kick on one' }),
+    progress('share', { kind: 'plan', title: 'Leave space for the guitar.' }),
+    progress('check', { kind: 'tool', toolAction: 'nova-render', title: 'Check audio', summary: 'Full track checked', detail: 'Peak -3 dBFS' }),
+    progress('more', { kind: 'operation', title: 'Bass', summary: 'Deep bass', detail: 'Bass on beat two' }),
+    progress('listen', { kind: 'tool', toolAction: 'nova-review-clip', title: 'Listen again' }),
+    progress('feedback', { kind: 'operation', toolAction: 'nova-review-feedback', title: 'Review', detail: 'Keep the bass' }),
+    progress('notes', { kind: 'tool', toolAction: 'read the piece', title: 'Follow the bass', detail: 'Bass enters on beat two.', application: 'Leave beat one free.' }),
+    progress('diff', { kind: 'operation', toolAction: 'nova-review-diff', title: 'View changes', detail: 'Lower bass' }),
+    progress('recheck', { kind: 'tool', toolAction: 'nova-render', title: 'Recheck audio', summary: 'No clipping', detail: 'Peak -6 dBFS' }),
+    progress('again', { kind: 'tool', toolAction: 'nova-review-clip', title: 'Second clip' }),
+    progress('decision', { kind: 'operation', toolAction: 'nova-review-feedback', title: 'Review', summary: 'Keep this mix', detail: 'Bass fits' }),
+    progress('validate', { kind: 'tool', toolAction: 'nova-validate', title: 'Validate code' }),
+    progress('final', { kind: 'tool', toolAction: 'validate final draft', title: 'Checked revised score' }),
+  ];
+  const loop: ChatMessage[] = [
+    { id: 'beat', role: 'user', content: 'Simple beat', timestamp: 1 },
+    progress('loop', { kind: 'strategy', title: 'Loop', showForm: false, formBars: 4, bpm: 92, summary: 'Simple loop', detail: 'Four bars' }),
+  ];
+  const { container, root, render } = renderConversationView(loop, vi.fn(), true, undefined, {
+    liveRouterProgress: { stage: 'composition' },
+  });
+  try {
+    const form = () => container.querySelector<HTMLDetailsElement>('details[data-router-progress="strategy"]');
+    const process = () => container.querySelector<HTMLButtonElement>('[data-action-process-toggle]');
+    expect(form()?.open).toBe(true);
+    expect(form()?.querySelector('summary')?.textContent).toBe(t('reasoningTitle'));
+    expect(container.textContent).not.toContain('92 BPM');
+    expect(container.textContent).toContain('Four bars');
+    expect(container.textContent).not.toContain('Simple loop');
+    render({ isLoading: true, liveRouterProgress: { stage: 'composition' } }, [
+      ...messages.slice(0, 2),
+      progress('old', { kind: 'strategy', title: 'Old', showForm: true, detail: 'Start with guitar' }),
+      ...messages.slice(2),
+    ]);
+    const forms = container.querySelectorAll<HTMLDetailsElement>('details[data-router-progress="strategy"]');
+    expect([...forms].map(row => row.querySelector('.font-mono')?.textContent)).toEqual(['Start with guitar\n\nDm9 | G13']);
+    expect(forms[0].open).toBe(true);
+    expect(container.textContent).toContain('Guitar takes the lead.');
+    expect(forms[0].querySelector('summary')?.textContent).toBe(t('reasoningTitle') + ' · 49s');
+    expect(container.textContent).not.toContain('84 BPM');
+    expect(container.textContent).not.toContain('A quiet bridge');
+    expect(container.textContent).not.toContain('Validate code');
+    const search = container.querySelectorAll('[data-live-router-progress][data-router-tool-action="searchSamples"]');
+    expect(search).toHaveLength(1);
+    expect(search[0].querySelector('[data-router-tool-title]')?.textContent).toContain('Catalog lookup');
+    expect(search[0].querySelector('svg')).not.toBeNull();
+    expect(container.querySelector('[data-router-progress="arrangement"]')?.textContent).toContain('Kick on one');
+    const reading = () => container.querySelector('[data-router-tool-action="read the piece"]');
+    expect(reading()?.querySelector('[data-router-tool-title]')?.textContent).toBe('Follow the bass');
+    expect(reading()?.querySelector('[data-router-tool-text]')?.textContent).toBe('Bass enters on beat two. Leave beat one free.');
+    expect(container.textContent).not.toContain('Full track checked');
+    expect(container.textContent?.match(/Leave space for the guitar/g)).toHaveLength(1);
+    expect(container.querySelectorAll('[data-live-reply-heading]')).toHaveLength(1);
+    expect(form()?.open).toBe(true);
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+    act(() => { form()?.querySelector('summary')?.dispatchEvent(click); });
+    expect(click.defaultPrevented).toBe(true);
+    render({ isLoading: false }, [...messages, { id: 'a', role: 'assistant', content: 'Done', timestamp: 3 }]);
+    expect(process()?.textContent).toContain(t('actionsTitle'));
+    expect(process()?.getAttribute('aria-expanded')).toBe('false');
+    act(() => process()?.click());
+    expect(form()?.open).toBe(false);
+    expect(form()?.querySelector('summary')?.textContent).toBe(t('reasoningTitle') + ' · 49s');
+    expect(form()?.nextElementSibling?.textContent).toBe('A quiet bridge');
+    const arrangement = container.querySelectorAll<HTMLDetailsElement>('details[data-router-progress="arrangement"]');
+    const completion = container.querySelector<HTMLDetailsElement>('details[data-router-progress="completion"]')!;
+    expect(completion.open).toBe(false);
+    expect(completion.textContent).toContain('Full track checked');
+    expect(completion.textContent).toContain('Peak -3 dBFS');
+    expect(completion.textContent).toContain('Peak -6 dBFS');
+    expect([...completion.querySelectorAll('li')].slice(2).map(row => row.textContent)).toEqual(['Validate code', 'Checked revised score']);
+    expect(arrangement).toHaveLength(1);
+    expect(arrangement[0].querySelectorAll('li')).toHaveLength(2);
+    expect(reading()?.textContent).toContain('Bass enters on beat two.');
+    expect(reading()?.closest('details')).toBeNull();
+    expect(arrangement[0].textContent).not.toContain('Follow the bass');
+    expect(arrangement[0].textContent).not.toContain('Keep the bass');
+    expect([...container.querySelectorAll('details[data-router-progress] > summary')].map(el => el.textContent))
+      .toEqual([t('reasoningTitle') + ' · 49s', t('routerArrangement'), t('routerReview'), t('routerCompletion')]);
+    expect(container.querySelector('[data-music-group="review"]')?.textContent)
+      .toMatch(/Keep the bass.*Lower bass.*Second clip.*Bass fits.*Keep this mix/);
+    act(() => arrangement[0].querySelector('summary')?.click());
+    expect(arrangement[0].open).toBe(true);
+    expect(arrangement[0].nextElementSibling?.textContent).toMatch(/Soft backbeat.*Deep bass/);
+    expect(container.querySelectorAll('[data-router-tool-action="searchSamples"]')).toHaveLength(1);
+    expect(container.textContent).toContain('Catalog lookup');
+    act(() => form()?.querySelector('summary')?.click());
+    expect(form()?.open).toBe(true);
+    act(() => process()?.click());
+    expect(form()).toBeNull();
+    expect(container.textContent).toContain('Done');
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  }
+});
+
 it('groups completed Router progress under Process and puts code tools under Completion', () => {
   setMobileViewport(false);
   vi.useFakeTimers();

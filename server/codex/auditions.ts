@@ -8,7 +8,7 @@ export function prose(value: unknown, max = 360) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
 }
 
-// App Server 0.177 emits command completion before the tool audio is delivered.
+// A completed MCP call alone does not prove delivery to the model.
 // Look only at newly appended tool results in this thread, never at narration.
 async function delivered(path: string, offset: number, expected: string) {
   const file = await open(path, 'r');

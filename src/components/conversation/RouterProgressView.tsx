@@ -2,12 +2,12 @@ import { CircleCheck, Cog, Ear, FileCheck, FileMusic, FilePenLine, Glasses, Glob
 import { useState, type ReactNode } from 'react';
 import { ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
-import { readableMusicDetail } from '../../lib/codex-progress';
+import { musicCommentary, readableMusicDetail } from '../../lib/codex-progress';
 import { t, zh } from '../../lib/i18n';
 import { ChevronRightIcon } from '../icons';
 import { handleExternalLinkClick } from '../../lib/open-external';
 import { MusicText } from './music-text';
-import { musicGroups, isCompletionTool, routerStrategySeconds, type RouterProcess } from './router-progress-display';
+import { musicGroups, type MusicSection, routerStrategySeconds, type RouterProcess } from './router-progress-display';
 
 const icons = {
   image: Glasses,
@@ -26,12 +26,14 @@ type ToolIconName = keyof typeof icons;
 const knownToolIcons = new Map<string, ToolIconName>([
   ['inspect images', 'image'],
   ['inspect score versions', 'score'],
+  ['read the piece', 'score'],
   ['transcribe humming', 'humming'],
   ['analyzeHummingWaveform', 'humming'],
   ['search the web', 'web'],
   ['read a score page', 'web'],
   ['read a web page', 'web'],
   ['readImage', 'image'],
+  ['readHumming', 'humming'],
   ['searchSamples', 'search'],
   ['strudelDocs', 'search'],
   ['styleGuide', 'search'],
@@ -94,7 +96,7 @@ function Disclosure({ kind, label, live = false, children }: {
 }) {
   return (
     <details open={live} className="peer group/router min-w-0 px-2 text-sm text-text-secondary [@media(max-width:460px)]:text-base"
-      data-router-progress={kind} data-live-router-progress={live || undefined}>
+      data-router-progress={kind} data-live-router-progress={live ? kind : undefined}>
       <summary
         className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded py-0.5 hover:text-text-primary [&::-webkit-details-marker]:hidden"
         onClick={live ? event => event.preventDefault() : undefined}
@@ -123,52 +125,64 @@ function ProgressSummary({ text }: { text: string }) {
 function ProgressList({ kind, label, entries }: { kind: string; label: string; entries: RouterProgress[] }) {
   const disclosure = (
     <Disclosure kind={kind} label={label}>
-      <ul className={kind === 'completion' ? `mt-1.5 space-y-2 ${quoteClass}` : detailClass}>
-        {entries.map((entry, index) => entry.kind === 'tool' ? (
-          <li key={index} data-router-tool-action={entry.toolAction}
-            className={`flex items-center gap-1.5 px-2 text-text-secondary/60 ${bodyClass}`}>
-            <ToolIcon entry={entry} />
-            <MusicText text={entry.title} />
-          </li>
-        ) : (
-          <li key={index} className="mb-2 last:mb-0">
-            <div><MusicText text={entry.title} /></div>
-            {entry.detail && <div><MusicText text={entry.detail} /></div>}
-          </li>
-        ))}
+      <ul className={`${detailClass} space-y-2`}>
+        {entries.map((entry, index) => {
+          const tool = entry.kind === 'tool';
+          const music = tool && entry.toolAction?.startsWith('nova-');
+          const detail = readableMusicDetail(entry.toolAction, entry.detail ?? '');
+          // Older sessions stored separate titles for repeat measurements.
+          const title = entry.toolAction === 'nova-render'
+            ? entry.title.replace(/^重新检查音频$/, '检查音频').replace(/^Rechecked audio$/, 'Checked audio')
+            : entry.title;
+          return <li key={index} data-router-tool-action={entry.toolAction}>
+            <div className={tool ? 'flex items-center gap-1.5' : undefined}>
+              {tool && <ToolIcon entry={entry} />}
+              <MusicText text={title} />
+            </div>
+            {music && entry.summary && !detail.includes(entry.summary) && <div><MusicText text={entry.summary} /></div>}
+            {music && entry.application && <div><MusicText text={entry.application} /></div>}
+            {(!tool || music) && detail && <div><MusicText text={detail} /></div>}
+          </li>;
+        })}
       </ul>
     </Disclosure>
   );
   if (kind === 'completion') return disclosure;
-  const summaries = [...new Set(entries.map(entry => entry.summary || entry.title))]
+  const summaries = [...new Set(entries.filter(e => e.kind === 'operation').map(e => e.summary || e.title))]
     .map(text => /[.!?。！？]$/.test(text) ? text : text + (zh ? '。' : '.'));
   return <div>{disclosure}<ProgressSummary text={summaries.join(zh ? '' : ' ')} /></div>;
 }
 
-export function MusicGroup({ kind, entries, live = false }: {
-  kind: 'arrangement' | 'review'; entries: RouterProgress[]; live?: boolean;
+export function MusicGroup({ kind, entries, live = false, formatDuration }: {
+  kind: MusicSection; entries: RouterProgress[]; live?: boolean; formatDuration?: (seconds: number) => string;
 }) {
-  const last = entries.at(-1)!;
-  if (kind === 'arrangement' && entries.length === 1 && !last.detail)
-    return <RouterProgressView entry={last} live={live} />;
-  const label = kind === 'review' ? t('routerReview') : t('routerArrangement');
-  const summary = kind === 'review'
-    ? last.summary || last.application || last.title
-    : [...new Set(entries.filter(e => e.kind !== 'plan').map(e => e.summary || e.title))].join(' ');
+  const last = entries.at(-1);
+  if (!last) return null;
+  if (kind === 'strategy') {
+    const seconds = routerStrategySeconds(last);
+    const detail = entries.map(e => e.detail).filter(Boolean).join('\n\n');
+    return <RouterProgressView entry={{ ...last, detail, summary: last.summary || (entries.length > 1 ? last.detail : undefined) }} live={live}
+      durationLabel={seconds === undefined ? undefined : formatDuration?.(seconds)} />;
+  }
+  if (kind !== 'review') return <ProgressList kind={kind} entries={entries}
+    label={t(kind === 'completion' ? 'routerCompletion' : 'routerArrangement')} />;
+  const label = t('routerReview');
+  const feedback = entries.findLast(e => e.toolAction === 'nova-review-feedback');
+  const summary = feedback?.summary || feedback?.detail || '';
   return <div data-music-group={kind}>
     <Disclosure kind={kind} label={label} live={live}>
       <div className={`${detailClass} space-y-3`}>
         {entries.map((entry, i) => {
-          if (entry.kind === 'plan') return <p key={i}><MusicText text={entry.title} /></p>;
+          if (entry.kind === 'plan') return <p key={i}><MusicText text={musicCommentary(entry.title)} /></p>;
           const clip = entry.toolAction === 'nova-review-clip';
           if (entry.toolAction === 'nova-review-diff') return (
-            <details key={i} className="text-xs">
+            <details key={i}>
               <summary className="cursor-pointer">{entry.title}</summary>
-              <div className="mt-1 font-mono">{entry.detail}</div>
+              <div className="mt-1 font-mono text-xs">{entry.detail}</div>
             </details>
           );
           return <div key={i}>
-            <div className="flex items-center gap-1.5 font-medium text-text-primary">
+            <div className="flex items-center gap-1.5">
               {clip && <Ear size={14} className="shrink-0" />}
               <MusicText text={entry.title} />
             </div>
@@ -187,6 +201,11 @@ export default function RouterProgressView({ entry, live = false, durationLabel 
   live?: boolean;
   durationLabel?: string;
 }) {
+  if (entry.kind === 'plan') {
+    const title = musicCommentary(entry.title);
+    if (!title) return null;
+    entry = { ...entry, title };
+  }
   const plain = entry.kind === 'plan' || entry.kind === 'operation';
   const strategy = entry.kind === 'strategy';
   const label = strategy ? [t('reasoningTitle'), durationLabel].filter(Boolean).join(' · ') : entry.title;
@@ -282,15 +301,7 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
   formatDuration: (seconds: number) => string;
   renderNarration: (content: string) => ReactNode;
 }) {
-  const progress = process.entries.flatMap(message => message.routerProgress ? [message.routerProgress] : []);
-  const groups = musicGroups(process.entries);
-  const operations = progress.filter(entry => entry.kind === 'operation' && !entry.toolAction?.startsWith('nova-'));
-  const completed = progress.filter(isCompletionTool);
-  const completion = groups.size && completed.some(e => e.toolAction === 'nova-validate')
-    ? completed.filter((entry, index) => entry.toolAction === 'commit'
-      || (entry.toolAction === 'nova-validate' && index === completed.findLastIndex(e => e.toolAction === 'nova-validate')))
-    : completed;
-  const firstOperationId = process.entries.find(message => message.routerProgress?.kind === 'operation' && !message.routerProgress.toolAction?.startsWith('nova-'))?.id;
+  const { rows, completion } = musicGroups(process.entries);
   return (
     <div className="animate-fade-in" style={{
       marginBlockEnd: expanded ? 'var(--spacing-action-expanded-content-gap)' : 'var(--spacing-action-divider-to-body)',
@@ -303,14 +314,9 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
             if (!entry) return <div key={id} data-message-id={id} className="px-2 text-sm text-text-primary [@media(max-width:460px)]:text-base">
               {renderNarration(content)}
             </div>;
-            if (isCompletionTool(entry)) return null;
-            const group = groups.get(id);
-            if (group === null) return null;
-            if (group) return <MusicGroup key={id} {...group} />;
-            if (entry.kind === 'operation') {
-              if (id !== firstOperationId) return null;
-              return <ProgressList key={id} kind="arrangement" label={t('routerArrangement')} entries={operations} />;
-            }
+            const group = rows.get(id);
+            if (group === null || group?.kind === 'completion') return null;
+            if (group) return <MusicGroup key={id} {...group} formatDuration={formatDuration} />;
             const seconds = routerStrategySeconds(entry);
             return <RouterProgressView key={id} entry={entry}
               durationLabel={seconds === undefined ? undefined : formatDuration(seconds)} />;

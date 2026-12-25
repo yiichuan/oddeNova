@@ -1,5 +1,5 @@
 import RouterProgressView, { MusicGroup, ActionProcessHeader, RouterProcessView } from './RouterProgressView';
-import { musicGroups, groupRouterProcess, isCodeMaintenanceText, isCompletionTool, routerStageLabels, routerStrategySeconds } from './router-progress-display';
+import { musicGroups, groupRouterProcess, isCodeMaintenanceText, routerStageLabels, routerStrategySeconds } from './router-progress-display';
 import type { LiveRouterProgress } from '../../agent/progress';
 import MessageImages from './MessageImages';
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react';
@@ -1590,7 +1590,7 @@ export default function ConversationView({
   const liveStatusLabel = batch.operation
     ?? (stage ? t(routerStageLabels[stage])
       : isSearchingSamples ? t('searchingSamples') : liveStatus?.content ?? t('thinking'));
-  const liveMusic = useMemo(() => isLoading ? musicGroups(messages, lastUserIndex + 1) : undefined,
+  const liveMusic = useMemo(() => isLoading ? musicGroups(messages, lastUserIndex + 1, true).rows : undefined,
     [messages, isLoading, lastUserIndex]);
   const routerProcess = useMemo(
     () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),
@@ -1837,11 +1837,17 @@ export default function ConversationView({
         if (msg.role === 'progress') {
           if (msg.routerProgress) {
             const live = isLoading && messageIndex > lastUserIndex;
-            if (live && (isCompletionTool(msg.routerProgress)
-              || (msg.routerProgress.kind !== 'operation' && isCodeMaintenanceText(msg.routerProgress.title)))) return null;
-            const group = liveMusic?.get(msg.id);
-            if (group === null) return null;
-            if (group) return <MusicGroup key={msg.id} {...group} live />;
+            const entry = msg.routerProgress;
+            if (live) {
+              const group = liveMusic?.get(msg.id);
+              if (group === null || group?.kind === 'completion') return null;
+              if (group)
+                return <MusicGroup key={msg.id} {...group} live formatDuration={formatThinkDuration} />;
+              if (entry.studio && entry.kind === 'tool'
+                && !['searchSamples', 'read the piece', 'inspect score versions', 'nova-inspect'].includes(entry.toolAction ?? '')
+                && !entry.sources?.length && !entry.images?.length) return null;
+              if (entry.kind !== 'operation' && isCodeMaintenanceText(entry.title)) return null;
+            }
             const duration = routerStrategySeconds(msg.routerProgress);
             return <RouterProgressView key={msg.id} entry={msg.routerProgress}
               live={live}

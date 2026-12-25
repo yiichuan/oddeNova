@@ -72,6 +72,7 @@ import { conversationTitle, type FavoriteConversation } from './lib/favorite-con
 import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
+import { stageCodexRollback, queueCodexRollback } from './services/codex-rollback';
 import { withSessionTurnLock } from './lib/session-turn-lock';
 import { useVisualViewportSync } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
@@ -1160,7 +1161,7 @@ export default function App() {
     codex: codexMode,
     analyticsOwnerKey: ownerKey,
     beginLocalTrace: localTraceEnabled
-      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, codexMode ? '' : getActiveModelConfig().apiKey)
+      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, getActiveModelConfig().apiKey)
       : undefined,
     strudel,
     sessions,
@@ -1175,15 +1176,19 @@ export default function App() {
     makeProgressHandler: makeAgentProgressHandler,
   });
 
-  const codexRuns = useRef(new Map<string, Promise<void>>());
+  const codexRuns = useRef(new Map<string, { done: Promise<void>; release: () => void }>());
   const runTurn = useCallback((input: Parameters<typeof runAgent>[0]) => {
     const id = sessions.currentId;
     if (!codexMode || !id) return runAgent(input);
     const pending = runAgent(input).finally(() => {
-      if (codexRuns.current.get(id) === pending) codexRuns.current.delete(id);
+      if (codexRuns.current.get(id)?.done === pending) codexRuns.current.delete(id);
     });
-    codexRuns.current.set(id, pending);
-    return pending;
+    // Rollback releases the composer immediately. The sandbox queue still
+    // waits for the cancelled turn to finish before touching its workspace.
+    let release!: () => void;
+    const discarded = new Promise<void>(resolve => { release = resolve; });
+    codexRuns.current.set(id, { done: pending, release });
+    return Promise.race([pending, discarded]);
   }, [codexMode, runAgent, sessions.currentId]);
 
   const imageScopeRef = useRef('');
@@ -1492,32 +1497,18 @@ export default function App() {
     sidebarCollapsed,
   ]);
 
-  const prepareCodexRewind = useCallback(async (messageId: string) => {
-    const session = sessions.currentSession;
-    if (!session || !session.messages.some(m => m.id === messageId)) throw new Error(t('agentRevisionStale'));
-    const scope = imageScopeRef.current;
-    const draft = () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode();
-    const before = draft();
-    const stillCurrent = () => scope === imageScopeRef.current && draft() === before;
-    const { rewindCodex } = await import('./services/codex-client');
-    if (!stillCurrent()) throw new Error(t('agentRevisionStale'));
-    const code = await rewindCodex(ownerKey, session.id, session.messages, messageId, stillCurrent);
-    if (!stillCurrent()) throw new Error(t('agentRevisionStale'));
-    return code;
-  }, [ownerKey, sessions.currentSession]);
-
   // Abort any in-progress run and rewind strudel/session code state to before messageId was sent.
   // Shared by handleResend (edit + resend) and handleRollback (rewind only);
   // they diverge only in what they do after the rewind (overwrite + resend vs. prefill input).
   const rewindBeforeMessage = useCallback(
-    (messageId: string, restoredCode?: string) => {
+    (messageId: string) => {
       const currentSessionId = sessions.currentId;
       const session = sessions.currentSession;
       const allMessages = session?.messages ?? [];
       const target = allMessages.find((m) => m.id === messageId);
       // What the editor held when this message was sent — including a script
       // pasted into an empty session, which no message carries.
-      const previousCode = restoredCode ?? codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
+      const previousCode = codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
       if (!target || previousCode === null) return null;
 
       const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
@@ -1561,11 +1552,14 @@ export default function App() {
           context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
           const history = conversationHistoryBefore(allMessages, messageId);
 
-          const restored = codexMode ? await prepareCodexRewind(messageId) : undefined;
-          const rewound = rewindBeforeMessage(messageId, restored);
+          const rewound = rewindBeforeMessage(messageId);
           emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
           if (!rewound) return;
 
+          if (codexMode && sessions.currentId) {
+            const removed = allMessages.slice(targetIndex).filter(m => m.role === 'user').map(m => m.id);
+            stageCodexRollback(ownerKey, sessions.currentId, removed);
+          }
           sessions.truncateAndEdit(messageId, newContent);
           await handleInstruction(newContent, {
             images: rewound.target.images,
@@ -1582,20 +1576,20 @@ export default function App() {
         if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
       }
     },
-    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail, codexMode, prepareCodexRewind]
+    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail, codexMode]
   );
 
   const applyRollback = useCallback(
-    (messageId: string, restoredCode?: string) => {
+    (messageId: string) => {
       const currentSessionId = sessions.currentId;
       const context = analyticsContext();
       const messages = sessions.currentSession?.messages ?? [];
       const index = messages.findIndex(message => message.id === messageId);
       const followingReply = index < 0 ? undefined : messages[index + 1];
       context.turn_id = analyticsMessageTurn(currentSessionId, followingReply?.id ?? messageId);
-      const rewound = rewindBeforeMessage(messageId, restoredCode);
+      const rewound = rewindBeforeMessage(messageId);
       emitTelemetry('creation_action', { action: 'rollback', outcome: rewound ? 'success' : 'invalid_target' }, context);
-      if (!rewound) return;
+      if (!rewound) return false;
 
       sessions.truncate(messageId);
       if (rewound.target.humming) {
@@ -1617,35 +1611,38 @@ export default function App() {
       if (currentSessionId) {
         void sessions.checkpointSession(currentSessionId);
       }
+      return true;
     },
     [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
 
   const handleRollback = useCallback((messageId: string) => {
-    if (!codexMode) return applyRollback(messageId);
+    if (!codexMode) { applyRollback(messageId); return; }
+    const session = sessions.currentSession;
+    if (!session) return;
     const scope = imageScopeRef.current;
-    const id = sessions.currentId;
-    if (!id) return;
-    const run = codexRuns.current.get(id);
-    const rewind = async () => {
-      if (scope !== imageScopeRef.current) return;
-      const restored = await prepareCodexRewind(messageId);
-      applyRollback(messageId, restored);
-    };
-    const rollback = async () => {
+    const run = codexRuns.current.get(session.id);
+    const restore = () => {
+      const index = session.messages.findIndex(m => m.id === messageId && m.role === 'user');
+      if (index < 0 || scope !== imageScopeRef.current) return;
+      const removed = session.messages.slice(index).filter(m => m.role === 'user').map(m => m.id);
+      if (!applyRollback(messageId)) return;
+      // Never apply a late sandbox response over the restored editor or new user edits.
       if (run) {
-        abortControllersRef.current.get(id)?.abort();
-        await run;
+        codexRuns.current.delete(session.id);
+        run.release();
       }
-      if (scope !== imageScopeRef.current) return;
-      // A stopped turn has just appended an interruption receipt. Its old render
-      // is no longer a valid baseline for the cross-tab lock.
-      await withSessionTurnLock(ownerKey, run ? await readCachedDetail(id) : sessions.currentSession, readCachedDetail, rewind);
+      void queueCodexRollback(ownerKey, session.id, removed, run?.done).catch(() => {
+        if (scope === imageScopeRef.current) strudelRef.current.setError(t('rollbackSyncFailed'));
+      });
     };
-    void rollback().catch(error => {
+    // An active turn already owns the lock. Local rollback revokes its controller
+    // immediately; only the sandbox work needs to wait for cancellation.
+    if (run) { restore(); return; }
+    void withSessionTurnLock(ownerKey, session, readCachedDetail, async () => restore()).catch(error => {
       if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
     });
-  }, [applyRollback, codexMode, ownerKey, prepareCodexRewind, readCachedDetail, sessions.currentId, sessions.currentSession]);
+  }, [applyRollback, codexMode, ownerKey, readCachedDetail, sessions.currentSession]);
 
   const handleRetry = useCallback(
     async (assistantMessageId: string) => {

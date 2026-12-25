@@ -1,3 +1,4 @@
+import { researchTool } from '../../shared/studio-research';
 import { searchDomains } from '../../shared/web-reader';
 import type { LLMCaller } from './loop';
 import { PIECE_READ_TOOLS, type PieceReadTool } from './piece-query';
@@ -7,6 +8,7 @@ export type ImageReader = (focus: string, numbers?: number[]) => Promise<string>
 export type HummingReader = (takes?: number[]) => Promise<string>;
 
 export interface ReadCallbacks {
+  readResearch?: (id?: string) => Promise<string>;
   readPiece?: PieceReader;
   searchWeb?: (query: string, allowedDomains?: string[]) => Promise<string>;
   readWebPage?: (url: string) => Promise<string>;
@@ -136,7 +138,7 @@ const HUMMING_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number] = {
 };
 
 export const READ_TOOL_NAMES = new Set([...PIECE_TOOLS, WEB_SEARCH_TOOL, WEB_PAGE_TOOL, IMAGE_TOOL, HUMMING_TOOL]
-  .map(tool => tool.function.name));
+  .map(tool => tool.function.name).concat('readResearch'));
 
 function trimmed(value: unknown) {
   return typeof value === 'string' ? value.trim() : '';
@@ -160,6 +162,7 @@ const READ_DESCRIPTIONS_ZH: Record<string, string> = {
 export function createReadTools(callbacks: ReadCallbacks, locale: 'zh' | 'en' = 'en') {
   return {
     schemas: [
+      ...(callbacks.readResearch ? [{ type: 'function' as const, function: researchTool(locale === 'zh') }] : []),
       ...(callbacks.readPiece ? PIECE_TOOLS : []),
       ...(callbacks.searchWeb ? [WEB_SEARCH_TOOL] : []),
       ...(callbacks.readWebPage ? [WEB_PAGE_TOOL] : []),
@@ -175,7 +178,7 @@ export function createReadTools(callbacks: ReadCallbacks, locale: 'zh' | 'en' = 
           parameters: { ...parameters, properties: { focus, images } },
         } };
       }
-      if (locale !== 'zh') return tool;
+      if (locale !== 'zh' || tool.function.name === 'readResearch') return tool;
       const description = READ_DESCRIPTIONS_ZH[tool.function.name];
       if (tool !== WEB_SEARCH_TOOL) return { ...tool, function: { ...tool.function, description } };
       const parameters = tool.function.parameters as { properties: Record<string, object> };
@@ -186,6 +189,9 @@ export function createReadTools(callbacks: ReadCallbacks, locale: 'zh' | 'en' = 
     }),
     async read(tool: string, args: Record<string, unknown>): Promise<string> {
       switch (tool) {
+        case 'readResearch':
+          if (!callbacks.readResearch) throw Error('Research unavailable');
+          return callbacks.readResearch(trimmed(args.id) || undefined);
         case 'webSearch': {
           const query = trimmed(args.query);
           if (!query || !callbacks.searchWeb) throw new Error('webSearch is unavailable or missing a query');

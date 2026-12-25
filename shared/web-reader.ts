@@ -12,7 +12,7 @@ export interface WebPage {
 export type WebReaderRequest =
   | { action: 'search'; query: string; allowedDomains?: string[] }
   | { action: 'page'; url: string; allowedUrls?: string[] }
-  | { action: 'image'; url: string; page?: string; focus: string; allowedUrls?: string[] };
+  | { action: 'image'; cacheImage?: boolean; url: string; page?: string; focus: string; allowedUrls?: string[] };
 
 export function normalizeWebUrl(raw: string): string | undefined {
   if (raw.length > 2000 || !/^https?:\/\//i.test(raw)) return undefined;

@@ -101,7 +101,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return send(429, { code: 'vision_limit_reached' });
       }
       const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]);
+      const cacheImage = body.cacheImage === true && (await import('../../../../server/model-console.js')).consoleAdmins().has(auth.user.id);
+      let image: string | undefined;
       const observation = await readWebImage({
+        ...(cacheImage && { cacheImage: (data: string) => { image = data; } }),
         url,
         page: text(body.page, 2000),
         focus,
@@ -109,7 +112,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         settings,
         signal,
       });
-      return send(200, { observation });
+      return send(200, { observation, ...(image && { image }) });
     }
     send(400, { code: 'invalid_action' });
   } catch (error) {

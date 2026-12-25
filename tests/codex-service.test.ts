@@ -47,9 +47,12 @@ async function setup(acceptTimeout = 5000) {
       await start(id);
       emit({ type: 'text', delta: 'working' });
       if (text === 'chat') return 'reply';
+      if (text === 'unexpected file') {
+        await writeFile(note, text);
+        return 'reply';
+      }
       if (text === 'compose') {
-        await score!.command({ mode: 'plan', plan: { form: [{ name: 'A', bars: 1 }] } });
-        await score!.command({ mode: 'write', abc: 'M:4/4\nL:1/4\nQ:1/4=96\nK:C\nV:keys sound=triangle\nC D E F |' });
+        await score!.command({ mode: 'write', plan: { form: [{ name: 'A', bars: 1 }] }, abc: 'M:4/4\nL:1/4\nQ:1/4=96\nK:C\nV:keys sound=triangle\nC D E F |' });
         return '四个音逐步上行';
       }
       if (text === 'delete') await unlink(note);
@@ -142,6 +145,7 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
       accept(first)(event);
     });
     const candidate = events.find(e => e.type === 'candidate')!;
+    expect(events.find(e => e.type === 'form')?.durationMs).toBeGreaterThanOrEqual(0);
     expect(candidate.intent?.form).toEqual([{ name: 'A', from: 1, to: 1 }]);
     expect(candidate.scoreSource?.voices.KEYS).toContain('C D E F');
     expect(events.map(e => e.type)).toEqual(['started', 'text', 'form', 'scoreWritten', 'draft', 'validating', 'candidate']);
@@ -151,6 +155,24 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
     expect(await project.code()).toBe(candidate.code);
     expect(history).toEqual(['turn-1']);
   });
+  it('rewinds a verified suffix and retries under one turn lock, preserving local edits', async () => {
+    const { service, history, accept, project } = await setup();
+    await service.turn(base, accept(base));
+    const follow = { ...base, messageId: 'm2', text: 'more' };
+    await service.turn(follow, accept(follow));
+    for (const rewind of [
+      { messageIds: ['m1'] },
+      { messageIds: ['m1', 'm2'], latestTurnId: 'stale' },
+    ]) await expect(service.turn({ ...base, rewind }, accept(base))).rejects.toThrow(/版本/);
+    expect(history).toEqual(['turn-1', 'turn-2']);
+    const retry = { ...base, code: 'local edit', text: 'chat', webTurnId: 'retry',
+      rewind: { messageIds: ['m2', 'm1'], latestTurnId: 'turn-2' } };
+    await service.turn(retry, accept(retry));
+    expect(history).toEqual(['turn-3']);
+    expect(await project.code()).toBe('local edit');
+    expect((await service.status(base.sessionId)).messageIds).toEqual(['m1']);
+  });
+
   it('resumes, checkpoints manual edits, and reverts chat plus files before the selected message', async () => {
     const { service, history, accept, project, note, create } = await setup();
     const first = await service.turn(base, accept(base));
@@ -248,7 +270,10 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
       expect((await post('/turn', { ...base, intent: { form: 'bad' } })).status).toBe(400);
       for (const extra of [{ web: 'true' }, { images: ['file:///photo.jpg'] }, { recordings: ['broken'] }, { text: '' }])
         expect((await post('/turn', { ...base, ...extra })).status).toBe(400);
-      const response = await post('/turn', base);
+      for (const messageIds of [[], [''], [1], ['x'.repeat(257)]])
+        expect((await post('/turn', { ...base, revisionId: undefined, rewind: { messageIds, revisionId: null } })).status).toBe(400);
+      const response = await post('/turn', { ...base, revisionId: undefined,
+        rewind: { messageIds: ['cancelled'], revisionId: base.revisionId } });
       const stream = response.body!.pipeThrough(new TextDecoderStream());
       const events: string[] = [];
       let pending = '';
@@ -272,4 +297,27 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
       await api.close();
     }
   });
+});
+
+it('keeps an audition in native history without changing the song revision and supports rewind', async () => {
+  const { service, accept, history, project } = await setup();
+  const input = { ...base, text: 'chat', sessionMode: 'audition' as const };
+  const result = await service.turn(input, event => {
+    if (event.type === 'candidate') expect(event).toMatchObject({
+      changed: false, answer: '', audition: { status: 'unavailable', candidates: [] },
+    });
+    accept(input)(event);
+  });
+  expect(result).toMatchObject({ changed: false, revisionId: base.revisionId });
+  expect(await project.code()).toBe(base.code);
+  expect(history).toHaveLength(1);
+  await service.rewind(base.sessionId, base.messageId, base.messageId, result.turnId);
+  expect(history).toEqual([]);
+});
+
+it.each(['new', 'unexpected file'])('restores the baseline and thread after a read-only write (%s)', async text => {
+  const { service, history, project } = await setup();
+  await expect(service.turn({ ...base, text, sessionMode: 'audition' }, () => {})).rejects.toThrow(/Read-only/);
+  expect(history).toEqual([]);
+  expect(await project.code()).toBe(base.code);
 });

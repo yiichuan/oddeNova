@@ -1,3 +1,5 @@
+import type { StudioAgent } from './studio-agent';
+
 export interface CodexEnvironment {
   host: string;
   node: string;
@@ -20,6 +22,7 @@ export interface CodexEnvironment {
 }
 
 export interface CodexFileEntry {
+  agent?: StudioAgent;
   name: string;
   directory: boolean;
   modified: number;
@@ -27,5 +30,5 @@ export interface CodexFileEntry {
 }
 
 export type CodexFileResult =
-  | { entries: CodexFileEntry[] }
-  | { content: string | null; truncated: boolean };
+  | { entries: CodexFileEntry[]; root?: string; latest?: string }
+  | { content: string | null; truncated: boolean; nextOffset?: number };

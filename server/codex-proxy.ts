@@ -1,3 +1,7 @@
+import { Rpc } from './codex/rpc';
+import { localCodexCatalog } from './codex/cloud-models';
+import type { VercelRequest } from '@vercel/node';
+import { studioSettings } from './codex/studio-settings';
 import { homedir } from 'node:os';
 import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -6,7 +10,7 @@ import { join } from 'node:path';
 import type { Plugin } from 'vite';
 
 type Target = { url: string; token: string };
-const routes = new Set(['/turn', '/accept', '/cancel', '/rewind', '/status', '/environment']);
+const routes = new Set(['/router', '/turn', '/humming', '/accept', '/cancel', '/rewind', '/status', '/environment']);
 const prefix = '/api/local/codex';
 
 function permitted(req: IncomingMessage) {
@@ -22,16 +26,19 @@ function permitted(req: IncomingMessage) {
   );
 }
 
-export function codexProxy(target: () => Promise<Target>, project?: string) {
+type Authorize = (req: IncomingMessage) => Promise<string | undefined>;
+
+export function codexProxy(target: () => Promise<Target>, project?: string, authorize?: Authorize) {
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!req.url?.startsWith(prefix + '/')) return next();
     const path = req.url.slice(prefix.length);
-    if (!permitted(req) || (!routes.has(path) && !(project && path === '/files'))) {
+    if (!permitted(req) || (!routes.has(path) && !(project && path === '/files') && !(authorize && (path === '/agent' || path === '/runs')))) {
       res.writeHead(403).end();
       return;
     }
     if (project && path === '/files') {
-      await serveCodexFiles(req, res, project, join(homedir(), '.oddenova', 'workspaces'));
+      const admin = req.headers.authorization && authorize ? await authorize(req).catch(() => undefined) : undefined;
+      await serveCodexFiles(req, res, project, join(homedir(), '.oddenova', 'workspaces'), !!admin);
       return;
     }
     const fail = () => {
@@ -45,6 +52,34 @@ export function codexProxy(target: () => Promise<Target>, project?: string) {
         .end(JSON.stringify({ error: 'codex_unavailable' }));
     };
     try {
+      const adminId = authorize && (path === '/agent' || path === '/runs' || ((path === '/turn' || path === '/router') && req.headers.authorization))
+        ? await authorize(req) : undefined;
+      if (path === '/runs' && !adminId) return void res.writeHead(404).end();
+      if (path === '/agent') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/json');
+        if (!adminId) return void res.writeHead(404).end('{}');
+        try {
+          let body = '';
+          for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 1024) throw Error();
+          }
+          const { agent, catalog } = JSON.parse(body);
+          if (catalog === true) {
+            const rpc = new Rpc(process.cwd());
+            try {
+              await rpc.initialize();
+              res.end(JSON.stringify(await localCodexCatalog(rpc)));
+            } finally { await rpc.close(); }
+            return;
+          }
+          res.end(JSON.stringify(await studioSettings(agent)));
+        } catch {
+          res.writeHead(400).end('{"error":"invalid_agent"}');
+        }
+        return;
+      }
       const { url, token } = await target();
       if (res.destroyed) return;
       const upstream = request(
@@ -52,6 +87,7 @@ export function codexProxy(target: () => Promise<Target>, project?: string) {
         {
           method: 'POST',
           headers: {
+            ...(adminId && { 'x-nova-admin': adminId }),
             authorization: 'Bearer ' + token,
             'content-type': 'application/json',
           },
@@ -97,6 +133,7 @@ export function localCodex(): Plugin {
             'USER',
             'LANG',
             'TMPDIR',
+            'DEEPSEEK_API_KEY',
             'CODEX_HOME',
             'NOVA_CHROME',
             'OPENAI_API_KEY',
@@ -131,7 +168,11 @@ export function localCodex(): Plugin {
           });
         }));
       }
-      server.middlewares.use(codexProxy(start, server.config.root));
+      server.middlewares.use(codexProxy(start, server.config.root, async req => {
+        const { admin } = await import('./model-console');
+        const user = await admin(req as VercelRequest);
+        return user && user !== 'unavailable' ? user.id : undefined;
+      }));
       server.httpServer?.once('close', () => child?.kill());
     },
   };

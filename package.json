@@ -46,9 +46,8 @@
     "eval:real": "vitest run --config vitest.eval.config.ts",
     "nova:snapshot": "node scripts/codex-snapshot.mjs",
     "nova:build": "node music/runtime/build.mjs",
-    "nova:setup": "npm run nova:build && node music/workspace/link.mjs",
     "nova:check": "tsc -p music/tsconfig.json && tsc -p server/codex/tsconfig.json",
-    "nova:smoke": "npm run nova:build && node music/runtime/smoke.mjs",
+    "nova:smoke": "npm run nova:build && node --import tsx/esm music/runtime/smoke.mjs",
     "nova:service": "node --import tsx/esm server/codex/main.ts"
   },
   "dependencies": {
@@ -110,7 +109,6 @@
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.5.2",
     "fake-indexeddb": "^6.2.5",
-    "fft.js": "^4.0.4",
     "globals": "^17.4.0",
     "happy-dom": "^20.10.2",
     "husky": "^9.1.7",

@@ -1,3 +1,4 @@
+import { readableSampleText } from '../lib/sample-search-progress';
 import type { SessionProgress, RouterProgress } from './progress';
 import type { LLMCaller } from './loop';
 import { withVoice, type RouterVoice } from './router';
@@ -105,18 +106,33 @@ export function createRouterProgress(
   let publication = Promise.resolve();
   const pendingPublication = AbortSignal.any([signal, work.signal]);
 
+  const publishRow = (entry: RouterProgress) => {
+    publication = publication.then(async () => {
+      await waitForProgress(Math.max(0, nextPublishAt - performance.now()), pendingPublication);
+      if (pendingPublication.aborted) return;
+      publish(entry);
+      nextPublishAt = performance.now() + ROUTER_PROGRESS_ROW_INTERVAL_MS;
+    });
+  };
+
   const render = async (batch: SessionProgress[]) => {
-    const deadline = AbortSignal.any([signal, work.signal, AbortSignal.timeout(5500)]);
+    const deadline = AbortSignal.any(llm.managesRouterRequest ? [signal, work.signal] : [signal, work.signal, AbortSignal.timeout(5500)]);
     let lastIndex = -1;
+    // A missing narration must not remove the original form.
+    const fillUntil = (end: number) => {
+      while (lastIndex + 1 < end) {
+        const fallback = batch[++lastIndex].fallback;
+        if (fallback?.kind === 'strategy') publishRow(fallback);
+      }
+    };
     const enqueue = (index: number, entry: RouterProgress) => {
       if (index <= lastIndex || deadline.aborted) return;
+      fillUntil(index);
       lastIndex = index;
-      publication = publication.then(async () => {
-        await waitForProgress(Math.max(0, nextPublishAt - performance.now()), pendingPublication);
-        if (pendingPublication.aborted) return;
-        publish(entry);
-        nextPublishAt = performance.now() + ROUTER_PROGRESS_ROW_INTERVAL_MS;
-      });
+      const fallback = batch[index].fallback;
+      if (fallback?.kind === 'strategy') {
+        publishRow({ ...fallback, ...entry, summary: entry.summary || fallback.summary });
+      } else publishRow(entry);
     };
     const accept = (value: unknown): [number, RouterProgress] | undefined => {
       if (!value || typeof value !== 'object') return;
@@ -135,15 +151,18 @@ export function createRouterProgress(
       if (!text || (source.kind !== 'plan' && !detail)) return;
       const action = source.kind === 'tool' && source.facts && typeof source.facts === 'object' && 'action' in source.facts
         ? source.facts.action : undefined;
+      const display = action === 'searchSamples' ? (value: string) => readableSampleText(value, locale === 'zh')
+        : (value: string) => value;
       // Links come from the search itself, never from the narration.
       const sources = source.kind === 'tool' ? webSourcesOf(source.facts) : [];
       const images = source.kind === 'tool' ? webImagesOf(source.facts) : [];
       return [index, {
-        kind: source.kind, title: text.slice(0, 180),
-        ...(source.kind !== 'plan' && { detail }),
-        ...(application && { application }),
+        kind: source.kind, title: display(text.slice(0, 180)),
+        ...(source.kind !== 'plan' && { detail: source.studioDetail ?? display(detail) }),
+        ...(application && { application: display(application) }),
         ...(summary && { summary }),
         ...(typeof action === 'string' && { toolAction: action }),
+        ...(source.studioToolAction && { studio: true, toolAction: source.studioToolAction }),
         ...(sources.length && { sources }),
         ...(images.length && { images }),
         ...(source.durationMs !== undefined && { durationMs: source.durationMs }),
@@ -156,17 +175,23 @@ export function createRouterProgress(
     try {
       const result = await llm.chatWithTools([
         { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT[locale], voice, locale) },
-        { role: 'user', content: JSON.stringify({ message, ...(task && { task }), events: batch }) },
+        { role: 'user', content: JSON.stringify({ message, ...(task && { task }), events: batch.map(({ kind, facts, durationMs }) => ({ kind, facts, durationMs })) }) },
       ], [], read, undefined, deadline, false);
       if (!deadline.aborted && !result.toolCalls.length) {
         const entries: unknown = JSON.parse((result.content ?? '').trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
-        if (Array.isArray(entries)) {
+        // A response may unwrap a single row. Still validate its source index.
+        if (batch.length === 1 && !Array.isArray(entries)) {
+          const entry = accept(entries);
+          if (entry) enqueue(...entry);
+        } else if (Array.isArray(entries)) {
           const accepted = entries.map(accept).filter(entry => entry !== undefined);
           for (const entry of accepted.sort(([a], [b]) => a - b)) enqueue(...entry);
         }
       }
     } catch {
       // Narration is optional. Keep any grounded rows already received.
+    } finally {
+      if (!pendingPublication.aborted) fillUntil(batch.length);
     }
   };
 
@@ -175,7 +200,9 @@ export function createRouterProgress(
     scheduled = undefined;
     if (active) return active;
     if (signal.aborted || closed || !pending.length) return Promise.resolve();
-    active = render(withoutSettledStarts(pending.splice(0, MAX_BATCH))).finally(() => {
+    const boundary = pending.findIndex(item => item.immediate);
+    const batch = pending.splice(0, boundary < 0 ? MAX_BATCH : Math.min(MAX_BATCH, boundary + 1));
+    active = render(withoutSettledStarts(batch)).finally(() => {
       active = undefined;
       if (!closed && !signal.aborted && pending.length) void flush();
     });
@@ -191,10 +218,11 @@ export function createRouterProgress(
       if (closed || signal.aborted) return;
       if (pending.length >= MAX_PENDING) pending.shift();
       pending.push(event);
-      if (!active && scheduled === undefined) scheduled = setTimeout(() => void flush(), 170);
+      if (!active && event.immediate) void flush();
+      else if (!active && scheduled === undefined) scheduled = setTimeout(() => void flush(), 170);
     },
     async finish() {
-      // One short grace period at the end of the turn. Discard late updates so
+      // One shared grace period at the end of the turn. Discard late updates so
       // the final receipt always remains the last message in the turn.
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(6000)]);
       let finishWait: (() => void) | undefined;

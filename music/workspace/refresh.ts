@@ -16,7 +16,16 @@ const legacy: Record<string, string[]> = {
   strudel: ['a0752962c08d6e788cd44fb46636f92cb327e72f05a865ccdb35806002c9ddc3'],
   styles: ['35bb9b1409a4e54c4023383f5a5b487f24b0bed8f8cffbb28b687fdab2c026ed'],
 };
+const previousEnglish = 'da911505e3e5cbec745e6dcd139784dd3eaf31a9b4ba0f77547a84b4b50870a4';
 const previousTemplates = [
+  previousEnglish,
+  // Old local daemon expanded the persona but left the delivery placeholder intact.
+  '1b64e9c608408c00ddac91a5500b8aec1145d709ca2ed95b3559f0efdda18266',
+  '3ff1d2561f75bc641d313f447ce385292c3e71b60610f6cdf30699b9a10ee4d5',
+  '3a67a3861528a6de5f7241baa0f9bf785b030fcacc2b9f24359b00b280b77f0b',
+  '9d596c30447fc4af271e4e91180d3c1f193944fc06dc0d3d3cdb05e48d24ad46',
+  'e4609b5fe6286185a2c5c4385419bbfc1abd9cef4f791151244f347a6d48f747',
+  '2485d2bf4767fbdb9eddda9af639de5b113210e5b921609fd3cb0d63daf745fe',
   '886a16caf26f9438554db6bd62a86aab672a8c2277fe37242e38df3d39ebd3b4',
   '5dcfddfdbd43f0e9e86925d41d687191b8417b76595332c93cb2fc38ae29bd54',
 ];
@@ -35,8 +44,9 @@ export async function refresh(dir: string, archiveRoot: string, locale?: 'zh' | 
   if (!(await stat(file))?.isFile()) throw Error('工程指令文件异常');
   const current = await readFile(file, 'utf8');
   const [zh, en] = await Promise.all([projectInstructions('zh'), projectInstructions('en')]);
-  const previous = previousTemplates.includes(digest(current));
-  const target = locale === 'en' || (!locale && current === en) ? en : zh;
+  const hash = digest(current);
+  const previous = previousTemplates.includes(hash);
+  const target = locale === 'en' || (!locale && (current === en || hash === previousEnglish)) ? en : zh;
   if (!previous && current !== zh && current !== en) return { custom: true };
 
   let backup: string | undefined;

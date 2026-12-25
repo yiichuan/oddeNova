@@ -151,7 +151,6 @@ export interface AgentRevisionCommit {
   beforeCode: string;
   code: string;
   summary: string;
-  completionTitle?: string;
   layerNotes?: Record<string, string>;
   intent?: PieceIntent;
   scoreSource?: ScoreSource;
@@ -1393,12 +1392,6 @@ export function useSessions(options: UseSessionsOptions = {}) {
         const revision: CodeRevision = {
           id: revisionId, beforeCode, afterCode: code, playbackStatus: 'not_attempted', createdAt: now,
         };
-        // Keep the completion row and the revision in the same accepted write.
-        const completion: ChatMessage[] = commit.completionTitle ? [{
-          id: 'completion-' + ref.turnId, role: 'progress', progressKind: 'router_progress',
-          content: commit.completionTitle, timestamp: now,
-          routerProgress: { kind: 'tool', toolAction: 'commit', title: commit.completionTitle },
-        }] : [];
         const updated: Session = {
           ...session,
           code,
@@ -1407,7 +1400,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           updatedAt: now,
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
-          messages: [...session.messages, ...completion, {
+          messages: [...session.messages, {
             id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
             ...(scoreSource && { scoreSource }), timestamp: now,
           }],

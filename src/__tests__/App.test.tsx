@@ -8,6 +8,8 @@ import type { FavoriteSummary, SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
 import type { FavoriteConversation } from '../lib/favorite-conversations';
 import { t } from '../lib/i18n';
+import * as codexMode from '../lib/codex-mode';
+import * as rollback from '../services/codex-rollback';
 import { DRAFT_SEGMENT_ID } from '../lib/draft-diff';
 import { LEAVING_MS, REPORT_LINGER_MS } from '../components/overlays/FavoriteActionDialog';
 import { resetDeviceTiltStateForTests } from '../components/featured/featured-device-tilt';
@@ -172,6 +174,7 @@ const mocks = vi.hoisted(() => ({
   sidebarProps: null as Record<string, unknown> | null,
   historyProps: null as Record<string, unknown> | null,
   accountModalProps: null as Record<string, unknown> | null,
+  runAgent: vi.fn(async () => {}),
   agentRunnerConfig: null as Record<string, unknown> | null,
   bridgeOptions: null as Record<string, unknown> | null,
   isMobile: true,
@@ -238,7 +241,7 @@ vi.mock('../hooks/useReplay', () => ({ useReplay: () => ({ isReplaying: false, r
 vi.mock('../hooks/useAgentRunner', () => ({
   useAgentRunner: (config: Record<string, unknown>) => {
     mocks.agentRunnerConfig = config;
-    return vi.fn();
+    return mocks.runAgent;
   },
 }));
 vi.mock('../hooks/useVideoDemo', () => ({ useVideoDemo: () => ({ isVideoMode: false, videoDemoMsgs: [], videoConvScrollBottom: false, videoTitle: '' }) }));
@@ -2442,6 +2445,72 @@ describe('App session sync boundaries', () => {
     expect(mocks.sessions.checkpointSession).toHaveBeenCalledWith('s-1');
     expect(mocks.sessions.truncate.mock.invocationCallOrder[0])
       .toBeLessThan(mocks.sessions.checkpointSession.mock.invocationCallOrder[0]);
+  });
+
+  it('retries locally and accepts an immediate send even while the discarded turn is still stopping', async () => {
+    const mode = vi.spyOn(codexMode, 'isCodexMode').mockReturnValue(true);
+    const stage = vi.spyOn(rollback, 'stageCodexRollback').mockImplementation(() => {});
+    const sync = vi.spyOn(rollback, 'queueCodexRollback').mockReturnValue(new Promise<void>(() => {}));
+    const flush = vi.spyOn(rollback, 'flushCodexRollbacks').mockReturnValue(new Promise<void>(() => {}));
+    let finish!: () => void;
+    const previous = new Promise<void>(resolve => { finish = resolve; });
+    mocks.runAgent.mockReturnValueOnce(previous);
+    try {
+      mocks.isMobile = false;
+      mocks.session.messages = [
+        { id: 'old', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
+        { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
+        { id: 'answer', role: 'assistant', content: 'new', code: 's("hh")', timestamp: 3 },
+      ];
+      await renderApp();
+      await act(async () => {
+        void (mocks.sidebarProps?.onRetry as (id: string) => Promise<void>)('answer');
+      });
+      expect(stage).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn']);
+      expect(mocks.sessions.truncateAndEdit).toHaveBeenCalledWith('user-turn', 'change it');
+      expect(mocks.runAgent).toHaveBeenCalledWith(expect.objectContaining({
+        messageId: 'user-turn', initialCode: 's("bd")', skipAddMessage: true,
+      }));
+      await act(async () => {
+        (mocks.sidebarProps?.onRollback as (id: string) => void)('user-turn');
+      });
+      await act(async () => {
+        void (mocks.sidebarProps?.onSendText as (text: string, entry: string) => Promise<void>)('new idea', 'text');
+      });
+      expect(mocks.runAgent).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'new idea' }));
+      expect(flush).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      flush.mockRestore();
+      sync.mockRestore();
+      stage.mockRestore();
+      mode.mockRestore();
+    }
+  });
+
+  it('restores the code, chat and input while the Codex sandbox is still pending', async () => {
+    const mode = vi.spyOn(codexMode, 'isCodexMode').mockReturnValue(true);
+    const sync = vi.spyOn(rollback, 'queueCodexRollback').mockReturnValue(new Promise<void>(() => {}));
+    try {
+      mocks.isMobile = false;
+      mocks.session.messages = [
+        { id: 'old', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
+        { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
+        { id: 'new', role: 'assistant', content: 'new', code: 's("hh")', timestamp: 3 },
+        { id: 'later', role: 'user', content: 'again', timestamp: 4 },
+      ];
+      await renderApp();
+      await act(async () => {
+        (mocks.sidebarProps?.onRollback as (id: string) => void)('user-turn');
+      });
+      expect(sync).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn', 'later'], undefined);
+      expect(mocks.strudel.setCode).toHaveBeenCalledWith('s("bd")');
+      expect(mocks.sessions.truncate).toHaveBeenCalledWith('user-turn');
+      expect(mocks.sidebarProps?.prefill).toBe('change it');
+    } finally {
+      sync.mockRestore();
+      mode.mockRestore();
+    }
   });
 
   it('hands the rolled-back instruction to the input without waiting for the cloud', async () => {

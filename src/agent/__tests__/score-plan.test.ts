@@ -17,6 +17,18 @@ const SCORE = 'M:4/4\nL:1/8\nK:C\nV:rh\nE2 G2 E4 | C2 E2 A4 | F2 A2 G2 B2 | c8 |
 const sorted = (set: Set<number> | undefined) => [...(set ?? [])].sort((a, b) => a - b);
 
 describe('parsePlan', () => {
+  it('normalizes musical accidentals only in pitch and chord fields', () => {
+    const melody = { voice: 'rh', outline: '| B♭4 | F♯5 | G4 | C5 |' };
+    const parsed = parsePlan({ ...PLAN, melody, harmony: '| B♭ | F♯m | G | C |' });
+    expect(parsed.melody?.outline).toBe('| Bb4 | F#5 | G4 | C5 |');
+    expect(parsed.harmony).toBe('| Bb | F#m | G | C |');
+    const form = [{ name: 'F♯', bars: 1 }];
+    const lead = (note: string) => parsePlan({ form, lead: { voice: 'rh', anchors: [{ bar: 1, note }] } });
+    expect(lead('F♯4').melody?.anchors).toEqual([{ bar: 1, note: 'F#4' }]);
+    expect(lead('B♭4').sections[0].name).toBe('F♯');
+    expect(() => lead('B♭')).toThrow(/anchors/);
+  });
+
   it('reads a complete plan and trims its text', () => {
     const plan = parsePlan({ ...PLAN, harmony: `  ${PLAN.harmony}  ` });
     expect(plan.sections.map(section => [section.name, section.bars, section.development])).toEqual([['A', 2, 'new'], ['A2', 2, 'vary']]);

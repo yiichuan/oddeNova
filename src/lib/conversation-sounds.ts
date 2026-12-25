@@ -1,10 +1,11 @@
+import { CANDIDATE_ID_MAX_LENGTH, isValidCandidateSoundId } from '../../shared/candidate-sound-id';
 import { strudelNoteName } from './note-voice';
 import { normalizeGmSampleNames } from './sample-allowlist';
 import { loadSampleCatalog } from './sample-search';
 
+export { CANDIDATE_ID_MAX_LENGTH, isValidCandidateSoundId };
 export const CANDIDATE_SOUND_PREFIX = 'sample:';
 export const CANDIDATE_LABEL_MAX_LENGTH = 48;
-export const CANDIDATE_ID_MAX_LENGTH = 128;
 /** Max interior characters inside `{label@sample:id}` (between `{` and `}`). */
 export const CANDIDATE_MARKER_MAX_INNER_LENGTH =
   CANDIDATE_LABEL_MAX_LENGTH + 1 + CANDIDATE_SOUND_PREFIX.length + CANDIDATE_ID_MAX_LENGTH;
@@ -17,12 +18,6 @@ const candidateSoundMarker = new RegExp(
   `\\{([^{}@\\n]{1,${CANDIDATE_LABEL_MAX_LENGTH}})@${CANDIDATE_SOUND_PREFIX}([^{}@\\s]{1,${CANDIDATE_ID_MAX_LENGTH}})\\}`,
   'g',
 );
-const validCandidateSoundId = new RegExp(`^[\\w-]{1,${CANDIDATE_ID_MAX_LENGTH}}$`);
-
-export function isValidCandidateSoundId(id: string): boolean {
-  return validCandidateSoundId.test(id);
-}
-
 export function extractCandidateSoundId(target: string): string | null {
   return target.startsWith(CANDIDATE_SOUND_PREFIX) ? target.slice(CANDIDATE_SOUND_PREFIX.length) : null;
 }

@@ -1781,6 +1781,8 @@ export class StrudelService {
     beginCycle: number;
     endCycle: number;
     sampleRate: number;
+    /** Exact duration for time-based renders, independent of cycle conversion roundoff. */
+    frameCount?: number;
     /** Optional local WAV consumer, in place of a browser download. */
     onWav?: (bytes: ArrayBuffer) => void;
     format?: 'wav' | 'mp3' | 'm4a';
@@ -1896,7 +1898,7 @@ export class StrudelService {
 
         const offlineCtx = new OfflineAudioContext(
           2,
-          ((endCycle - beginCycle) / cps) * sampleRate,
+          params.frameCount ?? ((endCycle - beginCycle) / cps) * sampleRate,
           sampleRate,
         );
         renderingCtx = offlineCtx;

@@ -84,9 +84,10 @@ export interface ChatMessage {
   humming?: HummingAttachment;
   /** For a user message: what Router looked up on the web for it, kept for later turns. */
   webResearch?: WebResearch[];
+  studioResearch?: import('../../shared/studio-research').ResearchRef[];
   /** For a user message: what Router read from images for it, kept for later turns. */
   imageReadings?: ImageReading[];
 }
 
 /** What Router found for a user message, kept on it for later turns: searches, image readings, the humming once read. */
-export type MessageFindings = Pick<ChatMessage, 'webResearch' | 'imageReadings' | 'humming'>;
+export type MessageFindings = Pick<ChatMessage, 'studioResearch' | 'webResearch' | 'imageReadings' | 'humming'>;

@@ -3,14 +3,16 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { fetchLocalSample } from '../../server/local-vcsl';
 import { vcslProxyHandler } from '../../server/vcsl-proxy';
 
 const root = resolve(import.meta.dirname, '../..');
-export async function serve(playerFile?: string) {
+export async function serve(failedSamples = new Map<string, string>()) {
+  const closed = new AbortController();
+  let failRender!: (error: Error) => void;
+  const sampleFailure = new Promise<Error>(resolve => { failRender = resolve; });
   const key = randomUUID();
-  const page = playerFile
-    ? await readFile(resolve(root, 'music/player/index.html'), 'utf8')
-    : '<!doctype html><div hidden id="engine"></div><script type="module" src="/nova.js"></script>';
+  const page = '<!doctype html><div hidden id="engine"></div><script type="module" src="/nova.js"></script>';
   const server = createServer(async (req, res) => {
     try {
       if (req.headers.host !== address || req.method !== 'GET') {
@@ -29,17 +31,43 @@ export async function serve(playerFile?: string) {
       if (path === '/' + key) {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(page);
-      } else if (playerFile && path === '/' + key + '/code') {
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.end(await readFile(playerFile));
       } else if (/^\/[\w.-]+\.js$/.test(path)) {
         res.setHeader('Content-Type', 'application/javascript');
         res.end(await readFile(resolve(root, 'node_modules/.nova', path.slice(1))));
       } else if (/^\/sample-index\/[\w-]+\.json$/.test(path)) {
         res.setHeader('Content-Type', 'application/json');
         res.end(await readFile(resolve(root, 'public', path.slice(1))));
-      } else if (path === '/api/vcsl') await vcslProxyHandler(req, res);
-      else res.writeHead(404).end();
+      } else if (path === '/api/vcsl') {
+        const signal = AbortSignal.any([closed.signal, AbortSignal.timeout(12_000)]);
+        let sample: string | undefined;
+        const fail = (reason: string) => {
+          if (!sample || closed.signal.aborted) return;
+          const message = failedSamples.get(sample) ??
+            `VCSL ${new URL(sample).pathname.split('/').pop()}: ${reason}. Sample unavailable this turn. Shortening the render cannot load this sample.`;
+          failedSamples.set(sample, message);
+          failRender(Error(message));
+        };
+        try {
+          await vcslProxyHandler(req, res, async (url, options) => {
+            sample = url;
+            if (failedSamples.has(url)) {
+              fail('unavailable');
+              throw Error('Sample unavailable');
+            }
+            try {
+              const response = await fetchLocalSample(url, options, signal);
+              if (!response.ok) fail('HTTP ' + response.status);
+              return response;
+            } catch (error) {
+              fail(signal.aborted ? 'timeout' : 'fetch failed');
+              throw error;
+            }
+          });
+        } catch {
+          fail(signal.aborted ? 'timeout' : 'download interrupted');
+          res.destroy();
+        }
+      } else res.writeHead(404).end();
     } catch {
       res.writeHead(404).end();
     }
@@ -52,7 +80,9 @@ export async function serve(playerFile?: string) {
   const origin = 'http://' + address;
   return {
     url: origin + '/' + key,
+    sampleFailure,
     close() {
+      closed.abort();
       server.close();
       server.closeAllConnections();
     },

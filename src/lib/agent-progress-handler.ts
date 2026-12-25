@@ -52,7 +52,7 @@ export function createAgentProgressHandler(
     if (event.kind === 'router_progress') {
       if (event.entry.kind === 'operation' && !event.entry.toolAction?.startsWith('nova-')) {
         sessions.updateLiveRouterProgress?.(sessionId, current =>
-          !current.stage || current.stage === 'composition'
+          !current.stage || current.stage === 'composition' || current.stage === 'adjusting'
             ? { ...current, operation: event.entry.title }
             : current);
       }

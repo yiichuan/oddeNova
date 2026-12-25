@@ -77,6 +77,7 @@ const MESSAGE_KEYS = new Set([
   'intent',
   'scoreSource',
   'webResearch',
+  'studioResearch',
   'imageReadings',
   // Briefly stored on committing messages (an agent-written section view);
   // still accepted from older sessions, but no longer carried along.
@@ -276,6 +277,9 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
   if (value.intent !== undefined && !isPieceIntent(value.intent)) return false;
   if (value.scoreSource !== undefined && (value.role !== 'assistant' || !isScoreSource(value.scoreSource))) return false;
+  if (value.studioResearch !== undefined && (value.role !== 'user' || !Array.isArray(value.studioResearch) ||
+    value.studioResearch.some(ref => !isRecord(ref) || !Object.keys(ref).every(k => k === 'sessionId' || k === 'id') ||
+      typeof ref.sessionId !== 'string' || !ref.sessionId || ref.sessionId.length > 256 || typeof ref.id !== 'string' || !/^[a-f0-9]{64}$/.test(ref.id)))) return false;
   if (value.webResearch !== undefined && (value.role !== 'user' || !isWebResearchList(value.webResearch))) return false;
   if (value.imageReadings !== undefined && (value.role !== 'user' || !isImageReadingList(value.imageReadings))) return false;
   if (value.code !== undefined && typeof value.code !== 'string') return false;
@@ -288,8 +292,12 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
   if (value.progressKind !== undefined && typeof value.progressKind !== 'string') return false;
   const routerProgress = value.routerProgress;
   if (routerProgress !== undefined && (!isRecord(routerProgress)
-    || !Object.keys(routerProgress).every(key => ['kind', 'title', 'detail', 'summary', 'application', 'durationMs', 'toolAction', 'sources', 'images'].includes(key))
+    || !Object.keys(routerProgress).every(key => ['kind', 'title', 'detail', 'summary', 'application', 'durationMs', 'toolAction', 'sources', 'images', 'studio', 'showForm', 'formBars', 'bpm'].includes(key))
     || !['plan', 'tool', 'strategy', 'operation'].some(kind => kind === routerProgress.kind)
+    || (routerProgress.studio !== undefined && typeof routerProgress.studio !== 'boolean')
+    || (routerProgress.showForm !== undefined && typeof routerProgress.showForm !== 'boolean')
+    || (routerProgress.formBars !== undefined && (!Number.isSafeInteger(routerProgress.formBars) || Number(routerProgress.formBars) < 1))
+    || (routerProgress.bpm !== undefined && (!finite(routerProgress.bpm) || Number(routerProgress.bpm) <= 0))
     || typeof routerProgress.title !== 'string'
     || (routerProgress.detail !== undefined && typeof routerProgress.detail !== 'string')
     || (routerProgress.summary !== undefined && typeof routerProgress.summary !== 'string')
@@ -331,6 +339,7 @@ export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),
     ...(value.scoreSource !== undefined ? { scoreSource: value.scoreSource } : {}),
+    ...(value.studioResearch !== undefined && { studioResearch: value.studioResearch }),
     ...(value.webResearch !== undefined ? { webResearch: value.webResearch } : {}),
     ...(value.imageReadings !== undefined ? { imageReadings: value.imageReadings } : {}),
     ...(humming ? { humming } : {}),

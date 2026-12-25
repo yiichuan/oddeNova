@@ -1,11 +1,5 @@
 # 选音色
 
-用 nova samples list 浏览目录。检索按文字匹配，空格分开的关键词同时命中。先用乐器名定位，再按音色在编曲中的角色收窄。以下示范分步找柔和的电钢琴。
+先考虑声部在音乐里的作用。快速重复的音符需要能分清起音，长音铺底要确认按住时能否持续。音区相近的声部可以用不同的明暗、质感或尾音长度分开。
 
-~~~sh
-nova samples search epiano
-nova samples search epiano --character 柔和
-nova samples info gm_epiano1 --limit 3
-~~~
-
-用 --style 加风格 ID 可看具体推荐理由。无匹配时减少筛选条件。按返回的 playback 保留音色名、变体索引和 bank，音高与力度按作品调整。外部采样首次播放可能需要网络；离线创作可用 sine、triangle 等内置合成器。
+风格推荐提供使用场景，缺少标注的音色也可以适合当前编排。保留选中音色的变体编号。外部采样首次播放可能需要网络，离线创作可用 sine、triangle 等内置合成器。

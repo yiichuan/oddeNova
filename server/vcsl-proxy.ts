@@ -62,7 +62,8 @@ export function vcslUpstreamUrl(requestUrl: string): string | null {
 export async function vcslProxyHandler(
   req: IncomingMessage,
   res: ServerResponse,
-  fetchUpstream: typeof fetch = fetch,
+  fetchUpstream: (url: string, options: { method: string }) =>
+    Promise<Response | import('undici').Response> = fetch,
 ): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.statusCode = 405;
@@ -77,7 +78,7 @@ export async function vcslProxyHandler(
     return;
   }
 
-  let upstream: Response;
+  let upstream: Awaited<ReturnType<typeof fetchUpstream>>;
   try {
     upstream = await fetchUpstream(upstreamUrl, { method: req.method });
   } catch {
@@ -88,6 +89,7 @@ export async function vcslProxyHandler(
 
   res.statusCode = upstream.status;
   if (!upstream.ok) {
+    await upstream.body?.cancel();
     res.setHeader('Cache-Control', 'no-store');
     res.end();
     return;

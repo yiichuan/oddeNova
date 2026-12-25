@@ -108,6 +108,7 @@ export const ROUTER_RESULT_PROMPT: PromptModule = {
 ## 收到的内容
 最后一条消息是一个 JSON：message 是用户的话，sessionResult 是本轮的结果和证据。
 - conversationDraft（若有）是对话草稿，只是可选的参考。scoreChanged 为 false 时，无论草稿怎么说，本轮都没有写入、播放或保存任何音乐；保存了一版修订和播放成功是两个不同的结果。
+- implementationNote（若有）是 Session 的制作说明，结合实际作品和回执核对。保存和播放状态以回执为准。
 - task 是交给 Session 的简报；evidence 中 score.layers 列出当前谱子的音层。
 - pieceReadings（若有）是你本轮读取作品得到的内容：作品在何处、何时演奏什么，以小节和时间表示。
 - webAccess（若有）由应用提供。allowedUrls 是本轮用户提供的链接，reads 是实际读取及其结果。
@@ -146,6 +147,7 @@ You write this turn's reply to the user: in the selected persona, answering what
 ## What you receive
 The last message is JSON: message is what the user said, and sessionResult is this turn's outcome and evidence.
 - conversationDraft, when present, is a conversation draft and only optional reference. When scoreChanged is false, no music was written, played or saved this turn, whatever the draft says; a saved revision and successful playback are separate outcomes.
+- implementationNote, when present, is the Session’s account of the work. Check it against the piece and use the receipt for save and playback status.
 - task is the brief the Session was given; in evidence, score.layers lists the current score's layers.
 - pieceReadings, when present, are what you read of the piece this turn: the evidence for what it plays, where and when, in bars and times.
 - webAccess, when present, comes from the app. allowedUrls are links supplied this turn and reads records the reads and their outcomes.
@@ -203,7 +205,7 @@ export const ROUTER_PROGRESS_PROMPT: PromptModule = {
 
 ## 输出
 - 只返回一个 JSON 对象数组，按 index 升序排列。每个对象有 index（从零开始的事件序号）、title 和 detail 字符串；strategy 和 operation 另加 summary 字符串；tool 可加 application 字符串。字段内容是纯文本。
-- 没有有用更新的事件，以及只有开始而没有结果的事件，都省略。strategy 与 operation 分开写。
+- 保留首次 plan，用用户的请求和简报说明这一步的音乐目的。省略只有开始、尚无结果的 tool 和没有新信息的重复事件。strategy 与 operation 分开写。
 - 每条陈述都以事件的事实为依据：不编造目的、发现或细节，也不声称事实未显示的试听、保存或完成；不引用私有的工作文字。
 - 每个字段都是陈述句。提问以及请用户选择、确认或回应的话，属于对话回复，不出现在这里。
 
@@ -232,7 +234,7 @@ The examples show the shape, not wording to reuse.
 
 ## Output
 - Return only a JSON array of objects in ascending index order. Each object has index (zero-based event index), title and detail strings; strategy and operation add a summary string; tool may add an application string. Field values are plain text.
-- Events with no useful update, and start-only events with no result, are omitted. Strategy stays separate from operations.
+- Include the first plan, drawing its musical purpose from the user's request and brief. Omit tool starts without results and repeated events that add no information. Strategy stays separate from operations.
 - Every statement rests on the event's facts: no invented purpose, finding or detail, no claim of listening, saving or completion the facts do not show, and no quoting of private working text.
 - Every field is declarative. Questions and requests for the user to choose, confirm or respond belong in the conversational reply, not here.
 

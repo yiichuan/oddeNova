@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buffer } from 'node:stream/consumers';
 
-const { key, route, body, parts } = JSON.parse((await buffer(process.stdin)).toString());
+const { key, route, body, parts, adminId, deepSeekKey, keyConfigured } = JSON.parse((await buffer(process.stdin)).toString());
 function send(data) {
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', Buffer.from(key, 'base64'), iv);
@@ -41,8 +41,13 @@ async function assemble() {
 }
 const response = await fetch(target.url + '/' + route, {
   method: 'POST', redirect: 'error',
-  signal: AbortSignal.timeout(route === 'turn' ? 260_000 : 100_000),
-  headers: { authorization: 'Bearer ' + target.token, 'content-type': 'application/json' },
+  signal: AbortSignal.timeout((route === 'turn' || route === 'router') ? 260_000 : 100_000),
+  headers: {
+    authorization: 'Bearer ' + target.token, 'content-type': 'application/json',
+    ...(route === 'agent' && keyConfigured && { 'x-nova-key-configured': '1' }),
+    ...((route === 'turn' || route === 'router' || route === 'runs') && adminId && { 'x-nova-admin': adminId }),
+    ...((route === 'turn' || route === 'router') && deepSeekKey && { 'x-nova-deepseek': deepSeekKey }),
+  },
   body: parts ? await assemble() : JSON.stringify(body),
 });
 send(String(response.status));

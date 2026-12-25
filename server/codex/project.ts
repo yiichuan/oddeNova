@@ -1,3 +1,4 @@
+import type { StudioAgent } from '../../shared/studio-agent';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,7 +17,10 @@ export type Entry = {
   revisionId: string | null;
 };
 export type Ledger = {
+  agent?: StudioAgent;
   threadId?: string;
+  /** Earlier snapshots have no corresponding turns in this Codex thread. */
+  threadStart?: number;
   entries: Entry[];
   pending?: { before: string; turnId?: string; keep: number };
 };
@@ -108,9 +112,31 @@ export class Project {
     await writeFile(temp, code, { flag: 'wx', mode: 0o600 });
     await rename(temp, this.file);
   }
-  async sync(code: string, locale?: 'zh' | 'en') {
+  // Tracked projections follow the same snapshots as the entry file. Never
+  // accept these files as evidence that a generated voice was not modified.
+  async publishScore(view: { abc?: string; drums?: string; scored: string[]; written: string[] }) {
+    const dir = join(this.cwd, 'score');
+    const marker = join(dir, '.nova');
+    try {
+      await mkdir(dir, { mode: 0o700 });
+      await writeFile(marker, '1', { flag: 'wx', mode: 0o444 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await lstat(dir)).isDirectory()
+        || !(await lstat(marker)).isFile()) throw Error('Reserved score directory is not managed by Nova');
+    }
+    const { abc, drums, ...arrangement } = view;
+    for (const [file, text] of Object.entries({
+      'voices.abc': abc ?? '', 'drums.grid': drums ?? '', 'arrangement.json': JSON.stringify(arrangement, null, 2),
+    })) {
+      const tmp = join(this.dir, randomUUID() + '.tmp');
+      await writeFile(tmp, text + (text ? '\n' : ''), { flag: 'wx', mode: 0o444 });
+      await rename(tmp, join(dir, file));
+    }
+  }
+  async sync(code: string, locale?: 'zh' | 'en', view?: Parameters<Project['publishScore']>[0]) {
     await refresh(this.cwd, this.dir, locale);
     if ((await this.code()) !== code) await this.replaceCode(code);
+    if (view) await this.publishScore(view);
     return this.snapshot('Sync editor before turn');
   }
   async snapshot(label: string) {

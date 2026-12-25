@@ -207,6 +207,7 @@ export async function readLocalAgentTrace(ownerKey: string, sessionId: string, i
       id, startedAt, finishedAt: finishedAt ?? null, omittedEvents, events: events.map(event => JSON.parse(event) as TimedTraceEvent),
     }));
   return {
+    ...(stored.some(turn => !turn.finishedAt && activeTurns.has(turn.id)) && { active: true }),
     version: 1,
     sessionId,
     exportedAt: Date.now(),

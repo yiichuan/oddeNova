@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { isSafeChatMessageTransfer } from '../humming-transfer';
 import { changedPartNotes, draftChanges, musicCommentary, musicStepDetail, readableMusicDetail } from '../codex-progress';
 
 it('explains the duration of a loop independently of the amount rendered', () => {
@@ -6,9 +7,6 @@ it('explains the duration of a loop independently of the amount rendered', () =>
   expect(musicStepDetail({ ...step, action: 'validate' }, true)).toBe('循环一遍约需 1 分 31 秒。');
   expect(musicStepDetail({ ...step, action: 'inspect', tracks: 10 }, true)).toBe(
     '识别出 10 条音轨，循环一遍约需 1 分 31 秒。',
-  );
-  expect(musicStepDetail({ ...step, action: 'render', seconds: 55 }, true)).toBe(
-    '从曲首生成了 55 秒的音频。',
   );
   expect(musicStepDetail({ ...step, action: 'listen', start: 45, seconds: 8 }, true)).toBe(
     '截取了 0:45–0:53 的片段，时长 8 秒。',
@@ -53,4 +51,21 @@ it('groups new parts and only explains actual changes using the matching score n
   expect(changedPartNotes('', code, notes)).toEqual([notes.BASS, notes.KICK]);
   expect(changedPartNotes(code, code.replace('37', '35'), notes)).toEqual([]);
   expect(changedPartNotes(code, code.replace('c2', 'd2'), notes)).toEqual([notes.BASS]);
+});
+
+it('keeps musical updates and Bossa Nova while hiding runtime troubleshooting', () => {
+  expect(musicCommentary('工作台还是空的，`nova` 入口的链接有点偏。我先找到正确命令，再继续搭曲式和声部。')).toBe('');
+  expect(musicCommentary('我先看看这首作品的工作台，再搭曲式。让古筝和笛子一问一答。')).toBe('让古筝和笛子一问一答。');
+  expect(musicCommentary('Nova is missing. I’ll edit music.strudel. Keep the Bossa Nova groove.')).toBe('Keep the Bossa Nova groove.');
+  expect(musicCommentary('换成 Bossa Nova，吉他轻一点。')).toBe('换成 Bossa Nova，吉他轻一点。');
+  expect(musicCommentary('MCP 连接中，去 /tmp/song 重试。')).toBe('');
+});
+
+it('preserves studio form metadata in transferred sessions and rejects malformed values', () => {
+  const progress = { id: 'form', role: 'progress', content: 'Form', timestamp: 1 };
+  const form = { kind: 'strategy', title: 'Form', studio: true, showForm: true, bpm: 84, formBars: 16 };
+  expect(isSafeChatMessageTransfer({ ...progress, routerProgress: form })).toBe(true);
+  for (const invalid of [{ studio: 1 }, { bpm: -1 }, { formBars: 1.2 }, { showForm: 'yes' }]) {
+    expect(isSafeChatMessageTransfer({ ...progress, routerProgress: { ...form, ...invalid } })).toBe(false);
+  }
 });

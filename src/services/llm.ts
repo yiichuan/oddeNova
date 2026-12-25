@@ -3,6 +3,8 @@ import { PIECE_READ_TOOLS, pieceFacts, readPiece, type PieceFacts, type PieceRea
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { describeImages } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
+import { notesIn } from '../lib/note-voice';
+import type { AuditionRequest, StudioAudition } from '../../shared/studio-audition';
 import { createSampleRetriever } from '../agent/sample-retriever';
 import { getAccessToken } from './auth-service';
 import { mergeReasoningDetails, type ReasoningDetail } from './reasoning-details';
@@ -10,10 +12,10 @@ import { answerWithSessionResult, routeConversation, type PieceReading, type Rou
 import { traceModel, type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
 import { createRouterProgress, waitForProgress } from '../agent/router-progress';
-import { ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
+import { sampleSearchPlan, ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage } from '../agent/progress';
 import { SESSION_EXECUTION_PROMPT } from '../prompts/session-execution';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
-import { buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
+import { midiToNoteName, buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
 import { hummingTakes } from '../lib/humming-transfer';
 import { readHummingTake } from './humming-reader';
 import Anthropic from '@anthropic-ai/sdk';
@@ -67,6 +69,7 @@ import {
   type CandidateSound,
   aliasHistoryCandidateSounds,
   aliasSoundCandidates,
+  candidateSoundIds,
   findCandidateSound,
   formatScoreVoiceSound,
   keepCandidateSoundMarkers,
@@ -612,19 +615,34 @@ const ROUTER_OPENING_NOTES = 64;
 /** The most of an image reading Router sees; the full reading goes to Session with the brief. */
 const ROUTER_IMAGE_READING_CHARS = 4000;
 
-interface MusicRequest {
-  selectedSound?: CandidateSound;
+function previewReply(preview: StudioAudition, zh: boolean) {
+  if (!preview.candidates.length) return preview.status === 'empty'
+    ? (zh ? '这次没有找到符合要求的音色。' : 'No matching sounds were found.')
+    : (zh ? '这次没能完成音色检索，请再试一次。' : 'Sound search was unavailable. Please try again.');
+  return preview.candidates.map(({ variantId, sound, label: name, reason, description }, i) => {
+    const label = (name || sound).replace(/[{}@\n]/g, '').slice(0, 48) || (zh ? '音色' : 'Sound') + (i + 1);
+    const detail = (reason || description || '').replace(/[{}\r\n]/g, ' ').slice(0, 240);
+    return (i + 1) + '. {' + label + '@sample:' + variantId + '}' + (detail ? ' — ' + detail : '');
+  }).join('\n');
+}
+
+export interface StudioTask {
+  instruction: string;
+  selectedId?: string;
   readers?: ReadTools;
+  onProgress?: (event: ProgressEvent) => void;
+}
+
+interface MusicRequest extends StudioTask {
+  selectedSound?: CandidateSound;
   demoInstruction?: string;
   trace?: AgentTraceSink;
-  instruction: string;
   currentCode: string;
   /** The score the current code's score layers were written from. */
   scoreSource?: ScoreSource;
   preparedUserContent: string;
   preparedHistory: ChatMsg[];
   enableThinking: boolean;
-  onProgress?: (event: ProgressEvent) => void;
   moodContext?: string;
   signal?: AbortSignal;
   conversationHistory?: ConversationTurn[];
@@ -704,6 +722,11 @@ async function executeMusic({
 }
 
 export interface ConversationRequest {
+  /** Studio binds all three phases to one native thread per user turn. */
+  studioResearch?: import('./studio-research').StudioResearch;
+  nativeRouter?: (phase: 'decision' | 'progress' | 'delivery') => LLMCaller;
+  auditionSession?: (request: AuditionRequest) => Promise<StudioAudition>;
+  executeSession?: (request: MusicRequest) => Promise<RunAgentResult>;
   trace?: AgentTraceSink;
   ref: TurnRef;
   entryPoint?: string;
@@ -772,7 +795,7 @@ function readOnce<T>(cache: Map<string, Promise<T>>, key: string, read: () => Pr
 
 export async function runConversationTurn(request: ConversationRequest): Promise<ConversationResult> {
   const { text, history, images, humming, current, previous, lastReceipt, signal, onProgress, trace } = request;
-  const webSearchEnabled = isWebSearchEnabled();
+  const webSearchEnabled = request.studioResearch?.scope.web ?? isWebSearchEnabled();
   const allowedWebUrls = webSearchEnabled ? undefined : userWebUrls(text);
   const webAccess = allowedWebUrls && { mode: 'user_links_only' as const, allowedUrls: allowedWebUrls };
   const startedAt = Date.now();
@@ -782,22 +805,27 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   const locale = isZh() ? 'zh' : 'en';
   const persona = resolvePersonaBlock(getActivePersonaSync(), locale);
   const voice = { name: persona.name, prompt: persona.block };
-  const activeCaller = getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
-  const caller = trace ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
-  const router: LLMCaller = {
-    async chatWithTools(...args) {
-      const requestStartedAt = Date.now();
-      let usage: Awaited<ReturnType<LLMCaller['chatWithTools']>>['usage'];
-      try {
-        const response = await caller.chatWithTools(...args);
-        usage = response.usage;
-        return response;
-      } finally {
-        onProgress?.({ kind: 'router_request', durationMs: Date.now() - requestStartedAt, usage });
-      }
-    },
-  };
-  const progress = onProgress && !isDemoMode() ? createRouterProgress(router, text, voice, signal, entry => {
+  function forPhase(phase: 'decision' | 'progress' | 'delivery'): LLMCaller {
+    const activeCaller = request.nativeRouter?.(phase) ?? getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
+    const caller = trace && !request.nativeRouter ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
+    return {
+      managesRouterRequest: caller.managesRouterRequest,
+      bindRouterReader: caller.bindRouterReader,
+      async chatWithTools(...args) {
+        const requestStartedAt = Date.now();
+        let usage: Awaited<ReturnType<LLMCaller['chatWithTools']>>['usage'];
+        try {
+          const response = await caller.chatWithTools(...args);
+          usage = response.usage;
+          return response;
+        } finally {
+          onProgress?.({ kind: 'router_request', durationMs: Date.now() - requestStartedAt, usage });
+        }
+      },
+    };
+  }
+  const router = forPhase('decision');
+  const progress = onProgress && !isDemoMode() ? createRouterProgress(request.nativeRouter ? forPhase('progress') : router, text, voice, signal, entry => {
     trace?.({ from: 'router', to: 'client', label: '发布进度', data: entry });
     onProgress({ kind: 'router_progress', entry });
   }, locale) : undefined;
@@ -817,7 +845,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     try {
       const auditionMode = options?.auditionSoundIds !== undefined;
       const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
-      const answer = await answerWithSessionResult(router, history, message, result, signal, voice, onDelta, locale);
+      const answer = await answerWithSessionResult(request.nativeRouter ? forPhase('delivery') : router, history, message, result, signal, voice, onDelta, locale);
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
@@ -887,11 +915,12 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const pageCache = new Map<string, Promise<WebPage>>();
     const webImageCache = new Map<string, Promise<string>>();
     const webReads = new Map<string, { url: string; kind: 'page' | 'image'; outcome: 'read' | 'timeout' | 'failed' }>();
-    const webAccessEvidence = () => webAccess ? { webAccess: { ...webAccess, reads: [...webReads.values()] } } : {};
+    const webAccessEvidence = () => webAccess || request.studioResearch
+      ? { webAccess: { ...(webAccess ?? { mode: 'online' }), reads: [...webReads.values()] } } : {};
     const canReadWeb = !isDemoMode() && (allowedWebUrls === undefined || allowedWebUrls.length > 0);
 
     function authorizeWebUrl(raw: string): string {
-      if (!allowedWebUrls) return raw;
+      if (!allowedWebUrls) return request.studioResearch ? normalizeWebUrl(raw) ?? raw : raw;
       const url = normalizeWebUrl(raw);
       if (!url || !allowedWebUrls.includes(url)) throw new Error(locale === 'zh'
         ? '仅能读取本轮用户提供的链接' : 'Only links supplied in the current user message can be read');
@@ -910,6 +939,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         const timeout = error instanceof Error
           && (error.message === 'timeout' || /\b(?:UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|ETIMEDOUT)\b/.test(error.message));
         webReads.set(key, { url, kind, outcome: timeout ? 'timeout' : 'failed' });
+        trace?.({ from: 'tool', label: kind === 'image' ? '读取网页图片失败' : '读取网页失败',
+          failed: true, data: { url, timeout } });
         throw error;
       }
     }
@@ -920,7 +951,27 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       webResearchByQuery.set(item.query, item);
       request.onFindings?.({ webResearch: [...webResearchByQuery.values()].slice(-12) });
     };
-    const searchWeb = (role: ReaderRole) => isDemoMode() || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
+    if (request.studioResearch) request.studioResearch.report = (event, role) => {
+      if (event.type === 'researchStatus') {
+        if (event.phase === 'started') stage(event.action === 'search' ? 'web' : 'webpage');
+        else {
+          trace?.({ from: role, label: event.action === 'search' ? '联网搜索失败' : '读取网页失败', failed: true, data: event });
+          stage(role === 'router' ? 'routing' : 'structure');
+        }
+        return;
+      }
+      const { record, action, cached, durationMs } = event;
+      if (!cached) stage(role === 'router' ? 'routing' : 'structure');
+      recordResearch(record);
+      for (const source of record.sources) readSourceUrls.set(source.url, source);
+      trace?.({ from: role, label: cached ? '复用研究资料' : action === 'search' ? '联网搜索' : '读取网页',
+        data: { ...record, cached, action, id: event.id }, durationMs });
+      if (!cached) progress?.add({ kind: 'tool', facts: {
+        action: action === 'search' ? 'search the web' : 'read a web page',
+        query: record.query, page: record.sources[0]?.title, observation: record.answer.slice(0, 1200), sources: record.sources,
+      } });
+    };
+    const searchWeb = (role: ReaderRole) => request.studioResearch || isDemoMode() || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
       stage('web');
       const started = performance.now();
       try {
@@ -945,7 +996,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage('webpage');
       const started = performance.now();
       try {
-        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => fetchWebPage(url, signal, allowedWebUrls)));
+        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => request.studioResearch?.page(url, allowedWebUrls) ?? fetchWebPage(url, signal, allowedWebUrls)));
         signal.throwIfAborted();
         const source = { url: page.url, title: page.title || page.url.slice(0, 500) };
         readSourceUrls.set(page.url, source);
@@ -966,7 +1017,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       const key = JSON.stringify([url, focus, page]);
       try {
         const observation = await readOnce(webImageCache, key, () => readWithEvidence(url, 'image',
-          () => inspectWebImage({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
+          () => request.studioResearch?.image(url, focus, page, allowedWebUrls) ?? inspectWebImage({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
         signal.throwIfAborted();
         const source = (page && readSourceUrls.get(page)) || { url, title: url.slice(0, 500) };
         readSourceUrls.set(url, source);
@@ -1076,6 +1127,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       return readTakes(chosen, role);
     } : undefined;
     const readCallbacks = (role: ReaderRole) => ({
+      readResearch: request.studioResearch?.read.bind(request.studioResearch),
       readPiece: hasCode ? readCurrentPiece(role) : undefined,
       searchWeb: searchWeb(role),
       readWebPage: readWebPage(role),
@@ -1115,8 +1167,9 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const briefResearch = [...earlierResearch.filter(item => !webResearchByQuery.has(item.query)), ...webResearch()];
     onProgress?.({ kind: 'route_decision', route: decision.kind, preparationMs });
 
-    trace?.({ from: 'router', to: decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
-      label: decision.kind === 'reply' ? '形成对话草稿' : decision.kind === 'inspect' ? '委派 · 只读查询' : '委派 · 创作或改曲',
+    const directAudition = decision.kind === 'inspect' && decision.includeSoundCandidates && request.auditionSession;
+    trace?.({ from: 'router', to: directAudition ? undefined : decision.kind === 'inspect' || decision.kind === 'execute' ? 'session' : undefined,
+      label: directAudition ? '独立试听 · 检索条件' : decision.kind === 'reply' ? '形成对话草稿' : decision.kind === 'inspect' ? '委派 · 只读查询' : '委派 · 创作或改曲',
       data: { ref: request.ref, decision, demo: isDemoMode() } });
     if (decision.kind === 'reply') {
       await progress?.finish();
@@ -1141,11 +1194,40 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     if (decision.kind === 'inspect') {
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
+      if (decision.includeSoundCandidates && request.nativeRouter && !request.auditionSession)
+        throw Error(isZh() ? '未连接 Studio 选音服务。' : 'Studio sound selection is unavailable.');
+      if (decision.includeSoundCandidates && request.auditionSession) {
+        await progress?.finish();
+        const query = decision.audition ?? {};
+        const menuIndex = history?.findLastIndex(m => m.role === 'assistant' && candidateSoundIds(m.content).length) ?? -1;
+        const menu = history?.[menuIndex];
+        const previousRequest = query.different && menu
+          ? history?.slice(0, menuIndex).findLast(m => m.role === 'user')?.content : undefined;
+        const pitches = query.useCurrentPiece ? notesIn(current.code).sort((a, b) => a - b) : [];
+        const preview = await request.auditionSession({
+          userRequest: text, task: decision.question, query, persona: voice.prompt,
+          previous: menu ? candidateSoundIds(menu.content).slice(0, 32) : [],
+          targetMidi: pitches[Math.floor(pitches.length / 2)],
+          evidence: { ...imageFacts(), hasCode, previousRequest,
+            ...(query.useCurrentPiece && hasCode && { editTargets }),
+            ...(request.moodContext && { moodContext: request.moodContext }),
+            ...(pieceReadings?.length && { pieceReadings }),
+            ...(briefResearch.length && { webResearch: briefResearch.map(summarizeResearch) }) },
+        });
+        signal.throwIfAborted();
+        const answer = previewReply(preview, isZh());
+        const durationMs = performance.now() - inspectionStarted;
+        onProgress?.({ kind: 'router_request', durationMs });
+        stage('reply');
+        onProgress?.({ kind: 'router_reply_complete', text: answer });
+        trace?.({ from: 'router', to: 'client', label: '独立试听', durationMs, data: { ...preview, answer } });
+        return { kind: 'reply', route: 'inspect', text: answer };
+      }
       const soundCandidates = decision.includeSoundCandidates
         ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), isZh())
         : undefined;
       signal.throwIfAborted();
-      const aliasedCandidates = soundCandidates ? aliasSoundCandidates(soundCandidates) : undefined;
+      const aliasedCandidates = soundCandidates ? aliasSoundCandidates<(typeof soundCandidates)[number]>(soundCandidates) : undefined;
       // An inspection changes nothing: the reply may not describe the score as changed.
       const facts = { ...inspectSession(decision.question, current, previous), scoreChanged: false,
         ...(soundCandidates && { soundCandidates }),
@@ -1187,6 +1269,8 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     }
     let plannedSampleSearch = false;
     let repairingCode = false;
+    let visibleCode = current.code;
+    const arrangementStage = () => visibleCode.trim() ? 'adjusting' : 'composition';
     let arrangingDetails = false;
     stage('structure');
 
@@ -1194,6 +1278,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const brief = JSON.stringify({
       userRequest: text,
       task: task.instruction,
+      ...(request.executeSession && request.moodContext && { moodContext: request.moodContext }),
       ...(webAccess && { webAccess }),
       ...(request.entryPoint && { entryPoint: request.entryPoint }),
       ...(current.revisionId && { baselineRevision: current.revisionId }),
@@ -1222,8 +1307,9 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
-    const { explanation, ...result } = await executeMusic({
+    const { explanation, ...result } = await (request.executeSession ?? executeMusic)({
       selectedSound: candidate,
+      selectedId: resolvedCandidateId,
       readers: isDemoMode() ? undefined : createReadTools(readCallbacks('session'), locale),
       instruction: brief,
       currentCode: current.code,
@@ -1237,6 +1323,25 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       signal,
       enableThinking: true,
       onProgress: event => {
+        if (event.kind === 'humming_waveform') {
+          // The native audio path measures the current message only. A Router
+          // reading of the same take has already produced its own progress.
+          const takes = conversationTakes.flatMap(take => {
+            if (take.from !== 'this message' || hummingReadings.has(take.number)) return [];
+            const measured = event.takes[take.index];
+            if (!measured) return [];
+            const { estimate, recordingSeconds } = measured;
+            return [{ take: take.number, recordingSeconds, waveformEstimate: estimate && {
+              startSeconds: estimate.startSeconds, openingPitches: estimate.openingMidi.map(midiToNoteName),
+              lowestPitch: midiToNoteName(estimate.lowestMidi), highestPitch: midiToNoteName(estimate.highestMidi),
+              uncertain: estimate.uncertain,
+            } }];
+          });
+          if (takes.length) progress?.add({ kind: 'tool', immediate: true, facts: {
+            action: 'analyzeHummingWaveform', phase: 'finished', takes,
+          } });
+          return;
+        }
         if (event.kind === 'session_progress') {
           // Keep repair status in the indicator and still retain tool titles
           // for the completed turn. Repairs are internal, not musical edits.
@@ -1245,18 +1350,16 @@ export async function runConversationTurn(request: ConversationRequest): Promise
           progress?.add(event.entry);
           return;
         }
+        if (event.kind === 'code_draft') visibleCode = event.draft?.code ?? current.code;
         if (event.kind === 'iteration' && event.index > 1 && !repairingCode) {
-          stage(arrangingDetails ? 'composition' : 'structure');
+          stage(arrangingDetails ? arrangementStage() : 'structure');
         }
         if (event.kind === 'tool_call') {
           switch (event.name) {
             case 'searchSamples':
               if (!plannedSampleSearch) {
                 plannedSampleSearch = true;
-                progress?.add({ kind: 'plan', facts: {
-                  nextStep: 'look for sounds that fit the requested expression and musical roles',
-                  queries: event.args.queries,
-                } });
+                progress?.add(sampleSearchPlan(event.args.queries));
               }
               stage('search');
               break;
@@ -1265,7 +1368,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
             case 'editCode':
             case 'writeScore':
               arrangingDetails = true;
-              stage(repairingCode ? 'repair' : 'composition');
+              stage(repairingCode && visibleCode.trim() ? 'repair' : arrangementStage());
               break;
             case 'validate':
             case 'commit': stage('validation'); break;
@@ -1273,7 +1376,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         } else if (event.kind === 'tool_result') {
           if (event.name === 'validate' || event.name === 'commit') {
             repairingCode = !event.ok;
-            if (repairingCode) stage('repair');
+            if (repairingCode) stage(visibleCode.trim() ? 'repair' : 'composition');
           } else if (event.name === 'searchSamples') {
             stage('analysis');
           }
@@ -1301,10 +1404,11 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       result,
       // A new piece always gets a reply about the music; a bare "saved" receipt tells the user nothing.
       // So does a result that departs from the brief: the user hears what differs and why.
-      synthesize: task.needsSynthesis || Boolean(result.deviation || result.clarification) || sourcesUsed.length > 0 || !isDemoMode() && (Boolean(humming) || !hasCode)
+      synthesize: request.executeSession || task.needsSynthesis || Boolean(result.deviation || result.clarification) || sourcesUsed.length > 0 || !isDemoMode() && (Boolean(humming) || !hasCode)
         ? receipt => answerUser(routerHistory, preparedUserContent, {
           ...receipt,
           task: task.instruction,
+          ...(request.executeSession && explanation && { implementationNote: explanation }),
           terminationReason: result.terminationReason,
           // Session's next steps, most recommended first; Router turns them into the reply's options.
           ...(receipt.status === 'saved' && result.suggestions?.length && { suggestions: result.suggestions }),

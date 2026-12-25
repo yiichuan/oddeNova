@@ -1,6 +1,32 @@
 import { parseScore } from '../agent/parser';
 import { normalizeTrack } from '../agent/score-integrity';
 
+export type HummingWaveformEvent = {
+  type: 'hummingWaveform';
+  takes: import('../types/humming').HummingWaveformEstimate[];
+};
+
+export type StudioActivity = {
+  type: 'activity';
+  kind: string;
+  stage: 'started' | 'completed';
+  sampleSearch?: boolean;
+  tokens?: number;
+  resultChars?: number;
+  reused?: boolean;
+  picker?: boolean;
+  candidates?: number;
+  adopted?: number;
+  bound?: boolean;
+  command?: string;
+  files?: string[];
+  exitCode?: number | null;
+  id?: string;
+  durationMs?: number;
+  error?: string;
+};
+
+
 export type MusicStep = {
   type: 'musicStep';
   action:
@@ -10,13 +36,13 @@ export type MusicStep = {
     | 'style'
     | 'samples'
     | 'score'
-    | 'analyze'
     | 'validate'
     | 'inspect'
     | 'listen'
-    | 'render'
     | 'edit'
     | 'failed';
+  sampleQueries?: string[];
+  sampleDescriptions?: string[];
   purpose?: string;
   auditionId?: number;
   replayOf?: number;
@@ -25,10 +51,12 @@ export type MusicStep = {
   cycles?: number;
   tracks?: number;
   lines?: number;
+  failedAction?: 'validate';
   repair?: boolean;
   started?: boolean;
-  peak?: number;
-  clipping?: boolean;
+  view?: string;
+  observation?: string;
+  ranges?: { from: number; to: number; layers?: string[] }[];
 };
 
 function duration(value: number, zh: boolean) {
@@ -42,12 +70,13 @@ function duration(value: number, zh: boolean) {
 }
 
 function position(seconds: number) {
-  const time = +seconds.toFixed(2);
-  return Math.floor(time / 60) + ':' + (time % 60 < 10 ? '0' : '') + +(time % 60).toFixed(2);
+  const time = Math.round(seconds * 100);
+  const rest = (time % 6000) / 100;
+  return Math.floor(time / 6000) + ':' + (rest < 10 ? '0' : '') + rest;
 }
 
 export function musicStepDetail(step: MusicStep, zh: boolean): string {
-  const { action, tracks, seconds, start, lines, clipping } = step;
+  const { action, tracks, seconds, start, lines } = step;
   if (action === 'validate' || action === 'inspect') {
     const count =
       tracks === undefined
@@ -60,12 +89,6 @@ export function musicStepDetail(step: MusicStep, zh: boolean): string {
     if (zh) return (count ? count + '，' : '') + '循环一遍约需 ' + length + '。';
     return (count ? count + '. ' : '') + 'One loop lasts about ' + length + '.';
   }
-  if (action === 'render' && seconds !== undefined) {
-    const length = duration(seconds, zh);
-    return zh
-      ? '从曲首生成了 ' + length + '的音频。'
-      : 'Rendered ' + length + ' of audio from the beginning.';
-  }
   if (action === 'listen' && seconds !== undefined && start !== undefined) {
     const range = position(start) + '–' + position(start + seconds);
     return zh
@@ -74,11 +97,6 @@ export function musicStepDetail(step: MusicStep, zh: boolean): string {
   }
   if (action === 'edit' && lines !== undefined)
     return zh ? '草稿共 ' + lines + ' 行代码。' : 'The draft contains ' + lines + ' lines of code.';
-  if (action === 'analyze' && clipping !== undefined) {
-    if (clipping)
-      return zh ? '音量触及上限，声音可能失真。' : 'The audio reached maximum level and may sound distorted.';
-    return zh ? '音量未触及上限。' : 'The audio stayed below maximum level.';
-  }
   return '';
 }
 
@@ -102,7 +120,8 @@ export function readableMusicDetail(tool: string | undefined, detail: string): s
       );
   }
   if (tool === 'nova-render' && /^\d+(?:\.\d+)? (?:秒|s)$/.test(detail))
-    return musicStepDetail({ type: 'musicStep', action: 'render', seconds: parseFloat(detail) }, zh);
+    return zh ? '从曲首生成了 ' + duration(parseFloat(detail), zh) + '的音频。'
+      : 'Rendered ' + duration(parseFloat(detail), zh) + ' of audio from the beginning.';
   if (tool === 'nova-listen') {
     const match = detail.match(/^(\d+(?:\.\d+)?)–(\d+(?:\.\d+)?) (?:秒|s)$/);
     if (match)
@@ -114,13 +133,12 @@ export function readableMusicDetail(tool: string | undefined, detail: string): s
   return detail;
 }
 
-export type Arrangement = { layers: string[]; title: string; summary: string; detail: string };
 export type ScoreEvent =
   | { type: 'feedback'; auditionId: number; observation: string; decision: string }
   | { type: 'scoreRead' }
-  | { type: 'scoreWritten'; arrangements?: Arrangement[] }
-  | { type: 'form'; summary?: string; rationale?: string; form: import('../agent/piece-form').FormSection[] }
-  | { type: 'draft'; code: string };
+  | { type: 'scoreWritten' }
+  | { type: 'form'; durationMs?: number; chords?: string[]; bpm?: number; summary?: string; rationale?: string; form: import('../agent/piece-form').FormSection[] }
+  | { type: 'draft'; code: string; operations?: Record<string, unknown>[] };
 
 function readParts(code: string) {
   const { layers, bpm } = parseScore(code);
@@ -161,6 +179,7 @@ export function draftChanges(before: string, after: string, zh: boolean): string
     if (current) {
       const settings: [string, RegExp, boolean][] = [
         [zh ? '音色' : 'Sound', /\.s(?:ound)?\(\s*['"]([\w:-]{1,64})['"]\s*\)/, true],
+        [zh ? '释放时间（秒）' : 'Release (s)', /\.release\(\s*([\d.]+)\s*\)/, false],
         [zh ? '增益' : 'Gain', /\.gain\(\s*([\d.]+)\s*\)/, false],
       ];
       for (const [label, pattern, showOnAdd] of settings) {
@@ -175,12 +194,17 @@ export function draftChanges(before: string, after: string, zh: boolean): string
   return changes.length ? changes : [zh ? '更新作品草稿' : 'Updated the draft'];
 }
 
-// Older Threads can still mention the retired guides. Keep the surrounding
-// musical commentary. Never rewrite the user's request or the final answer.
+// Progress can arrive from a previous runtime or a restored conversation.
+// Filter only assistant updates, preserving the surrounding musical sentences.
+const internalTool = /\b(?:nova|mcp|cli|shell|bash|zsh|codex)\b|\bmcp__|\bmusic\s+(?:validate|inspect|samples|piece|score|render)\b/i;
+const internalFile = /(?:\.agents\/|\.nova-knowledge|node_modules\/|\b(?:SKILL|AGENTS)\.md\b|\bmusic\.strudel\b|\bscore\/(?:voices\.abc|drums\.grid|arrangement\.json)|\/(?:Users|private|tmp|home|vercel)\/)/i;
+const troubleshooting = /工作台|工作目录|工作区|入口文件|命令行|(?:查找|找到|找不到|执行|运行|重试|正确的?)命令|(?:工具|命令|脚本)(?:入口|路径|不可用|不存在|未找到)|\b(?:workspace|working directory|entry file|command not found|command line|executable)\b/i;
+
 export function musicCommentary(text: string): string {
   return text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s|$)/)
     .filter(sentence => {
-      if (/(?:\.agents\/skills\/|\.nova-knowledge\/|\bSKILL\.md\b|\bnova\s+(?:knowledge|--help)\b)/i.test(sentence)) return false;
+      const context = sentence.replace(/\bbossa[\s-]+nova\b/gi, '');
+      if (internalTool.test(context) || internalFile.test(context) || troubleshooting.test(context)) return false;
       const internalName = /\b(?:composition|score|sound-design|strudel|samples|styles)\b/i;
       return !internalName.test(sentence) || !/(?:技能|\bskills?\b)/i.test(sentence);
     }).join('').trim();

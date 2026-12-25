@@ -23,6 +23,18 @@ export interface HummingModelRhythm {
 
 export type HummingWarning = 'ambiguous_melody' | 'low_signal';
 
+/** One compact waveform estimate per recording, in current-message order. */
+export type HummingWaveformEstimate = {
+  recordingSeconds: number;
+  estimate: {
+    startSeconds: number;
+    openingMidi: number[];
+    lowestMidi: number;
+    highestMidi: number;
+    uncertain: boolean;
+  } | null;
+};
+
 export interface HummingNote {
   pitchMidi: number;
   /** Seconds relative to the first detected note. Internal rests are retained. */

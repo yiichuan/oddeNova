@@ -1,3 +1,4 @@
+import { auditionFields, readAuditionQuery, type AuditionQuery } from '../../shared/studio-audition';
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import type { PromptLanguage } from '../prompts/modules/types';
 import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
@@ -25,7 +26,7 @@ export interface SessionVersion {
 
 export type RouterDecision =
   | { kind: 'reply'; text: string }
-  | { kind: 'inspect'; question: string; includeSoundCandidates?: boolean }
+  | { kind: 'inspect'; question: string; includeSoundCandidates?: boolean; audition?: AuditionQuery }
   | { kind: 'execute'; task: SessionTask };
 
 export interface SessionTask {
@@ -146,7 +147,7 @@ const EMPTY_SCORE_ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
   ...ROUTER_TOOLS.filter(tool => tool.function.name !== 'inspectSession'),
 ];
 
-class InvalidRouterResponse extends Error {}
+export class InvalidRouterResponse extends Error {}
 
 function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
@@ -166,10 +167,12 @@ function decisionFrom(response: RouterResponse): RouterDecision {
   }
   const properties = args as Record<string, unknown>;
   if (name === 'inspectSession'
-    && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates')
+    && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates' || Object.hasOwn(auditionFields(false), key))
     && (properties.includeSoundCandidates === undefined || typeof properties.includeSoundCandidates === 'boolean')
     && typeof properties.question === 'string' && properties.question.trim()) {
+    const audition = readAuditionQuery(properties);
     return { kind: 'inspect', question: properties.question.trim(),
+      ...(properties.includeSoundCandidates && Object.keys(audition).length && { audition }),
       ...(properties.includeSoundCandidates && { includeSoundCandidates: true }) };
   }
   // depth was a former executeSession field; a call that still sends it is accepted and the field ignored.
@@ -187,7 +190,11 @@ function decisionFrom(response: RouterResponse): RouterDecision {
   throw new InvalidRouterResponse('Invalid delegation');
 }
 
-const REQUEST_TIMEOUT_MS = 25_000;
+function routerDeadline(llm: LLMCaller, signal?: AbortSignal) {
+  if (llm.managesRouterRequest) return signal ?? AbortSignal.any([]);
+  const timeout = AbortSignal.timeout(25_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 async function requestRouter<T>(
   llm: LLMCaller,
@@ -199,15 +206,16 @@ async function requestRouter<T>(
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
-    const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const deadline = routerDeadline(llm, signal);
     try {
-      const response = await llm.chatWithTools(messages, tools, undefined, undefined, requestSignal, false);
-      requestSignal.throwIfAborted();
+      const response = await llm.chatWithTools(messages, tools, undefined, undefined, deadline, false);
+      deadline.throwIfAborted();
       return parse(response);
     } catch (error) {
       signal?.throwIfAborted();
-      if (attempt > 0 || !(deadline.aborted || error instanceof InvalidRouterResponse || isRetryableRequestError(error, signal))) {
+      if (llm.managesRouterRequest && error instanceof Error && error.name === 'TimeoutError') throw error;
+      const invalid = error instanceof InvalidRouterResponse && !llm.managesRouterRequest;
+      if (attempt > 0 || !(deadline.aborted || invalid || isRetryableRequestError(error, signal))) {
         if (deadline.aborted) throw new Error('Router request timed out');
         throw error;
       }
@@ -294,7 +302,13 @@ export async function routeConversation(
   ];
   // With no score there are no composition facts to inspect, so narrow
   // inspectSession to sound-candidate auditions instead of hiding it.
-  const tools = sessionContext.hasCode ? ROUTER_TOOLS : EMPTY_SCORE_ROUTER_TOOLS;
+  const base = sessionContext.hasCode ? ROUTER_TOOLS : EMPTY_SCORE_ROUTER_TOOLS;
+  const tools = !llm.bindRouterReader ? base : base.map(tool => {
+    if (tool.function.name !== 'inspectSession') return tool;
+    const { parameters } = tool.function;
+    const properties = { ...parameters.properties as object, ...auditionFields(options.locale === 'zh') };
+    return { ...tool, function: { ...tool.function, parameters: { ...parameters, properties } } };
+  });
   const reader = createReadTools({
     ...options,
     readPiece: sessionContext.hasCode ? options.readPiece : undefined,
@@ -303,6 +317,11 @@ export async function routeConversation(
   }, options.locale);
   const reading = [...tools, ...reader.schemas];
   const readings: PieceReading[] = [];
+  llm.bindRouterReader?.(async (tool, args) => {
+    const result = await reader.read(tool, args);
+    readings.push({ tool, args, result });
+    return result;
+  });
   let decision: RouterDecision | undefined;
   // One read asked for past the budget is answered with NO_READS_LEFT; a second fails the turn.
   let refusedRead = false;
@@ -315,6 +334,7 @@ export async function routeConversation(
       decision = step.decision;
       break;
     }
+    if (llm.bindRouterReader) throw new InvalidRouterResponse('Expected a final reply or delegation');
     if (!canRead) refusedRead = true;
     const done = await readAll(step.response, canRead ? reader.read : undefined);
     messages.push(...done.messages);
@@ -345,16 +365,15 @@ export async function answerWithSessionResult(
   locale: PromptLanguage = 'en',
 ): Promise<string> {
   signal?.throwIfAborted();
-  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const deadline = routerDeadline(llm, signal);
   try {
     const response = await llm.chatWithTools([
       { role: 'system', content: withVoice(ROUTER_RESULT_PROMPT[locale], voice, locale) },
       ...history,
       { role: 'user', content: JSON.stringify({ message: userContent, sessionResult: result }) },
     ], [], onTextDelta && (delta => {
-      if (!requestSignal.aborted) onTextDelta(delta);
-    }), undefined, requestSignal, false);
+      if (!deadline.aborted) onTextDelta(delta);
+    }), undefined, deadline, false);
     signal?.throwIfAborted();
     if (deadline.aborted) throw new Error('Router answer timed out');
     const text = response.content?.trim();
