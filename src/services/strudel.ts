@@ -2486,13 +2486,6 @@ function hasNoteVoicingChain(code: string): boolean {
 
 // --- Code validation (no audio engine needed) ---
 
-/** @deprecated Use validateCodeRuntime directly. */
-export async function validateCode(code: string): Promise<{ ok: boolean; error?: string }> {
-  if (!code?.trim()) return { ok: false, error: t('emptyCode') };
-  const result = await validateCodeRuntime(code);
-  return result.ok ? { ok: true } : { ok: false, error: result.error };
-}
-
 export async function validateCodeRuntime(code: string): Promise<ValidationResult> {
   const clean = normalizeCode(stripUIDecorations(code));
   if (!clean.trim()) return { ok: false, error: t('emptyCode'), kind: 'syntax' };
@@ -3107,9 +3100,4 @@ export function validateCodeTranspiler(code: string): { ok: boolean; error?: str
     }
     return { ok: true };
   }
-}
-
-// Legacy export for agent tools compatibility
-export function isInitialized(): boolean {
-  return strudelService.isReady;
 }

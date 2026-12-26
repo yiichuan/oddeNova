@@ -44,7 +44,6 @@
     "eval:real": "vitest run --config vitest.eval.config.ts"
   },
   "dependencies": {
-    "@airjelly/sdk": "^0.1.0",
     "@anthropic-ai/sdk": "^0.90.0",
     "@breezystack/lamejs": "^1.2.7",
     "@codemirror/language": "6.12.3",
