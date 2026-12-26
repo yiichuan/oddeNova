@@ -5,6 +5,7 @@ import { checkDraftVersion, emptyDraft, referencesFor, type DraftChange, type St
 import { imageOwner } from './image-owner';
 import { hummingTakes, projectHummingAttachment } from './humming-transfer';
 import { isImageAttachments } from './image-types';
+import { isTranscribedHumming } from '../types/humming';
 import { t } from './i18n';
 
 export interface Submission {
@@ -58,10 +59,11 @@ export async function acceptTurn({ ownerKey, base, next, draft, retry, mode, req
   }
   const takes = hummingTakes(projectHummingAttachment(user.humming) ?? undefined);
   if (user.humming && (!takes.length || (!retry && !draft))) throw new Error('invalid_attachment');
-  if (mode !== 'persistent' && !takes.length) return;
+  const requiredAudio = retry ? takes.filter(take => !isTranscribedHumming(take)) : takes;
+  if (mode !== 'persistent' && !requiredAudio.length) return;
   const db = getStorageDb();
   if (!db || mode === 'memory') throw new Error(t('chatStorageUnavailable'));
-  const tx = db.transaction(takes.length
+  const tx = db.transaction(requiredAudio.length
     ? [SESSION_STORE_NAME, HUMMING_DRAFT_STORE_NAME, HUMMING_ASSET_STORE_NAME]
     : [SESSION_STORE_NAME], 'readwrite');
   const abort = () => { try { tx.abort(); } catch { /* Already committed. */ } };
@@ -74,9 +76,9 @@ export async function acceptTurn({ ownerKey, base, next, draft, retry, mode, req
       const stored = await sessions.get(key) as Session | undefined;
       if (stored ? !sameTurnBase(stored, base) : requireExisting) throw new Error(t('agentTurnChangedInAnotherTab'));
     }
-    if (takes.length) {
+    if (requiredAudio.length) {
       const assets = tx.objectStore(HUMMING_ASSET_STORE_NAME);
-      const present = await Promise.all(takes.map(take => assets.get([ownerKey, take.id])));
+      const present = await Promise.all(requiredAudio.map(take => assets.get([ownerKey, take.id])));
       if (present.some(asset => !asset?.blob || asset.blob.size === 0)) throw new Error('recording_unavailable');
       if (draft && !retry) {
         const drafts = tx.objectStore(HUMMING_DRAFT_STORE_NAME);

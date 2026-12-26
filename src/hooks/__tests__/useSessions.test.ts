@@ -701,6 +701,26 @@ describe('useSessions', () => {
     expect(getHook().currentSyncStatus).not.toBe('synced');
   });
 
+  it('discards an in-flight detail even if the same owner signs back in before the write finishes', async () => {
+    const options = { ownerKey: 'user:u-1' };
+    const { root, getHook, rerender } = await renderUseSessions(options);
+    roots.push(root);
+    let release!: () => void;
+    storageMocks.putSession.mockImplementationOnce(() => new Promise<undefined>(resolve => {
+      release = () => resolve(undefined);
+    }));
+    const incoming = makeSession({ id: 'late-detail', updatedAt: 42 });
+    const pending = getHook().acceptCloudDetail(incoming);
+    await rerender({ ownerKey: 'user:u-2' });
+    await rerender(options);
+    await act(async () => {
+      release();
+      expect(await pending).toBeUndefined();
+    });
+    expect(getHook().sessions.some(item => item.id === incoming.id)).toBe(false);
+    expect(getHook().currentId).not.toBe(incoming.id);
+  });
+
   it('can cache a mobile cloud read without changing the active session', async () => {
     const { root, getHook } = await renderUseSessions();
     roots.push(root);

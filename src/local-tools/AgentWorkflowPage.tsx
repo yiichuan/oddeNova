@@ -226,26 +226,18 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     return accepted;
   };
 
-  function rewind(messageId: string) {
+  async function rollback(messageId: string) {
+    if (busy) return;
     const target = messages.find(message => message.id === messageId && message.role === 'user');
     const beforeCode = codeBeforeMessage(messages, session?.revisions, messageId, code);
-    if (!target || beforeCode === null || !sessionId) return;
+    if (!session || !target || beforeCode === null || !sessionId) return;
+    if (activeSend.current || !await sessions.rollback(session, messageId, beforeCode, humming.restoreAttachment)) return;
     strudel.stop();
     strudel.setCode(beforeCode);
-    sessions.setCurrentCode(beforeCode, sessionId);
-    return { target, beforeCode };
-  }
-
-  function rollback(messageId: string) {
-    if (busy) return;
-    const rewound = rewind(messageId);
-    if (!rewound) return;
-    sessions.truncate(messageId);
-    setPrefillSession(sessionId ?? undefined);
-    setRollbackPrefill(rewound.target.selectedChoice ? '' : rewound.target.content);
-    setPrefillImages(rewound.target.images ?? []);
+    setPrefillSession(sessionId);
+    setRollbackPrefill(target.selectedChoice ? '' : target.content);
+    setPrefillImages(target.images ?? []);
     setFocusTrigger(n => n + 1);
-    void humming.restoreAttachment(rewound.target.humming);
   }
 
   function retry(replyId: string) {

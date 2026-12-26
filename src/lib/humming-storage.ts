@@ -10,6 +10,14 @@ import type { Session } from '../hooks/useSessions';
 import type { LocalHummingAsset, LocalHummingDraft } from '../types/humming';
 import { hummingTakes } from './humming-transfer';
 
+export interface SessionRollback {
+  ready: Promise<void>;
+  next: Session;
+  persistent: boolean;
+  current: () => boolean;
+  matches: (stored: Session) => boolean;
+}
+
 export interface DraftChange {
   expected: string | null;
   next: string;
@@ -189,16 +197,25 @@ export async function replaceHummingDraftIfPersistent(
   }
 }
 
-// Read all takes and their generation at one snapshot. A rollback replaces
-// the entire reference list even when the target recordings are unavailable.
+// Prepare all previews before replacing any references in this transaction.
 export async function readHummingDrafts(ownerKey: string, sessionId: string, restore?: {
   takes: { id: string; recordingDurationSeconds: number }[];
   change: DraftChange;
+  signal?: AbortSignal;
+  prepare?: (takes: LocalHummingDraft[]) => void;
+  rollback?: SessionRollback;
 }) {
   await openDB();
+  restore?.signal?.throwIfAborted();
   const db = getStorageDb();
   const key = draftKey(ownerKey, sessionId);
-  const tx = db?.transaction([HUMMING_ASSET_STORE_NAME, HUMMING_DRAFT_STORE_NAME], restore ? 'readwrite' : 'readonly');
+  const rollback = restore?.rollback;
+  const stores = [HUMMING_ASSET_STORE_NAME, HUMMING_DRAFT_STORE_NAME];
+  if (rollback?.persistent) stores.push(SESSION_STORE_NAME);
+  const tx = db?.transaction(stores, restore ? 'readwrite' : 'readonly');
+  const sessions = rollback?.persistent ? tx?.objectStore(SESSION_STORE_NAME) : undefined;
+  const stored = sessions ? await sessions.get([ownerKey, sessionId]) : undefined;
+  if (rollback?.persistent && (!stored || !rollback.matches(stored))) throw new Error('draft_changed');
   const drafts = tx?.objectStore(HUMMING_DRAFT_STORE_NAME);
   const row: StoredHummingDraft | undefined = drafts ? await drafts.get([ownerKey, sessionId]) : memoryDrafts.get(key);
   checkDraftVersion(row, restore?.change);
@@ -211,16 +228,58 @@ export async function readHummingDrafts(ownerKey: string, sessionId: string, res
   }));
   const missing = assets.some(asset => !asset);
   const takes = missing ? [] : assets.filter(asset => asset !== null);
-  if (restore) {
+  if (restore && !missing) {
+    restore.signal?.throwIfAborted();
+    if (rollback && (!rollback.current() || rollback.next.id !== sessionId)) throw new Error('session_changed');
+    restore.prepare?.(takes);
     const references = takes.map(({ id, durationSeconds, createdAt }) => ({ ownerKey, sessionId, id, durationSeconds, createdAt }));
     const latest = references.pop();
     const next = latest ? { ...latest, earlier: references, version: restore.change.next }
       : emptyDraft(ownerKey, sessionId, restore.change.next);
-    if (drafts?.put) await drafts.put(next);
-    else memoryDrafts.set(key, next);
+    const abort = () => { try { tx?.abort(); } catch { /* already committed */ } };
+    restore.signal?.addEventListener('abort', abort, { once: true });
+    try {
+      if (rollback?.persistent) {
+        if (!sessions?.put) throw new Error('storage_unavailable');
+        await sessions.put({ ...rollback.next, ownerKey });
+      }
+      if (drafts?.put) await drafts.put(next);
+      else memoryDrafts.set(key, next);
+      await tx?.done;
+      // Cancellation can arrive after commit but before the complete event.
+      // Undo only our own swap, never a new draft written by another tab.
+      if (restore.signal?.aborted || (rollback && !rollback.current())) {
+        if (db) {
+          const undo = db.transaction(stores, 'readwrite');
+          const refs = undo.objectStore(HUMMING_DRAFT_STORE_NAME);
+          const history = sessions ? undo.objectStore(SESSION_STORE_NAME) : undefined;
+          const latest = await refs.get([ownerKey, sessionId]);
+          const live = await history?.get([ownerKey, sessionId]);
+          // A later history write does not take ownership of our draft swap.
+          if (latest?.version === restore.change.next) {
+            if (history && live?.localTurnId === rollback?.next.localTurnId) await history.put(stored);
+            if (row) await refs.put(row);
+            else await refs.delete([ownerKey, sessionId]);
+          }
+          await undo.done;
+        } else if (memoryDrafts.get(key)?.version === restore.change.next) {
+          if (row) memoryDrafts.set(key, row);
+          else memoryDrafts.delete(key);
+        }
+        restore.signal?.throwIfAborted();
+        throw new Error('session_changed');
+      }
+      return { takes, missing, version: restore.change.next };
+    } catch (error) {
+      abort();
+      await tx?.done.catch(() => {});
+      throw error;
+    } finally {
+      restore.signal?.removeEventListener('abort', abort);
+    }
   }
   await tx?.done;
-  return { takes, missing, version: restore?.change.next ?? row?.version ?? row?.id ?? null };
+  return { takes, missing, version: row?.version ?? row?.id ?? null };
 }
 
 export async function getHummingDraft(

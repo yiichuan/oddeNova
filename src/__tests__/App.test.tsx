@@ -9,6 +9,7 @@ import type { Session } from '../hooks/useSessions';
 import type { FavoriteConversation } from '../lib/favorite-conversations';
 import { setLanguagePreference } from '../lib/language-preferences';
 import { t } from '../lib/i18n';
+import { hummingRecording } from '../lib/__tests__/fixtures/humming';
 import { DRAFT_SEGMENT_ID } from '../lib/draft-diff';
 import { LEAVING_MS, REPORT_LINGER_MS } from '../components/overlays/FavoriteActionDialog';
 import { resetDeviceTiltStateForTests } from '../components/featured/featured-device-tilt';
@@ -77,7 +78,10 @@ const mocks = vi.hoisted(() => ({
     flushLocalWrites: vi.fn(async () => undefined),
     checkpointSession: vi.fn(async () => undefined),
     flushCloudSaves: vi.fn(async () => undefined),
-    acceptCloudDetail: vi.fn(async (_session: Session): Promise<Session | undefined> => undefined),
+    rollback: vi.fn(async (base: Session, id: string, _code: string, restore: (take?: import('../types/humming').HummingAttachment) => Promise<boolean>) =>
+      restore(base.messages.find(message => message.id === id)?.humming)),
+    holdsSnapshot: vi.fn(() => true),
+    acceptCloudDetail: vi.fn(async (session: Session): Promise<Session | undefined> => session),
     newSession: vi.fn(),
     switchTo: vi.fn(),
     branchFromMessage: vi.fn(),
@@ -174,6 +178,7 @@ const mocks = vi.hoisted(() => ({
     refreshSearches: vi.fn(),
   },
   codePanelProps: null as Record<string, unknown> | null,
+  conversationProps: null as Record<string, unknown> | null,
   sidebarProps: null as Record<string, unknown> | null,
   historyProps: null as Record<string, unknown> | null,
   accountModalProps: null as Record<string, unknown> | null,
@@ -259,6 +264,11 @@ vi.mock('../hooks/useLayout', () => ({
   }),
 }));
 vi.mock('../lib/session-storage', () => ({
+  HUMMING_ASSET_STORE_NAME: 'assets',
+  HUMMING_DRAFT_STORE_NAME: 'drafts',
+  openDB: async () => undefined,
+  getStorageDb: () => null,
+  isSessionStoragePersistent: () => false,
   getAllSessions: mocks.getAllSessions,
   deleteSession: mocks.deleteSession,
   normalizeGuestSessionForImport: vi.fn(async (session: Session) => session),
@@ -292,7 +302,7 @@ vi.mock('../components/overlays/ApiKeyModal', () => ({ default: () => null }));
 // named exports from the real module; the mock must carry them too or it
 // throws on any render that reaches the favorites workspace.
 vi.mock('../components/conversation/ConversationView', () => ({
-  default: () => null,
+  default: (props: Record<string, unknown>) => { mocks.conversationProps = props; return null; },
   MarkdownText: ({ content }: { content: string }) => content,
   UserMessageBubble: ({ content }: { content: string }) => content,
   MessageHummingCards: () => null,
@@ -1704,8 +1714,8 @@ describe('App session sync boundaries', () => {
   it('revalidates a held conversation in the background when the cloud is ahead', async () => {
     const held = heldAccountSession(20, 40);
     let releaseRead!: () => void;
-    mocks.cloudLibrary.openSession.mockImplementationOnce(
-      () => new Promise((resolve) => { releaseRead = () => resolve(undefined); }),
+    mocks.cloudLibrary.readSession.mockImplementationOnce(
+      () => new Promise((resolve) => { releaseRead = () => resolve(held); }),
     );
     await renderApp();
 
@@ -1715,7 +1725,7 @@ describe('App session sync boundaries', () => {
 
     // The switch has already happened while the read is still outstanding.
     expect(mocks.sessions.switchTo).toHaveBeenCalledWith(held.id);
-    expect(mocks.cloudLibrary.openSession).toHaveBeenCalledWith(
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledWith(
       expect.objectContaining({ id: held.id }),
     );
     await act(async () => { releaseRead(); });
@@ -1735,12 +1745,12 @@ describe('App session sync boundaries', () => {
     await renderApp();
 
     await vi.waitFor(() => {
-      expect(mocks.cloudLibrary.openSession).toHaveBeenCalledWith(
+      expect(mocks.cloudLibrary.readSession).toHaveBeenCalledWith(
         expect.objectContaining({ id: mocks.session.id, updatedAt: 55 }),
       );
     });
     // Once per version, however many renders the conversation goes through.
-    expect(mocks.cloudLibrary.openSession).toHaveBeenCalledTimes(1);
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the open conversation alone while its own turn is being answered', async () => {
@@ -1758,15 +1768,15 @@ describe('App session sync boundaries', () => {
         new Set([mocks.session.id]),
       );
     });
-    mocks.cloudLibrary.openSession.mockClear();
+    mocks.cloudLibrary.readSession.mockClear();
 
     await act(async () => { await Promise.resolve(); });
-    expect(mocks.cloudLibrary.openSession).not.toHaveBeenCalled();
+    expect(mocks.cloudLibrary.readSession).not.toHaveBeenCalled();
   });
 
   it('keeps a held conversation open when its background revalidation fails', async () => {
     const held = heldAccountSession(20, 40);
-    mocks.cloudLibrary.openSession.mockRejectedValueOnce(
+    mocks.cloudLibrary.readSession.mockRejectedValueOnce(
       Object.assign(new Error('offline'), { status: 500 }),
     );
     await renderApp();
@@ -2481,6 +2491,36 @@ describe('App session sync boundaries', () => {
     await act(async () => release());
   });
 
+  it('invalidates a delayed mobile refresh immediately when branching', async () => {
+    const held = heldAccountSession(20, 40);
+    mocks.isMobile = true;
+    let release!: (session: Session) => void;
+    mocks.cloudLibrary.readSession.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await renderApp();
+    await act(async () => { (mocks.historyProps!.onSwitch as (id: string) => void)(held.id); });
+    act(() => { (mocks.conversationProps!.onBranch as (id: string) => void)('answer'); });
+    expect(mocks.sessions.branchFromMessage).toHaveBeenCalledWith('answer');
+    mocks.strudel.setCode.mockClear();
+    await act(async () => { release({ ...held, updatedAt: 40, code: 'late' }); });
+    expect(mocks.sessions.acceptCloudDetail).not.toHaveBeenCalled();
+    expect(mocks.strudel.setCode).not.toHaveBeenCalledWith('late');
+  });
+
+  it('never activates a stale mobile refresh after navigation to a different working copy', async () => {
+    const held = heldAccountSession(20, 40);
+    mocks.isMobile = true;
+    let release!: (session: Session) => void;
+    mocks.cloudLibrary.readSession.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await renderApp();
+    const select = mocks.historyProps!.onSwitch as (id: string) => void;
+    await act(async () => { select(held.id); });
+    await act(async () => { select(mocks.session.id); });
+    await act(async () => { release({ ...held, updatedAt: 40 }); });
+    expect(mocks.cloudLibrary.openSession).not.toHaveBeenCalled();
+    expect(mocks.sessions.acceptCloudDetail).not.toHaveBeenCalled();
+    expect(mocks.sessions.switchTo).toHaveBeenLastCalledWith(mocks.session.id);
+  });
+
   it('keeps the last mobile selection when cloud reads resolve in reverse order', async () => {
     mocks.auth.user = { id: 'user-1', email: 'listener@example.com' };
     const first = { id: 'remote-a', title: 'Remote A', updatedAt: 10 };
@@ -2560,7 +2600,26 @@ describe('App session sync boundaries', () => {
     expect(mocks.sessions.setManualCode).toHaveBeenCalledWith('s("hh").gain(.5)', incoming.id);
   });
 
-  it('checkpoints rollback after restoring code and truncating messages', async () => {
+  it('keeps history, editor and input untouched when rollback cannot restore the recording', async () => {
+    mocks.isMobile = false;
+    mocks.session.messages = [
+      { id: 'user-turn', role: 'user', content: 'missing audio', timestamp: 2, humming: hummingRecording() },
+    ];
+    await renderApp();
+    const previousImages = mocks.sidebarProps?.prefillImages;
+    const previousText = mocks.sidebarProps?.prefill;
+    mocks.sessions.setCurrentCode.mockClear();
+    await act(async () => {
+      await (mocks.sidebarProps?.onRollback as (id: string) => Promise<void>)('user-turn');
+    });
+    expect(mocks.sessions.truncate).not.toHaveBeenCalled();
+    expect(mocks.sessions.checkpointSession).not.toHaveBeenCalled();
+    expect(mocks.sessions.setCurrentCode).not.toHaveBeenCalled();
+    expect(mocks.sidebarProps?.prefill).toBe(previousText);
+    expect(mocks.sidebarProps?.prefillImages).toBe(previousImages);
+  });
+
+  it('hands the previous code and target to the atomic rollback', async () => {
     mocks.isMobile = false;
     mocks.session.messages = [
       { id: 'assistant-code', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
@@ -2572,10 +2631,8 @@ describe('App session sync boundaries', () => {
       await (mocks.sidebarProps?.onRollback as ((id: string) => Promise<void>))('user-turn');
     });
 
-    expect(mocks.sessions.truncate).toHaveBeenCalledWith('user-turn');
-    expect(mocks.sessions.checkpointSession).toHaveBeenCalledWith('s-1');
-    expect(mocks.sessions.truncate.mock.invocationCallOrder[0])
-      .toBeLessThan(mocks.sessions.checkpointSession.mock.invocationCallOrder[0]);
+    expect(mocks.sessions.rollback).toHaveBeenCalledWith(mocks.session, 'user-turn', 's("bd")', expect.any(Function));
+    expect(mocks.sessions.truncate).not.toHaveBeenCalled();
   });
 
   it('hands the rolled-back instruction to the input without waiting for the cloud', async () => {
@@ -2584,16 +2641,13 @@ describe('App session sync boundaries', () => {
       { id: 'assistant-code', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
       { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
     ];
-    // A checkpoint that never lands — a slow connection, or none at all.
-    // Consumed by this test's one rollback, so it cannot leak into the next.
-    mocks.sessions.checkpointSession.mockReturnValueOnce(new Promise<undefined>(() => {}));
     await renderApp();
 
     await act(async () => {
       await (mocks.sidebarProps?.onRollback as ((id: string) => Promise<void>))('user-turn');
     });
 
-    expect(mocks.sessions.checkpointSession).toHaveBeenCalledWith('s-1');
+    expect(mocks.sessions.checkpointSession).not.toHaveBeenCalled();
     // The text is back in the input all the same, ready to be typed over.
     expect(mocks.sidebarProps?.prefill).toBe('change it');
   });

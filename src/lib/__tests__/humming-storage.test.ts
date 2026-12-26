@@ -3,7 +3,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { openDB, type IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Session } from '../../hooks/useSessions';
-import { hummingAttachment, hummingDraft } from './fixtures/humming';
+import { hummingAttachment, hummingDraft, hummingRecording } from './fixtures/humming';
 import { acceptTurn, type Acceptance } from '../turn-storage';
 import { readHummingDrafts, clearHummingDraft, discardHummingDraft, deleteHummingDataForSession, getEarlierHummingDrafts, getHummingAsset, getHummingDraft, replaceHummingDraftIfPersistent, saveHummingDraft, setHummingDraftReferences } from '../humming-storage';
 
@@ -239,12 +239,87 @@ describe('humming asset references', () => {
     expect(await getHummingDraft('guest', 'source')).toBeTruthy();
   });
 
-  it('replaces an old draft with an empty fence if the rollback audio disappeared', async () => {
+  it.each(['success', 'complete'])('preserves references when an edit cancels rollback at %s', async event => {
+    const request = await prepared();
+    const controller = new AbortController();
+    const original = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      const write = original.call(this, value, key);
+      const target = event === 'complete' ? this.transaction : write;
+      target.addEventListener(event, () => controller.abort());
+      return write;
+    });
+    try {
+      await expect(readHummingDrafts('guest', 'source', {
+        takes: [], change: request.draft!, signal: controller.signal,
+      })).rejects.toThrow();
+    } finally { spy.mockRestore(); }
+    expect(await readHummingDrafts('guest', 'source')).toMatchObject({
+      version: 'recorded', takes: [{ id: hummingDraft().id }],
+    });
+  });
+
+  it.each([false, true])('undoes only its own draft when history changes after commit (new draft: %s)', async newer => {
+    const request = await prepared();
+    await db.put('sessions', request.base);
+    const controller = new AbortController();
+    const original = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      const write = original.call(this, value, key);
+      if (this.name === 'drafts' && value.version === 'sent') this.transaction.addEventListener('complete', () => {
+        const tx = db.transaction(['sessions', 'drafts'], 'readwrite');
+        void tx.objectStore('sessions').put({ ...request.base, localTurnId: 'other' });
+        if (newer) void tx.objectStore('drafts').put({ ...value, version: 'newer' });
+        controller.abort();
+      });
+      return write;
+    });
+    try {
+      await expect(readHummingDrafts('guest', 'source', {
+        takes: [], change: request.draft!, signal: controller.signal,
+        rollback: { persistent: true, ready: Promise.resolve(), current: () => true, matches: () => true, next: request.next },
+      })).rejects.toThrow();
+    } finally { spy.mockRestore(); }
+    expect((await db.get('sessions', ['guest', 'source'])).localTurnId).toBe('other');
+    expect(await readHummingDrafts('guest', 'source')).toMatchObject({
+      version: newer ? 'newer' : 'recorded', takes: newer ? [] : [{ id: hummingDraft().id }],
+    });
+  });
+
+  it('preserves the old draft and version if the rollback audio disappeared', async () => {
     const request = await prepared();
     expect(await readHummingDrafts('guest', 'source', {
       takes: [{ ...hummingAttachment(), id: 'missing' }], change: request.draft!,
     })).toMatchObject({ missing: true, takes: [] });
-    expect((await readHummingDrafts('guest', 'source')).takes).toEqual([]);
+    expect(await readHummingDrafts('guest', 'source')).toMatchObject({
+      version: 'recorded', takes: [{ id: hummingDraft().id }],
+    });
+  });
+
+  it('rejects an invalid transcription on retry and a first send without draft proof', async () => {
+    const request = await prepared();
+    await expect(acceptTurn({ ...request, draft: undefined })).rejects.toThrow('invalid_attachment');
+    const take = hummingAttachment();
+    take.transcription.notes = [];
+    request.next.messages[0].humming = take;
+    await expect(acceptTurn({ ...request, draft: undefined, retry: true })).rejects.toThrow('invalid_attachment');
+    expect(await db.get('sessions', ['guest', 'source'])).toBeUndefined();
+    expect((await readHummingDrafts('guest', 'source')).version).toBe('recorded');
+  });
+
+  it('requires audio only for unread takes on retry and never consumes a new draft', async () => {
+    const request = await prepared();
+    const historical = { ...hummingAttachment(), id: crypto.randomUUID(), additionalTakes: [hummingRecording()] };
+    request.next.messages[0].humming = historical;
+    const retry = { ...request, retry: true, draft: undefined };
+    await acceptTurn(retry);
+    expect(await readHummingDrafts('guest', 'source')).toMatchObject({
+      version: 'recorded', takes: [{ id: hummingDraft().id }],
+    });
+    await db.delete('assets', ['guest', hummingDraft().id]);
+    await expect(acceptTurn({ ...retry, base: request.next })).rejects.toThrow('recording_unavailable');
+    historical.additionalTakes = [hummingAttachment()];
+    await acceptTurn({ ...retry, base: request.next });
   });
 
   it('refuses stale generations and missing assets even with no Web Locks', async () => {

@@ -119,6 +119,21 @@ describe('useCloudSessionLibrary', () => {
     vi.clearAllMocks();
   });
 
+  it('does not cache or return a rejected detail as a successful open', async () => {
+    const item = summary('superseded', 10);
+    repositoryMocks.listCloudSessionSummaries.mockResolvedValueOnce({ items: [item], nextCursor: null });
+    repositoryMocks.getCloudSession.mockResolvedValueOnce(detail(item));
+    const { root, getHook } = await renderLibrary({
+      enabled: true, ownerId: 'user-1', acceptCloudDetail: async () => undefined,
+    });
+    roots.push(root);
+    await act(async () => {
+      await expect(getHook().openSession(item)).rejects.toMatchObject({ name: 'AbortError' });
+    });
+    expect(getHook().details.has(item.id)).toBe(false);
+    expect(getHook().detailError).toBeNull();
+  });
+
   it('loads history pages with a single in-flight request and stops at a null cursor', async () => {
     const first = summary('history-1', 30);
     const second = summary('history-2', 20);
@@ -157,10 +172,33 @@ describe('useCloudSessionLibrary', () => {
     expect(repositoryMocks.listCloudSessionSummaries).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])('shares one GET without mobile cache writes (read first %s)', async readFirst => {
+    const item = summary('shared');
+    const session = detail(item);
+    let release!: (value: Session) => void;
+    const pending = new Promise<Session>(resolve => { release = resolve; });
+    repositoryMocks.getCloudSession.mockReturnValue(pending);
+    const writeCachedDetail = vi.fn();
+    const acceptCloudDetail = vi.fn(async (value: Session) => value);
+    const { root, getHook } = await renderLibrary({ enabled: true, ownerId: 'user-1', acceptCloudDetail, writeCachedDetail });
+    roots.push(root);
+    await act(async () => {
+      const { readSession, openSession } = getHook();
+      const first = (readFirst ? readSession : openSession)(item);
+      await Promise.resolve();
+      const second = (readFirst ? openSession : readSession)(item);
+      release(session);
+      await Promise.all([first, second]);
+    });
+    expect(repositoryMocks.getCloudSession).toHaveBeenCalledOnce();
+    expect(acceptCloudDetail).toHaveBeenCalledOnce();
+    expect(writeCachedDetail).not.toHaveBeenCalled();
+  });
+
   it('reads mobile session content without activating it, including cached reads', async () => {
     const item = summary('mobile-session');
     const session = detail(item);
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
     repositoryMocks.getCloudSession.mockResolvedValue(session);
     const { root, getHook } = await renderLibrary({ enabled: true, ownerId: 'user-1', acceptCloudDetail });
     roots.push(root);
@@ -202,7 +240,7 @@ describe('useCloudSessionLibrary', () => {
     repositoryMocks.listCloudSessionSummaries.mockResolvedValueOnce({ items: [history], nextCursor: null });
     repositoryMocks.listCloudFavoriteSummaries.mockResolvedValueOnce({ items: [savedFavorite], nextCursor: null });
     repositoryMocks.getCloudSession.mockResolvedValueOnce(detail(history));
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
 
     const { root, getHook, rerender } = await renderLibrary({
       enabled: true,
@@ -272,7 +310,7 @@ describe('useCloudSessionLibrary', () => {
   it('opens a conversation this device already holds without going to the network', async () => {
     const held = summary('held', 10);
     const storedDetail = detail(held);
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
     repositoryMocks.listCloudSessionSummaries.mockResolvedValueOnce({
       items: [held],
       nextCursor: null,
@@ -406,7 +444,7 @@ describe('useCloudSessionLibrary', () => {
     const failedSummary = summary('failed', 13);
     const cachedDetail = detail(cachedSummary);
     const changedDetail = detail(changedSummary);
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
     const networkError = new Error('offline');
     repositoryMocks.listCloudSessionSummaries.mockResolvedValueOnce({
       items: [failedSummary, missingSummary, cachedSummary],
@@ -463,7 +501,7 @@ describe('useCloudSessionLibrary', () => {
       nextCursor: null,
     });
     repositoryMocks.getCloudSession.mockResolvedValueOnce(savedDetail);
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
 
     const { root, getHook } = await renderLibrary({
       enabled: true,
@@ -485,6 +523,7 @@ describe('useCloudSessionLibrary', () => {
   });
 
   it('keeps retrying a favorite detail read-only', async () => {
+    const writeCachedDetail = vi.fn();
     const savedFavorite = favorite('favorite-2');
     const savedDetail = detail(savedFavorite);
     const networkError = new Error('offline');
@@ -495,12 +534,12 @@ describe('useCloudSessionLibrary', () => {
     repositoryMocks.getCloudSession
       .mockRejectedValueOnce(networkError)
       .mockResolvedValueOnce(savedDetail);
-    const acceptCloudDetail = vi.fn(async () => undefined);
+    const acceptCloudDetail = vi.fn(async (session: Session) => session);
 
     const { root, getHook } = await renderLibrary({
       enabled: true,
       ownerId: 'user-1',
-      acceptCloudDetail,
+      acceptCloudDetail, writeCachedDetail,
     });
     roots.push(root);
 
@@ -517,6 +556,7 @@ describe('useCloudSessionLibrary', () => {
       await getHook().retryDetail();
     });
 
+    expect(writeCachedDetail).toHaveBeenCalledWith(savedDetail);
     expect(acceptCloudDetail).not.toHaveBeenCalled();
     expect(getHook().details.get(savedFavorite.id)?.session).toEqual(savedDetail);
   });

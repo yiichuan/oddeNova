@@ -84,10 +84,11 @@ function configureRecorderSession() {
 describe('useHummingInput resets', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.readHummingDrafts.mockImplementation(async (_owner, sessionId, restore) => ({
-      takes: sessionId === 'source' && (!restore || restore.takes.length) ? [hummingDraft()] : [],
-      version: restore?.change.next ?? 'v1', missing: false,
-    }));
+    mocks.readHummingDrafts.mockImplementation(async (_owner, sessionId, restore) => {
+      const takes = sessionId === 'source' && (!restore || restore.takes.length) ? [hummingDraft()] : [];
+      restore?.prepare?.(takes);
+      return { takes, version: restore?.change.next ?? 'v1', missing: false };
+    });
     mocks.discardHummingDraft.mockResolvedValue(undefined);
     mocks.replaceHummingDraftIfPersistent.mockResolvedValue({ persistent: true });
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
@@ -244,6 +245,36 @@ describe('useHummingInput resets', () => {
     });
     expect(getHook().pendingSubmission).toBeNull();
     expect(getHook().draft).not.toBeNull();
+  });
+
+  it('does not cancel an active recording for a rollback', async () => {
+    const recorder = configureRecorderSession();
+    const { getHook } = await renderHook();
+    await act(async () => { getHook().startRecording(); });
+    await act(async () => { expect(await getHook().restoreAttachment()).toBe(false); });
+    expect(recorder.session.cancel).not.toHaveBeenCalled();
+    expect(getHook().isRecording).toBe(true);
+    await act(async () => { getHook().cancelRecording(); });
+  });
+
+  it('still displays the initial draft if rollback fails while it loads', async () => {
+    const { getHook, switchSession } = await renderHook();
+    await switchSession('other');
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    mocks.readHummingDrafts.mockImplementationOnce(async () => {
+      await pending;
+      return { takes: [hummingDraft()], version: 'original', missing: false };
+    }).mockResolvedValueOnce({ takes: [], version: 'original', missing: true });
+    await switchSession('source');
+    expect(getHook().loaded).toBe(false);
+    await act(async () => {
+      const restore = getHook().restoreAttachment({ ...hummingRecording(), id: crypto.randomUUID() });
+      release();
+      expect(await restore).toBe(false);
+    });
+    expect(getHook().draft?.id).toBe(hummingDraft().id);
+    expect(getHook().loaded).toBe(true);
   });
 
   it('sends the takes in recording order as recordings, leaving their melody for Router to read', async () => {

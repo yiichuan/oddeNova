@@ -5,6 +5,7 @@ import type { AgentEntryPoint } from '../lib/analytics';
 import {
   readHummingDrafts,
   type DraftChange,
+  type SessionRollback,
   discardHummingDraft,
   replaceHummingDraftIfPersistent,
   saveHummingDraft,
@@ -67,7 +68,7 @@ export interface HummingInputController {
   cancelSubmission(): void;
   loaded?: boolean;
   draftVersion?: { current: AbortController };
-  restoreAttachment(attachment?: HummingAttachment): Promise<boolean>;
+  restoreAttachment(attachment?: HummingAttachment, rollback?: SessionRollback): Promise<boolean>;
   submit(
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
@@ -707,41 +708,67 @@ export function useHummingInput({
     }));
   }, [scopeKey, setForScope]);
 
-  const restoreAttachment = useCallback(async (rawAttachment?: HummingAttachment): Promise<boolean> => {
+  const restoreRef = useRef<AbortController | null>(null);
+  const restoreAttachment = useCallback(async (rawAttachment?: HummingAttachment, rollback?: SessionRollback): Promise<boolean> => {
     if (!sessionId || scopeRef.current !== scopeKey) return false;
-    cancelSubmission();
-    cancelActiveRecording();
-    replacementSaveControllerRef.current?.controller.abort();
-    const generation = ++recordingGenerationRef.current;
-    advanceDraft(draftVersion);
-    setState(current => {
-      if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
-      for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
-      if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
-      return emptyState(scopeKey);
-    });
+    if (visibleState.isSavingDraft || visibleState.isSavingReplacement || visibleState.isFinalizingRecording
+      || visibleState.isRecording || visibleState.isStarting || visibleState.isRerecording
+      || recorderRef.current || permissionControllerRef.current) return false;
+    const attachment = projectHummingAttachment(rawAttachment);
+    if (rawAttachment && !attachment) return false;
+    // A failed attempt must not cancel the active send or the initial draft read.
+    restoreRef.current?.abort();
+    const controller = new AbortController();
+    restoreRef.current = controller;
+    const signal = AbortSignal.any([controller.signal, draftVersion.current.signal]);
+    const current = () => restoreRef.current === controller && scopeRef.current === scopeKey;
+    setState(state => state.scopeKey === scopeKey ? { ...state, loaded: false } : emptyState(scopeKey));
+    const restored: DraftTake[] = [];
+    let published = false;
+    let error: string | null = 'draft_load_failed';
     try {
-      const takes = hummingTakes(projectHummingAttachment(rawAttachment) ?? undefined);
-      const { takes: drafts, missing } = await cursor.enqueue(async change => {
-        const snapshot = await readHummingDrafts(ownerKey, sessionId, { takes, change });
+      const takes = hummingTakes(attachment ?? undefined);
+      const { missing } = await cursor.enqueue(async change => {
+        if (rollback) await rollback.ready;
+        const snapshot = await readHummingDrafts(ownerKey, sessionId, {
+          takes, change, signal, rollback,
+          prepare(drafts) {
+            for (const draft of drafts) {
+              restored.push({ draft, audioUrl: URL.createObjectURL(draft.blob), isPersistent: isSessionStoragePersistent() });
+            }
+          },
+        });
         cursor.advance(snapshot.version);
         return snapshot;
       });
-      if (recordingGenerationRef.current !== generation || scopeRef.current !== scopeKey) return false;
-      const restored = drafts.map(draft => ({
-        draft, audioUrl: URL.createObjectURL(draft.blob), isPersistent: isSessionStoragePersistent(),
-      }));
+      if (missing) error = 'recording_unavailable';
+      if (!current() || signal.aborted || missing) return false;
+      cancelSubmission();
+      advanceDraft(draftVersion);
       const latest = restored.pop();
-      setForScope(scopeKey, current => ({ ...current, ...latest, earlierTakes: restored,
-        loaded: true, error: missing ? 'recording_unavailable' : null }));
-      return !missing;
-    } catch {
-      if (recordingGenerationRef.current === generation) {
-        setForScope(scopeKey, current => ({ ...current, loaded: true, error: 'draft_load_failed' }));
-      }
+      setForScope(scopeKey, state => {
+        if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
+        for (const take of state.earlierTakes) URL.revokeObjectURL(take.audioUrl);
+        if (state.replacementAudioUrl) URL.revokeObjectURL(state.replacementAudioUrl);
+        return { ...emptyState(scopeKey, true), ...latest, earlierTakes: restored };
+      });
+      published = true;
+      return true;
+    } catch (reason) {
+      if (reason instanceof Error && reason.message === 'draft_changed') error = 'draft_changed';
       return false;
+    } finally {
+      if (!published) {
+        for (const take of restored) URL.revokeObjectURL(take.audioUrl);
+        if (current()) setForScope(scopeKey, state => ({
+          ...state, loaded: true, error: signal.aborted ? state.error : error,
+        }));
+      }
+      if (restoreRef.current === controller) restoreRef.current = null;
     }
-  }, [cancelActiveRecording, cancelSubmission, cursor, ownerKey, scopeKey, sessionId, setForScope]);
+  }, [cancelSubmission, cursor, ownerKey, scopeKey, sessionId, setForScope,
+    visibleState.isRecording, visibleState.isStarting, visibleState.isRerecording,
+    visibleState.isSavingDraft, visibleState.isSavingReplacement, visibleState.isFinalizingRecording]);
 
   const submit = useCallback(async (
     text: string,

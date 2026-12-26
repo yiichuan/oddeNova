@@ -471,6 +471,7 @@ export default function App() {
     prevLoadingRef.current = curr;
   }, [loadingSessions]);
 
+  const preflight = useRef(new Set<string>());
   const accepting = useRef(new Map<string, AbortController>());
   useLayoutEffect(() => {
     const id = sessions.currentId;
@@ -843,6 +844,15 @@ export default function App() {
      the summary claimed cannot ask for itself again; and never over a turn
      being answered here, which is the one thing the cloud cannot know about. */
   const revalidatedVersionRef = useRef<string | null>(null);
+  const refreshWorkingCopy = useCallback(async (summary: SessionSummary, base: Session, navigation: number) => {
+    const detail = await readCloudSession(summary);
+    if (mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(base)) return;
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!isMobile || !accepted || accepted === base || currentIdRef.current !== base.id
+      || mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(accepted)) return;
+    mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
+    strudel.setCode(accepted.code);
+  }, [isMobile, readCloudSession, sessions, strudel]);
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
@@ -850,10 +860,11 @@ export default function App() {
     const version = `${summary.id}:${summary.updatedAt}`;
     if (revalidatedVersionRef.current === version) return;
     revalidatedVersionRef.current = version;
-    void openCloudSession(summary).catch((error) => {
+    void refreshWorkingCopy(summary, current, mobileNavigationRef.current).catch((error) => {
+      if (error instanceof Error && error.name === 'AbortError') return;
       console.warn('[sessions] open conversation revalidation failed.', error);
     });
-  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, openCloudSession]);
+  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, refreshWorkingCopy]);
 
   const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
@@ -1484,6 +1495,7 @@ export default function App() {
     login.addEventListener('abort', cancel, { once: true });
     input?.signal?.addEventListener('abort', cancel, { once: true });
     accepting.current.set(id, controller);
+    preflight.current.add(id);
     setSending(prev => new Set(prev).add(scope));
     let accepted = false;
     try {
@@ -1497,6 +1509,7 @@ export default function App() {
         noteRealInstructionRef.current();
         await submit({ ...input, uiLanguage: language, signal: controller.signal, onAccepted: () => {
           accepted = true;
+          preflight.current.delete(id);
           input?.onAccepted?.();
         } });
       });
@@ -1507,6 +1520,7 @@ export default function App() {
     } finally {
       login.removeEventListener('abort', cancel);
       input?.signal?.removeEventListener('abort', cancel);
+      preflight.current.delete(id);
       accepting.current.delete(id);
       setSending(prev => {
         const next = new Set(prev);
@@ -1570,16 +1584,8 @@ export default function App() {
   // Retry rewinds only when its new task is accepted. Explicit rollback
   // instead owns a fresh draft immediately.
   const rewindBeforeMessage = useCallback(
-    (messageId: string) => {
+    (previousCode: string) => {
       const currentSessionId = sessions.currentId;
-      const session = sessions.currentSession;
-      const allMessages = session?.messages ?? [];
-      const target = allMessages.find((m) => m.id === messageId);
-      // What the editor held when this message was sent — including a script
-      // pasted into an empty session, which no message carries.
-      const previousCode = codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
-      if (!target || previousCode === null) return null;
-
       if (currentSessionId) accepting.current.get(currentSessionId)?.abort();
       const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
       if (currentSessionId && controller) {
@@ -1601,12 +1607,10 @@ export default function App() {
       // it. Clearing the preview hands the editor back; the line below makes
       // the rollback target the draft it is now holding.
       setPreview(null);
+      if (isMobile && currentSessionId) mobileCodeRestoreRef.current = { id: currentSessionId, code: previousCode };
       strudel.setCode(previousCode);
-      if (sessions.currentId) sessions.setCurrentCode(previousCode, sessions.currentId);
-
-      return { target, previousCode };
     },
-    [sessions, strudel]
+    [isMobile, sessions, strudel]
   );
 
   const handleResend = useCallback(
@@ -1657,37 +1661,30 @@ export default function App() {
   );
 
   const handleRollback = useCallback(
-    (messageId: string) => {
+    async (messageId: string) => {
       const currentSessionId = sessions.currentId;
       const context = analyticsContext();
       const messages = sessions.currentSession?.messages ?? [];
       const index = messages.findIndex(message => message.id === messageId);
       const followingReply = index < 0 ? undefined : messages[index + 1];
       context.turn_id = analyticsMessageTurn(currentSessionId, followingReply?.id ?? messageId);
-      const rewound = rewindBeforeMessage(messageId);
-      emitTelemetry('creation_action', { action: 'rollback', outcome: rewound ? 'success' : 'invalid_target' }, context);
-      if (!rewound) return;
-
-      sessions.truncate(messageId);
-      void restoreHummingAttachment(rewound.target.humming);
-
-      // Hand the instruction back to the input in the same commit as the
-      // truncation. This used to sit behind the checkpoint below, which is a
-      // cloud round trip: a signed-in user pressed rollback and watched the
-      // messages go before their own text arrived to type over.
-      setRollbackDraft({
-        scope: imageScopeRef.current, text: rewound.target.selectedChoice ? '' : rewound.target.content,
-        images: rewound.target.images ?? [],
-      });
-      setInputFocusTrigger((n) => n + 1);
-
-      // The checkpoint still goes out, just not in front of the user. Its
-      // snapshot is read inside a state updater queued after the truncation
-      // above, so it carries the rewound conversation either way, and the
-      // durable retry queue is what actually guarantees it lands.
-      if (currentSessionId) {
-        void sessions.checkpointSession(currentSessionId);
+      const target = messages[index];
+      const session = sessions.currentSession;
+      const previousCode = codeBeforeMessage(messages, session?.revisions, messageId, session?.code ?? '');
+      if (!session || !target || previousCode === null) {
+        emitTelemetry('creation_action', { action: 'rollback', outcome: 'invalid_target' }, context);
+        return;
       }
+      if (preflight.current.has(session.id)) return;
+      if (!await sessions.rollback(session, messageId, previousCode, restoreHummingAttachment)) return;
+      ++mobileNavigationRef.current;
+      rewindBeforeMessage(previousCode);
+      emitTelemetry('creation_action', { action: 'rollback', outcome: 'success' }, context);
+      setRollbackDraft({
+        scope: imageScopeRef.current, text: target.selectedChoice ? '' : target.content,
+        images: target.images ?? [],
+      });
+      setInputFocusTrigger(n => n + 1);
     },
     [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
@@ -1916,7 +1913,9 @@ export default function App() {
     if (!isMobile) return openCloudSession(summary);
     if (sessions.sessions.some((session) => session.id === summary.id)) return undefined;
     const detail = await readCloudSession(summary);
-    return sessions.acceptCloudDetail(detail, { activate: false });
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!accepted || !sessions.holdsSnapshot(accepted)) throw new DOMException('Stale detail', 'AbortError');
+    return accepted;
   }, [isMobile, openCloudSession, readCloudSession, sessions]);
   const { deleteSession: deleteSessionAction, renameSession: handleRenameSession } = useSessionActions({
     ownerId: auth.user?.id,
@@ -2136,14 +2135,9 @@ export default function App() {
       const cloudIsAhead = summary !== undefined && summary.updatedAt > workingCopy.updatedAt;
       if (cloudIsAhead && !loadingSessions.has(id)) {
         // Revalidation may update this copy, but cannot activate an old row.
-        const revalidate = isMobile ? readCloudSession(summary).then(async (detail) => {
-          if (mobileNavigationRef.current !== navigation) return;
-          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
-          if (!accepted || mobileNavigationRef.current !== navigation) return;
-          mobileCodeRestoreRef.current = { id, code: accepted.code };
-          strudel.setCode(accepted.code);
-        }) : openCloudSession(summary);
-        void revalidate.catch((error) => {
+        revalidatedVersionRef.current = `${summary.id}:${summary.updatedAt}`;
+        void refreshWorkingCopy(summary, workingCopy, navigation).catch((error) => {
+          if (error instanceof Error && error.name === 'AbortError') return;
           console.warn('[sessions] background session revalidation failed.', error);
           if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         });
@@ -2158,13 +2152,14 @@ export default function App() {
         if (isMobile) {
           const detail = await readCloudSession(summary);
           if (mobileNavigationRef.current !== navigation) return;
-          await sessions.acceptCloudDetail(detail, { activate: false });
-          if (mobileNavigationRef.current !== navigation) return;
+          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+          if (!accepted || !sessions.holdsSnapshot(accepted) || mobileNavigationRef.current !== navigation) return;
           sessions.switchTo(id);
         } else {
           await openCloudSession(summary);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') return;
         console.warn('[sessions] failed to open cloud session.', error);
         if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         // Gone from the cloud is gone: the library has already dropped the
@@ -2180,6 +2175,7 @@ export default function App() {
     cloudHistoryItems,
     displayedHistoryItems,
     loadingSessions,
+    refreshWorkingCopy,
     openCloudSession,
     readCloudSession,
     isMobile,
@@ -2869,7 +2865,7 @@ export default function App() {
               isLoading={isLoading}
               onSelectChoice={pendingStepwiseChoice && !sending.has(imageScope) && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               /* The phone only. Its code window is shut behind a key in the
                  corner, so the widget under a reply is the nearest thing the
@@ -3314,7 +3310,7 @@ export default function App() {
               prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               prefillTrigger={inputFocusTrigger}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               isStarting={strudel.isStarting}
               isPlaying={strudel.isPlaying}

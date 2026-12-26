@@ -115,11 +115,11 @@ export interface AgentTurnDeps {
   // loading / abort lifecycle (owned by App's controller map + loading set)
   beginLoading: (sessionId: string, turnId: string) => AbortController;
   endLoading: (sessionId: string, controller: AbortController) => void;
-  isCurrentController: (sessionId: string, controller: AbortController) => boolean;
+  isCurrentController: (sessionId: string, controller: AbortController, turnId: string) => boolean;
 
   // UI side-effects
   resetSuggestions: () => void;
-  setCommitSuggestions: (steps: string[]) => void;
+  setCommitSuggestions: (steps: string[], ref: TurnRef, revisionId: string) => void;
 
   // analytics
   analyticsOwnerKey?: string;
@@ -300,7 +300,7 @@ async function applyRoutedExecution(
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
   trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
   router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(summary));
-  if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps);
+  if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
 
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
@@ -314,7 +314,7 @@ async function applyRoutedExecution(
         router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(stripNextSteps(answer)), {
           inputMode, suggestions,
         });
-        if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions);
+        if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
       }
     } catch (error) {
       trace?.({ from: 'router', to: 'client', label: '保留原执行回执', data: traceError(error), failed: !signal.aborted });
@@ -371,7 +371,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   const turnId = analyticsId() ?? crypto.randomUUID();
   const controller = deps.beginLoading(sessionId, turnId);
   const signal = controller.signal;
-  const ownsTurn = () => deps.isCurrentController(sessionId, controller);
+  const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId);
   const startedAt = Date.now();
   const context = { ...analyticsContext(sessionId, deps.analyticsOwnerKey), turn_id: turnId };
   const submission = input.submission;
@@ -709,11 +709,12 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
         });
       }
     },
-    isCurrentController: (id, controller) => (cfg.isOwnerActive?.() ?? true)
+    isCurrentController: (id, controller, turnId) => (cfg.isOwnerActive?.() ?? true)
       && abortControllersRef.current.get(id) === controller
-      && (sessions.hasSession?.(id) ?? true),
+      && (sessions.hasSession?.(id, turnId) ?? true),
     resetSuggestions: () => setCommitSuggestions(null),
-    setCommitSuggestions: (steps) => setCommitSuggestions(steps),
+    setCommitSuggestions: (steps, ref, revisionId) =>
+      sessions.publishRevisionSuggestions(ref, revisionId, () => setCommitSuggestions(steps)),
     getModelConfig: () => {
       const c = getActiveModelConfig();
       return { provider: c.provider, model: c.model };

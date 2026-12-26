@@ -628,7 +628,9 @@ describe('routed turns', () => {
     await runAgentTurn(makeInput(), deps);
     expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ suggestions: ['补一条低音线', '让中段突然安静'] }), expect.any(Function));
     expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'played', t('agentRevisionSaved'));
-    expect(deps.setCommitSuggestions).toHaveBeenCalledWith(['补一条低音线', '让中段突然安静']);
+    expect(deps.setCommitSuggestions).toHaveBeenCalledWith(
+      ['补一条低音线', '让中段突然安静'], routerRequest(deps).ref, 'revision-1',
+    );
   });
 
   it('keeps the Session suggestions as input hints after a synthesized reply', async () => {
@@ -649,6 +651,24 @@ describe('routed turns', () => {
     expect(router.updateReceipt).toHaveBeenCalledOnce();
     expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'not_attempted', t('agentRevisionSaved'));
     expect(router.setEditorCode).not.toHaveBeenCalled();
+    expect(deps.play).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a stale-revision warning or checkpoint after rollback replaced the turn', async () => {
+    let discarded: string | undefined;
+    const router = makeRouter({
+      commit: async ({ ref }) => {
+        discarded = ref.turnId;
+        return null;
+      },
+    });
+    const deps = makeRoutedDeps(router, {
+      isCurrentController: (_id, _controller, turnId) => !discarded || discarded !== turnId,
+    });
+    expect(await runAgentTurn(makeInput(), deps)).toBe('cancelled');
+    expect(discarded).toBeTruthy();
+    expect(deps.finalizeLastAssistantMessage).not.toHaveBeenCalled();
+    expect(deps.checkpointSession).not.toHaveBeenCalled();
     expect(deps.play).not.toHaveBeenCalled();
   });
 
