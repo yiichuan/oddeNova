@@ -5,15 +5,15 @@ oddeNova 是一个用自然语言驱动 Strudel 音频引擎的 AI 音乐创作�
 ## Language
 
 **Agent turn**:
-一次完整的 agent 执行周期:一条指令进入 → LLM 生成 → 播放并落库。是 [App] 把一条用户意图变成一段可听音乐 + 一条会话记录的最小工作单元。文本指令与"根据心情生成"共用同一个 Agent turn,只在如何构造输入(是否带 [Conversation history]、是否带 mood context)上分叉。
+一次从接收用户指令到给出回复的完整执行周期。若生成了候选代码，[App] 按 [Playback commit] 流程处理。文本指令与"根据心情生成"共用同一个 Agent turn,只在如何构造输入(是否带 [Conversation history]、是否带 mood context)上分叉。
 _Avoid_: request、run、call、generation
 
 **Session**:
-一条独立的对话线,持有自己的消息列表、最后一次成功的代码、标题与时间戳;持久化在 IndexedDB,不可用时降级到内存。当前激活的那条叫 current session,其余在后台完成的 Agent turn 只落库、不动编辑器、不发声。
+一条独立的对话线,持有自己的消息列表、当前保存的代码、标题与时间戳;持久化在 IndexedDB,不可用时降级到内存。当前激活的那条叫 current session,其余在后台完成的 Agent turn 只落库、不动编辑器、不发声。
 _Avoid_: conversation、chat、thread
 
 **Session revision**:
-一次已 commit 的 [Agent turn] 所形成的不可变代码边界:记录该 turn 开始时的代码与最终代码,并由对应 assistant 消息引用。它描述的是"这一轮 agent 改了什么",不从相邻消息推算;播放失败仍会形成 revision 并记录失败状态,因为 [Playback commit] 仍以最新代码为 [Session] 真相。
+[Session] 接受 [Agent turn] 的候选代码后形成的不可变修订，记录这一轮开始时的代码与最终代码，由对应的 assistant 消息引用。该轮改动以修订为准，无需从相邻消息推算。播放失败或未尝试播放都不会撤销已接受的修订。
 _Avoid_: diff(仅指展示结果)、snapshot、version
 
 **Score**:
@@ -25,7 +25,9 @@ Score 里的一个声部——stack 中的一个顶层条目。agent 通过增�
 _Avoid_: voice、part、channel、stem
 
 **Playback commit**:
-让一段代码成为某条 [Session] 的"真相":先 play 它,再无条件写入存档(`setCurrentCode`)——不论 play 成没成功,落库的始终是最新代码,使 strudel 的"在播代码"与 session 的"存档代码"不发散。[Agent turn] 与 rewind 都经由 `commitPlayback` 提交。
+[Session] 先核对回合归属和版本基线，接受候选代码形成 [Session revision]，再等待本地写入刷新（`flushLocalWrites`）。只有该回合仍有效且未取消、会话仍是当前会话、未预览旧版本且编辑器代码与回合开始时一致，才尝试播放。随后按修订 ID 更新执行回执，记录播放成功（`played`）、失败（`failed`）或未尝试（`not_attempted`）。
+
+回滚时，会话还原到目标消息之前的状态。[App] 停止当前播放，清除预览并将还原的代码放回编辑器，等待用户手动播放。
 _Avoid_: save、sync、persist(单指落库那一步)
 
 **Conversation history**:
