@@ -46,13 +46,9 @@ requests; run `npm test` yourself before a push when a change is broad. A
 commit that fails any of these did not happen — fix and re-commit, don't
 bypass with `--no-verify`.
 
-Eval harness (LLM-in-the-loop scoring of the agent prompts, requires API keys
-in `scripts/eval/.env`):
-
-```bash
-npm run eval          # node --import=tsx/esm scripts/eval/runner.ts
-npm run eval:report
-```
+For prompt comparisons, see [the evaluation guide](scripts/eval/README.md).
+Use `npm run prompt:diff` for an offline comparison. Live evaluations under
+`scripts/eval/real/` require explicit opt-in and may incur API charges.
 
 ## UI changes
 

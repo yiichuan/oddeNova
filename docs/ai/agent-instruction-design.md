@@ -154,7 +154,7 @@ Session 的提交说明是交回给 Router 的交接：explanation 写这次听�
 2. **看模型实际收到的内容。** 用本地提示词编辑器或 `npm run prompt:diff` 查看展开后的提示词，确认工具是否可见、变量是否填入、小节之间是否冲突或重复。
 3. **检查输出消费。** 对专用模板，用正常、空输入、歧义、超长和格式错误的输出跑解析测试，确认合法输出被接受、无效输出被拒绝，以及失败后的行为。
 4. **检查上下文成本。** 工具定义和常驻模块变化时，比较首轮提示词长度；按需资料要确认目录仍能被正确命中。
-5. **跑相关回归。** 提示词测试在 `src/prompts/__tests__/`，工具与 Router 测试在 `src/agent/__tests__/`，集成测试在 `src/services/__tests__/llm-run-agent.test.ts`。会影响音乐质量的改动用 `npm run eval` 做 A/B，结论记下来。
+5. **跑相关回归。** 提示词测试在 `src/prompts/__tests__/`，工具与 Router 测试在 `src/agent/__tests__/`，集成测试在 `src/services/__tests__/llm-run-agent.test.ts`。会影响音乐质量的改动按[评测说明](../../scripts/eval/README.md)选择对应的 A/B 用例，确认允许产生 API 费用后再运行，结论记下来。
 
 ## 审查清单
 
