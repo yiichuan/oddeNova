@@ -10,6 +10,7 @@
 
 import { applyAppEditorTheme } from './editor-preferences';
 import { refreshBrowserChromeTheme } from './browser-chrome-color';
+import { MOBILE_VIEWPORT_QUERY } from './mobile-viewport';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 export type ResolvedTheme = 'dark' | 'light';
@@ -97,14 +98,29 @@ export function getThemePreference(): ThemePreference {
   return isThemePreference(stored) ? stored : DEFAULT_THEME_PREFERENCE;
 }
 
-export function getSystemTheme(): ResolvedTheme {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark';
-  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+const LIGHT_SCHEME_QUERY = '(prefers-color-scheme: light)';
+let viewport: MediaQueryList | undefined;
+let lightScheme: MediaQueryList | undefined;
+
+function mediaQuery(query: string): MediaQueryList | undefined {
+  return typeof window === 'undefined' ? undefined : window.matchMedia?.(query);
 }
 
-/** The palette a preference actually paints with right now. */
-export function resolveTheme(preference: ThemePreference = getThemePreference()): ResolvedTheme {
-  const requested = preference === 'system' ? getSystemTheme() : preference;
+export function getSystemTheme(): ResolvedTheme {
+  return (lightScheme ?? mediaQuery(LIGHT_SCHEME_QUERY))?.matches ? 'light' : 'dark';
+}
+
+// Only the desktop layout uses the saved choice. The pre-paint script in
+// index.html follows the same rule before this module has loaded.
+function viewportPreference(preference?: ThemePreference): ThemePreference {
+  if ((viewport ?? mediaQuery(MOBILE_VIEWPORT_QUERY))?.matches) return 'system';
+  return preference ?? getThemePreference();
+}
+
+/** The actual palette can change without a preference write. */
+export function resolveTheme(preference?: ThemePreference): ResolvedTheme {
+  const effective = viewportPreference(preference);
+  const requested = effective === 'system' ? getSystemTheme() : effective;
   return LIGHT_THEME_READY ? requested : 'dark';
 }
 
@@ -119,7 +135,7 @@ export function resolveTheme(preference: ThemePreference = getThemePreference())
  * `loadEditorPreferences()` restored in place; re-running the default there
  * would make the editor choice unable to survive a reload.
  */
-function applyTheme(preference: ThemePreference, keepEditorTheme = false): void {
+function applyTheme(preference?: ThemePreference, keepEditorTheme = false): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   const previous = root.dataset.theme;
@@ -219,14 +235,17 @@ function installPreferenceWatchers(): void {
   if (watchersInstalled || typeof window === 'undefined') return;
   watchersInstalled = true;
 
-  if (typeof window.matchMedia === 'function') {
-    const query = window.matchMedia('(prefers-color-scheme: light)');
-    query.addEventListener('change', () => {
-      if (getThemePreference() !== 'system') return;
-      applyTheme('system');
-      emit();
-    });
+  function refresh() {
+    applyTheme();
+    emit();
   }
+
+  viewport = mediaQuery(MOBILE_VIEWPORT_QUERY);
+  lightScheme = mediaQuery(LIGHT_SCHEME_QUERY);
+  viewport?.addEventListener('change', refresh);
+  lightScheme?.addEventListener('change', () => {
+    if (viewportPreference() === 'system') refresh();
+  });
 
   // Another tab changed the appearance — repaint this one. The `storage`
   // event fires everywhere *except* the tab that wrote, so this cannot loop
@@ -237,13 +256,12 @@ function installPreferenceWatchers(): void {
     // story; every other key — including the editor's own storage keys — is
     // none of this module's business.
     if (event.key !== STORAGE_KEYS.theme && event.key !== null) return;
-    applyTheme(getThemePreference());
-    emit();
+    refresh();
   });
 }
 
-/** Paint the stored theme and keep "match system" following the OS. */
+/** Paint the current layout's theme before React and keep it in sync. */
 export function loadAppearancePreferences(): void {
-  applyTheme(getThemePreference(), true);
   installPreferenceWatchers();
+  applyTheme(undefined, true);
 }

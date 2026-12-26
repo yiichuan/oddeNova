@@ -7,13 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FavoriteSummary, SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
 import type { FavoriteConversation } from '../lib/favorite-conversations';
+import { setLanguagePreference } from '../lib/language-preferences';
 import { t } from '../lib/i18n';
+import { hummingRecording } from '../lib/__tests__/fixtures/humming';
 import { DRAFT_SEGMENT_ID } from '../lib/draft-diff';
 import { LEAVING_MS, REPORT_LINGER_MS } from '../components/overlays/FavoriteActionDialog';
 import { resetDeviceTiltStateForTests } from '../components/featured/featured-device-tilt';
 
 const mocks = vi.hoisted(() => ({
   getAllSessions: vi.fn(),
+  runTurn: vi.fn(),
+  generateConversationTitle: vi.fn(),
   deleteSession: vi.fn(async () => undefined),
   importSession: vi.fn(async () => undefined),
   strudel: {
@@ -45,6 +49,7 @@ const mocks = vi.hoisted(() => ({
     updatedAt: 1,
   } as Session,
   sessions: {
+    isReadyForOwner: true,
     isLoading: false,
     isPersistent: true,
     sessions: [] as Session[],
@@ -73,7 +78,10 @@ const mocks = vi.hoisted(() => ({
     flushLocalWrites: vi.fn(async () => undefined),
     checkpointSession: vi.fn(async () => undefined),
     flushCloudSaves: vi.fn(async () => undefined),
-    acceptCloudDetail: vi.fn(async (_session: Session): Promise<Session | undefined> => undefined),
+    rollback: vi.fn(async (base: Session, id: string, _code: string, restore: (take?: import('../types/humming').HummingAttachment) => Promise<boolean>) =>
+      restore(base.messages.find(message => message.id === id)?.humming)),
+    holdsSnapshot: vi.fn(() => true),
+    acceptCloudDetail: vi.fn(async (session: Session): Promise<Session | undefined> => session),
     newSession: vi.fn(),
     switchTo: vi.fn(),
     branchFromMessage: vi.fn(),
@@ -81,6 +89,7 @@ const mocks = vi.hoisted(() => ({
     truncate: vi.fn(),
     deleteSession: vi.fn(),
     renameSession: vi.fn(),
+    renameSessionForFirstMessage: vi.fn(),
     setSessionFavorite: vi.fn(),
   },
   favorites: {
@@ -169,6 +178,7 @@ const mocks = vi.hoisted(() => ({
     refreshSearches: vi.fn(),
   },
   codePanelProps: null as Record<string, unknown> | null,
+  conversationProps: null as Record<string, unknown> | null,
   sidebarProps: null as Record<string, unknown> | null,
   historyProps: null as Record<string, unknown> | null,
   accountModalProps: null as Record<string, unknown> | null,
@@ -238,10 +248,12 @@ vi.mock('../hooks/useReplay', () => ({ useReplay: () => ({ isReplaying: false, r
 vi.mock('../hooks/useAgentRunner', () => ({
   useAgentRunner: (config: Record<string, unknown>) => {
     mocks.agentRunnerConfig = config;
-    return vi.fn();
+    return mocks.runTurn;
   },
 }));
+vi.mock('../services/conversation-title', () => ({ generateConversationTitle: mocks.generateConversationTitle }));
 vi.mock('../hooks/useVideoDemo', () => ({ useVideoDemo: () => ({ isVideoMode: false, videoDemoMsgs: [], videoConvScrollBottom: false, videoTitle: '' }) }));
+vi.mock('../hooks/useIsMobile', () => ({ useIsMobile: () => mocks.isMobile }));
 vi.mock('../hooks/useLayout', () => ({
   VIZ_DIVIDER_HEIGHT: 6,
   useLayout: () => ({
@@ -252,6 +264,11 @@ vi.mock('../hooks/useLayout', () => ({
   }),
 }));
 vi.mock('../lib/session-storage', () => ({
+  HUMMING_ASSET_STORE_NAME: 'assets',
+  HUMMING_DRAFT_STORE_NAME: 'drafts',
+  openDB: async () => undefined,
+  getStorageDb: () => null,
+  isSessionStoragePersistent: () => false,
   getAllSessions: mocks.getAllSessions,
   deleteSession: mocks.deleteSession,
   normalizeGuestSessionForImport: vi.fn(async (session: Session) => session),
@@ -285,7 +302,7 @@ vi.mock('../components/overlays/ApiKeyModal', () => ({ default: () => null }));
 // named exports from the real module; the mock must carry them too or it
 // throws on any render that reaches the favorites workspace.
 vi.mock('../components/conversation/ConversationView', () => ({
-  default: () => null,
+  default: (props: Record<string, unknown>) => { mocks.conversationProps = props; return null; },
   MarkdownText: ({ content }: { content: string }) => content,
   UserMessageBubble: ({ content }: { content: string }) => content,
   MessageHummingCards: () => null,
@@ -772,6 +789,7 @@ describe('App session sync boundaries', () => {
     if (root) act(() => root?.unmount());
     root = undefined;
     document.body.innerHTML = '';
+    window.history.replaceState(null, '', '/');
     vi.useRealTimers();
     vi.clearAllMocks();
   });
@@ -782,6 +800,68 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
   }
+
+  it('switches UI language in place without touching playing audio, edits, drafts, messages or a running turn', async () => {
+    mocks.isMobile = false;
+    mocks.strudel.isPlaying = true;
+    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello', replyLanguage: 'en' }];
+    setLanguagePreference('en');
+    try {
+      await renderApp();
+      act(() => {
+        (mocks.agentRunnerConfig?.setLoadingSessions as (value: Set<string>) => void)(new Set(['s-1']));
+      });
+      expect(mocks.sidebarProps?.isLoading).toBe(true);
+      mocks.strudel.code = 'live edits';
+      const messages = mocks.sidebarProps?.messages;
+      const drafts = mocks.sidebarProps?.pendingDrafts;
+      expect(drafts).toBeDefined();
+      mocks.strudel.stop.mockClear();
+      mocks.strudel.setCode.mockClear();
+      const toggle = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('switchLanguage')}"]`)!;
+      await act(async () => toggle.click());
+      expect(document.activeElement).toBe(toggle);
+      expect(document.documentElement.lang).toBe('zh-CN');
+      expect(mocks.sidebarProps?.messages).toEqual(messages);
+      expect(mocks.sidebarProps?.pendingDrafts).toBe(drafts);
+      expect(mocks.sidebarProps?.isLoading).toBe(true);
+      expect(mocks.strudel.code).toBe('live edits');
+      expect(mocks.strudel.stop).not.toHaveBeenCalled();
+      expect(mocks.strudel.setCode).not.toHaveBeenCalled();
+      expect(mocks.strudel.pause).not.toHaveBeenCalled();
+      expect(mocks.runTurn).not.toHaveBeenCalled();
+      expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
+    } finally {
+      act(() => setLanguagePreference('system'));
+    }
+  });
+
+  it('passes the resolved language to the existing title request once and never retargets it on a session switch', async () => {
+    mocks.isMobile = false;
+    const first = { ...mocks.session, title: t('newSessionTitle') };
+    mocks.sessions.currentSession = first;
+    mocks.sessions.sessions = [first];
+    mocks.generateConversationTitle.mockResolvedValueOnce('Open Jam');
+    await renderApp();
+    await act(async () => {
+      await (mocks.sidebarProps!.onSendText as (text: string, entry: string) => Promise<unknown>)('try some music', 'text');
+    });
+    const turn = mocks.runTurn.mock.calls[0][0];
+    expect(mocks.generateConversationTitle).not.toHaveBeenCalled();
+    const second = { ...mocks.session, id: 's-2' };
+    mocks.sessions.currentId = second.id;
+    mocks.sessions.currentSession = second;
+    mocks.sessions.sessions = [first, second];
+    await renderApp();
+    await act(async () => {
+      turn.onFirstUserMessage('first', 'en');
+      turn.onFirstUserMessage('first', 'zh');
+    });
+    expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
+    expect(mocks.generateConversationTitle).toHaveBeenCalledWith('try some music', 'en');
+    expect(mocks.sessions.renameSessionForFirstMessage)
+      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'en');
+  });
 
   it.each([
     ['development', false, true],
@@ -1634,8 +1714,8 @@ describe('App session sync boundaries', () => {
   it('revalidates a held conversation in the background when the cloud is ahead', async () => {
     const held = heldAccountSession(20, 40);
     let releaseRead!: () => void;
-    mocks.cloudLibrary.openSession.mockImplementationOnce(
-      () => new Promise((resolve) => { releaseRead = () => resolve(undefined); }),
+    mocks.cloudLibrary.readSession.mockImplementationOnce(
+      () => new Promise((resolve) => { releaseRead = () => resolve(held); }),
     );
     await renderApp();
 
@@ -1645,7 +1725,7 @@ describe('App session sync boundaries', () => {
 
     // The switch has already happened while the read is still outstanding.
     expect(mocks.sessions.switchTo).toHaveBeenCalledWith(held.id);
-    expect(mocks.cloudLibrary.openSession).toHaveBeenCalledWith(
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledWith(
       expect.objectContaining({ id: held.id }),
     );
     await act(async () => { releaseRead(); });
@@ -1665,12 +1745,12 @@ describe('App session sync boundaries', () => {
     await renderApp();
 
     await vi.waitFor(() => {
-      expect(mocks.cloudLibrary.openSession).toHaveBeenCalledWith(
+      expect(mocks.cloudLibrary.readSession).toHaveBeenCalledWith(
         expect.objectContaining({ id: mocks.session.id, updatedAt: 55 }),
       );
     });
     // Once per version, however many renders the conversation goes through.
-    expect(mocks.cloudLibrary.openSession).toHaveBeenCalledTimes(1);
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the open conversation alone while its own turn is being answered', async () => {
@@ -1688,15 +1768,15 @@ describe('App session sync boundaries', () => {
         new Set([mocks.session.id]),
       );
     });
-    mocks.cloudLibrary.openSession.mockClear();
+    mocks.cloudLibrary.readSession.mockClear();
 
     await act(async () => { await Promise.resolve(); });
-    expect(mocks.cloudLibrary.openSession).not.toHaveBeenCalled();
+    expect(mocks.cloudLibrary.readSession).not.toHaveBeenCalled();
   });
 
   it('keeps a held conversation open when its background revalidation fails', async () => {
     const held = heldAccountSession(20, 40);
-    mocks.cloudLibrary.openSession.mockRejectedValueOnce(
+    mocks.cloudLibrary.readSession.mockRejectedValueOnce(
       Object.assign(new Error('offline'), { status: 500 }),
     );
     await renderApp();
@@ -1711,30 +1791,92 @@ describe('App session sync boundaries', () => {
     expect(mocks.strudel.setError).not.toHaveBeenCalledWith(t('requestFailed'));
   });
 
-  it('stops the studio when the workspace it plays in is left behind', async () => {
-    mocks.isMobile = false;
+  it.each([false, true])('opens Explore directly on mobile=%s', async mobile => {
+    mocks.isMobile = mobile;
+    window.history.replaceState(null, '', mobile ? '/explore/?demo=true' : '/explore');
     await renderApp();
+    const link = container.querySelector('a[href="/explore"]');
+    expect(link?.getAttribute('aria-current')).toBe('page');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.querySelector(mobile ? '[data-testid="featured-page-mobile"]' : '[data-testid="featured-page"]')).not.toBeNull();
+    expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
+  });
+
+  it('restores the workspace and canonical on Back and Forward without pushing', async () => {
+    mocks.isMobile = false;
+    const canonical = document.createElement('link');
+    canonical.rel = 'canonical';
+    canonical.href = 'https://www.oddenova.com/';
+    document.head.append(canonical);
+    const originalTitle = document.title;
+    document.title = 'Studio';
+    setLanguagePreference('en');
+    try {
+      await renderApp();
+      const explore = container.querySelector<HTMLAnchorElement>('a[href="/explore"]')!;
+      const settings = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navSettings')}"]`)!;
+      await act(async () => settings.click());
+      await act(async () => explore.click());
+      const depth = history.length;
+      await act(async () => explore.click());
+      expect(canonical.href).toBe('https://www.oddenova.com/explore');
+      expect(document.title).toBe('Featured Music | oddeNova');
+      act(() => setLanguagePreference('zh'));
+      expect(document.title).toBe('精选音乐 | oddeNova');
+      await act(async () => history.back());
+      expect(settings.getAttribute('aria-current')).toBe('page');
+      expect(canonical.href).toBe('https://www.oddenova.com/');
+      expect(document.title).toBe('Studio');
+      await act(async () => history.forward());
+      expect(document.title).toBe('精选音乐 | oddeNova');
+      act(() => setLanguagePreference('en'));
+      expect(document.title).toBe('Featured Music | oddeNova');
+      expect(explore.getAttribute('aria-current')).toBe('page');
+      expect(history.length).toBe(depth);
+      await act(async () => settings.click());
+      const home = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navHome')}"]`)!;
+      await act(async () => home.click());
+      await act(async () => history.back());
+      expect(explore.getAttribute('aria-current')).toBe('page');
+      await act(async () => history.forward());
+      expect(home.getAttribute('aria-current')).toBe('page');
+    } finally {
+      act(() => setLanguagePreference('system'));
+      document.title = originalTitle;
+      canonical.remove();
+    }
+  });
+
+  it('keeps the studio playing across Explore and retains parameters', async () => {
+    window.history.replaceState({ source: 'test' }, '', '/?demo=true#section');
+    mocks.isMobile = false;
+    mocks.strudel.isPlaying = true;
+    await renderApp();
+    const drafts = mocks.sidebarProps?.pendingDrafts;
+    expect(drafts).toBeDefined();
+    mocks.strudel.code = 'unsaved edits';
     mocks.strudel.stop.mockClear();
 
     const navButton = (labelKey: 'navFeatured' | 'navHome' | 'navSettings') =>
-      container.querySelector<HTMLButtonElement>(`button[aria-label="${t(labelKey)}"]`);
+      container.querySelector<HTMLElement>(`[aria-label="${t(labelKey)}"]`);
 
-    // A transport belongs to the page its controls are on: walking off the
-    // studio silences it rather than leaving it playing out of reach.
-    await act(async () => {
-      navButton('navFeatured')?.click();
-      await Promise.resolve();
-    });
-    expect(mocks.strudel.stop).toHaveBeenCalled();
+    expect(navButton('navFeatured')?.getAttribute('href')).toBe('/explore');
+    await act(async () => navButton('navFeatured')?.click());
+    expect(location.pathname + location.search + location.hash).toBe('/explore?demo=true#section');
+    expect(history.state.source).toBe('test');
+    expect(mocks.strudel.stop).not.toHaveBeenCalled();
 
     mocks.strudel.stop.mockClear();
     await act(async () => {
       navButton('navHome')?.click();
       await Promise.resolve();
     });
-    // Coming back is not leaving.
+    expect(location.pathname + location.search + location.hash).toBe('/?demo=true#section');
     expect(mocks.strudel.stop).not.toHaveBeenCalled();
 
+    expect(mocks.sidebarProps?.pendingDrafts).toBe(drafts);
+    expect(mocks.strudel.code).toBe('unsaved edits');
+    expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
     await act(async () => {
       navButton('navSettings')?.click();
       await Promise.resolve();
@@ -1787,7 +1929,7 @@ describe('App session sync boundaries', () => {
 
       const chromeVar = () => document.documentElement.style.getPropertyValue('--browser-chrome-color');
       const navButton = (labelKey: 'navFeatured' | 'navHome' | 'navFavorites') =>
-        container.querySelector<HTMLButtonElement>(`button[aria-label="${t(labelKey)}"]`);
+        container.querySelector<HTMLElement>(`[aria-label="${t(labelKey)}"]`);
 
       // The studio's own colour, on the page the app always opens on.
       expect(meta.content).toBe('#0D0D0D');
@@ -1832,7 +1974,7 @@ describe('App session sync boundaries', () => {
     await renderApp();
 
     const row = [...container
-      .querySelectorAll<HTMLButtonElement>('[data-testid="mobile-nav-drawer"] button')]
+      .querySelectorAll<HTMLElement>('[data-testid="mobile-nav-drawer"] :is(button, a)')]
       .find((button) => button.textContent?.includes(t('navFeatured')))!;
     expect(row).not.toBeUndefined();
 
@@ -1841,6 +1983,8 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
 
+    expect(row.getAttribute('href')).toBe('/explore');
+    expect(location.pathname).toBe('/explore');
     expect(requestPermission).toHaveBeenCalledTimes(1);
     /* And the shelf opened without waiting on the answer — the highlight going
        out is the studio no longer being the page in front of the reader. */
@@ -1862,7 +2006,7 @@ describe('App session sync boundaries', () => {
        and these rows are the only way to either gallery. */
     const goToGallery = async (label: string) => {
       const row = [...container
-        .querySelectorAll<HTMLButtonElement>('[data-testid="mobile-nav-drawer"] button')]
+        .querySelectorAll<HTMLElement>('[data-testid="mobile-nav-drawer"] :is(button, a)')]
         .find((button) => button.textContent?.includes(label));
       expect(row).not.toBeUndefined();
       await act(async () => {
@@ -2347,6 +2491,36 @@ describe('App session sync boundaries', () => {
     await act(async () => release());
   });
 
+  it('invalidates a delayed mobile refresh immediately when branching', async () => {
+    const held = heldAccountSession(20, 40);
+    mocks.isMobile = true;
+    let release!: (session: Session) => void;
+    mocks.cloudLibrary.readSession.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await renderApp();
+    await act(async () => { (mocks.historyProps!.onSwitch as (id: string) => void)(held.id); });
+    act(() => { (mocks.conversationProps!.onBranch as (id: string) => void)('answer'); });
+    expect(mocks.sessions.branchFromMessage).toHaveBeenCalledWith('answer');
+    mocks.strudel.setCode.mockClear();
+    await act(async () => { release({ ...held, updatedAt: 40, code: 'late' }); });
+    expect(mocks.sessions.acceptCloudDetail).not.toHaveBeenCalled();
+    expect(mocks.strudel.setCode).not.toHaveBeenCalledWith('late');
+  });
+
+  it('never activates a stale mobile refresh after navigation to a different working copy', async () => {
+    const held = heldAccountSession(20, 40);
+    mocks.isMobile = true;
+    let release!: (session: Session) => void;
+    mocks.cloudLibrary.readSession.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await renderApp();
+    const select = mocks.historyProps!.onSwitch as (id: string) => void;
+    await act(async () => { select(held.id); });
+    await act(async () => { select(mocks.session.id); });
+    await act(async () => { release({ ...held, updatedAt: 40 }); });
+    expect(mocks.cloudLibrary.openSession).not.toHaveBeenCalled();
+    expect(mocks.sessions.acceptCloudDetail).not.toHaveBeenCalled();
+    expect(mocks.sessions.switchTo).toHaveBeenLastCalledWith(mocks.session.id);
+  });
+
   it('keeps the last mobile selection when cloud reads resolve in reverse order', async () => {
     mocks.auth.user = { id: 'user-1', email: 'listener@example.com' };
     const first = { id: 'remote-a', title: 'Remote A', updatedAt: 10 };
@@ -2426,7 +2600,26 @@ describe('App session sync boundaries', () => {
     expect(mocks.sessions.setManualCode).toHaveBeenCalledWith('s("hh").gain(.5)', incoming.id);
   });
 
-  it('checkpoints rollback after restoring code and truncating messages', async () => {
+  it('keeps history, editor and input untouched when rollback cannot restore the recording', async () => {
+    mocks.isMobile = false;
+    mocks.session.messages = [
+      { id: 'user-turn', role: 'user', content: 'missing audio', timestamp: 2, humming: hummingRecording() },
+    ];
+    await renderApp();
+    const previousImages = mocks.sidebarProps?.prefillImages;
+    const previousText = mocks.sidebarProps?.prefill;
+    mocks.sessions.setCurrentCode.mockClear();
+    await act(async () => {
+      await (mocks.sidebarProps?.onRollback as (id: string) => Promise<void>)('user-turn');
+    });
+    expect(mocks.sessions.truncate).not.toHaveBeenCalled();
+    expect(mocks.sessions.checkpointSession).not.toHaveBeenCalled();
+    expect(mocks.sessions.setCurrentCode).not.toHaveBeenCalled();
+    expect(mocks.sidebarProps?.prefill).toBe(previousText);
+    expect(mocks.sidebarProps?.prefillImages).toBe(previousImages);
+  });
+
+  it('hands the previous code and target to the atomic rollback', async () => {
     mocks.isMobile = false;
     mocks.session.messages = [
       { id: 'assistant-code', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
@@ -2438,10 +2631,8 @@ describe('App session sync boundaries', () => {
       await (mocks.sidebarProps?.onRollback as ((id: string) => Promise<void>))('user-turn');
     });
 
-    expect(mocks.sessions.truncate).toHaveBeenCalledWith('user-turn');
-    expect(mocks.sessions.checkpointSession).toHaveBeenCalledWith('s-1');
-    expect(mocks.sessions.truncate.mock.invocationCallOrder[0])
-      .toBeLessThan(mocks.sessions.checkpointSession.mock.invocationCallOrder[0]);
+    expect(mocks.sessions.rollback).toHaveBeenCalledWith(mocks.session, 'user-turn', 's("bd")', expect.any(Function));
+    expect(mocks.sessions.truncate).not.toHaveBeenCalled();
   });
 
   it('hands the rolled-back instruction to the input without waiting for the cloud', async () => {
@@ -2450,16 +2641,13 @@ describe('App session sync boundaries', () => {
       { id: 'assistant-code', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
       { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
     ];
-    // A checkpoint that never lands — a slow connection, or none at all.
-    // Consumed by this test's one rollback, so it cannot leak into the next.
-    mocks.sessions.checkpointSession.mockReturnValueOnce(new Promise<undefined>(() => {}));
     await renderApp();
 
     await act(async () => {
       await (mocks.sidebarProps?.onRollback as ((id: string) => Promise<void>))('user-turn');
     });
 
-    expect(mocks.sessions.checkpointSession).toHaveBeenCalledWith('s-1');
+    expect(mocks.sessions.checkpointSession).not.toHaveBeenCalled();
     // The text is back in the input all the same, ready to be typed over.
     expect(mocks.sidebarProps?.prefill).toBe('change it');
   });

@@ -25,8 +25,8 @@ export function useThemePreference(): ThemePreference {
 
 /** The palette that choice currently paints with. */
 export function useResolvedTheme(): ResolvedTheme {
-  const preference = useThemePreference();
-  return resolveTheme(preference);
+  // The OS scheme and layout can change while the saved choice stays put.
+  return useSyncExternalStore(subscribeAppearance, resolveTheme, () => resolveTheme(DEFAULT_THEME_PREFERENCE));
 }
 
 /** The animation the studio's visual pane plays. */

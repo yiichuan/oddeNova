@@ -27,7 +27,7 @@ const STATIC_SUGGESTIONS_EN = [
   'Start with a simple melody, build it out from there',
 ];
 
-export const STATIC_SUGGESTIONS = zh ? STATIC_SUGGESTIONS_ZH : STATIC_SUGGESTIONS_EN;
+export const staticSuggestions = () => zh ? STATIC_SUGGESTIONS_ZH : STATIC_SUGGESTIONS_EN;
 
 export interface StepwiseChoice {
   /** The explanation with its numbered options removed. */

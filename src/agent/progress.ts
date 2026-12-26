@@ -30,6 +30,10 @@ export interface LiveCodeDraft {
 }
 
 export interface LiveRouterProgress {
+  /** Retries share a message ID but start a fresh stream. */
+  turnId?: string;
+  /** Live label only. Null until Router supplies a complete tag. Legacy previews omit this. */
+  replyLanguage?: string | null;
   stage?: RouterStage;
   operation?: string;
   reply?: string;

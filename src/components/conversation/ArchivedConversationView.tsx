@@ -6,6 +6,7 @@ import type { ChatMessage } from '../../hooks/useChat';
 import { useClippedEnds } from '../../hooks/useClippedEnds';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { t } from '../../lib/i18n';
+import { turnStatus } from '../../lib/turn-status';
 import { takeLabel } from '../../lib/favorite-conversations';
 import { ChevronRightIcon, PlayIcon, StopIcon } from '../icons';
 import { formatThinkDuration, MarkdownText, MessageHummingCards, UserMessageBubble } from './ConversationView';
@@ -492,7 +493,7 @@ export default function ArchivedConversationView({
                       size={markSize}
                       className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
                     />
-                    <span>{t('favoritesReasoningTitle')}</span>
+                    <span>{turnStatus('favoritesReasoningTitle', routerProcess.languageById.get(message.id))}</span>
                   </button>
                   {expanded && (
                     <div className={`mt-1.5 ${reasoningText} text-text-reasoning font-mono break-words leading-relaxed animate-fade-in`}>

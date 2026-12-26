@@ -121,7 +121,7 @@ it('renders the mock scenes through the preview page', { timeout: 20_000 }, asyn
         if (variant.name === '正在构思' || variant.name === '正在编排') {
           const heading = container.querySelector('[data-live-reply-heading]');
           const planning = variant.name === '正在构思';
-          expect(heading?.textContent).toContain(planning ? 'Planning the structure…' : 'Arranging…');
+          expect(heading?.textContent).toContain(planning ? 'Thinking…' : 'Arranging…');
           const animation = planning ? 'planning' : 'drawing';
           expect(heading?.querySelector(`[data-agent-stage-animation="${animation}"]`)).not.toBeNull();
         }

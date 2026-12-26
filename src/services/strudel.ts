@@ -176,8 +176,6 @@ export type StrudelState = {
 
 type StateCallback = (state: StrudelState) => void;
 
-const USER_RESUME_PROMPT = t('clickToResume');
-
 type PageAudioRecoveryTarget = Pick<Window | Document, 'addEventListener' | 'removeEventListener'>;
 
 type PageAudioRecoveryOptions = {
@@ -433,7 +431,7 @@ export class StrudelService {
           this.pendingSeekCycle = null;
           this.notify({ isPlaying: false, isPaused: false });
         },
-        requestUserResume: () => this.notify({ error: USER_RESUME_PROMPT, isPlaying: false, isPaused: false }),
+        requestUserResume: () => this.notify({ error: t('clickToResume'), isPlaying: false, isPaused: false }),
         windowTarget: window,
         documentTarget: document,
       });

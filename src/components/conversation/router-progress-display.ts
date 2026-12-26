@@ -1,7 +1,8 @@
-import type { RouterProgress, RouterStage } from '../../agent/progress';
+import type { LiveRouterProgress, RouterProgress, RouterStage } from '../../agent/progress';
+import { formatToolCall, turnStatus, type StatusKey } from '../../lib/turn-status';
 import type { ChatMessage } from '../../hooks/useChat';
 
-export const routerStageLabels: Record<RouterStage, string> = {
+export const routerStageLabels: Record<RouterStage, StatusKey> = {
   routing: 'routerStageRouting',
   image: 'routerStageImage',
   humming: 'routerStageHumming',
@@ -17,11 +18,28 @@ export const routerStageLabels: Record<RouterStage, string> = {
   reply: 'routerStageReply',
 };
 
+/** A pending Router decision must not inherit any earlier operation or
+ * translated tool text. Older previews and onboarding omit the language. */
+export function liveStatusLabel(
+  { replyLanguage, stage, operation }: LiveRouterProgress,
+  status?: ChatMessage,
+): string {
+  if (replyLanguage === null) return '…';
+  if (operation) return operation;
+  if (stage) return turnStatus(routerStageLabels[stage], replyLanguage);
+  if (status?.toolName && (replyLanguage || status.toolName === 'searchSamples')) {
+    return formatToolCall(status.toolName, replyLanguage);
+  }
+  if (replyLanguage && status?.progressKind === 'commit') return turnStatus('preparingToPlay', replyLanguage);
+  return status?.content ?? turnStatus('thinking', replyLanguage);
+}
+
 export function routerStrategySeconds(entry: RouterProgress): number | undefined {
   return entry.durationMs === undefined ? undefined : Math.max(1, Math.round(entry.durationMs / 1000));
 }
 
 export interface RouterProcess {
+  replyLanguage?: string;
   entries: ChatMessage[];
   seconds: number;
 }
@@ -37,6 +55,8 @@ function repeatsPlan(current: ChatMessage, next?: ChatMessage): boolean {
 
 export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIndex?: number) {
   const groupOf = new Map<string, string>();
+  const languageById = new Map<string, string>();
+  let replyLanguage: string | undefined;
   const groups = new Map<string, RouterProcess>();
   let turn: ChatMessage[] = [];
   let hasUser = false;
@@ -56,6 +76,7 @@ export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIn
       // header never reads shorter than a step inside it.
       const startedAt = turnStartedAt !== undefined && turnStartedAt <= first.timestamp ? turnStartedAt : first.timestamp;
       groups.set(first.id, {
+        replyLanguage,
         // Older turns saved both the Router's opening plan and Session's
         // rephrasing. Retain the later description without changing group IDs.
         entries: rows.filter((row, index) => !repeatsPlan(row, rows[index + 1])),
@@ -70,13 +91,15 @@ export function groupRouterProcess(messages: readonly ChatMessage[], liveAfterIn
     if (message.role === 'user') {
       finish();
       hasUser = true;
+      replyLanguage = message.replyLanguage;
       turnStartedAt = message.timestamp;
     }
+    if (replyLanguage) languageById.set(message.id, replyLanguage);
     if (liveAfterIndex !== undefined && index > liveAfterIndex) return;
     if (message.role !== 'user') turn.push(message);
   });
   finish();
-  return { groupOf, groups };
+  return { groupOf, groups, languageById };
 }
 
 export function isCodeMaintenanceText(text: string): boolean {

@@ -31,7 +31,7 @@ export async function uploadShare(input: UploadShareInput): Promise<string> {
     version: 1,
     title: input.title,
     code: input.code,
-    messages: await Promise.all(input.messages.map(async message => ({ ...projectChatMessageForTransfer(message), ...(message.images?.length ? { images: await Promise.all(message.images.map(ownImage)) } : {}) }))),
+    messages: await Promise.all(input.messages.map(async message => ({ ...projectChatMessageForTransfer(message), ...(message.images?.length ? { images: await Promise.all(message.images.map(image => ownImage(image))) } : {}) }))),
     revisions: input.revisions,
     sharedAt: Date.now(),
     locale: input.locale,

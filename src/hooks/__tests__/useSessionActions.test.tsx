@@ -226,3 +226,11 @@ describe('Session actions with real Session, sync and library modules', () => {
     expect(errors).toEqual([]);
   });
 });
+
+it('does not report an obsolete open as a failed action', async () => {
+  await mount();
+  remote.getCloudSession.mockRejectedValueOnce(Object.assign(new Error('superseded'), { name: 'AbortError' }));
+  await act(async () => { await current.actions.renameSession(row.id, 'unused'); });
+  expect(errors).toEqual([]);
+  expect(remote.saveCloudSession).not.toHaveBeenCalled();
+});

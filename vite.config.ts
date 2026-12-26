@@ -1,3 +1,4 @@
+import { EXPLORE_PATH, exploreMetadata, exploreMetaTags, isExplorePath } from './shared/explore'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -545,6 +546,34 @@ function basicPitchModelAssets(): Plugin {
   }
 }
 
+// Reuse the transformed application shell, including its hashed assets.
+function exploreEntry(): Plugin {
+  function render(html: string) {
+    // Keep the shell values for client-side navigation away from a direct entry.
+    const copy = exploreMetadata.en
+    let out = html.replace(/<title>([^<]*)<\/title>/, `<title data-studio="$1">${copy.title}</title>`)
+    for (const [tag, field] of Object.entries(exploreMetaTags)) {
+      out = out.replace(new RegExp(`(<meta\\s+${tag}\\s+content=")([^"]*)"`), `$1${copy[field]}" data-studio="$2"`)
+    }
+    return out.replace(
+      /((?:rel="canonical" href|property="og:url" content)="https:\/\/www\.oddenova\.com)\/"/g,
+      `$1${EXPLORE_PATH}"`,
+    )
+  }
+  return {
+    name: 'explore-entry',
+    enforce: 'post',
+    transformIndexHtml(html, ctx) {
+      if (ctx.server && isExplorePath((ctx.originalUrl ?? ctx.path).split('?')[0])) return render(html)
+    },
+    generateBundle(_, bundle) {
+      const entry = bundle['index.html']
+      if (entry?.type !== 'asset') this.error('Missing application entry')
+      this.emitFile({ type: 'asset', fileName: 'explore.html', source: render(String(entry.source)) })
+    },
+  }
+}
+
 // Exact /privacy paths only — the Vercel rewrite for the same paths is not
 // visible to Vite, so dev and preview servers get this small alias instead of
 // a copy of the routing table. The rewrite itself lives in
@@ -605,7 +634,7 @@ export default defineConfig(({ command, isPreview, mode }) => {
       'import.meta.env.VITE_APP_ENVIRONMENT': JSON.stringify(process.env.VERCEL_ENV || (command === 'serve' ? 'development' : 'production')),
     },
     cacheDir: `node_modules/.vite/${mode}-${patchHash.digest('hex').slice(0, 12)}`,
-    plugins: [localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware()],
+    plugins: [localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware(), exploreEntry()],
     build: {
       // Manifest powers scripts/report-bundle-size.mjs (analyze:bundle) so the
       // entry-asset closure can be measured reproducibly. No runtime cost.

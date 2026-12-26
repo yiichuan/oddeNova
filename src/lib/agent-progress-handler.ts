@@ -1,6 +1,6 @@
 import type { useSessions } from '../hooks/useSessions';
 import type { ProgressEvent } from '../services/llm-loader';
-import { t } from './i18n';
+import { formatToolCall, turnStatus } from './turn-status';
 import { summarizeSampleSearch } from './sample-search-summary';
 
 type AgentProgressSessions = Pick<
@@ -75,7 +75,7 @@ export function createAgentProgressHandler(
       return;
     }
     if (event.kind === 'commit') {
-      sessions.addProgress('commit', t('preparingToPlay'), { sessionId });
+      sessions.addProgress('commit', turnStatus('preparingToPlay'), { sessionId });
       return;
     }
     if (event.kind === 'warn') {
@@ -154,27 +154,4 @@ export function createBatchedAgentProgressHandler(
     else pending = event;
     if (timer === null) timer = setTimeout(flush, STREAM_RENDER_INTERVAL_MS);
   };
-}
-
-function formatToolCall(name: string): string {
-  switch (name) {
-    case 'searchSamples':
-      return t('searchingSamples');
-    case 'strudelDocs':
-      return t('readingStrudelDocs');
-    case 'styleGuide':
-      return t('readingStyleGuide');
-    case 'setCode':
-    case 'editCode':
-    case 'writeScore':
-      return t('arrangeMusic');
-    case 'getScore':
-      return t('readScore');
-    case 'validate':
-      return t('validateCode');
-    case 'commit':
-      return t('commitAndPlay');
-    default:
-      return t('runningTool');
-  }
 }

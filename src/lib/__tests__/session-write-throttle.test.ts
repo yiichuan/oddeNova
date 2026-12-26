@@ -124,3 +124,18 @@ describe('createSessionWriteThrottle', () => {
     expect(write).toHaveBeenLastCalledWith({ id: 's-1', content: 'tail' });
   });
 });
+
+it('drains a slower earlier write even after a later write completed', async () => {
+  let resume!: () => void;
+  const slow = new Promise<void>(resolve => { resume = resolve; });
+  const throttle = createSessionWriteThrottle<Snapshot>(row => row.content === 'slow' ? slow : Promise.resolve(), 50);
+  void throttle.writeNow({ id: 's', content: 'slow' });
+  await throttle.writeNow({ id: 's', content: 'fast' });
+  const drained = vi.fn();
+  const pending = throttle.flush('s').then(drained);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(drained).not.toHaveBeenCalled();
+  resume();
+  await pending;
+  expect(drained).toHaveBeenCalledOnce();
+});

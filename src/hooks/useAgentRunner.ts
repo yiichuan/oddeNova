@@ -8,10 +8,10 @@ import { runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
-import { formatExecutionReceipt } from '../agent/router-presentation';
+import { formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
 import type { ConversationRequest, ConversationResult, EarlierHumming } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
-import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings } from './useChat';
+import type { ChatMessage, InputMode, MessageFindings } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
 import { isStepwiseChoice, parseNextSteps, stepwiseOptionMessage, stripNextSteps } from '../services/suggestions';
 import { getActiveModelConfig } from '../services/llm-config';
@@ -23,11 +23,14 @@ import {
   type AgentTurnOutcome,
 } from '../lib/analytics';
 import { t } from '../lib/i18n';
+import { getLanguageSnapshot } from '../lib/language-preferences';
+import { parseReplyLanguage } from '../lib/reply-language';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
 import { isAbortError } from '../lib/errors';
 import { projectHummingAttachment } from '../lib/humming-transfer';
 import type { HummingAttachment } from '../types/humming';
+import type { Submission } from '../lib/turn-storage';
 import type { IssueFailure } from '../../shared/issue-report';
 
 // ── Pure agent-turn logic (testable in isolation) ────────────────────────────
@@ -39,6 +42,8 @@ import type { IssueFailure } from '../../shared/issue-report';
 /** Everything that varies per turn. */
 export interface AgentTurnInput {
   trace?: AgentTraceSink;
+  submission?: Submission;
+  replacements?: Map<string, ImageAttachment>;
   /** Final instruction text handed to the agent. */
   text: string;
   images?: ImageAttachment[];
@@ -49,7 +54,7 @@ export interface AgentTurnInput {
   moodContext?: string;
   /** Whether to feed the agent prior conversation history. Mood turns pass false. */
   includeHistory: boolean;
-  /** Skip writing the user message (resend overwrites it itself). */
+  /** Retry atomically replaces the old turn, retaining its user message ID. */
   skipAddMessage?: boolean;
   messageId?: string;
   initialRevisionId?: string;
@@ -58,7 +63,7 @@ export interface AgentTurnInput {
   /** Explicit history (resend); overrides the snapshot when includeHistory is true. */
   suppliedHistory?: ConversationTurn[];
   /** Called for a newly added first user message when it can name the session. */
-  onFirstUserMessage?: (messageId: string) => void;
+  onFirstUserMessage?: (messageId: string, replyLanguage: string) => void;
   /** Local transcription metadata attached to this user message. */
   humming?: HummingAttachment;
 }
@@ -74,7 +79,8 @@ export interface AgentTurnDeps {
   router: {
     run: typeof runConversationTurn;
     snapshot: () => Session | null;
-    markPending?: (ref: TurnRef) => void;
+    /** Only the live indicator. The final decision enters history via saveFindings. */
+    setTurnLanguage?: (ref: TurnRef, language: string | null) => void;
     /** Saves what the turn found (web research, image readings, a humming reading) on a user message. */
     saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
@@ -98,26 +104,22 @@ export interface AgentTurnDeps {
   getCurrentId: () => string | null;
   isCurrentSession: (sessionId: string) => boolean;
   snapshotHistory: () => ConversationTurn[];
-  addUserMessage: (text: string, options?: AddUserMessageOptions) => {
-    id: string;
-    isFirstUserMessage: boolean;
-  } | undefined;
-  /** Save a hand edit as a version of its own; see `useSessions.recordManualEdit`. */
-  recordManualEdit?: (sessionId: string, beforeCode: string, afterCode: string) => { revisionId: string; messageId: string };
+  acceptTurn: ReturnType<typeof useSessions>['acceptTurn'];
+  /** Allocate the hand edit now, publish it together with the user message. */
+  prepareManualEdit?: (sessionId: string, beforeCode: string, afterCode: string) => { revisionId: string; messageId: string };
   finalizeLastAssistantMessage: (
     text: string, sessionId: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure,
   ) => void;
   checkpointSession: (sessionId: string) => Promise<void>;
 
   // loading / abort lifecycle (owned by App's controller map + loading set)
-  beginLoading: (sessionId: string) => AbortController;
+  beginLoading: (sessionId: string, turnId: string) => AbortController;
   endLoading: (sessionId: string, controller: AbortController) => void;
-  isCurrentController: (sessionId: string, controller: AbortController) => boolean;
+  isCurrentController: (sessionId: string, controller: AbortController, turnId: string) => boolean;
 
   // UI side-effects
   resetSuggestions: () => void;
-  setCommitSuggestions: (steps: string[]) => void;
-  clearRollbackPrefill: () => void;
+  setCommitSuggestions: (steps: string[], ref: TurnRef, revisionId: string) => void;
 
   // analytics
   analyticsOwnerKey?: string;
@@ -164,7 +166,9 @@ function conversationContext(
   // without a new plan keeps the sections it was written in.
   const messages = session?.messages ?? [];
   const baseMessage = latest ? messages.findIndex(message => message.revisionId === latest.id) : -1;
-  const upToBase = baseMessage === -1 ? messages : messages.slice(0, baseMessage + 1);
+  const upToBase = baseMessage === -1
+    ? retry ? messages.slice(0, Math.max(0, messages.findIndex(message => message.id === ref.messageId))) : messages
+    : messages.slice(0, baseMessage + 1);
   const intent = upToBase.findLast(message => message.intent)?.intent;
   // The score kept with the newest version that had one; layers whose code no longer reads as it produced are left to the code.
   const scoreSource = upToBase.findLast(message => message.scoreSource)?.scoreSource;
@@ -212,10 +216,10 @@ async function applyRoutedExecution(
   onPlayed: () => void,
   trace?: AgentTraceSink,
 ): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string }> {
-  const { result, synthesize, created, status } = routed;
+  const { result, synthesize, created, status, replyLanguage } = routed;
   if (status !== 'candidate') {
     const receipt = { ref, status, playback: 'not_attempted' } as const;
-    let answer = result.clarification ?? formatExecutionReceipt(created, receipt);
+    let answer = result.clarification ?? formatExecutionReceipt(created, receipt, replyLanguage);
     trace?.({ from: 'router', label: '结束执行 · 未产生修订', data: receipt, failed: status !== 'no_change' });
     if (synthesize && ownsTurn() && !signal.aborted) {
       try {
@@ -224,14 +228,14 @@ async function applyRoutedExecution(
         trace?.({ from: 'router', label: '使用标准回执', data: traceError(error), failed: !signal.aborted });
       }
     }
-    if (ownsTurn()) publishRouterAnswer(deps, signal.aborted ? t('interrupted') : answer, ref);
+    if (ownsTurn()) publishRouterAnswer(deps, signal.aborted ? turnMessage('interrupted', replyLanguage) : answer, ref);
     return {
-      outcome: signal.aborted || !ownsTurn() ? 'aborted' : 'not_committed',
+      outcome: signal.aborted || !ownsTurn() ? 'aborted' : result.clarification ? 'answered' : 'not_committed',
       terminationReason: signal.aborted || !ownsTurn() ? 'aborted' : status,
     };
   }
 
-  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' });
+  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' }, replyLanguage);
   // Session's next steps become the input field's suggestions for this version, without the recommended mark.
   const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
@@ -256,7 +260,7 @@ async function applyRoutedExecution(
     trace?.({ from: 'client', label: '未接受候选版本', failed: !signal.aborted,
       data: { ref, reason: signal.aborted ? 'aborted' : !ownsTurn() ? 'superseded' : 'stale_revision' } });
     if (ownsTurn()) deps.finalizeLastAssistantMessage(
-      signal.aborted ? t('interrupted') : t('agentRevisionStale'), ref.sessionId, ref.turnId,
+      signal.aborted ? turnMessage('interrupted', replyLanguage) : turnMessage('agentRevisionStale', replyLanguage), ref.sessionId, ref.turnId,
     );
     return signal.aborted || !ownsTurn()
       ? { outcome: 'aborted', terminationReason: 'aborted' }
@@ -280,7 +284,7 @@ async function applyRoutedExecution(
         return false;
       });
       if (played) playback = 'played';
-      else if (!signal.aborted) playback = 'failed';
+      else if (!signal.aborted && ownsTurn() && deps.isCurrentSession(ref.sessionId) && !router.isPreviewing?.()) playback = 'failed';
     }
     // When playback could not set the editor, still present the saved revision.
     if (playback !== 'played' && ownsTurn() && editorIsDraft()) {
@@ -289,14 +293,14 @@ async function applyRoutedExecution(
   }
 
   if (playback === 'played') onPlayed();
-  const playbackNote = playback === 'failed' ? t('agentRevisionPlaybackFailed') : '';
+  const playbackNote = playback === 'failed' ? turnMessage('agentRevisionPlaybackFailed', replyLanguage) : '';
   const appendPlaybackNote = (text: string) => [text, playbackNote].filter(Boolean).join('\n\n');
   // Once accepted, the revision keeps its receipt even if a newer turn starts.
   // This write is keyed by revision and becomes a no-op after rollback/deletion.
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
   trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
   router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(summary));
-  if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps);
+  if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
 
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
@@ -310,7 +314,7 @@ async function applyRoutedExecution(
         router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(stripNextSteps(answer)), {
           inputMode, suggestions,
         });
-        if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions);
+        if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
       }
     } catch (error) {
       trace?.({ from: 'router', to: 'client', label: '保留原执行回执', data: traceError(error), failed: !signal.aborted });
@@ -319,14 +323,18 @@ async function applyRoutedExecution(
   return { outcome: playback === 'not_attempted' ? 'generated' : playback === 'played' ? 'played' : 'playback_failed' };
 }
 
-export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): Promise<void> {
-  deps.resetSuggestions();
-  deps.clearRollbackPrefill();
+type TurnResult = 'sent' | 'cancelled' | 'failed';
+
+export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): Promise<TurnResult> {
+  const uiLanguage = input.submission?.uiLanguage ?? getLanguageSnapshot().language;
+  const sessionId = deps.getCurrentId();
+  const base = deps.router.snapshot();
+  if (!sessionId || !base || base.id !== sessionId) return 'failed';
 
   // The revision baseline is the editor state at turn start. Capture it once:
   // reading live code after the async agent call would include later user edits.
   const router = deps.router;
-  let snapshot = router.snapshot();
+  let snapshot = base;
   const editorCode = input.initialCode ?? router.getLiveEditorCode();
   const beforeCode = editorCode;
 
@@ -336,7 +344,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   if (snapshot && input.initialCode === undefined && !input.skipAddMessage) {
     const lastTake = draftBaseCode(snapshot.messages);
     const recorded = lastTake !== null && editorCode !== lastTake
-      ? deps.recordManualEdit?.(snapshot.id, lastTake, editorCode)
+      ? deps.prepareManualEdit?.(snapshot.id, lastTake, editorCode)
       : undefined;
     if (recorded) {
       const now = Date.now();
@@ -352,7 +360,6 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       };
     }
   }
-  let messageId = input.messageId;
 
   // Snapshot history BEFORE the user message is written, so the current turn is
   // not echoed back into its own history.
@@ -360,30 +367,48 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     ? input.suppliedHistory ?? deps.snapshotHistory()
     : undefined;
 
-  if (!input.skipAddMessage) {
-    const insertion = deps.addUserMessage(input.text, {
+  const { provider, model } = deps.getModelConfig();
+  const turnId = analyticsId() ?? crypto.randomUUID();
+  const controller = deps.beginLoading(sessionId, turnId);
+  const signal = controller.signal;
+  const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId);
+  const startedAt = Date.now();
+  const context = { ...analyticsContext(sessionId, deps.analyticsOwnerKey), turn_id: turnId };
+  const submission = input.submission;
+  const cancel = () => controller.abort();
+  submission?.signal?.addEventListener('abort', cancel, { once: true });
+  let insertion;
+  try {
+    submission?.signal?.throwIfAborted();
+    if (input.skipAddMessage && !input.messageId) throw new Error('invalid_target');
+    const draft = await submission?.prepare?.(signal);
+    signal.throwIfAborted();
+    insertion = await deps.acceptTurn(input.text, {
       codeAtSend: beforeCode,
-      ...(input.selectedChoice ? { selectedChoice: input.selectedChoice } : {}),
+      ...(input.selectedChoice ? { selectedChoice: true } : {}),
       ...(!input.selectedChoice && input.images?.length ? { images: input.images } : {}),
       ...(!input.selectedChoice && input.humming ? { humming: input.humming } : {}),
-    });
-    messageId = insertion?.id;
-    if (insertion?.isFirstUserMessage) input.onFirstUserMessage?.(insertion.id);
+    }, { base, snapshot, turnId, retryId: input.skipAddMessage ? input.messageId : undefined,
+      signal, draft, replacements: input.replacements });
+  } catch (error) {
+    deps.endLoading(sessionId, controller);
+    if (signal.aborted || isUserAbort(error, signal)) return 'cancelled';
+    throw error;
+  } finally {
+    // Composer lifetime ends here. Switching sessions after acceptance must
+    // not cancel a background turn or resurrect its consumed recording.
+    submission?.signal?.removeEventListener('abort', cancel);
   }
-
-  const sessionId = deps.getCurrentId();
-  if (!sessionId) return;
-
-  const controller = deps.beginLoading(sessionId);
-  const signal = controller.signal;
-  const ownsTurn = () => deps.isCurrentController(sessionId, controller);
-  const startedAt = Date.now();
-  const { provider, model } = deps.getModelConfig();
-  const context = { ...analyticsContext(sessionId, deps.analyticsOwnerKey), turn_id: analyticsId() };
-  const ref = messageId
-    ? { sessionId, messageId, turnId: context.turn_id ?? messageId }
-    : undefined;
-  if (ref) router.markPending?.(ref);
+  const messageId = insertion.id;
+  const ref = { sessionId, messageId, turnId };
+  try {
+    submission?.onAccepted?.();
+  } catch (error) {
+    console.error('[agent] accepted turn observer failed', error);
+  }
+  if (ownsTurn() && deps.isCurrentSession(sessionId)) {
+    deps.resetSuggestions();
+  }
   let localTrace: LocalAgentTrace | undefined;
   if (import.meta.env.DEV && !input.trace) {
     try {
@@ -405,6 +430,18 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     has_existing_code: beforeCode.trim().length > 0,
     has_history: Boolean(history?.length),
   } as const;
+  let replyLanguage: string | undefined;
+  const resolveLanguage = (value?: string) => {
+    if (replyLanguage || signal.aborted || !ownsTurn()) return;
+    const language = parseReplyLanguage(value);
+    if (!language) return;
+    replyLanguage = language;
+    router.setTurnLanguage?.(ref, language);
+    router.saveFindings?.(ref, { replyLanguage: language });
+    // The first turn can still be running in the background. Its title
+    // belongs to that session even if the visible composer has changed.
+    if (insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
+  };
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
   let requestRetryCount = 0;
@@ -420,7 +457,8 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   safelyTrackAnalytics(() => deps.trackAgentTurnStarted(analyticsBase));
 
   try {
-    if (!ref) throw new Error('A routed turn requires a stored user message ID');
+    signal.throwIfAborted();
+    if (!ownsTurn()) return 'cancelled';
     const onProgress = deps.makeProgressHandler(sessionId, () => ownsTurn() && !signal.aborted);
     const humming = projectHummingAttachment(input.humming) ?? undefined;
     const reportProgress = (event: ProgressEvent) => {
@@ -452,6 +490,11 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         || event.kind === 'router_reply_delta' || event.kind === 'router_reply_complete' || event.kind === 'router_reply_reset') onProgress(event);
     };
     const routed = await router.run({
+      uiLanguage,
+      onLanguagePreview: language => {
+        if (!replyLanguage && !signal.aborted && ownsTurn()) router.setTurnLanguage?.(ref, language);
+      },
+      onReplyLanguage: resolveLanguage,
       ref,
       text: input.text,
       entryPoint: input.entryPoint,
@@ -463,24 +506,29 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       ...(history && snapshot && { earlierHumming: earlierHummingOf(snapshot.messages, ref.messageId) }),
       ownerKey: deps.analyticsOwnerKey,
       signal,
-      onFindings: findings => router.saveFindings?.(ref, findings),
+      onFindings: findings => {
+        if (ownsTurn() && !signal.aborted) router.saveFindings?.(ref, findings);
+      },
       // A reading stays on the message whose takes it read, for later turns.
-      onHummingRead: (messageId, read) => router.saveFindings?.({ ...ref, messageId }, { humming: read }),
+      onHummingRead: (messageId, read) => {
+        if (ownsTurn() && !signal.aborted) router.saveFindings?.({ ...ref, messageId }, { humming: read });
+      },
       onProgress: reportProgress,
       trace,
     });
+    resolveLanguage(routed.replyLanguage);
     if (routed.kind === 'reply') {
       if (signal.aborted || !ownsTurn()) {
         outcome = 'aborted';
         terminationReason = 'aborted';
-        if (ownsTurn()) deps.finalizeLastAssistantMessage(t('interrupted'), sessionId, context.turn_id);
-        return;
+        if (ownsTurn()) deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId, context.turn_id);
+        return 'cancelled';
       }
       routerMetrics.first_answer_ms = Date.now() - startedAt;
       outcome = 'answered';
       terminationReason = routed.route === 'inspect' ? 'session_inspection' : 'text_reply';
       publishRouterAnswer(deps, routed.text, ref);
-      return;
+      return 'sent';
     }
     const { result } = routed;
     iterations = result.iterations;
@@ -492,13 +540,13 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       outcome = 'aborted';
       terminationReason = 'aborted';
       if (ownsTurn()) {
-        deps.finalizeLastAssistantMessage(t('interrupted'), sessionId);
+        deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId);
       }
-      return;
+      return 'cancelled';
     }
 
     stage = 'result';
-    const completion = await applyRoutedExecution(router, deps, routed, ref, {
+    const completion = await applyRoutedExecution(router, deps, { ...routed, replyLanguage: replyLanguage ?? uiLanguage }, ref, {
       beforeCode,
       expectedCode: input.initialCode ?? snapshot?.code ?? beforeCode,
       expectedRevisionId: input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id,
@@ -520,7 +568,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       outcome = 'aborted';
       terminationReason = 'aborted';
       if (ownsTurn()) {
-        deps.finalizeLastAssistantMessage(t('interrupted'), sessionId);
+        deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId);
       }
     } else {
       outcome = 'agent_failed';
@@ -533,7 +581,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      deps.finalizeLastAssistantMessage(t('agentResponseFailed'), sessionId, context.turn_id, undefined, {
+      deps.finalizeLastAssistantMessage(turnMessage('agentResponseFailed', replyLanguage ?? uiLanguage), sessionId, context.turn_id, undefined, {
         kind: 'agent',
         stage,
         errorCode: failure.error_code,
@@ -576,6 +624,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       if (ref) await router.flushLocalWrites(sessionId);
     }
   }
+  if (outcome === 'aborted') return 'cancelled';
+  // Playback can fail after the revision and its message were accepted.
+  return outcome === 'agent_failed' || outcome === 'not_committed' ? 'failed' : 'sent';
 }
 
 // ── React hook wrapper ───────────────────────────────────────────────────────
@@ -593,7 +644,6 @@ export interface UseAgentRunnerConfig {
   currentIdRef: MutableRefObject<string | null>;
   setLoadingSessions: Dispatch<SetStateAction<Set<string>>>;
   setCommitSuggestions: Dispatch<SetStateAction<string[] | null>>;
-  setRollbackPrefill: Dispatch<SetStateAction<string>>;
   makeProgressHandler: (sessionId: string, canPublish?: () => boolean) => (e: ProgressEvent) => void;
 }
 
@@ -605,7 +655,6 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     currentIdRef,
     setLoadingSessions,
     setCommitSuggestions,
-    setRollbackPrefill,
     makeProgressHandler,
   } = cfg;
 
@@ -615,7 +664,10 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     router: {
       run: runConversationTurn,
       snapshot: () => sessions.currentSession,
-      markPending: sessions.markAgentTurnPending,
+      setTurnLanguage: (ref, replyLanguage) => {
+        sessions.updateLiveRouterProgress(ref.sessionId, current =>
+          current.turnId === ref.turnId ? { ...current, replyLanguage } : current);
+      },
       saveFindings: sessions.setMessageFindings,
       commit: sessions.commitAgentRevision,
       updateReceipt: sessions.updateAgentReceipt,
@@ -630,16 +682,16 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     getCurrentId: () => sessions.currentId,
     isCurrentSession: (id) => id === currentIdRef.current,
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
-    addUserMessage: sessions.addUserMessage,
-    recordManualEdit: (id, before, after) => sessions.recordManualEdit(id, before, after, t('manualEditReceipt')),
+    acceptTurn: sessions.acceptTurn,
+    prepareManualEdit: () => ({ revisionId: 'rev-' + crypto.randomUUID(), messageId: 'msg-' + crypto.randomUUID() }),
     finalizeLastAssistantMessage: (text, id, turnId, mode, failure) => failure
       ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode, failure)
       : mode
         ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
         : sessions.finalizeLastAssistantMessage(text, id, turnId),
     checkpointSession: (id) => sessions.checkpointSession(id),
-    beginLoading: (id) => {
-      sessions.updateLiveRouterProgress?.(id);
+    beginLoading: (id, turnId) => {
+      sessions.updateLiveRouterProgress?.(id, () => ({ turnId, replyLanguage: null }));
       setLoadingSessions((prev) => new Set(prev).add(id));
       const controller = new AbortController();
       abortControllersRef.current.get(id)?.abort();
@@ -657,12 +709,12 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
         });
       }
     },
-    isCurrentController: (id, controller) => (cfg.isOwnerActive?.() ?? true)
+    isCurrentController: (id, controller, turnId) => (cfg.isOwnerActive?.() ?? true)
       && abortControllersRef.current.get(id) === controller
-      && (sessions.hasSession?.(id) ?? true),
+      && (sessions.hasSession?.(id, turnId) ?? true),
     resetSuggestions: () => setCommitSuggestions(null),
-    setCommitSuggestions: (steps) => setCommitSuggestions(steps),
-    clearRollbackPrefill: () => setRollbackPrefill(''),
+    setCommitSuggestions: (steps, ref, revisionId) =>
+      sessions.publishRevisionSuggestions(ref, revisionId, () => setCommitSuggestions(steps)),
     getModelConfig: () => {
       const c = getActiveModelConfig();
       return { provider: c.provider, model: c.model };
@@ -676,7 +728,7 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
  * Captures the stateful collaborators once and exposes a narrow `run(input)`.
  * Mirrors the pure-core + thin-hook split used by useReplay.
  */
-export function useAgentRunner(cfg: UseAgentRunnerConfig): (input: AgentTurnInput) => Promise<void> {
+export function useAgentRunner(cfg: UseAgentRunnerConfig): (input: AgentTurnInput) => Promise<TurnResult> {
   const { analyticsOwnerKey } = cfg;
   const ownerScope = useRef(analyticsOwnerKey);
   const { abortControllersRef, setLoadingSessions } = cfg;

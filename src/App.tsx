@@ -1,3 +1,5 @@
+import { isExplorePath } from '../shared/explore';
+import { applyExploreMetadata, currentPage, navigateWorkspace, syncWorkspaceMetadata } from './lib/explore-navigation';
 import { analyticsContext, analyticsMessageTurn, setAnalyticsWorkspace } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { ownImage, type ImageAttachment } from './lib/image-attachments';
@@ -51,7 +53,7 @@ import { useHummingInput } from './hooks/useHummingInput';
 import { useVideoDemo } from './hooks/useVideoDemo';
 import { useLayout, VIZ_DIVIDER_HEIGHT } from './hooks/useLayout';
 import ConversationView from './components/conversation/ConversationView';
-import ChatInput from './components/conversation/ChatInput';
+import ChatInput, { type PendingDrafts } from './components/conversation/ChatInput';
 import { ExportPopover, ShareButton } from './components/studio/TopActionBar';
 import { useExportPopoverController } from './hooks/useExportPopoverController';
 import WelcomeModal from './components/overlays/WelcomeModal';
@@ -60,7 +62,8 @@ import OddeNovaBridgeNotice from './components/overlays/OddeNovaBridgeNotice';
 import { type FavoriteActionKind } from './components/overlays/FavoriteActionDialog';
 import PrimaryNav, { type PrimaryNavItem } from './components/nav/PrimaryNav';
 import MobileNavDrawer from './components/nav/MobileNavDrawer';
-import { zh, t } from './lib/i18n';
+import { isNewSessionTitle, t } from './lib/i18n';
+import { useLanguage } from './hooks/useLanguage';
 import { getEngineUnavailableMessage } from './lib/engine-status';
 import { hasSeenWelcome, markWelcomeSeen, shouldAutoOpenWelcomeModal } from './lib/welcome-modal';
 import type { AgentEntryPoint } from './lib/analytics';
@@ -71,6 +74,8 @@ import { conversationTitle, type FavoriteConversation } from './lib/favorite-con
 import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
+import { imageOwner } from './lib/image-owner';
+import type { Submission } from './lib/turn-storage';
 import { withSessionTurnLock } from './lib/session-turn-lock';
 import { useVisualViewportSync } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
@@ -210,6 +215,8 @@ interface FavoriteNotice {
 }
 
 export default function App() {
+  const { language } = useLanguage();
+  const zh = language === 'zh';
   const strudel = useStrudel();
   const auth = useAuth();
   useAccountActivity(auth.user?.id ?? null, auth.loading);
@@ -218,6 +225,8 @@ export default function App() {
     deleteSession: deleteCloudSession,
   }), []);
   const ownerKey = auth.user ? `user:${auth.user.id}` : 'guest';
+  const draftCache = useMemo(() => ({ ownerKey, drafts: new Map() as PendingDrafts }), [ownerKey]);
+  const [sending, setSending] = useState<Set<string>>(new Set());
   const titleOwnerScope = useMemo(() => Symbol(ownerKey), [ownerKey]);
   const [accountStartToken, setAccountStartToken] = useState(0);
   const lastAuthUserIdRef = useRef<string | null>(null);
@@ -243,10 +252,9 @@ export default function App() {
   const [commitSuggestions, setCommitSuggestions] = useState<string[] | null>(null);
   const [demoStep, setDemoStep] = useState(0);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(new Set());
-  const [rollbackPrefill, setRollbackPrefill] = useState('');
-  const [rollbackImageDraft, setRollbackImageDraft] = useState<{ scope: string; images: ImageAttachment[] }>();
+  const [rollbackDraft, setRollbackDraft] = useState<{ scope: string; text: string; images: ImageAttachment[] }>();
   const [inputFocusTrigger, setInputFocusTrigger] = useState(1);
-  const [primaryNavItem, setPrimaryNavItem] = useState<PrimaryNavItem>('home');
+  const [primaryNavItem, setPrimaryNavItem] = useState<PrimaryNavItem>(() => isExplorePath(location.pathname) ? 'featured' : 'home');
   useEffect(() => {
     setAnalyticsWorkspace(primaryNavItem, ownerKey, sessions.currentId);
   }, [primaryNavItem, ownerKey, sessions.currentId]);
@@ -254,7 +262,7 @@ export default function App() {
      first navigation and stays mounted (hidden) from then on — the pre-existing
      hidden-mount semantics; before that visit the JSX is absent entirely, so
      the chunk is never pulled by hovering or by a screen that is not looking. */
-  const [featuredVisited, setFeaturedVisited] = useState(false);
+  const [featuredVisited, setFeaturedVisited] = useState(primaryNavItem === 'featured');
   const [favoritesVisited, setFavoritesVisited] = useState(false);
   const [auditionVisited, setAuditionVisited] = useState(false);
   const [settingsVisited, setSettingsVisited] = useState(false);
@@ -463,9 +471,17 @@ export default function App() {
     prevLoadingRef.current = curr;
   }, [loadingSessions]);
 
+  const preflight = useRef(new Set<string>());
+  const accepting = useRef(new Map<string, AbortController>());
+  useLayoutEffect(() => {
+    const id = sessions.currentId;
+    const pending = accepting.current;
+    return () => { if (id) pending.get(id)?.abort(); };
+  }, [ownerKey, sessions.currentId]);
   const handleStop = useCallback(() => {
     const id = sessions.currentId;
     if (id) {
+      accepting.current.get(id)?.abort();
       abortControllersRef.current.get(id)?.abort();
     }
   }, [sessions]);
@@ -532,11 +548,11 @@ export default function App() {
 
   // Each settings entry carries the value it is currently set to, so the column
   // still answers "what am I on?" without opening the section.
-  const settingsHints = useMemo(() => ({
+  const settingsHints = {
     appearance: `${t(THEME_LABEL_KEYS[themePreference])} · ${
       studioAnimationVisible ? t(ANIMATION_LABEL_KEYS[animationPreference]) : t('studioAnimationOff')
     }`,
-  }), [animationPreference, studioAnimationVisible, themePreference]);
+  };
 
   // Auditioning a featured piece borrows the studio's engine; `borrowed` is
   // what tells the rest of this file that the code in the editor is on loan
@@ -547,7 +563,7 @@ export default function App() {
   const featuredPausedId = featuredPreview.pausedId;
   const stopStudio = strudel.stop;
 
-  const handlePrimaryNavSelect = useCallback((item: PrimaryNavItem) => {
+  const handlePrimaryNavSelect = useCallback((item: PrimaryNavItem, restoring = false) => {
     if (isMobile) ++mobileNavigationRef.current;
     if (item === 'favorites' && !auth.user) {
       setAccountOpen(true);
@@ -557,11 +573,13 @@ export default function App() {
       setAccountOpen(true);
       return;
     }
-    // A transport belongs to the page its controls are on. Walking away stops
-    // it — music playing on behalf of a bar you can no longer reach is worse
-    // than silence, in either direction.
-    if (item !== 'featured') stopFeaturedPreview();
-    if (item !== 'home') stopStudio();
+    if (!restoring) navigateWorkspace(primaryNavItem, item);
+    // Explore and Studio have independent transports. Starting playback in
+    // either one already hands off audio, so browsing can keep it playing.
+    if (item !== 'featured' && primaryNavItem !== 'featured') {
+      stopFeaturedPreview();
+      if (item !== 'home') stopStudio();
+    }
     // Mount-on-first-visit: the gates read as visited in the same commit that
     // moves the shell, so the first navigation renders the (lazy) page rather
     // than flashing the studio behind it for one frame.
@@ -570,7 +588,23 @@ export default function App() {
     if (item === 'audition') setAuditionVisited(true);
     if (item === 'settings') setSettingsVisited(true);
     setPrimaryNavItem(item);
-  }, [auth.user, stopFeaturedPreview, stopStudio, isMobile]);
+  }, [auth.user, stopFeaturedPreview, stopStudio, isMobile, primaryNavItem]);
+
+  useEffect(() => {
+    if (primaryNavItem === 'featured') return applyExploreMetadata(language);
+  }, [primaryNavItem, language]);
+
+  useEffect(() => {
+    syncWorkspaceMetadata();
+    const restore = () => {
+      const page = currentPage();
+      if ((page === 'featured') === (primaryNavItem === 'featured')) return;
+      setNavDrawerOpen(false);
+      handlePrimaryNavSelect(page === 'favorites' && !auth.user ? 'home' : page, true);
+    };
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, [auth.user, handlePrimaryNavSelect, primaryNavItem, setNavDrawerOpen]);
 
   useEffect(() => {
     // The phone layout has no sound library; a window narrowed into it while
@@ -683,6 +717,7 @@ export default function App() {
   }, [guestImportError, guestImportSessions, importGuestHistory]);
 
   const current = sessions.currentSession;
+  const displayTitle = sessions.currentDisplayTitle ?? current?.title ?? t('newSessionTitle');
   /**
    * The older take the editor is showing instead of the working draft, named by
    * the segment in the reading that put it there.
@@ -809,6 +844,15 @@ export default function App() {
      the summary claimed cannot ask for itself again; and never over a turn
      being answered here, which is the one thing the cloud cannot know about. */
   const revalidatedVersionRef = useRef<string | null>(null);
+  const refreshWorkingCopy = useCallback(async (summary: SessionSummary, base: Session, navigation: number) => {
+    const detail = await readCloudSession(summary);
+    if (mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(base)) return;
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!isMobile || !accepted || accepted === base || currentIdRef.current !== base.id
+      || mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(accepted)) return;
+    mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
+    strudel.setCode(accepted.code);
+  }, [isMobile, readCloudSession, sessions, strudel]);
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
@@ -816,10 +860,11 @@ export default function App() {
     const version = `${summary.id}:${summary.updatedAt}`;
     if (revalidatedVersionRef.current === version) return;
     revalidatedVersionRef.current = version;
-    void openCloudSession(summary).catch((error) => {
+    void refreshWorkingCopy(summary, current, mobileNavigationRef.current).catch((error) => {
+      if (error instanceof Error && error.name === 'AbortError') return;
       console.warn('[sessions] open conversation revalidation failed.', error);
     });
-  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, openCloudSession]);
+  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, refreshWorkingCopy]);
 
   const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
@@ -1168,7 +1213,6 @@ export default function App() {
     currentIdRef,
     setLoadingSessions,
     setCommitSuggestions,
-    setRollbackPrefill: (value) => { setRollbackPrefill(value); if (!value) setRollbackImageDraft(undefined); },
     makeProgressHandler: makeAgentProgressHandler,
   });
 
@@ -1191,6 +1235,7 @@ export default function App() {
     messageId: string,
     firstMessage: string,
     fallbackTitle: string,
+    replyLanguage: string,
     ownerScope: symbol,
   ): Promise<void> => {
     if (!hasApiKeyConfigured()) return;
@@ -1201,7 +1246,7 @@ export default function App() {
     );
 
     try {
-      const title = await generateConversationTitle(firstMessage, zh ? 'zh-CN' : 'en');
+      const title = await generateConversationTitle(firstMessage, replyLanguage);
       if (!isScopeActive()) return;
 
       const updated = await sessions.renameSessionForFirstMessage(
@@ -1210,6 +1255,7 @@ export default function App() {
         firstMessage,
         fallbackTitle,
         title,
+        replyLanguage,
       );
       if (!updated || !isScopeActive()) return;
 
@@ -1239,6 +1285,7 @@ export default function App() {
 
   const handleInstruction = useCallback(
     async (text: string, options?: {
+      submission?: Submission;
       entryPoint?: AgentEntryPoint;
       selectedChoice?: true;
       skipAddMessage?: boolean;
@@ -1262,9 +1309,12 @@ export default function App() {
 
       const scope = imageScopeRef.current;
       const source = sessions.currentSession?.externalSource;
+      const signal = options?.submission?.signal;
+      const owner = imageOwner();
+      signal?.throwIfAborted();
       if (source && (options?.images?.length || sessions.currentSession?.messages.some(message => message.images?.length))) {
         if (!source.baseUrl) throw new Error('请升级桥接 helper 后使用图片输入');
-        const response = await fetch(`${source.baseUrl.replace(/\/$/, '')}/v2/health`);
+        const response = await fetch(`${source.baseUrl.replace(/\/$/, '')}/v2/health`, { signal });
         const health = response.ok ? await response.json() as { capabilities?: string[] } : undefined;
         if (!health?.capabilities?.includes('image-attachments')) throw new Error('请升级桥接 helper 后使用图片输入');
       }
@@ -1276,19 +1326,25 @@ export default function App() {
         && !options?.skipAddMessage
         && !isDemoMode()
         && text.trim()
-        && sessionBeforeMessage?.title === t('newSessionTitle')
+        && sessionBeforeMessage && isNewSessionTitle(sessionBeforeMessage.title)
         && !sessionBeforeMessage.messages.some((message) => message.role === 'user'),
       );
       const fallbackTitle = deriveSessionTitle(text, t('newSessionTitle'));
-      const sharedImages = (sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []).filter(image => image.publicUrl);
+      const sharedImages = [...(sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []),
+        ...(options?.images ?? [])].filter(image => image.publicUrl);
       const replacements = new Map<string, ImageAttachment>();
-      for (const image of sharedImages) replacements.set(image.id, await ownImage(image));
+      for (const image of sharedImages) {
+        signal?.throwIfAborted();
+        if (!replacements.has(image.id)) replacements.set(image.id, await ownImage(image, owner));
+      }
+      signal?.throwIfAborted();
       if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
-      if (sessionId && replacements.size) sessions.replaceSessionImages(sessionId, replacements);
       const history = (options?.history ?? (replacements.size ? conversationHistoryFromMessages(sessions.currentSession?.messages ?? []) : undefined));
       return runTurn({
         text,
-        images: options?.images,
+        submission: options?.submission,
+        replacements,
+        images: options?.images?.map(image => replacements.get(image.id) ?? image),
         entryPoint: options?.entryPoint ?? 'text',
         selectedChoice: options?.selectedChoice,
         includeHistory: true,
@@ -1298,14 +1354,16 @@ export default function App() {
         initialCode: options?.initialCode,
         suppliedHistory: history?.map(turn => ({ ...turn, images: turn.images?.map(image => replacements.get(image.id) ?? image) })),
         onFirstUserMessage: shouldGenerateTitle && sessionId
-          ? (messageId) => {
-              if (!hasApiKeyConfigured() || requestedTitleSessionIdsRef.current.has(sessionId)) return;
+          ? (messageId, replyLanguage) => {
+              if (activeTitleOwnerScopeRef.current !== titleOwnerScope
+                || !hasApiKeyConfigured() || requestedTitleSessionIdsRef.current.has(sessionId)) return;
               requestedTitleSessionIdsRef.current.add(sessionId);
               void requestFirstMessageTitle(
                 sessionId,
                 messageId,
                 text,
                 fallbackTitle,
+                replyLanguage,
                 titleOwnerScope,
               );
             }
@@ -1421,34 +1479,80 @@ export default function App() {
   // Set once the guide is wired up below; a genuine instruction is what ends
   // a practice left at its last step, and what the funnel counts after it.
   const noteRealInstructionRef = useRef<() => void>(() => {});
-  // Both composer layouts can submit to the same session while image preparation is pending.
-  const pendingComposerSendsRef = useRef(new Set<string>());
-  const handleChatInstruction = useCallback(
-    async (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment) => {
-      const scope = imageScopeRef.current;
-      const pending = pendingComposerSendsRef.current;
-      if (pending.has(scope)) throw new Error(t('chatSendInProgress'));
-      pending.add(scope);
-      try {
+  // The gate spans preparation, acceptance and completion (including the
+  // checkpoint). Only the pre-acceptance work belongs to the visible scope.
+  const withSubmission = useCallback(async (
+    submit: (submission: Submission) => Promise<unknown>, input?: Submission,
+  ) => {
+    const id = sessions.currentId;
+    const session = sessions.currentSession;
+    if (!id || !session || session.id !== id || !sessions.isReadyForOwner) return false;
+    const scope = imageScope;
+    if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new Error(t('chatSendInProgress'));
+    const controller = new AbortController();
+    const login = imageOwner().signal;
+    const cancel = () => controller.abort();
+    login.addEventListener('abort', cancel, { once: true });
+    input?.signal?.addEventListener('abort', cancel, { once: true });
+    accepting.current.set(id, controller);
+    preflight.current.add(id);
+    setSending(prev => new Set(prev).add(scope));
+    let accepted = false;
+    try {
+      input?.signal?.throwIfAborted();
+      await withSessionTurnLock(ownerKey, session, async id => {
+        // Do not mistake our own pending edit for a conflicting tab.
+        await sessions.flushLocalWrites(id);
+        return readCachedDetail(id);
+      }, async () => {
+        controller.signal.throwIfAborted();
         noteRealInstructionRef.current();
-        await withSessionTurnLock(ownerKey, sessions.currentSession, readCachedDetail, async () => {
-          if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
-          await handleInstruction(text, entryPoint === 'choice'
-            ? { entryPoint: 'suggestion', selectedChoice: true }
-            : { entryPoint, images, humming });
-        });
-      } finally {
-        pending.delete(scope);
-      }
-    },
-    [handleInstruction, ownerKey, sessions.currentSession, readCachedDetail],
+        await submit({ ...input, uiLanguage: language, signal: controller.signal, onAccepted: () => {
+          accepted = true;
+          preflight.current.delete(id);
+          input?.onAccepted?.();
+        } });
+      });
+      return accepted;
+    } catch (error) {
+      if (accepted || controller.signal.aborted) return accepted;
+      throw error;
+    } finally {
+      login.removeEventListener('abort', cancel);
+      input?.signal?.removeEventListener('abort', cancel);
+      preflight.current.delete(id);
+      accepting.current.delete(id);
+      setSending(prev => {
+        const next = new Set(prev);
+        next.delete(scope);
+        return next;
+      });
+    }
+  }, [imageScope, language, ownerKey, readCachedDetail, sessions]);
+
+  const handleChatInstruction = useCallback(
+    (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment, input?: Submission) =>
+      withSubmission(submission => handleInstruction(text, entryPoint === 'choice'
+        ? { entryPoint: 'suggestion', selectedChoice: true, submission }
+        : { entryPoint, images, humming, submission }), {
+          ...input,
+          onAccepted: () => {
+            if (entryPoint !== 'choice' && rollbackDraft?.scope === imageScope) {
+              // An identical rollback is still a fresh draft. The old receipt
+              // can only consume the object the composer started with.
+              setRollbackDraft(current => current === rollbackDraft ? undefined : current);
+            }
+            input?.onAccepted?.();
+          },
+        }),
+    [handleInstruction, imageScope, rollbackDraft, withSubmission],
   );
   const hummingInput = useHummingInput({
     ownerKey,
     sessionId: sessions.currentId,
-    busy: isLoading || isReplaying || isVideoMode || isDemoMode(),
+    busy: sending.has(imageScope) || isLoading || isReplaying || isVideoMode || isDemoMode(),
     pauseTransport: strudel.pause,
-    onSend: (text, entryPoint, attachment) => handleChatInstruction(text, entryPoint, undefined, attachment),
+    onSend: handleChatInstruction,
   });
   const {
     stopRecording: stopHummingRecording,
@@ -1477,19 +1581,12 @@ export default function App() {
   ]);
 
   // Abort any in-progress run and rewind strudel/session code state to before messageId was sent.
-  // Shared by handleResend (edit + resend) and handleRollback (rewind only);
-  // they diverge only in what they do after the rewind (overwrite + resend vs. prefill input).
+  // Retry rewinds only when its new task is accepted. Explicit rollback
+  // instead owns a fresh draft immediately.
   const rewindBeforeMessage = useCallback(
-    (messageId: string) => {
+    (previousCode: string) => {
       const currentSessionId = sessions.currentId;
-      const session = sessions.currentSession;
-      const allMessages = session?.messages ?? [];
-      const target = allMessages.find((m) => m.id === messageId);
-      // What the editor held when this message was sent — including a script
-      // pasted into an empty session, which no message carries.
-      const previousCode = codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
-      if (!target || previousCode === null) return null;
-
+      if (currentSessionId) accepting.current.get(currentSessionId)?.abort();
       const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
       if (currentSessionId && controller) {
         // Rollback discards the turn, so its cancellation cannot finalize a reply.
@@ -1510,19 +1607,17 @@ export default function App() {
       // it. Clearing the preview hands the editor back; the line below makes
       // the rollback target the draft it is now holding.
       setPreview(null);
+      if (isMobile && currentSessionId) mobileCodeRestoreRef.current = { id: currentSessionId, code: previousCode };
       strudel.setCode(previousCode);
-      if (sessions.currentId) sessions.setCurrentCode(previousCode, sessions.currentId);
-
-      return { target, previousCode };
     },
-    [sessions, strudel]
+    [isMobile, sessions, strudel]
   );
 
   const handleResend = useCallback(
     async (messageId: string, newContent: string, action: 'retry' | 'edit_resend' = 'edit_resend', sourceTurn?: string) => {
       const scope = imageScopeRef.current;
       try {
-        await withSessionTurnLock(ownerKey, sessions.currentSession, readCachedDetail, async () => {
+        await withSubmission(async submission => {
           if (scope !== imageScopeRef.current) return;
           const context = analyticsContext();
           const allMessages = sessions.currentSession?.messages ?? [];
@@ -1531,61 +1626,65 @@ export default function App() {
           context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
           const history = conversationHistoryBefore(allMessages, messageId);
 
-          const rewound = rewindBeforeMessage(messageId);
-          emitTelemetry('creation_action', { action, outcome: rewound ? 'success' : 'invalid_target' }, context);
-          if (!rewound) return;
-
-          sessions.truncateAndEdit(messageId, newContent);
+          const target = allMessages[targetIndex];
+          const previousCode = codeBeforeMessage(allMessages, sessions.currentSession?.revisions, messageId, sessions.currentSession?.code ?? '');
+          if (!target || previousCode === null) {
+            emitTelemetry('creation_action', { action, outcome: 'invalid_target' }, context);
+            return;
+          }
           await handleInstruction(newContent, {
-            images: rewound.target.images,
+            submission,
+            images: target.images,
             entryPoint: 'retry',
             skipAddMessage: true,
             messageId,
             initialRevisionId: allMessages.slice(0, targetIndex).findLast(message => message.revisionId)?.revisionId,
-            initialCode: rewound.previousCode,
+            initialCode: previousCode,
             history,
-            humming: rewound.target.humming,
+            humming: target.humming,
           });
-        });
+        }, { onAccepted: () => {
+          if (scope !== imageScopeRef.current) return;
+          const session = sessions.currentSession;
+          const previousCode = codeBeforeMessage(session?.messages ?? [], session?.revisions, messageId, session?.code ?? '');
+          if (previousCode === null) return;
+          strudelRef.current.stop();
+          setPreview(null);
+          strudelRef.current.setCode(previousCode);
+          emitTelemetry('creation_action', { action, outcome: 'success' }, analyticsContext());
+        } });
       } catch (error) {
         if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
       }
     },
-    [sessions, handleInstruction, rewindBeforeMessage, ownerKey, readCachedDetail]
+    [sessions, handleInstruction, withSubmission]
   );
 
   const handleRollback = useCallback(
-    (messageId: string) => {
+    async (messageId: string) => {
       const currentSessionId = sessions.currentId;
       const context = analyticsContext();
       const messages = sessions.currentSession?.messages ?? [];
       const index = messages.findIndex(message => message.id === messageId);
       const followingReply = index < 0 ? undefined : messages[index + 1];
       context.turn_id = analyticsMessageTurn(currentSessionId, followingReply?.id ?? messageId);
-      const rewound = rewindBeforeMessage(messageId);
-      emitTelemetry('creation_action', { action: 'rollback', outcome: rewound ? 'success' : 'invalid_target' }, context);
-      if (!rewound) return;
-
-      sessions.truncate(messageId);
-      if (rewound.target.humming) {
-        void restoreHummingAttachment(rewound.target.humming);
+      const target = messages[index];
+      const session = sessions.currentSession;
+      const previousCode = codeBeforeMessage(messages, session?.revisions, messageId, session?.code ?? '');
+      if (!session || !target || previousCode === null) {
+        emitTelemetry('creation_action', { action: 'rollback', outcome: 'invalid_target' }, context);
+        return;
       }
-
-      // Hand the instruction back to the input in the same commit as the
-      // truncation. This used to sit behind the checkpoint below, which is a
-      // cloud round trip: a signed-in user pressed rollback and watched the
-      // messages go before their own text arrived to type over.
-      setRollbackPrefill(rewound.target.selectedChoice ? '' : rewound.target.content);
-      setRollbackImageDraft({ scope: imageScopeRef.current, images: rewound.target.images ?? [] });
-      setInputFocusTrigger((n) => n + 1);
-
-      // The checkpoint still goes out, just not in front of the user. Its
-      // snapshot is read inside a state updater queued after the truncation
-      // above, so it carries the rewound conversation either way, and the
-      // durable retry queue is what actually guarantees it lands.
-      if (currentSessionId) {
-        void sessions.checkpointSession(currentSessionId);
-      }
+      if (preflight.current.has(session.id)) return;
+      if (!await sessions.rollback(session, messageId, previousCode, restoreHummingAttachment)) return;
+      ++mobileNavigationRef.current;
+      rewindBeforeMessage(previousCode);
+      emitTelemetry('creation_action', { action: 'rollback', outcome: 'success' }, context);
+      setRollbackDraft({
+        scope: imageScopeRef.current, text: target.selectedChoice ? '' : target.content,
+        images: target.images ?? [],
+      });
+      setInputFocusTrigger(n => n + 1);
     },
     [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
@@ -1604,28 +1703,28 @@ export default function App() {
     [sessions, handleResend]
   );
 
-  const handleMoodInstruction = useCallback(async () => {
+  const handleMoodInstruction = useCallback(async (onAccepted?: () => void) => {
     // Pre-flight engine check before the (potentially slow) mood fetch, so we don't
     // fire the mood request when audio is unavailable.
     const engineUnavailableMessage = getEngineUnavailableMessage(strudel.engineStatus);
     if (engineUnavailableMessage) {
       strudel.setError(engineUnavailableMessage);
-      return;
+      return false;
     }
 
-    let moodContext: string | null = null;
-    if (!isDemoMode()) {
-      moodContext = await fetchMoodContext();
+    const instruction = getDemoMoodInstruction();
+    try {
+      return await withSubmission(async submission => {
+        const moodContext = isDemoMode() ? null : await fetchMoodContext();
+        submission.signal?.throwIfAborted();
+        await runTurn({ text: instruction, entryPoint: 'mood',
+          moodContext: moodContext ?? undefined, includeHistory: false, submission });
+      }, { onAccepted });
+    } catch (error) {
+      strudel.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+      return false;
     }
-
-    // Mood generation is a one-off creation: deliberately no conversation history.
-    await runTurn({
-      text: getDemoMoodInstruction(),
-      entryPoint: 'mood',
-      moodContext: moodContext ?? undefined,
-      includeHistory: false,
-    });
-  }, [strudel, runTurn]);
+  }, [strudel, runTurn, withSubmission]);
 
   const persistAndFlushOutgoingSession = useCallback(async (id: string, code: string) => {
     try {
@@ -1700,11 +1799,11 @@ export default function App() {
       // copy of this piece, which the studio's own transport plays.
       stopFeaturedPreview();
       await importSession(featuredSessionDraft(piece));
-      setPrimaryNavItem('home');
+      handlePrimaryNavSelect('home');
     } finally {
       setOpeningFeatured(false);
     }
-  }, [importSession, stopFeaturedPreview]);
+  }, [handlePrimaryNavSelect, importSession, stopFeaturedPreview]);
 
   const handleNewSession = useCallback(async () => {
     const navigation = ++mobileNavigationRef.current;
@@ -1814,7 +1913,9 @@ export default function App() {
     if (!isMobile) return openCloudSession(summary);
     if (sessions.sessions.some((session) => session.id === summary.id)) return undefined;
     const detail = await readCloudSession(summary);
-    return sessions.acceptCloudDetail(detail, { activate: false });
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!accepted || !sessions.holdsSnapshot(accepted)) throw new DOMException('Stale detail', 'AbortError');
+    return accepted;
   }, [isMobile, openCloudSession, readCloudSession, sessions]);
   const { deleteSession: deleteSessionAction, renameSession: handleRenameSession } = useSessionActions({
     ownerId: auth.user?.id,
@@ -2034,14 +2135,9 @@ export default function App() {
       const cloudIsAhead = summary !== undefined && summary.updatedAt > workingCopy.updatedAt;
       if (cloudIsAhead && !loadingSessions.has(id)) {
         // Revalidation may update this copy, but cannot activate an old row.
-        const revalidate = isMobile ? readCloudSession(summary).then(async (detail) => {
-          if (mobileNavigationRef.current !== navigation) return;
-          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
-          if (!accepted || mobileNavigationRef.current !== navigation) return;
-          mobileCodeRestoreRef.current = { id, code: accepted.code };
-          strudel.setCode(accepted.code);
-        }) : openCloudSession(summary);
-        void revalidate.catch((error) => {
+        revalidatedVersionRef.current = `${summary.id}:${summary.updatedAt}`;
+        void refreshWorkingCopy(summary, workingCopy, navigation).catch((error) => {
+          if (error instanceof Error && error.name === 'AbortError') return;
           console.warn('[sessions] background session revalidation failed.', error);
           if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         });
@@ -2056,13 +2152,14 @@ export default function App() {
         if (isMobile) {
           const detail = await readCloudSession(summary);
           if (mobileNavigationRef.current !== navigation) return;
-          await sessions.acceptCloudDetail(detail, { activate: false });
-          if (mobileNavigationRef.current !== navigation) return;
+          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+          if (!accepted || !sessions.holdsSnapshot(accepted) || mobileNavigationRef.current !== navigation) return;
           sessions.switchTo(id);
         } else {
           await openCloudSession(summary);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') return;
         console.warn('[sessions] failed to open cloud session.', error);
         if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         // Gone from the cloud is gone: the library has already dropped the
@@ -2078,6 +2175,7 @@ export default function App() {
     cloudHistoryItems,
     displayedHistoryItems,
     loadingSessions,
+    refreshWorkingCopy,
     openCloudSession,
     readCloudSession,
     isMobile,
@@ -2765,9 +2863,9 @@ export default function App() {
               pendingHumming={hummingInput.pendingSubmission}
               revisions={sessions.currentSession?.revisions}
               isLoading={isLoading}
-              onSelectChoice={pendingStepwiseChoice && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
+              onSelectChoice={pendingStepwiseChoice && !sending.has(imageScope) && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               /* The phone only. Its code window is shut behind a key in the
                  corner, so the widget under a reply is the nearest thing the
@@ -2824,12 +2922,14 @@ export default function App() {
               isLoading={isLoading}
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
+              pendingDrafts={draftCache.drafts}
+              sendBusy={sending.has(imageScope)}
               onSendText={handleChatInstruction}
               humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onReinitEngine={strudel.reinit}
-              prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
-              prefillImages={rollbackImageDraft?.scope === imageScopeRef.current ? rollbackImageDraft.images : undefined}
+              prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
+              prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               focusTrigger={inputFocusTrigger}
               inputMode={composerInputMode}
               suggestions={isVideoMode ? [] : visibleSuggestions}
@@ -2968,7 +3068,7 @@ export default function App() {
               onResetState={strudel.resetExportState}
               onExport={mobileExport.handleExport}
               code={strudel.code}
-              sessionTitle={sessions.currentSession?.title}
+              sessionTitle={displayTitle}
               messages={messages}
               onGenerateTitle={generateSongTitle}
               bpm={currentBpm}
@@ -3163,7 +3263,7 @@ export default function App() {
             <Sidebar
               key={auth.user?.id ?? "guest"}
               ownerKey={ownerKey}
-              title={isVideoMode && videoTitle ? videoTitle : (isReplaying && !replayMessages.some((m) => m.role === 'user') ? t('newSessionTitle') : (current?.title ?? t('newSessionTitle')))}
+              title={isVideoMode && videoTitle ? videoTitle : (isReplaying && !replayMessages.some((m) => m.role === 'user') ? t('newSessionTitle') : displayTitle)}
               messages={videoDemoMsgs ?? messages}
               liveRouterProgress={sessions.liveRouterProgress}
               revisions={current?.revisions}
@@ -3177,6 +3277,8 @@ export default function App() {
               suggestions={isVideoMode ? [] : visibleSuggestions}  // [video] Hide suggestion chips in video mode to avoid obscuring the frame
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal
+              pendingDrafts={draftCache.drafts}
+              sendBusy={sending.has(imageScope)}
               onSendText={handleChatInstruction}
               humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
@@ -3204,11 +3306,11 @@ export default function App() {
               onReplay={current ? () => { setPreview(null); strudel.stop(); strudel.setCode(''); startReplay(current); } : undefined}
               isReplaying={isReplaying}
               replayInputText={replayInputText}
-              prefill={rollbackImageDraft && rollbackImageDraft.scope !== imageScopeRef.current ? '' : rollbackPrefill}
-              prefillImages={rollbackImageDraft?.scope === imageScopeRef.current ? rollbackImageDraft.images : undefined}
+              prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
+              prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               prefillTrigger={inputFocusTrigger}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               isStarting={strudel.isStarting}
               isPlaying={strudel.isPlaying}

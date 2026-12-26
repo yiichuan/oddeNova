@@ -1,4 +1,4 @@
-import { zh } from './i18n';
+import { t, zh } from './i18n';
 
 export const GREETINGS_ZH: readonly string[] = [
   '即刻开始 vibe一首。你自己的单曲',
@@ -25,6 +25,14 @@ export const GREETINGS_EN: readonly string[] = [
   'Pick the one that is already on its way.',
   'Is that you?',
 ];
+
+// Reuse the chosen greeting across language changes without rewriting the
+// session. Custom greetings and the conversation itself stay untouched.
+export function displayGreeting(content: string): string {
+  if (content === t('themeSongIntro', 'en') || content === t('themeSongIntro', 'zh')) return t('themeSongIntro');
+  const index = (zh ? GREETINGS_EN : GREETINGS_ZH).indexOf(content);
+  return (zh ? GREETINGS_ZH : GREETINGS_EN)[index] ?? content;
+}
 
 export function pickGreeting(): string {
   const pool = zh ? GREETINGS_ZH : GREETINGS_EN;

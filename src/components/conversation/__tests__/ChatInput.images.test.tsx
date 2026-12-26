@@ -2,7 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import ChatInput from '../ChatInput';
+import ChatInput, { type PendingDrafts } from '../ChatInput';
+import { changeImageOwner } from '../../../lib/image-owner';
 import { uploadImage } from '../../../lib/image-attachments';
 import { rememberUploadedImagePreview } from '../../../lib/image-preview-memory';
 import { isImageAttachments } from '../../../lib/image-types';
@@ -116,19 +117,39 @@ it('accepts ten persisted attachments and rejects eleven', () => {
 
 it('clears attachments immediately while the send is pending and restores them on failure', async () => {
   let rejectSend!: (error: Error) => void;
-  const onSendText = vi.fn(() => new Promise<void>((_, reject) => { rejectSend = reject; }));
+  const onSendText = vi.fn(() => new Promise<boolean>((_, reject) => { rejectSend = reject; }));
   act(() => root.render(<ChatInput isLoading={false} engineReady engineStatus="ready" onSendText={onSendText} onReinitEngine={vi.fn()} />));
   vi.mocked(uploadImage).mockImplementation(async () => attachment('sent'));
   await add(1);
   expect(container.querySelector('button[aria-haspopup="dialog"]')).not.toBeNull();
   await act(async () => { container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
-  expect(onSendText).toHaveBeenCalledWith('', 'text', [attachment('sent')]);
+  expect(onSendText).toHaveBeenCalledWith('', 'text', [attachment('sent')], undefined, expect.objectContaining({ onAccepted: expect.any(Function) }));
   expect(container.querySelector('button[aria-haspopup="dialog"]')).toBeNull();
   expect(container.querySelector('button[title^="Remove"]')).toBeNull();
   expect(URL.revokeObjectURL).toHaveBeenCalled();
   await act(async () => rejectSend(new Error('Send failed')));
   expect(container.querySelector('button[title^="Remove"]')).not.toBeNull();
   expect(container.querySelector('[role="alert"]')?.textContent).toContain('Send failed');
+});
+
+it.each([false, true])('a delayed rejection cannot restore attachments after editing back to empty (mobile: %s)', async mobile => {
+  mobileState.value = mobile;
+  let finish!: (accepted: boolean) => void;
+  const pending = new Promise<boolean>(resolve => { finish = resolve; });
+  act(() => root.render(<ChatInput isLoading={false} engineReady onSendText={() => pending}
+    onReinitEngine={vi.fn()} prefill="before" prefillImages={[attachment('sent')]} />));
+  act(() => container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+  const field = container.querySelector('textarea')!;
+  for (const value of ['edit', '']) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(field.value).toBe(value);
+  }
+  await act(async () => finish(false));
+  expect(field.value).toBe('');
+  expect(container.querySelector('button[title^="Remove"]')).toBeNull();
 });
 
 it('accepts another batch during upload and keeps sending blocked until both finish', async () => {
@@ -206,4 +227,82 @@ it('holds concurrency slots until preview preparation finishes', async () => {
   await act(async () => finishPreviews.slice(1).forEach(resolve => resolve()));
   expect(uploadImage).toHaveBeenCalledTimes(4);
   expect(container.childElementCount).toBe(0);
+});
+
+it.each([false, true])('disposes the replacement queue after rollback and account change (mobile: %s)', async mobile => {
+  mobileState.value = mobile;
+  const uploads: Array<(image: ReturnType<typeof attachment>) => void> = [];
+  vi.mocked(uploadImage).mockImplementation(() => new Promise(resolve => uploads.push(resolve)));
+  const render = (user: string) => act(() => root.render(<ChatInput key={user} recordingScope={user}
+    isLoading={false} engineReady onSendText={vi.fn()} onReinitEngine={vi.fn()} prefill="restored" />));
+  render('first');
+  await add(6);
+  expect(uploads).toHaveLength(3);
+  render('second');
+  expect(vi.mocked(uploadImage).mock.calls[0][2]?.aborted).toBe(true);
+  await act(async () => uploads.forEach((resolve, i) => resolve(attachment(String(i)))));
+  expect(uploadImage).toHaveBeenCalledTimes(3);
+  expect(container.querySelectorAll('img')).toHaveLength(0);
+});
+
+it.each([false, true])('never restores received images when completion fails later (mobile: %s)', async mobile => {
+  mobileState.value = mobile;
+  const send = vi.fn(async (_text, _entry, _images, _humming, submission) => {
+    submission.onAccepted();
+    throw new Error('checkpoint');
+  });
+  act(() => root.render(<ChatInput isLoading={false} engineReady onSendText={send}
+    onReinitEngine={vi.fn()} prefill="one" prefillImages={[attachment('one')]} />));
+  await act(async () => container.querySelector('form')!.requestSubmit());
+  expect(send).toHaveBeenCalledOnce();
+  expect(container.querySelector('textarea')!.value).toBe('');
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(container.querySelector('button[title^="Remove"]')).toBeNull();
+});
+
+it.each([false, true])('restores only unaccepted drafts across a session and layout switch (accepted: %s)', async accepted => {
+  const drafts: PendingDrafts = new Map();
+  let acknowledge!: () => void;
+  let finish!: (value: boolean) => void;
+  const send = vi.fn((_text, _entry, _images, _humming, submission) => {
+    acknowledge = submission.onAccepted;
+    return new Promise<boolean>(resolve => { finish = resolve; });
+  });
+  const render = (session: string, initial = false) => act(() => root.render(<ChatInput key={session}
+    recordingScope={session} pendingDrafts={drafts} isLoading={false} engineReady onSendText={send} onReinitEngine={vi.fn()}
+    prefill={initial ? 'draft' : undefined} prefillImages={initial ? [attachment('draft')] : undefined} />));
+  render('one', true);
+  await act(async () => container.querySelector('form')!.requestSubmit());
+  render('two');
+  expect(container.querySelector('textarea')!.value).toBe('');
+  expect(container.querySelector('button[title^="Remove"]')).toBeNull();
+  mobileState.value = true;
+  render('one');
+  expect(container.querySelector('textarea')!.value).toBe('draft');
+  expect(container.querySelector('button[title^="Remove"]')).not.toBeNull();
+  if (accepted) act(() => acknowledge());
+  await act(async () => finish(false));
+  expect(container.querySelector('textarea')!.value).toBe(accepted ? '' : 'draft');
+  expect(Boolean(container.querySelector('button[title^="Remove"]'))).toBe(!accepted);
+});
+
+it('cancels a six-image batch synchronously and allows a fresh upload after A → B → A without remount', async () => {
+  const uploads: Array<(image: ReturnType<typeof attachment>) => void> = [];
+  vi.mocked(uploadImage).mockImplementation(() => new Promise(resolve => uploads.push(resolve)));
+  act(() => changeImageOwner('A'));
+  await add(6);
+  expect(uploads).toHaveLength(3);
+  act(() => {
+    changeImageOwner('B');
+    expect(vi.mocked(uploadImage).mock.calls[0][2]?.aborted).toBe(true);
+    changeImageOwner('A');
+  });
+  await act(async () => uploads.forEach((resolve, i) => resolve(attachment(String(i)))));
+  expect(uploadImage).toHaveBeenCalledTimes(3);
+  expect(container.querySelectorAll('img')).toHaveLength(0);
+  vi.mocked(uploadImage).mockResolvedValueOnce(attachment('fresh'));
+  await add(1);
+  expect(uploadImage).toHaveBeenCalledTimes(4);
+  expect(vi.mocked(uploadImage).mock.calls.at(-1)?.[1]?.signal.aborted).toBe(false);
+  expect(container.querySelector('button[title^="Remove"]')).not.toBeNull();
 });

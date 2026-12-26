@@ -35,12 +35,12 @@ it('presents all four kinds in source order and rejects ungrounded indexes', asy
 
 it('hands narration the delegated brief once Router has set it', async () => {
   const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: '[]' });
-  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn());
+  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn(), 'en', 'fr');
   progress.setTask('Swap both layers to the chosen piano; keep every note.');
   progress.add({ kind: 'operation', facts: { layer: 'BASS', patterns: 'unchanged' } });
   await progress.finish();
   expect(JSON.parse(chatWithTools.mock.calls[0][0][1].content)).toMatchObject({
-    message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
+    replyLanguage: 'fr', message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
   });
 });
 
@@ -154,4 +154,26 @@ it('keeps the score images a step found or read, http(s) only', () => {
     { url: 'https://a.example.com/1.png', title: ' 江南 第 1 页 ' }, { url: 'javascript:alert(1)' }, { url: 'https://a.example.com/2.png' },
   ] })).toEqual([{ url: 'https://a.example.com/1.png', title: '江南 第 1 页' }, { url: 'https://a.example.com/2.png' }]);
   expect(webImagesOf({})).toEqual([]);
+});
+
+it.each(['', '[]', 'invalid JSON', '[{"index":"0","title":"Plan","detail":"Read"}]'])(
+  'skips unusable progress output %s', async content => {
+    const publish = vi.fn();
+    const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content });
+    const progress = createRouterProgress({ chatWithTools }, 'Lower the kick', { name: 'Test' }, new AbortController().signal, publish);
+    progress.add({ kind: 'operation', facts: {} });
+    await progress.finish();
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
+it('bounds long English arrangement summaries and details', async () => {
+  const publish = vi.fn();
+  const content = JSON.stringify([{ index: 0, title: 'Drums', summary: 's'.repeat(300), detail: 'd'.repeat(2000) }]);
+  const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content });
+  const progress = createRouterProgress({ chatWithTools }, 'Lower the kick', { name: 'Test' }, new AbortController().signal, publish);
+  progress.add({ kind: 'operation', facts: {} });
+  await progress.finish();
+  expect(publish.mock.calls[0][0].summary).toHaveLength(240);
+  expect(publish.mock.calls[0][0].detail).toHaveLength(1800);
 });

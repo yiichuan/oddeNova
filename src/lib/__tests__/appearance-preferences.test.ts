@@ -50,10 +50,10 @@ const systemScheme = vi.hoisted(() => ({ matches: true }));
 // the whole file, like it does in the browser.
 beforeEach(() => {
   systemScheme.matches = true;
-  vi.stubGlobal('matchMedia', vi.fn(() => ({
-    matches: systemScheme.matches,
+  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+    get matches() { return query === '(prefers-color-scheme: light)' && systemScheme.matches; },
     addEventListener: (_type: string, listener: () => void) => {
-      systemSchemeListeners.push(listener);
+      if (query === '(prefers-color-scheme: light)') systemSchemeListeners.push(listener);
     },
     removeEventListener: vi.fn(),
   })));

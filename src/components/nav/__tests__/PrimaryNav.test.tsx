@@ -3,6 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setLanguagePreference } from '../../../lib/language-preferences';
 import { t } from '../../../lib/i18n';
 import { GITHUB_URL, LEARN_URL } from '../../../lib/external-links';
 import { REJOIN_MS, SPLIT_MS } from '../liquid-column';
@@ -19,6 +20,7 @@ afterEach(() => {
     act(() => root.unmount());
   }
   document.body.innerHTML = '';
+  setLanguagePreference('system');
 });
 
 function stubColumnBox(width = 60, height = 900) {
@@ -79,21 +81,105 @@ describe('PrimaryNav', () => {
     // One glass body and one border, both clipped to the shared silhouette.
     expect(container.querySelectorAll('.primary-nav-glass')).toHaveLength(1);
     expect(container.querySelectorAll('.primary-nav-edge')).toHaveLength(1);
-    const labelsIn = (testId: string) => [...container.querySelectorAll(`[data-testid="${testId}"] button`)]
+    const labelsIn = (testId: string) => [...container.querySelectorAll(`[data-testid="${testId}"] :is(button, a[href="/explore"])`)]
       .map((button) => button.getAttribute('aria-label'));
 
     expect(labelsIn('primary-nav-top')).toEqual([
       t('navHome'), t('navFavorites'), t('navFeatured'), t('navAudition'),
     ]);
     expect(labelsIn('primary-nav-bottom')).toEqual([
-      t('navMore'), t('navSettings'), t('navAccount'),
+      t('navMore'), t('navSettings'), t('switchLanguage'), t('navAccount'),
     ]);
 
   });
 
+  it.each([false, true])('keeps the language button between settings and account, expanded=%s', expanded => {
+    setLanguagePreference('en');
+    const { container, onSelect } = renderPrimaryNav('home', 'AL');
+    const button = (key: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${t(key)}"]`)!;
+    if (expanded) act(() => button('expandNavigation').click());
+    const toggle = button('switchLanguage');
+    expect(toggle.previousElementSibling).toBe(button('navSettings'));
+    expect(toggle.nextElementSibling).toBe(button('navAccount'));
+    const icon = toggle.querySelector('svg')!;
+    const gear = button('navSettings').querySelector('svg.lucide-settings')!;
+    expect(icon.getAttribute('aria-hidden')).toBe('true');
+    expect(icon.getAttribute('focusable')).toBe('false');
+    expect(icon.getAttribute('viewBox')).toBe('0 0 256 256');
+    expect(icon.getAttribute('fill')).toBe('currentColor');
+    expect(icon.querySelectorAll('path')).toHaveLength(1);
+    for (const name of ['width', 'height']) {
+      expect(icon.getAttribute(name)).toBe(gear.getAttribute(name));
+    }
+    expect(icon.parentElement?.className).toBe(gear.parentElement?.className);
+    for (const token of ['text-icon-idle', 'hover:text-text-secondary', 'hover:bg-surface-hover']) {
+      expect(toggle.classList.contains(token)).toBe(true);
+    }
+    expect(toggle.textContent).toBe(expanded ? 'Switch to 简体中文' : '');
+    expect(toggle.tabIndex).toBe(0);
+    act(() => toggle.focus());
+    if (!expanded) expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Switch to 简体中文');
+    act(() => toggle.click());
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute('aria-label')).toBe('切换至 English');
+    expect(toggle.querySelector('svg')).toBe(icon);
+    expect(toggle.textContent).toBe(expanded ? '切换至 English' : '');
+    expect(button('navHome').getAttribute('aria-current')).toBe('page');
+    expect(button('navSettings').getAttribute('aria-label')).toBe('设置');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    expect(localStorage.getItem('vibe_lang')).toBe('zh');
+    expect(container.querySelector('[data-expanded]')?.getAttribute('data-expanded')).toBe(String(expanded));
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    act(() => toggle.click());
+    expect(button('switchLanguage')).toBe(toggle);
+    expect(button('navSettings').getAttribute('aria-label')).toBe('Settings');
+    expect(localStorage.getItem('vibe_lang')).toBe('en');
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('shows the destination language on hover in either locale', () => {
+    vi.useFakeTimers();
+    setLanguagePreference('zh');
+    const { container } = renderPrimaryNav();
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="切换至 English"]')!;
+    for (const label of ['切换至 English', 'Switch to 简体中文']) {
+      act(() => {
+        toggle.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(250);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe(label);
+      act(() => toggle.click());
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+      act(() => { toggle.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })); });
+    }
+  });
+
+  it('follows browser language changes until the first manual choice and observes preference changes from another tab', () => {
+    const browser = vi.spyOn(navigator, 'language', 'get').mockReturnValue('zh-TW');
+    const { container } = renderPrimaryNav();
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="切换至 English"]')!;
+    const changeSystem = (language: string) => {
+      browser.mockReturnValue(language);
+      act(() => { window.dispatchEvent(new Event('languagechange')); });
+    };
+    expect(document.documentElement.lang).toBe('zh-CN');
+    changeSystem('fr-FR');
+    expect(document.documentElement.lang).toBe('en');
+    expect(toggle.getAttribute('aria-label')).toBe('Switch to 简体中文');
+    act(() => toggle.click());
+    changeSystem('en-GB');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'vibe_lang', newValue: 'en' })); });
+    expect(document.documentElement.lang).toBe('en');
+    changeSystem('zh-Hans');
+    expect(document.documentElement.lang).toBe('en');
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'vibe_lang', newValue: null })); });
+    expect(document.documentElement.lang).toBe('zh-CN');
+  });
+
   it('marks the selected item and reports menu changes', () => {
     const { container, onSelect } = renderPrimaryNav('featured');
-    const featured = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navFeatured')}"]`);
+    const featured = container.querySelector<HTMLAnchorElement>(`a[aria-label="${t('navFeatured')}"]`);
     const settings = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navSettings')}"]`);
 
     expect(featured?.getAttribute('aria-current')).toBe('page');
@@ -151,6 +237,7 @@ describe('PrimaryNav', () => {
     const github = menu?.querySelector<HTMLAnchorElement>(`a[href="${GITHUB_URL}"]`);
     expect(learn?.getAttribute('aria-label')).toBe(t('navLearnStrudel'));
     expect(github?.querySelector('.primary-nav-github-logo')).not.toBeNull();
+    expect(menu?.querySelector('a[href="/privacy"] .lucide-info')).not.toBeNull();
     expect(learn?.target).toBe('_blank');
     expect(github?.target).toBe('_blank');
     expect(learn?.getAttribute('rel')).toBe('noopener noreferrer');
@@ -255,6 +342,8 @@ describe('PrimaryNav', () => {
     const home = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navHome')}"]`);
     const settings = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navSettings')}"]`);
     const account = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navAccount')}"]`);
+    const language = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('switchLanguage')}"]`)!;
+    expect(language.className).toContain('opacity-0');
     expect(home?.className).toContain('opacity-0');
     expect(settings?.className).toContain('opacity-0');
     expect(account?.className).not.toContain('opacity-0');
@@ -273,6 +362,8 @@ describe('PrimaryNav', () => {
     expect(mark?.className).toContain('[transform:rotateY(180deg)]');
     expect(home?.className).toContain('opacity-0');
     expect(settings?.className).toContain('opacity-100');
+    expect(language.className).toContain('opacity-100');
+    expect(language.nextElementSibling).toBe(account);
   });
 
   it('settles into the same two lobes on Favorites', () => {
@@ -328,7 +419,18 @@ describe('PrimaryNav', () => {
 
     expect(shell?.dataset.navShape).toBe('bar');
 
-    const featured = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navFeatured')}"]`);
+    const featured = container.querySelector<HTMLAnchorElement>(`a[aria-label="${t('navFeatured')}"]`);
+    expect(featured?.getAttribute('href')).toBe('/explore');
+    for (const modifier of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { button: 1 }]) {
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifier });
+      // Observe cancellation after React handles the click, then prevent test navigation.
+      container.ownerDocument.addEventListener('click', (click) => {
+        expect(click.defaultPrevented).toBe(false);
+        click.preventDefault();
+      }, { once: true });
+      featured?.dispatchEvent(event);
+    }
+    expect(onSelect).not.toHaveBeenCalled();
     act(() => featured?.click());
     expect(onSelect).toHaveBeenCalledWith('featured');
 

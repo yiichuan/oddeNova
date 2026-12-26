@@ -20,9 +20,6 @@ import { useResolvedTheme } from '../../hooks/useAppearance';
    edge twice, which on a light cover read as a hairline drawn round the tile. */
 const TILE_COVER = 'relative isolate aspect-square w-full rounded-[2px]';
 
-/** Two names on one line are a list, and a list is punctuated per language. */
-const CREDIT_SEPARATOR = zh ? '、' : ', ';
-
 interface FeaturedCardProps {
   album: FeaturedAlbum;
   onOpen: () => void;
@@ -80,6 +77,7 @@ export default function FeaturedCard({
   // over the artwork, the veil down its turned edge, the shadow it drops on
   // the shelf — is read from it.
   const room: CoverRoom = useResolvedTheme() === 'light' ? 'paper' : 'space';
+  const separator = zh ? '、' : ', ';
   // The artwork on the sleeve is the first track's: an album's face is its
   // opening record, and a single has nothing else it could be.
   const [cover] = album.tracks;
@@ -180,10 +178,10 @@ export default function FeaturedCard({
         >
           <span className="block truncate text-center font-dm-serif text-[24px] leading-tight text-text-primary">{album.title}</span>
           <span className="mt-1 block truncate text-center text-xs text-text-secondary">
-            {album.originalArtists.join(CREDIT_SEPARATOR)}
+            {album.originalArtists.join(separator)}
           </span>
           <span className="mt-0.5 block truncate text-center text-[11px] text-text-muted">
-            {t('featuredCodedBy')} {album.coders.join(CREDIT_SEPARATOR)}
+            {t('featuredCodedBy')} {album.coders.join(separator)}
           </span>
         </button>
       </FeaturedTiltSurface>

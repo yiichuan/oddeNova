@@ -45,6 +45,8 @@ describe('Vercel API layout', () => {
         source: '/privacy/',
         destination: '/privacy.html',
       },
+      { source: '/explore', destination: '/explore.html' },
+      { source: '/explore/', destination: '/explore.html' },
       {
         source: '/api/kimi/v1/chat/completions',
         destination: '/api/official/v1/chat/completions?provider=kimi',

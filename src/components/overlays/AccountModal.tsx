@@ -40,8 +40,10 @@ export default function AccountModal({
   const [password, setPassword] = useState('');
   const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const [error, setError] = useState(() => oauthErrorKey ? t(oauthErrorKey) : '');
+  const [messageKey, setMessage] = useState('');
+  const [errorKey, setError] = useState<string>(oauthErrorKey ?? '');
+  const error = errorKey && t(errorKey);
+  const message = messageKey && t(messageKey);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -50,7 +52,7 @@ export default function AccountModal({
     try {
       await fn();
     } catch (err) {
-      setError(t(getAuthErrorMessageKey(err)));
+      setError(getAuthErrorMessageKey(err));
     } finally {
       setBusy(false);
     }
@@ -72,14 +74,14 @@ export default function AccountModal({
     if (mode === 'sign-up') {
       if (!password || !passwordConfirmation) return;
       if (password !== passwordConfirmation) {
-        setError(t('passwordsDoNotMatch'));
+        setError('passwordsDoNotMatch');
         return;
       }
       void run(async () => {
         await signUpWithPassword(trimmedEmail, password, zh ? 'zh' : 'en');
         setPassword('');
         setPasswordConfirmation('');
-        setMessage(t('confirmEmailSent'));
+        setMessage('confirmEmailSent');
         setMode('sign-in');
       });
       return;
@@ -87,7 +89,7 @@ export default function AccountModal({
 
     void run(async () => {
       await resetPasswordForEmail(trimmedEmail, zh ? 'zh' : 'en');
-      setMessage(t('passwordResetSent'));
+      setMessage('passwordResetSent');
       setMode('sign-in');
     });
   };
@@ -115,7 +117,7 @@ export default function AccountModal({
   const handlePasswordUpdate = () => {
     if (!password || !passwordConfirmation) return;
     if (password !== passwordConfirmation) {
-      setError(t('passwordsDoNotMatch'));
+      setError('passwordsDoNotMatch');
       return;
     }
     void run(async () => {
