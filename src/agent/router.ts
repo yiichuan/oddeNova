@@ -207,6 +207,8 @@ function decisionFrom(response: RouterResponse): RouterDecision {
 
 const REQUEST_TIMEOUT_MS = 25_000;
 
+const isMaterialRead = (name: string) => name === 'readImage' || name === 'readHumming';
+
 type PreviewLanguage = (language: string | null) => void;
 interface RouterRequestOptions {
   signal?: AbortSignal;
@@ -215,9 +217,11 @@ interface RouterRequestOptions {
 }
 
 // Router can spend seconds finishing a brief after its first field. Only
-// preview a complete header or the leading, closed delegation field. Never
-// search the body, a read tool's arguments or an unfinished tag for a hint.
-function languagePreview(publish: PreviewLanguage, signal: AbortSignal) {
+// preview a complete header or a closed leading field on a language-bearing
+// tool. Material reads also get a parsed fallback before the reader starts.
+function languagePreview(publish: PreviewLanguage, signal: AbortSignal, tools: typeof ROUTER_TOOLS) {
+  const acceptsLanguage = (name: string) => tools.some(({ function: tool }) =>
+    tool.name === name && Array.isArray(tool.parameters.required) && tool.parameters.required.includes('replyLanguage'));
   const limit = 96; // Only inspect the start of the stream, never buffer a whole brief.
   let prefix = '';
   let listening = true;
@@ -235,8 +239,14 @@ function languagePreview(publish: PreviewLanguage, signal: AbortSignal) {
       show(REPLY_LANGUAGE_HEADER.exec(prefix.trimStart())?.[1].trim());
     },
     tool(name: string, args: string) {
-      if (!listening || (name !== 'executeSession' && name !== 'inspectSession')) return;
+      if (!listening || !acceptsLanguage(name)) return;
       show(/^\s*\{\s*"replyLanguage"\s*:\s*"([a-zA-Z0-9-]+)"/.exec(args.slice(0, limit))?.[1]);
+    },
+    material(name: string, args: string) {
+      if (!listening || !isMaterialRead(name) || !acceptsLanguage(name)) return;
+      let input;
+      try { input = JSON.parse(args); } catch { return; }
+      show(input?.replyLanguage);
     },
     close() { listening = false; },
   };
@@ -253,13 +263,15 @@ async function requestRouter<T>(
     signal?.throwIfAborted();
     const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const preview = onLanguagePreview && languagePreview(onLanguagePreview, requestSignal);
+    const preview = onLanguagePreview && languagePreview(onLanguagePreview, requestSignal, tools);
     try {
       const response = await llm.chatWithTools(
         messages, tools, preview?.text, undefined, requestSignal, false, undefined, preview?.tool,
       );
       requestSignal.throwIfAborted();
-      return parse(response);
+      const result = parse(response);
+      for (const call of response.toolCalls) preview?.material(call.name, call.arguments);
+      return result;
     } catch (error) {
       signal?.throwIfAborted();
       onLanguagePreview?.(null);
@@ -357,7 +369,17 @@ export async function routeConversation(
     readImage: sessionContext.images?.length ? options.readImage : undefined,
     readHumming: sessionContext.hummingTakes?.length ? options.readHumming : undefined,
   }, options.locale);
-  const reading = [...tools, ...reader.schemas];
+  // Only Router chooses the language. Keep the shared Session readers unchanged.
+  const reading = [...tools, ...reader.schemas.map(tool => {
+    const { name } = tool.function;
+    if (!isMaterialRead(name) || (name === 'readImage' && !sessionContext.images?.length)) return tool;
+    const parameters = tool.function.parameters as { properties: Record<string, unknown>; required?: string[] };
+    return { ...tool, function: { ...tool.function, parameters: {
+      ...parameters,
+      properties: { replyLanguage, ...parameters.properties },
+      required: ['replyLanguage', ...(parameters.required ?? [])],
+    } } };
+  })];
   const readings: PieceReading[] = [];
   let decision: RouterDecision | undefined;
   // One read asked for past the budget is answered with NO_READS_LEFT; a second fails the turn.

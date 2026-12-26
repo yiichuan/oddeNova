@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { liveStatusLabel } from '../../components/conversation/router-progress-display';
 import type { RunAgentOptions } from '../../agent/loop';
 import type { ConversationTurn } from '../llm';
 import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
@@ -1334,6 +1335,48 @@ describe('Router and Session integration', () => {
     const vision = (content: string) => vi.fn(async () => Response.json({ choices: [{ message: { content } }] }));
     afterEach(() => vi.unstubAllGlobals());
 
+    it('shows the mixed attachment stages while both reads are still pending, before the final decision', async () => {
+      vi.useFakeTimers();
+      try {
+        const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+        const started = Date.now();
+        const stages: [number, string][] = [];
+        let language: string | null = null;
+        const decided = vi.fn();
+        vi.stubGlobal('fetch', async () => {
+          await wait(2000);
+          return vision('Flowers')();
+        });
+        readHummingTakeMock.mockImplementationOnce(async () => {
+          await wait(5000);
+          return humming;
+        });
+        anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { focus: 'Mood', replyLanguage: 'en' }))
+          .mockReturnValueOnce(respond('', 'readHumming', { replyLanguage: 'en' }))
+          .mockReturnValueOnce(respond('', 'executeSession', { ...editTask(), replyLanguage: 'en' }));
+        const turn = runConversationTurn(request('use this picture and humming, do some music', {
+          uiLanguage: 'en', images: [image], humming: hummingRecording(), ownerKey: 'user:me',
+          onLanguagePreview: value => { language = value; },
+          onReplyLanguage: decided,
+          onProgress: event => {
+            if (event.kind === 'router_stage' && (event.stage === 'image' || event.stage === 'humming')) {
+              stages.push([Date.now() - started, liveStatusLabel({ stage: event.stage, replyLanguage: language })]);
+            }
+          },
+        }));
+        await vi.advanceTimersByTimeAsync(6999);
+        expect(decided).not.toHaveBeenCalled();
+        expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+        expect(stages).toEqual([[0, 'Looking at the image…'], [2000, 'Listening to the humming…']]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(decided).toHaveBeenCalledWith('en');
+        await vi.runAllTimersAsync();
+        expect(await turn).toMatchObject({ kind: 'execute', replyLanguage: 'en' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('lets Router read the images for a focus and passes the reading to the user message and the brief', async () => {
       const fetchMock = vision('Bar 1: G4 A4 B4.');
       vi.stubGlobal('fetch', fetchMock);
@@ -1664,7 +1707,7 @@ describe('Router and Session integration', () => {
     try {
       await runConversationTurn(request('What is in this attachment?', { images: [image] }));
       const schema = anthropicStreamMock.mock.calls[0][0].tools.find((tool: { name: string }) => tool.name === 'readImage');
-      expect(Object.keys(schema.input_schema.properties)).toEqual(['focus', 'images']);
+      expect(Object.keys(schema.input_schema.properties)).toEqual(['replyLanguage', 'focus', 'images']);
       expect(send).toHaveBeenCalledOnce();
       expect(send).toHaveBeenCalledWith('/api/official/v1/chat/completions', expect.anything());
     } finally {

@@ -227,6 +227,50 @@ describe('routeConversation readHumming', () => {
     { number: 2, from: 'this message' as const, durationSeconds: 6, read: false },
   ];
 
+  it.each([
+    ['en', '请按图片和哼唱创作', 'zh-CN'],
+    ['zh', 'Use the picture and humming', 'en'],
+    ['en', 'Use my humming. Reply in Japanese.', 'ja'],
+  ] as const)('previews Router’s read language on %s UI for %s without binding the final answer', async (uiLanguage, text, tag) => {
+    const preview = vi.fn();
+    const readHumming = vi.fn(async () => {
+      expect(preview.mock.calls).toEqual([[tag]]);
+      return 'take';
+    });
+    let calls = 0;
+    const llm: LLMCaller = { async chatWithTools(...args) {
+      if (++calls === 2) return { content: 'replyLanguage: fr\nBonjour', toolCalls: [] };
+      const schema = args[1].find(tool => tool.function.name === 'readHumming')!.function.parameters;
+      expect(schema.required).toEqual(['replyLanguage']);
+      expect(Object.keys(schema.properties as object)).toEqual(['replyLanguage', 'takes']);
+      args[7]?.('readHumming', '{"replyLanguage":"' + tag);
+      expect(preview).not.toHaveBeenCalled();
+      const input = JSON.stringify({ replyLanguage: tag, takes: [2] });
+      args[7]?.('readHumming', input);
+      expect(preview.mock.calls).toEqual([[tag]]);
+      return { content: null, toolCalls: [{ id: 'read', name: 'readHumming', arguments: input }] };
+    } };
+    const result = await routeConversation(llm, [], text, { uiLanguage, hasCode: false, hasHumming: true, hummingTakes },
+      { locale: uiLanguage, readHumming, onLanguagePreview: preview });
+    expect(readHumming).toHaveBeenCalledWith([2]);
+    expect(result.replyLanguage).toBe('fr');
+    expect(calls).toBe(2);
+  });
+
+  it.each([undefined, '', 'xx', 'a'.repeat(500), ['en']])('does not guess from the UI or nested data for invalid read tag %j', async tag => {
+    const preview = vi.fn();
+    const { llm, calls } = scriptedLLM([
+      { content: null, toolCalls: [{ id: 'read', name: 'readHumming',
+        arguments: JSON.stringify({ replyLanguage: tag, extra: { replyLanguage: 'zh' } }) }] },
+      { content: 'replyLanguage: ja\nはい', toolCalls: [] },
+    ]);
+    const result = await routeConversation(llm, [], '1', { uiLanguage: 'en', hasCode: false, hasHumming: true, hummingTakes },
+      { readHumming: async () => 'take', onLanguagePreview: preview });
+    expect(preview).not.toHaveBeenCalled();
+    expect(result.replyLanguage).toBe('ja');
+    expect(calls).toHaveLength(2);
+  });
+
   it('offers readHumming only when the conversation has takes and a reader is given', async () => {
     const readHumming = vi.fn();
     const { llm, calls } = scriptedLLM([{ content: 'Hi', toolCalls: [] }, { content: 'Hi', toolCalls: [] }, { content: 'Hi', toolCalls: [] }]);
