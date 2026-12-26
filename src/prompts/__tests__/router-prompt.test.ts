@@ -6,7 +6,7 @@ import { MODEL_BATCH_SEARCH_PROMPT, MODEL_SEARCH_PROMPT, SAMPLE_GUIDE_SEARCH_PRO
 describe('router stepwise composition contract', () => {
   it('lets Router own stepwise pacing and reply mapping', () => {
     expect(ROUTER_PROMPT.en).toContain('Stepwise composition');
-    expect(ROUTER_PROMPT.en).toContain('根据我的心情生成音乐');
+    expect(ROUTER_PROMPT.en).toContain('Generate music based on my mood');
     expect(ROUTER_PROMPT.en).toContain('a bare number selects the option at that position');
     expect(ROUTER_PROMPT.en).toContain('for any stepwise step, set needsSynthesis');
     expect(ROUTER_PROMPT.en).toContain('Every stepwise brief names its step');
@@ -43,11 +43,17 @@ describe('prompt languages', () => {
     ROUTER_PROMPT, ROUTER_RESULT_PROMPT, ROUTER_PROGRESS_PROMPT, SESSION_EXECUTION_PROMPT,
     SAMPLE_GUIDE_SEARCH_PROMPT, MODEL_SEARCH_PROMPT, MODEL_BATCH_SEARCH_PROMPT,
   };
+  it('keeps English routing, progress examples and replies free of Chinese text', () => {
+    for (const prompt of [ROUTER_PROMPT, ROUTER_PROGRESS_PROMPT, ROUTER_RESULT_PROMPT]) {
+      expect(prompt.en).not.toMatch(/\p{Script=Han}/u);
+    }
+  });
+
   const han = (text: string) => text.match(/\p{Script=Han}/gu)?.length ?? 0;
   const latin = (text: string) => text.match(/[a-z]/gi)?.length ?? 0;
 
   it.each(Object.entries(prompts))('%s has a Chinese and an English version', (_, prompt) => {
-    // Code, field and tool names stay Latin in Chinese; quoted examples stay Chinese in English.
+    // Code, field and tool names stay Latin in Chinese.
     expect(han(prompt.zh)).toBeGreaterThan(latin(prompt.zh));
     expect(latin(prompt.en)).toBeGreaterThan(han(prompt.en) * 10);
     // Both versions interpolate the same shared fragments, so neither falls back to the other language.

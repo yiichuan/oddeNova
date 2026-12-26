@@ -11,9 +11,27 @@
     <meta name="robots" content="index, follow" />
     <meta name="application-name" content="oddeNova" />
     <meta name="author" content="oddeNova" />
-    <!-- Keep the browser chrome on the same surface as the default app theme.
-         Runtime theme changes update this value in appearance-preferences. -->
     <meta name="theme-color" content="#F7F7FA" />
+    <!-- Paint the boot screen before the app module arrives. Keep this in sync
+         with mobile-viewport.ts and appearance-preferences.ts. -->
+    <script data-appearance>
+      (() => {
+        let preference = 'system';
+        if (!window.matchMedia('(max-width: 460px)').matches) {
+          try { preference = localStorage.getItem('vibe_theme'); }
+          catch { preference = 'light'; }
+        }
+        const dark = preference === 'dark' ||
+          (preference === 'system' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+        const root = document.documentElement;
+        const color = dark ? '#0D0D0D' : '#F7F7FA';
+        root.dataset.theme = dark ? 'dark' : 'light';
+        root.style.colorScheme = root.dataset.theme;
+        root.style.backgroundColor = color;
+        root.style.setProperty('--browser-chrome-color', color);
+        document.querySelector('meta[name="theme-color"]').content = color;
+      })();
+    </script>
     <link rel="canonical" href="https://www.oddenova.com/" />
 
     <!-- The greeting is the first thing painted in a fresh session and is gone
@@ -87,9 +105,9 @@
          rules, no app CSS. The entry-bar keyframes below sit outside #root, so
          entryLoadingView (src/lib/entry-view.tsx) keeps using them. -->
     <div id="root">
-      <div data-entry-boot data-nosnippet style="height:100dvh;display:grid;place-items:center;background:#0D0D0D">
-        <span aria-hidden="true" style="position:relative;width:120px;height:4px;border-radius:9999px;background:#262626;overflow:hidden">
-          <span style="position:absolute;top:0;left:0;width:40%;height:100%;border-radius:9999px;background:#D9542B;animation:entry-bar 1.2s ease-in-out infinite"></span>
+      <div data-entry-boot data-nosnippet style="height:100dvh;display:grid;place-items:center;background:var(--browser-chrome-color,#0D0D0D)">
+        <span aria-hidden="true" style="position:relative;width:120px;height:4px;border-radius:9999px;background:var(--color-border,#262626);overflow:hidden">
+          <span style="position:absolute;top:0;left:0;width:40%;height:100%;border-radius:9999px;background:var(--color-brand-accent,#D9542B);animation:entry-bar 1.2s ease-in-out infinite"></span>
         </span>
       </div>
     </div>

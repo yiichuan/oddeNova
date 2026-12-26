@@ -1,3 +1,4 @@
+import { parseReplyLanguage } from './reply-language.js';
 import { isImageAttachments } from './image-types.js';
 import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
@@ -73,6 +74,7 @@ const MESSAGE_KEYS = new Set([
   'humming',
   'images',
   'selectedChoice',
+  'replyLanguage',
   'layerNotes',
   'intent',
   'scoreSource',
@@ -272,6 +274,8 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
       && (image.publicUrl === undefined || typeof image.publicUrl === 'string'))) return false;
     if (!isImageAttachments(value.images.map(({ publicUrl: _publicUrl, ...image }) => image))) return false;
   }
+  if (value.replyLanguage !== undefined
+    && (value.role !== 'user' || parseReplyLanguage(value.replyLanguage) !== value.replyLanguage)) return false;
   if (value.selectedChoice !== undefined && value.selectedChoice !== true) return false;
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
@@ -335,6 +339,7 @@ export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage
     content: value.content,
     timestamp: value.timestamp,
     ...(value.images !== undefined ? { images: value.images } : {}),
+    ...(value.replyLanguage ? { replyLanguage: value.replyLanguage } : {}),
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),

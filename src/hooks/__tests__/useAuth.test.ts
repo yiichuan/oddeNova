@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 import { useAuth } from '../useAuth';
+import { imageOwner } from '../../lib/image-owner';
 import { markGoogleOAuthPending } from '../../lib/google-oauth-return';
 
 const authMocks = vi.hoisted(() => ({
@@ -71,6 +72,27 @@ describe('useAuth', () => {
     document.body.innerHTML = '';
     authMocks.listener = undefined;
     vi.clearAllMocks();
+  });
+
+  it('rotates image ownership synchronously and ignores a stale initial auth lookup', async () => {
+    let release!: () => void;
+    authMocks.getCurrentUser.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(null); }));
+    const { root, getHook } = await renderUseAuth();
+    roots.push(root);
+    const first = { user: { id: 'A' } } as Session;
+    act(() => authMocks.listener?.('SIGNED_IN', first));
+    const login = imageOwner().signal;
+    act(() => {
+      authMocks.listener?.('TOKEN_REFRESHED', first);
+      expect(login.aborted).toBe(false);
+      authMocks.listener?.('SIGNED_IN', { user: { id: 'B' } } as Session);
+      expect(login.aborted).toBe(true);
+      authMocks.listener?.('SIGNED_IN', first);
+    });
+    await act(async () => release());
+    expect(imageOwner().uid).toBe('A');
+    expect(imageOwner().signal).not.toBe(login);
+    expect(getHook().user?.id).toBe('A');
   });
 
   it('enters password recovery state for a PASSWORD_RECOVERY session', async () => {

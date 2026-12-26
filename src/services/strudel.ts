@@ -176,8 +176,6 @@ export type StrudelState = {
 
 type StateCallback = (state: StrudelState) => void;
 
-const USER_RESUME_PROMPT = t('clickToResume');
-
 type PageAudioRecoveryTarget = Pick<Window | Document, 'addEventListener' | 'removeEventListener'>;
 
 type PageAudioRecoveryOptions = {
@@ -433,7 +431,7 @@ export class StrudelService {
           this.pendingSeekCycle = null;
           this.notify({ isPlaying: false, isPaused: false });
         },
-        requestUserResume: () => this.notify({ error: USER_RESUME_PROMPT, isPlaying: false, isPaused: false }),
+        requestUserResume: () => this.notify({ error: t('clickToResume'), isPlaying: false, isPaused: false }),
         windowTarget: window,
         documentTarget: document,
       });
@@ -2499,13 +2497,6 @@ function hasNoteVoicingChain(code: string): boolean {
 
 // --- Code validation (no audio engine needed) ---
 
-/** @deprecated Use validateCodeRuntime directly. */
-export async function validateCode(code: string): Promise<{ ok: boolean; error?: string }> {
-  if (!code?.trim()) return { ok: false, error: t('emptyCode') };
-  const result = await validateCodeRuntime(code);
-  return result.ok ? { ok: true } : { ok: false, error: result.error };
-}
-
 export async function validateCodeRuntime(code: string): Promise<ValidationResult> {
   const clean = normalizeCode(stripUIDecorations(code));
   if (!clean.trim()) return { ok: false, error: t('emptyCode'), kind: 'syntax' };
@@ -3120,9 +3111,4 @@ export function validateCodeTranspiler(code: string): { ok: boolean; error?: str
     }
     return { ok: true };
   }
-}
-
-// Legacy export for agent tools compatibility
-export function isInitialized(): boolean {
-  return strudelService.isReady;
 }

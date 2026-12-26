@@ -1,6 +1,6 @@
 import type { CodexModelSettings } from '../../shared/codex-models';
 // The model console (/console): which model each role of the official
-// experience uses in this deployment, and the limits on OpenRouter calls.
+// experience uses in this deployment, and the limits on AI Gateway calls.
 // A model is tested live from the server before it can be saved; a save takes
 // effect within about 30 seconds, with no redeploy.
 
@@ -99,7 +99,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
 
   const providerList = providers.split(',').map(item => item.trim()).filter(Boolean);
   const key = `${model}|${providerList.join(',')}`;
-  const viaOpenRouter = model.startsWith('openrouter:');
+  const viaAiGateway = model.startsWith('gateway:');
   const tested = probe?.key === key && probe.result.ok;
   const savedAlready = entry.source === 'console' ? key === `${entry.model}|${entry.providers.join(',')}` : model === DEFAULT_CHOICE;
 
@@ -107,8 +107,8 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
     setBusy(kind);
     setError(undefined);
     try {
-      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaOpenRouter ? providerList : []) });
-      else onSaved(await consoleApi.setModel(entry.role, model || null, viaOpenRouter ? providerList : []));
+      if (kind === 'test') setProbe({ key, result: await consoleApi.test(entry.role, model, viaAiGateway ? providerList : []) });
+      else onSaved(await consoleApi.setModel(entry.role, model || null, viaAiGateway ? providerList : []));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -151,7 +151,7 @@ function RoleRow({ entry, choices, canSave, onSaved }: {
               <option key={choice.model} value={choice.model}>{choice.label}{choice.note ? ` — ${choice.note}` : ''}</option>
             ))}
           </select>
-          {viaOpenRouter && (
+          {viaAiGateway && (
             <input
               className="w-56 px-2 py-1"
               disabled={!!busy} aria-label={text('上游', 'Upstreams')}
@@ -211,7 +211,7 @@ function LimitsForm({ state, canSave, onSaved }: { state: ConsoleState; canSave:
 
   return (
     <section className="mc-panel">
-      <h2 className="text-base font-semibold">{text('OpenRouter 调用上限', 'OpenRouter limits')}</h2>
+      <h2 className="text-base font-semibold">{text('AI Gateway 调用上限', 'AI Gateway limits')}</h2>
       <p className="mt-1 text-xs text-neutral-500">
         {text('每日额度用完后，文本任务改用 DeepSeek，视觉任务暂停到次日。留空则用环境变量或默认值。',
           'At the daily limit, text calls use DeepSeek and vision calls pause until the next day. Leave blank for the environment or default.')}
@@ -285,7 +285,7 @@ function Dashboard({ state, onSaved }: { state: ConsoleState; onSaved: (next: Co
   const roles = ROLE_ORDER.flatMap(role => state.roles.filter(entry => entry.role === role));
   const services = [
     { name: text('配置存储', 'Settings storage'), detail: 'SUPABASE_SERVICE_ROLE_KEY', ready: state.storeConfigured },
-    { name: 'OpenRouter', detail: 'OPENROUTER_API_KEY', ready: state.openRouterConfigured },
+    { name: 'AI Gateway', detail: 'AI_GATEWAY_API_KEY', ready: state.aiGatewayConfigured },
     { name: text('官方视觉备用', 'Official vision fallback'), detail: roles.find(entry => entry.fallback)?.model, ready: state.officialVisionConfigured },
     { name: text('哼唱音频服务', 'Humming audio'), detail: state.hummingAudio.model, ready: state.hummingAudio.configured },
   ];
@@ -348,7 +348,7 @@ function Dashboard({ state, onSaved }: { state: ConsoleState; onSaved: (next: Co
             </div>
             <footer>
               <p>{text('新模型须通过服务器测试才能保存。保存后约 30 秒内生效，无需重新部署。', 'New models must pass a server test. Saved changes take effect within about 30 seconds without redeployment.')}</p>
-              <p>{text('OpenRouter 仅对已登录用户开放。联网搜索固定使用 DeepSeek。', 'OpenRouter requires sign-in. Web search always uses DeepSeek.')}</p>
+              <p>{text('AI Gateway 仅对已登录用户开放。联网搜索固定使用 DeepSeek。', 'AI Gateway requires sign-in. Web search always uses DeepSeek.')}</p>
             </footer>
           </section>
           {visitedAgent && <div hidden={page !== 'agent'}>

@@ -46,13 +46,9 @@ requests; run `npm test` yourself before a push when a change is broad. A
 commit that fails any of these did not happen — fix and re-commit, don't
 bypass with `--no-verify`.
 
-Eval harness (LLM-in-the-loop scoring of the agent prompts, requires API keys
-in `scripts/eval/.env`):
-
-```bash
-npm run eval          # node --import=tsx/esm scripts/eval/runner.ts
-npm run eval:report
-```
+For prompt comparisons, see [the evaluation guide](scripts/eval/README.md).
+Use `npm run prompt:diff` for an offline comparison. Live evaluations under
+`scripts/eval/real/` require explicit opt-in and may incur API charges.
 
 ## UI changes
 
@@ -132,9 +128,9 @@ Key modules:
   `api/official/v1/chat/completions.ts` (Vercel serverless / Vite dev
   middleware) using a server-side key; a request naming its role
   (`?role=session`) goes to the model `OFFICIAL_<ROLE>_MODEL` sets
-  (`server/official-model-route.ts`), on DeepSeek or OpenRouter; the
+  (`server/official-model-route.ts`), on DeepSeek or AI Gateway; the
   administrators' console at `/console` (`server/model-console.ts`, settings in
-  Supabase) sets the same and the OpenRouter limits, and wins over the
+  Supabase) sets the same and the AI Gateway limits, and wins over the
   variables. Kimi's `/api/kimi/v1/chat/completions`
   route rewrites to that shared Vercel function with the Moonshot provider
   selected; Vite dev middleware handles it locally and forwards the user's

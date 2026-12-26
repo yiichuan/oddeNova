@@ -7,6 +7,8 @@
   "rewrites": [
     {"source": "/privacy", "destination": "/privacy.html"},
     {"source": "/privacy/", "destination": "/privacy.html"},
+    {"source": "/explore", "destination": "/explore.html"},
+    {"source": "/explore/", "destination": "/explore.html"},
     {"source": "/api/kimi/v1/chat/completions", "destination": "/api/official/v1/chat/completions?provider=kimi"},
     {"source": "/api/console", "destination": "/api/official/v1/chat/completions?resource=console"},
     {"source": "/s/:id", "destination": "/api/share-page?id=:id"},

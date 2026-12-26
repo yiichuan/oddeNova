@@ -5,6 +5,7 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
+import { setLanguagePreference } from '../../lib/language-preferences';
 import { t } from '../../lib/i18n';
 import type { OddeNovaImportPayload } from '../../lib/oddenova-import';
 import type { OddeNovaBridgeSnapshot } from '../../lib/oddenova-bridge';
@@ -151,6 +152,56 @@ describe('routed turn recovery', () => {
 
 describe('useSessions', () => {
   const roots: Root[] = [];
+
+  it('localizes only the empty placeholder and keeps a first turn eligible for a title after switching', async () => {
+    setLanguagePreference('zh');
+    const options = { inMemory: true };
+    const { root, getHook, rerender } = await renderUseSessions(options);
+    roots.push(root);
+    try {
+      const original = getHook().currentSession!;
+      expect(original.title).toBe(t('newSessionTitle', 'zh'));
+      setLanguagePreference('en');
+      await rerender(options);
+      expect(getHook().currentDisplayTitle).toBe(t('newSessionTitle', 'en'));
+      expect(getHook().currentSession).toBe(original);
+      act(() => { getHook().addUserMessage('First piece'); });
+      expect(getHook().currentDisplayTitle).toBe('First piece');
+      setLanguagePreference('zh');
+      await rerender(options);
+      expect(getHook().currentDisplayTitle).toBe('First piece');
+    } finally {
+      setLanguagePreference('system');
+    }
+  });
+
+  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first message (%s)', async scenario => {
+    const { root, getHook } = await renderUseSessions({ inMemory: true });
+    roots.push(root);
+    const id = getHook().currentId!;
+    const input = 'try some music';
+    let messageId!: string;
+    act(() => { messageId = getHook().addUserMessage(input).id; });
+    const ref = { sessionId: id, messageId, turnId: 'original' };
+    act(() => getHook().setMessageFindings(ref, { replyLanguage: 'en' }));
+    if (scenario === 'retried') {
+      act(() => getHook().truncateAndEdit(messageId, input));
+      act(() => getHook().setMessageFindings({ ...ref, turnId: 'retry' }, { replyLanguage: 'zh' }));
+    }
+    if (scenario.startsWith('renamed')) act(() => { void getHook().renameSession(id, 'My title'); });
+    if (scenario === 'renamed-back') act(() => { void getHook().renameSession(id, input); });
+    if (scenario === 'edited') act(() => getHook().truncateAndEdit(messageId, 'Different'));
+    act(() => { getHook().addUserMessage('后来改用中文'); });
+    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', 'en'); });
+    expect(getHook().currentSession?.title).toBe(scenario === 'unchanged' ? 'Open Jam' : scenario === 'renamed' ? 'My title' : input);
+  });
+
+  it('discards the previous language on retry and uses each saved turn’s language on interruption', () => {
+    const session = makeSession({ pendingAgentMessageId: 'u',
+      messages: [{ id: 'u', role: 'user', content: 'hello', replyLanguage: 'zh-CN', timestamp: 1 }] });
+    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered', 'zh'));
+    expect(applyTruncateAndEdit(session, 'u', 'hello').messages.at(-1)?.replyLanguage).toBeUndefined();
+  });
 
   it('keeps diagnostic conversations in memory and skips the saved session list', async () => {
     const { root, getHook } = await renderUseSessions({ ownerKey: 'agent-workflow:test', inMemory: true });
@@ -648,6 +699,26 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).not.toHaveBeenCalledWith(behind, 'user:u-1');
     // The write that was on its way up is still on its way up.
     expect(getHook().currentSyncStatus).not.toBe('synced');
+  });
+
+  it('discards an in-flight detail even if the same owner signs back in before the write finishes', async () => {
+    const options = { ownerKey: 'user:u-1' };
+    const { root, getHook, rerender } = await renderUseSessions(options);
+    roots.push(root);
+    let release!: () => void;
+    storageMocks.putSession.mockImplementationOnce(() => new Promise<undefined>(resolve => {
+      release = () => resolve(undefined);
+    }));
+    const incoming = makeSession({ id: 'late-detail', updatedAt: 42 });
+    const pending = getHook().acceptCloudDetail(incoming);
+    await rerender({ ownerKey: 'user:u-2' });
+    await rerender(options);
+    await act(async () => {
+      release();
+      expect(await pending).toBeUndefined();
+    });
+    expect(getHook().sessions.some(item => item.id === incoming.id)).toBe(false);
+    expect(getHook().currentId).not.toBe(incoming.id);
   });
 
   it('can cache a mobile cloud read without changing the active session', async () => {

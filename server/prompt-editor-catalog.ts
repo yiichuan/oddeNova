@@ -80,9 +80,6 @@ export async function promptCatalog(root: string, active: number): Promise<Promp
     ]),
     ...sources('评测、标注与探测', [
       ['server/model-probe.ts', { names: ['PROMPT'] }],
-      ['scripts/eval/agent-runner.ts', { names: ['AGENT_SYSTEM_PROMPT', 'IMPROVISE_SYSTEM_PROMPT'] }],
-      ['scripts/run-agent-testcases.ts', { names: ['AGENT_SYSTEM_PROMPT', 'IMPROVISE_SYSTEM_PROMPT'] }],
-      ['scripts/eval/evaluator.ts', { names: ['SINGLE_JUDGE_PROMPT', 'MULTI_JUDGE_PROMPT'] }],
       ['scripts/eval/real/score-first.eval.ts', { names: ['ABC_GUIDE'], returns: ['composerSystemPrompt'] }],
       ['scripts/eval/real/sound-design-ab.eval.ts', { nestedNames: ['BEFORE_SOUND_DESIGN'] }],
       ['scripts/eval/real/official-route.eval.ts', { names: ['PROMPT'] }],

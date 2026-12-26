@@ -37,12 +37,13 @@ export interface CloudDetailError {
   error: Error;
   retryable: boolean;
   acceptCloudDetail: boolean;
+  cacheFavorite?: boolean;
 }
 
 export interface UseCloudSessionLibraryOptions {
   enabled: boolean;
   ownerId?: string;
-  acceptCloudDetail?: (session: Session) => Promise<unknown>;
+  acceptCloudDetail?: (session: Session) => Promise<Session | undefined>;
   /** The lists as this device last saw them, drawn before the request lands. */
   readCachedSummaries?: () => Promise<CachedSummaries | null>;
   writeCachedSummaries?: (value: CachedSummaries) => void;
@@ -548,29 +549,32 @@ export function useCloudSessionLibrary({
 
   const openSummary = useCallback(async (
     summary: SessionSummary | FavoriteSummary,
-    options: { acceptCloudDetail?: boolean } = {},
+    options: { acceptCloudDetail?: boolean; cacheFavorite?: boolean } = {},
   ): Promise<Session> => {
     if (!enabled || !ownerId) throw new Error('Cloud session library is unavailable');
     const shouldAcceptCloudDetail = options.acceptCloudDetail ?? true;
+    const generation = generationRef.current;
+    const accept = async (detail: Session) => {
+      if (generation !== generationRef.current) throw abortError();
+      const accepted = shouldAcceptCloudDetail && acceptCloudDetail ? await acceptCloudDetail(detail) : detail;
+      if (!accepted || generation !== generationRef.current) throw abortError();
+      return accepted;
+    };
     const cached = detailsRef.current.get(summary.id);
     if (cached?.updatedAt === summary.updatedAt) {
-      if (shouldAcceptCloudDetail) await acceptCloudDetail?.(cached.session);
-      return cached.session;
+      return accept(cached.session);
     }
-
-    const requestKey = `${summary.id}:${summary.updatedAt}`;
-    const existingRequest = detailRequestsRef.current.get(requestKey);
-    if (existingRequest) return existingRequest;
 
     /* A conversation this device has already read is on this device. Where it
        is at least as new as the summary asking for it, nothing about it is
        outstanding and the network has nothing to add — so it opens from here,
        in the time an IndexedDB read takes. */
     const stored = await readCachedDetail?.(summary.id);
+    if (generation !== generationRef.current) throw abortError();
     if (stored && stored.updatedAt >= summary.updatedAt) {
-      rememberDetail(stored);
-      if (shouldAcceptCloudDetail) await acceptCloudDetail?.(stored);
-      return stored;
+      const accepted = await accept(stored);
+      rememberDetail(accepted);
+      return accepted;
     }
 
     /* Behind the summary, but still this conversation. A reader is given it
@@ -579,55 +583,49 @@ export function useCloudSessionLibrary({
        already moved past would make the stale one the working session. */
     if (stored && !shouldAcceptCloudDetail) rememberDetail(stored);
 
-    const generation = generationRef.current;
-    const controller = new AbortController();
-    controllersRef.current.add(controller);
-    setDetailError(null);
-    const request = (async () => {
-      try {
-        const session = await getCloudSession(summary.id, ownerId, controller.signal);
-        if (!scopeIsActive(generation, controller)) throw abortError();
-        if (shouldAcceptCloudDetail) await acceptCloudDetail?.(session);
-        // Accepting a detail into the studio already writes it to this device;
-        // one read for a conversation the studio is not opening does not.
-        else writeCachedDetail?.(session);
-        if (!scopeIsActive(generation, controller)) throw abortError();
-        rememberDetail(session);
-        setDetailError(null);
-        return session;
-      } catch (value) {
-        const error = asError(value);
-        if (!scopeIsActive(generation, controller)) throw error;
-        if (responseStatus(value) === 404) {
-          dispatchHistory({ type: 'remove', id: summary.id });
-          dispatchFavorites({ type: 'remove', id: summary.id });
-          setDetails((previous) => {
-            const next = new Map(previous);
-            next.delete(summary.id);
-            detailsRef.current = next;
-            return next;
-          });
-        }
-        setDetailError({
-          id: summary.id,
-          updatedAt: summary.updatedAt,
-          summary,
-          error,
-          retryable: responseStatus(value) !== 404,
-          acceptCloudDetail: shouldAcceptCloudDetail,
-        });
-        throw error;
-      } finally {
+    // Share only the fetch. A mobile reader never inherits an opener's activation.
+    const requestKey = `${summary.id}:${summary.updatedAt}`;
+    let request = detailRequestsRef.current.get(requestKey);
+    if (!request) {
+      const controller = new AbortController();
+      controllersRef.current.add(controller);
+      setDetailError(null);
+      request = getCloudSession(summary.id, ownerId, controller.signal).finally(() => {
         controllersRef.current.delete(controller);
-      }
-    })();
-    detailRequestsRef.current.set(requestKey, request);
+        if (detailRequestsRef.current.get(requestKey) === request) detailRequestsRef.current.delete(requestKey);
+      });
+      detailRequestsRef.current.set(requestKey, request);
+    }
     try {
-      return await request;
-    } finally {
-      if (detailRequestsRef.current.get(requestKey) === request) {
-        detailRequestsRef.current.delete(requestKey);
+      const accepted = await accept(await request);
+      if (generation !== generationRef.current) throw abortError();
+      if (options.cacheFavorite) writeCachedDetail?.(accepted);
+      rememberDetail(accepted);
+      setDetailError(null);
+      return accepted;
+    } catch (value) {
+      const error = asError(value);
+      if (error.name === 'AbortError' || generation !== generationRef.current) throw error;
+      if (responseStatus(value) === 404) {
+        dispatchHistory({ type: 'remove', id: summary.id });
+        dispatchFavorites({ type: 'remove', id: summary.id });
+        setDetails((previous) => {
+          const next = new Map(previous);
+          next.delete(summary.id);
+          detailsRef.current = next;
+          return next;
+        });
       }
+      setDetailError({
+        id: summary.id,
+        updatedAt: summary.updatedAt,
+        summary,
+        error,
+        retryable: responseStatus(value) !== 404,
+        acceptCloudDetail: shouldAcceptCloudDetail,
+        cacheFavorite: options.cacheFavorite,
+      });
+      throw error;
     }
   }, [
     acceptCloudDetail,
@@ -635,7 +633,6 @@ export function useCloudSessionLibrary({
     ownerId,
     readCachedDetail,
     rememberDetail,
-    scopeIsActive,
     writeCachedDetail,
   ]);
 
@@ -644,6 +641,7 @@ export function useCloudSessionLibrary({
     if (!failed?.retryable) return;
     await openSummary(failed.summary, {
       acceptCloudDetail: failed.acceptCloudDetail,
+      cacheFavorite: failed.cacheFavorite,
     }).then(() => undefined);
   }, [detailError, openSummary]);
 
@@ -765,7 +763,7 @@ export function useCloudSessionLibrary({
     [openSummary],
   );
   const openFavorite = useCallback(
-    (item: FavoriteSummary): Promise<Session> => openSummary(item, { acceptCloudDetail: false }),
+    (item: FavoriteSummary): Promise<Session> => openSummary(item, { acceptCloudDetail: false, cacheFavorite: true }),
     [openSummary],
   );
 

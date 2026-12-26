@@ -4,7 +4,7 @@ import type { UploadShareInput } from '../../services/share';
 import type { ComponentType } from 'react';
 import type { ShareDialogProps } from '../overlays/ShareDialog';
 import { useIsMobile } from '../../hooks/useIsMobile';
-import { BookOpenIcon, ChevronRightIcon, DownloadIcon, GitBranchIcon, MenuIcon, SettingsIcon, ShareIcon, SparkleIcon, UserIcon } from '../icons';
+import { BookOpenIcon, ChevronRightIcon, DownloadIcon, MenuIcon, SettingsIcon, ShareIcon, SparkleIcon, UserIcon } from '../icons';
 import type { Session } from '../../hooks/useSessions';
 import type { ChatMessage } from '../../hooks/useChat';
 import { zh, t } from '../../lib/i18n';
@@ -835,7 +835,7 @@ export default function TopActionBar({
                 className="mobile-menu-item"
               >
                 <span>GitHub</span>
-                <GitBranchIcon size={19} />
+                <span className="primary-nav-github-logo size-[19px]" aria-hidden="true" />
               </a>
             </div>
           </>

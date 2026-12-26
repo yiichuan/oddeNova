@@ -15,7 +15,7 @@ vi.mock('./console-api', () => ({ consoleApi: { state: vi.fn(), test: vi.fn(), s
 
 const state: ConsoleState = {
   environment: 'preview', environmentGroup: 'nonproduction',
-  storeConfigured: true, openRouterConfigured: false, officialVisionConfigured: true,
+  storeConfigured: true, aiGatewayConfigured: false, officialVisionConfigured: true,
   hummingAudio: { model: 'audio', configured: true },
   roles: [
     { role: 'session', model: null, source: 'default', providers: [] },

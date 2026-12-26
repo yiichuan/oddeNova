@@ -1,3 +1,4 @@
+import { AI_GATEWAY_BASE_URL, gatewayKey } from './ai-gateway.js';
 import OpenAI from 'openai';
 import type { WebSearchAttempt, WebSearchResponse } from '../shared/web-reader.js';
 import { getErrorStatus } from '../src/lib/errors.js';
@@ -6,7 +7,7 @@ import { resolveOfficialApiKey } from './official-api-key.js';
 
 const GPT_TIMEOUT_MS = 40_000;
 const DEEPSEEK_TIMEOUT_MS = 30_000;
-const OPENROUTER_RESPONSES_URL = 'https://openrouter.ai/api/v1/responses';
+const AI_GATEWAY_RESPONSES_URL = AI_GATEWAY_BASE_URL + '/responses';
 
 type Outcome = Omit<WebSearchAttempt, 'backend' | 'model' | 'durationMs'>;
 
@@ -23,16 +24,16 @@ export class SearchFailure extends Error {
   }
 }
 
-interface OpenRouterOutput {
+interface GatewayOutput {
   type: string;
   status?: string;
   content?: { type: string; text?: string; annotations?: Parameters<typeof sourcesFrom>[0]['annotations'] }[];
 }
 
-interface OpenRouterSearchResponse {
+interface GatewaySearchResponse {
   status?: string;
   error?: { message?: string };
-  output?: OpenRouterOutput[];
+  output?: GatewayOutput[];
   usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number } };
 }
 
@@ -42,12 +43,12 @@ function primaryFailure(status: number, message = ''): { reason: string; fallbac
     return { reason: 'native_search_unavailable', fallback: true };
   }
   switch (status) {
-    case 401: return { reason: 'openrouter_key_invalid', fallback: false };
-    case 402: return { reason: 'openrouter_balance_insufficient', fallback: false };
-    case 403: return { reason: 'openrouter_search_forbidden', fallback: false };
-    case 408: return { reason: 'openrouter_timeout', fallback: true };
-    case 429: return { reason: 'openrouter_rate_limited', fallback: true };
-    default: return { reason: 'openrouter_request_failed', fallback: status >= 500 };
+    case 401: return { reason: 'gateway_key_invalid', fallback: false };
+    case 402: return { reason: 'gateway_balance_insufficient', fallback: false };
+    case 403: return { reason: 'gateway_search_forbidden', fallback: false };
+    case 408: return { reason: 'gateway_timeout', fallback: true };
+    case 429: return { reason: 'gateway_rate_limited', fallback: true };
+    default: return { reason: 'gateway_request_failed', fallback: status >= 500 };
   }
 }
 
@@ -70,43 +71,43 @@ export async function searchWeb(input: {
   const { query, allowedDomains, signal } = input;
   signal.throwIfAborted();
   const attempts: WebSearchAttempt[] = [];
-  const openRouterKey = process.env.OPENROUTER_API_KEY?.trim();
+  const aiGatewayKey = gatewayKey();
   const model = process.env.OFFICIAL_SEARCH_MODEL?.trim() || 'openai/gpt-5.2';
 
   function gptAttempt(started: number, outcome: Outcome) {
-    attempts.push({ backend: 'openrouter', model, durationMs: Math.round(performance.now() - started), ...outcome });
+    attempts.push({ backend: 'gateway', model, durationMs: Math.round(performance.now() - started), ...outcome });
   }
 
-  if (!openRouterKey) {
-    gptAttempt(performance.now(), { outcome: 'skipped', reason: 'openrouter_key_missing' });
+  if (!aiGatewayKey) {
+    gptAttempt(performance.now(), { outcome: 'skipped', reason: 'gateway_key_missing' });
   } else if (!model.startsWith('openai/')) {
-    throw new SearchFailure(503, 'openrouter_search_model_invalid', attempts);
+    throw new SearchFailure(503, 'gateway_search_model_invalid', attempts);
   } else if (!await input.takePrimaryRequest()) {
-    gptAttempt(performance.now(), { outcome: 'skipped', reason: 'openrouter_search_quota_reached' });
+    gptAttempt(performance.now(), { outcome: 'skipped', reason: 'gateway_search_quota_reached' });
   } else {
     signal.throwIfAborted();
     const started = performance.now();
     const deadline = AbortSignal.timeout(GPT_TIMEOUT_MS);
     const requestSignal = AbortSignal.any([signal, deadline]);
     try {
-      const response = await fetch(OPENROUTER_RESPONSES_URL, {
+      const response = await fetch(AI_GATEWAY_RESPONSES_URL, {
         method: 'POST',
         signal: requestSignal,
-        headers: { Authorization: `Bearer ${openRouterKey}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${aiGatewayKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model,
-          provider: { only: ['openai'], allow_fallbacks: false },
+          providerOptions: { gateway: { only: ['openai'] } },
           input: [{ role: 'developer', content: SEARCH_PROMPT }, { role: 'user', content: query }],
-          tools: [{ type: 'openrouter:web_search', parameters: {
-            engine: 'native',
-            ...(allowedDomains.length && { allowed_domains: allowedDomains }),
-          } }],
+          tools: [{
+            type: 'web_search',
+            ...(allowedDomains.length && { filters: { allowed_domains: allowedDomains } }),
+          }],
           tool_choice: 'required',
           max_output_tokens: 2_000,
           reasoning: { effort: 'low' },
         }),
       });
-      const body = await response.json().catch(() => null) as OpenRouterSearchResponse | null;
+      const body = await response.json().catch(() => null) as GatewaySearchResponse | null;
       requestSignal.throwIfAborted();
       if (!response.ok) {
         const failure = primaryFailure(response.status, body?.error?.message);
@@ -129,13 +130,13 @@ export async function searchWeb(input: {
           gptAttempt(started, { outcome: 'completed', usage });
           return { result: { query, answer, sources }, attempts };
         }
-        gptAttempt(started, { outcome: 'failed', reason: 'openrouter_search_not_completed', usage });
+        gptAttempt(started, { outcome: 'failed', reason: 'gateway_search_not_completed', usage });
       }
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof SearchFailure) throw error;
       if (!deadline.aborted && !(error instanceof TypeError)) throw error;
-      gptAttempt(started, { outcome: 'failed', reason: deadline.aborted ? 'openrouter_timeout' : 'openrouter_connection_failed' });
+      gptAttempt(started, { outcome: 'failed', reason: deadline.aborted ? 'gateway_timeout' : 'gateway_connection_failed' });
     }
   }
 

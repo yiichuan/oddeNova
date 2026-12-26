@@ -1,7 +1,7 @@
-// The official route to OpenRouter, live: the app's own OpenAI-protocol caller
+// The official route to AI Gateway, live: the app's own OpenAI-protocol caller
 // (role, token, reasoning pieces put back together and sent back) through the
-// official proxy handler (role → model, request rewritten) to OpenRouter, over
-// several rounds of tool calls. Only sign-in is stubbed.
+// official proxy handler (role → model, request rewritten) to AI Gateway, over
+// several rounds of tool calls. Sign-in and the console database are stubbed.
 //
 //   EVAL_REAL=1 npx vitest run --config vitest.eval.config.ts scripts/eval/real/official-route.eval.ts
 //   EVAL_MODELS=anthropic/claude-fable-5.2,moonshotai/kimi-k3.1-pro to pick models
@@ -9,6 +9,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { EnvHttpProxyAgent } from 'undici';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { ChatMsg } from '../../../src/agent/loop';
 
@@ -20,8 +21,8 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
-const enabled = process.env.EVAL_REAL === '1' && Boolean(process.env.OPENROUTER_API_KEY);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(process.env.AI_GATEWAY_API_KEY);
 const MODELS = process.env.EVAL_MODELS?.split(',').map(item => item.trim()) ?? [
   'anthropic/claude-fable-5.2', 'google/gemini-4-carbon', 'openai/gpt-6.2-sol', 'moonshotai/kimi-k3.1-pro', 'deepseek/deepseek-v4.1-flash',
 ];
@@ -29,6 +30,11 @@ const MODELS = process.env.EVAL_MODELS?.split(',').map(item => item.trim()) ?? [
 vi.mock('../../../server/session-utils', () => ({
   requireAuthUser: async () => ({ id: 'live-test-user' }),
   authenticateUser: async () => null,
+}));
+vi.mock('../../../server/console-store', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../server/console-store')>(),
+  readConsoleSettings: async () => ({ models: {} }),
+  takeAiGatewayRequest: async () => true,
 }));
 vi.mock('../../../src/services/auth-service', () => ({ getAccessToken: async () => 'live-test-token' }));
 vi.mock('../../../src/services/llm-config', async importOriginal => ({
@@ -67,13 +73,14 @@ vi.mock('openai', async importOriginal => {
   return { ...real, default: ProxiedOpenAI };
 });
 
-// What reached OpenRouter, to check the rewrite.
+// What reached AI Gateway, to check the rewrite.
 const upstream: Record<string, unknown>[] = [];
 const realFetch = globalThis.fetch;
+const dispatcher = new EnvHttpProxyAgent();
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-  if (url.startsWith('https://openrouter.ai/')) upstream.push(JSON.parse(String(init?.body)));
-  return realFetch(input, init);
+  if (url.startsWith('https://ai-gateway.vercel.sh/')) upstream.push(JSON.parse(String(init?.body)));
+  return realFetch(input, { ...init, dispatcher } as RequestInit);
 }) as typeof fetch;
 
 const CHORDS: Record<string, string> = { '1': 'Fmaj7', '2': 'Em7', '3': 'Dm9', '4': 'G13' };
@@ -91,7 +98,7 @@ const PROMPT = 'You are arranging a 4-bar progression. Look up the chord of each
 interface Round { reasoning: number; details: string; signed: boolean; tools: string; echoed: number }
 
 async function session(model: string) {
-  process.env.OFFICIAL_SESSION_MODEL = `openrouter:${model}`;
+  process.env.OFFICIAL_SESSION_MODEL = `gateway:${model}`;
   const { getActiveLLMCaller, resetClient } = await import('../../../src/services/llm');
   resetClient();
   const llm = getActiveLLMCaller({ role: 'session' });
@@ -128,7 +135,7 @@ async function session(model: string) {
   return { answer: '(no answer in 8 rounds)', rounds, requests: upstream.slice(start) };
 }
 
-describe.skipIf(!enabled)('official route to OpenRouter, live', () => {
+describe.skipIf(!enabled)('official route to AI Gateway, live', () => {
   it('runs a multi-round tool session on each model through the proxy', async () => {
     const lines: string[] = [];
     const outcomes: Record<string, boolean> = {};
@@ -143,7 +150,7 @@ describe.skipIf(!enabled)('official route to OpenRouter, live', () => {
         const echoedEveryRound = rounds.every((round, index) => !returned || index === 0 || round.echoed >= Math.min(index, rounds.slice(0, index).filter(r => r.details !== '—').length));
         outcomes[model] = rewritten && allChords && echoedEveryRound;
         lines.push(`## ${model} ${outcomes[model] ? '✅' : '❌'}`, '',
-          `- 发给 OpenRouter 的请求：model=${String(first.model)}，reasoning=${JSON.stringify(first.reasoning)}，改写正确=${rewritten}`,
+          `- 发给 AI Gateway 的请求：model=${String(first.model)}，reasoning=${JSON.stringify(first.reasoning)}，改写正确=${rewritten}`,
           `- 最终回答含 4 个和弦：${allChords}`, `- 回答：${answer.replace(/\s+/g, ' ').slice(0, 300)}`, '',
           '| 轮 | 显示的思考字数 | reasoning_details 类型 | 带签名/加密 | 工具调用 | 本轮请求里带回的 reasoning_details 条数 |', '|---|---|---|---|---|---|',
           ...rounds.map((round, index) => `| ${index + 1} | ${round.reasoning} | ${round.details} | ${round.signed ? '是' : '否'} | ${round.tools} | ${round.echoed} |`), '');
@@ -154,8 +161,8 @@ describe.skipIf(!enabled)('official route to OpenRouter, live', () => {
     }
     const out = path.resolve('scripts/eval/real/official-route/out');
     fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, 'report.md'), ['# 官方代理 → OpenRouter 实测', '', ...lines].join('\n'));
+    fs.writeFileSync(path.join(out, 'report.md'), ['# 官方代理 → AI Gateway 实测', '', ...lines].join('\n'));
     console.log(JSON.stringify(outcomes, null, 2));
-    expect(Object.keys(outcomes).length).toBe(MODELS.length);
+    expect(outcomes).toEqual(Object.fromEntries(MODELS.map(model => [model, true])));
   });
 });

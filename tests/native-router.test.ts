@@ -79,7 +79,7 @@ it.each([true, false])('retries a flat decision on the server with scoped feedba
   const server = new NativeRouter(async () => ({ engine: 'codex' }), async (_thread, wake) => {
     calls.push(wake);
     const text = JSON.stringify({ name: 'executeSession', ...(corrected && calls.length === 2
-      ? { arguments: args } : { ...args, instruction: 'untrusted-output' }) });
+      ? { arguments: { replyLanguage: 'en', ...args } } : { ...args, instruction: 'untrusted-output' }) });
     return text;
   });
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
@@ -93,7 +93,7 @@ it.each([true, false])('retries a flat decision on the server with scoped feedba
     const router = createStudioRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'piano', signal, current: { code: '' } });
     const result = routeConversation(router('decision'), [], 'piano', { hasCode: false, hasHumming: true,
       hummingTakes: [{ number: 1, from: 'this message', durationSeconds: 7, read: false }] }, { signal, readHumming });
-    if (corrected) await expect(result).resolves.toMatchObject({ kind: 'execute', task: args });
+    if (corrected) await expect(result).resolves.toMatchObject({ kind: 'execute', replyLanguage: 'en', task: args });
     else await expect(result).rejects.toThrow('decision_invalid');
     expect(fetch).toHaveBeenCalledOnce();
     expect(readHumming).not.toHaveBeenCalled();
@@ -112,7 +112,7 @@ it('carries decisions, live events and a receipt over the Router endpoint in one
   const row = JSON.stringify([{ index: 0, title: '鼓点', detail: '第二拍回应。' }]);
   vi.spyOn(service, 'wakeRouter').mockImplementation(async (wake, _signal, delta) => {
     events.push(wake);
-    if (wake.phase === 'decision') return JSON.stringify({ name: 'executeSession', arguments: { instruction: 'write drums', needsSynthesis: true } });
+    if (wake.phase === 'decision') return JSON.stringify({ name: 'executeSession', arguments: { replyLanguage: 'zh', instruction: 'write drums', needsSynthesis: true } });
     const text = wake.phase === 'progress' ? row : '完成了';
     delta(text);
     return text;

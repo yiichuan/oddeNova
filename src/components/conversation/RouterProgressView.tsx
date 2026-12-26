@@ -3,7 +3,8 @@ import { useState, type ReactNode } from 'react';
 import { ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
 import { musicCommentary, readableMusicDetail } from '../../lib/codex-progress';
-import { t, zh } from '../../lib/i18n';
+import { zh } from '../../lib/i18n';
+import { turnStatus } from '../../lib/turn-status';
 import { ChevronRightIcon } from '../icons';
 import { handleExternalLinkClick } from '../../lib/open-external';
 import { MusicText } from './music-text';
@@ -122,7 +123,9 @@ function ProgressSummary({ text }: { text: string }) {
   ) : null;
 }
 
-function ProgressList({ kind, label, entries }: { kind: string; label: string; entries: RouterProgress[] }) {
+function ProgressList({ kind, label, entries, replyLanguage }: {
+  kind: string; label: string; entries: RouterProgress[]; replyLanguage?: string | null;
+}) {
   const disclosure = (
     <Disclosure kind={kind} label={label}>
       <ul className={`${detailClass} space-y-2`}>
@@ -148,25 +151,26 @@ function ProgressList({ kind, label, entries }: { kind: string; label: string; e
     </Disclosure>
   );
   if (kind === 'completion') return disclosure;
-  const summaries = [...new Set(entries.filter(e => e.kind === 'operation').map(e => e.summary || e.title))]
-    .map(text => /[.!?。！？]$/.test(text) ? text : text + (zh ? '。' : '.'));
-  return <div>{disclosure}<ProgressSummary text={summaries.join(zh ? '' : ' ')} /></div>;
+  const eastAsian = replyLanguage ? ['zh', 'ja'].includes(replyLanguage.split('-')[0]) : zh;
+  const summaries = [...new Set(entries.filter(entry => entry.kind === 'operation').map(entry => entry.summary || entry.title))]
+    .map(text => /[.!?。！？]$/.test(text) ? text : text + (eastAsian ? '。' : '.'));
+  return <div>{disclosure}<ProgressSummary text={summaries.join(eastAsian ? '' : ' ')} /></div>;
 }
 
-export function MusicGroup({ kind, entries, live = false, formatDuration }: {
-  kind: MusicSection; entries: RouterProgress[]; live?: boolean; formatDuration?: (seconds: number) => string;
+export function MusicGroup({ kind, entries, live = false, formatDuration, replyLanguage }: {
+  replyLanguage?: string | null; kind: MusicSection; entries: RouterProgress[]; live?: boolean; formatDuration?: (seconds: number) => string;
 }) {
   const last = entries.at(-1);
   if (!last) return null;
   if (kind === 'strategy') {
     const seconds = routerStrategySeconds(last);
     const detail = entries.map(e => e.detail).filter(Boolean).join('\n\n');
-    return <RouterProgressView entry={{ ...last, detail, summary: last.summary || (entries.length > 1 ? last.detail : undefined) }} live={live}
+    return <RouterProgressView replyLanguage={replyLanguage} entry={{ ...last, detail, summary: last.summary || (entries.length > 1 ? last.detail : undefined) }} live={live}
       durationLabel={seconds === undefined ? undefined : formatDuration?.(seconds)} />;
   }
-  if (kind !== 'review') return <ProgressList kind={kind} entries={entries}
-    label={t(kind === 'completion' ? 'routerCompletion' : 'routerArrangement')} />;
-  const label = t('routerReview');
+  if (kind !== 'review') return <ProgressList replyLanguage={replyLanguage} kind={kind} entries={entries}
+    label={turnStatus(kind === 'completion' ? 'routerCompletion' : 'routerArrangement', replyLanguage)} />;
+  const label = turnStatus('routerReview', replyLanguage);
   const feedback = entries.findLast(e => e.toolAction === 'nova-review-feedback');
   const summary = feedback?.summary || feedback?.detail || '';
   return <div data-music-group={kind}>
@@ -196,7 +200,8 @@ export function MusicGroup({ kind, entries, live = false, formatDuration }: {
   </div>;
 }
 
-export default function RouterProgressView({ entry, live = false, durationLabel }: {
+export default function RouterProgressView({ entry, live = false, durationLabel, replyLanguage }: {
+  replyLanguage?: string | null;
   entry: RouterProgress;
   live?: boolean;
   durationLabel?: string;
@@ -208,7 +213,7 @@ export default function RouterProgressView({ entry, live = false, durationLabel 
   }
   const plain = entry.kind === 'plan' || entry.kind === 'operation';
   const strategy = entry.kind === 'strategy';
-  const label = strategy ? [t('reasoningTitle'), durationLabel].filter(Boolean).join(' · ') : entry.title;
+  const label = strategy ? [turnStatus('reasoningTitle', replyLanguage), durationLabel].filter(Boolean).join(' · ') : entry.title;
   const detail = readableMusicDetail(entry.toolAction, entry.detail ?? '');
   const toolText = entry.kind === 'tool' ? [detail, entry.application].filter(Boolean).join(' ') : '';
   if (plain) {
@@ -271,7 +276,8 @@ function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live
   );
 }
 
-export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize }: {
+export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize, replyLanguage }: {
+  replyLanguage?: string;
   id: string;
   duration?: string;
   expanded: boolean;
@@ -282,7 +288,7 @@ export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize
     <div className="px-2">
       <button type="button" data-action-process-toggle={id} aria-expanded={expanded} onClick={onToggle}
         className="flex items-center gap-1.5 text-sm text-text-secondary/60 hover:text-text-secondary transition-colors [@media(max-width:460px)]:text-base">
-        <span>{t('actionsTitle')}</span>
+        <span>{turnStatus('actionsTitle', replyLanguage)}</span>
         {duration && <span>· {duration}</span>}
         <ChevronRightIcon size={markSize}
           className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`} />
@@ -301,12 +307,13 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
   formatDuration: (seconds: number) => string;
   renderNarration: (content: string) => ReactNode;
 }) {
+  const { replyLanguage } = process;
   const { rows, completion } = musicGroups(process.entries);
   return (
     <div className="animate-fade-in" style={{
       marginBlockEnd: expanded ? 'var(--spacing-action-expanded-content-gap)' : 'var(--spacing-action-divider-to-body)',
     }}>
-      <ActionProcessHeader id={id} duration={formatDuration(process.seconds)} expanded={expanded}
+      <ActionProcessHeader id={id} replyLanguage={replyLanguage} duration={formatDuration(process.seconds)} expanded={expanded}
         markSize={markSize} onToggle={onToggle} />
       {expanded && (
         <div className="mt-3 space-y-5">
@@ -316,12 +323,12 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
             </div>;
             const group = rows.get(id);
             if (group === null || group?.kind === 'completion') return null;
-            if (group) return <MusicGroup key={id} {...group} formatDuration={formatDuration} />;
+            if (group) return <MusicGroup key={id} {...group} replyLanguage={replyLanguage} formatDuration={formatDuration} />;
             const seconds = routerStrategySeconds(entry);
-            return <RouterProgressView key={id} entry={entry}
+            return <RouterProgressView key={id} entry={entry} replyLanguage={replyLanguage}
               durationLabel={seconds === undefined ? undefined : formatDuration(seconds)} />;
           })}
-          {completion.length > 0 && <ProgressList kind="completion" label={t('routerCompletion')} entries={completion} />}
+          {completion.length > 0 && <ProgressList kind="completion" replyLanguage={replyLanguage} label={turnStatus('routerCompletion', replyLanguage)} entries={completion} />}
         </div>
       )}
     </div>

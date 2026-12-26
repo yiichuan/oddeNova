@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { pickSuggestions } from '../services/daily-suggestions';
-import { STATIC_SUGGESTIONS } from '../services/suggestions';
+import { staticSuggestions } from '../services/suggestions';
 
 type Persisted = { forCode: string; items: string[] };
 type SuggestionSource = 'default' | 'persisted' | 'commit';
@@ -26,7 +26,7 @@ function defaultState(defaults: string[] | undefined, currentCode: string): Sugg
     source: 'default',
     items: currentCode.trim().length > 0
       ? []
-      : pickSuggestions(defaults?.length ? defaults : STATIC_SUGGESTIONS, MAX_SUGGESTIONS),
+      : pickSuggestions(defaults?.length ? defaults : staticSuggestions(), MAX_SUGGESTIONS),
   };
 }
 
@@ -69,7 +69,8 @@ export function useSuggestions(opts: {
   /** Called with fresh suggestions + the code they were generated for, so the caller can persist them. */
   onSuggestions?: (items: string[], forCode: string) => void;
 }) {
-  const { key, currentCode, defaults, commitSuggestions, persisted, onSuggestions } = opts;
+  const { key, currentCode, commitSuggestions, persisted, onSuggestions } = opts;
+  const defaults = opts.defaults?.length ? opts.defaults : staticSuggestions();
   const [state, setState] = useState<SuggestionState>(
     () => initialState(persisted, currentCode, defaults),
   );

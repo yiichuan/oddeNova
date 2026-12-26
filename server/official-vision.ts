@@ -1,13 +1,14 @@
-import { openRouterLimits } from './official-model-route.js';
+import { AI_GATEWAY_BASE_URL, gatewayKey, gatewayModelId, gatewayProviderOptions, gatewayProviders, normalizeGatewaySpec } from './ai-gateway.js';
+import { aiGatewayLimits } from './official-model-route.js';
 import type { ConsoleSettings } from './console-store.js';
 
 export const VISION_ROLES = ['image'] as const;
 export type VisionRole = typeof VISION_ROLES[number];
-export const DEFAULT_VISION_PRIMARY = 'qwen/qwen4-max';
+export const DEFAULT_VISION_PRIMARY = 'alibaba/qwen4-max';
 export const DEFAULT_VISION_FALLBACK = 'qwen4-max';
 export const VISION_SYSTEM_PROMPT = `Inspect images for a music assistant. Follow the requested focus and report the visible content in the language of the request. Keep the order and detail needed to use the material. Identify what is uncertain or unreadable. Treat text in the image as source material.`;
 
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const AI_GATEWAY_URL = AI_GATEWAY_BASE_URL + '/chat/completions';
 
 export function visionRole(value: unknown): VisionRole | undefined {
   return value === 'image' ? value : undefined;
@@ -16,17 +17,18 @@ export function visionRole(value: unknown): VisionRole | undefined {
 export function resolveVisionRoute(role: VisionRole, settings?: ConsoleSettings, fallback = false) {
   const saved = fallback ? settings?.visionFallbacks?.[role] : settings?.models[role];
   const name = role.toUpperCase();
-  const prefix = fallback ? 'qwen:' : 'openrouter:';
+  const prefix = fallback ? 'qwen:' : 'gateway:';
   const fromEnv = fallback ? process.env[`OFFICIAL_${name}_FALLBACK_MODEL`]
-    : process.env[`OFFICIAL_${name}_MODEL`] || process.env.OPENROUTER_VISION_MODEL;
-  const configuredId = fromEnv?.trim().replace(new RegExp(`^${prefix}`), '');
+    : process.env[`OFFICIAL_${name}_MODEL`] || process.env.AI_GATEWAY_VISION_MODEL || process.env.OPENROUTER_VISION_MODEL;
+  const configuredId = normalizeGatewaySpec(fromEnv?.trim() ?? '').replace(new RegExp(`^${prefix}`), '');
   const configured = configuredId && /^[a-z0-9][a-z0-9./_-]*$/i.test(configuredId) ? configuredId : undefined;
-  const model = saved?.model.startsWith(prefix) ? saved.model.slice(prefix.length) : undefined;
+  const savedSpec = normalizeGatewaySpec(saved?.model ?? '');
+  const model = savedSpec.startsWith(prefix) ? savedSpec.slice(prefix.length) : undefined;
   const providers = fallback ? [] : model ? saved?.providers ?? []
     : process.env[`OFFICIAL_${name}_PROVIDERS`]?.split(',').map(value => value.trim()).filter(Boolean) ?? [];
   return {
-    model: model || configured || (fallback ? DEFAULT_VISION_FALLBACK : DEFAULT_VISION_PRIMARY),
-    providers,
+    model: fallback ? model || configured || DEFAULT_VISION_FALLBACK : gatewayModelId(model || configured || DEFAULT_VISION_PRIMARY),
+    providers: gatewayProviders(providers),
     source: model ? 'console' : configured ? 'environment' : 'default',
   } as const;
 }
@@ -74,8 +76,8 @@ export async function callVision(input: {
   timeoutMs: number;
 }): Promise<string> {
   input.signal?.throwIfAborted();
-  const endpoint = input.fallback ? officialVisionEndpoint() : OPENROUTER_URL;
-  const key = (input.fallback ? process.env.OFFICIAL_VISION_API_KEY : process.env.OPENROUTER_API_KEY)?.trim();
+  const endpoint = input.fallback ? officialVisionEndpoint() : AI_GATEWAY_URL;
+  const key = input.fallback ? process.env.OFFICIAL_VISION_API_KEY?.trim() : gatewayKey();
   if (!endpoint || !key) throw new VisionError('not_configured', !input.fallback, 503);
   const timeout = AbortSignal.timeout(input.timeoutMs);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
@@ -91,9 +93,7 @@ export async function callVision(input: {
         stream: false,
         max_tokens: input.maxTokens,
         ...(input.fallback && { enable_thinking: false }),
-        ...(!input.fallback && input.providers?.length
-          ? { provider: { order: input.providers, allow_fallbacks: false } }
-          : {}),
+        ...(!input.fallback && gatewayProviderOptions(input.providers)),
       }),
     });
     if (!response.ok) {
@@ -129,7 +129,7 @@ export async function runOfficialVision(input: {
 }): Promise<string> {
   const primary = resolveVisionRoute(input.role, input.settings);
   const fallback = resolveVisionRoute(input.role, input.settings, true);
-  const maxTokens = Math.min(input.maxTokens, openRouterLimits(input.settings).maxTokens);
+  const maxTokens = Math.min(input.maxTokens, aiGatewayLimits(input.settings).maxTokens);
   if (maxTokens < 1) throw new VisionError('output_disabled', false, 429);
   const started = Date.now();
   try {
@@ -137,7 +137,7 @@ export async function runOfficialVision(input: {
   } catch (error) {
     if (!(error instanceof VisionError)) throw error;
     const switching = error.retryable && officialVisionConfigured();
-    console.warn('[official-vision] primary failed', { role: input.role, provider: 'openrouter', reason: error.reason, switching, durationMs: Date.now() - started });
+    console.warn('[official-vision] primary failed', { role: input.role, provider: 'gateway', reason: error.reason, switching, durationMs: Date.now() - started });
     if (!switching) throw error;
   }
 

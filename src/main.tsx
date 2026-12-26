@@ -8,7 +8,7 @@ import { emitTelemetry } from './lib/telemetry';
 import { installAppErrorTelemetry } from './lib/app-error-telemetry';
 import { initializeAnalytics } from './lib/analytics';
 import { cloudCodex, isCodexMode } from './lib/codex-mode';
-import { zh } from './lib/i18n';
+import { subscribeLanguage, zh } from './lib/language-preferences';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
 import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
 
@@ -17,6 +17,8 @@ import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-vi
 // has never picked an editor theme of their own.
 loadAppearancePreferences()
 loadEditorPreferences()
+const unsubscribeLanguage = subscribeLanguage();
+if (import.meta.hot) import.meta.hot.dispose(unsubscribeLanguage);
 consumeOddeNovaBridgeBootstrapHash()
 const localCodexEnvironment = import.meta.env.DEV && isLoopbackHost(window.location.hostname)
   && [CODEX_ENVIRONMENT_PATH, CODEX_ENVIRONMENT_PATH + '/'].includes(window.location.pathname);

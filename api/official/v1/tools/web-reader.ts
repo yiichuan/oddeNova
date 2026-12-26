@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { authenticateUser } from '../../../../server/session-utils.js';
 import { readWebImage, readWebPage, WebReaderError } from '../../../../server/web-reader.js';
-import { readConsoleSettings, takeOpenRouterRequest } from '../../../../server/console-store.js';
-import { openRouterLimits } from '../../../../server/official-model-route.js';
+import { readConsoleSettings, takeAiGatewayRequest } from '../../../../server/console-store.js';
+import { aiGatewayLimits } from '../../../../server/official-model-route.js';
 import { searchWeb, SearchFailure } from '../../../../server/web-search.js';
 import { normalizeWebUrl, searchDomains } from '../../../../shared/web-reader.js';
 import { VisionError } from '../../../../server/official-vision.js';
@@ -76,7 +76,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         takePrimaryRequest: async () => {
           const settings = await readConsoleSettings().catch(() => undefined);
           cancel.signal.throwIfAborted();
-          return takeOpenRouterRequest(auth.user.id, openRouterLimits(settings).dailyRequests);
+          return takeAiGatewayRequest(auth.user.id, aiGatewayLimits(settings).dailyRequests);
         },
       });
       if (!cancel.signal.aborted) send(200, found);
@@ -97,7 +97,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const focus = text(body.focus, 1200);
       if (!focus) return send(400, { code: 'missing_focus' });
       const settings = await readConsoleSettings().catch(() => undefined);
-      if (!await takeOpenRouterRequest(auth.user.id, openRouterLimits(settings).dailyRequests)) {
+      if (!await takeAiGatewayRequest(auth.user.id, aiGatewayLimits(settings).dailyRequests)) {
         return send(429, { code: 'vision_limit_reached' });
       }
       const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]);

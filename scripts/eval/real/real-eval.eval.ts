@@ -3,10 +3,10 @@
 //
 //   EVAL_REAL=1 npm run eval:real
 //
-// Environment (scripts/eval/.env is read; OPENROUTER_API_KEY also from .env.local):
-//   EVAL_API_KEY / OPENROUTER_API_KEY   key for an OpenAI-compatible endpoint
-//   EVAL_BASE_URL   default https://openrouter.ai/api/v1
-//   EVAL_MODEL      default deepseek/deepseek-chat
+// Environment (scripts/eval/.env is read; AI_GATEWAY_API_KEY also from .env.local):
+//   EVAL_API_KEY / AI_GATEWAY_API_KEY   key for an OpenAI-compatible endpoint
+//   EVAL_BASE_URL   default https://ai-gateway.vercel.sh/v1
+//   EVAL_MODEL      default deepseek/deepseek-v4.1-flash
 //   EVAL_VERSIONS   default v29,v30
 //   EVAL_CASES      default TC-001,TC-004,TC-006,TC-013,...,TC-018
 //   EVAL_LABEL      report name, default real-<date>
@@ -38,11 +38,11 @@ function readEnv(file: string, keys?: string[]) {
   }
 }
 readEnv(path.resolve('scripts/eval/.env'));
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
-const apiKey = process.env.EVAL_API_KEY || process.env.OPENROUTER_API_KEY || '';
-const baseUrl = process.env.EVAL_BASE_URL || 'https://openrouter.ai/api/v1';
-const model = process.env.EVAL_MODEL || 'deepseek/deepseek-chat';
+const apiKey = process.env.EVAL_API_KEY || process.env.AI_GATEWAY_API_KEY || '';
+const baseUrl = process.env.EVAL_BASE_URL || 'https://ai-gateway.vercel.sh/v1';
+const model = process.env.EVAL_MODEL || 'deepseek/deepseek-v4.1-flash';
 const versions = (process.env.EVAL_VERSIONS || 'v29,v30').split(',').map(v => v.trim()).filter(Boolean);
 const caseIds = (process.env.EVAL_CASES || 'TC-001,TC-004,TC-006,TC-013,TC-014,TC-015,TC-016,TC-017,TC-018')
   .split(',').map(id => id.trim());

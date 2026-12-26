@@ -1,8 +1,5 @@
-export function isZh(): boolean {
-  try { return navigator.language.startsWith('zh'); } catch { return false; }
-}
-
-export const zh: boolean = isZh();
+import { zh } from './language-preferences';
+export { isZh, zh } from './language-preferences';
 
 /**
  * The Favorites page's empty line, 中文, named rather than inlined below.
@@ -50,6 +47,8 @@ export const FEATURED_OPENED_INTRO_ZH =
 export const ONBOARDING_PRACTICE_INTRO_ZH = '这是 oddeNova 的默认印象曲，也是你的练习作品。跟着指引，先听一听，再试着改变它。';
 
 const S: Record<string, readonly [string, string]> = {
+  chatImageOwnerChanged: ['账号已切换，请重新添加图片', 'Account changed. Please add the images again.'],
+  chatStorageUnavailable: ['无法保存消息，请检查本地存储后重试', 'Could not save the message. Check local storage and try again.'],
   // Common
   cancel:       ['取消', 'Cancel'],
   close:        ['关闭', 'Close'],
@@ -86,6 +85,7 @@ const S: Record<string, readonly [string, string]> = {
 
   // Primary navigation
   primaryNavigation: ['一级菜单', 'Primary navigation'],
+  switchLanguage: ['切换至 English', 'Switch to 简体中文'],
   navHome:       ['工作室', 'Studio'],
   navFeatured:   ['精选', 'Featured'],
   navFavorites:  ['收藏', 'Favorites'],
@@ -276,7 +276,7 @@ const S: Record<string, readonly [string, string]> = {
   readScore:      ['读取当前曲谱', 'Read current score'],
   validateCode:   ['校验代码', 'Validate code'],
   commitAndPlay:  ['提交并播放', 'Commit and play'],
-  searchingSamples: ['正在搜索音色…', 'Searching sounds…'],
+  searchingSamples: ['正在搜索音色…', 'Searching for sounds…'],
   runningTool: ['正在处理…', 'Working…'],
 
   // TopActionBar
@@ -425,6 +425,14 @@ const S: Record<string, readonly [string, string]> = {
   hummingFinalizing: ['正在准备录音…', 'Preparing recording…'],
   hummingCloudAnalysisHint: ['解析或发送时，音高与音量数据会交给对话 Agent 判断音符。', 'Analyzing or sending shares pitch and loudness measurements with the chat agent.'],
   hummingReadingWaveform: ['正在识别旋律的音高和节奏…', 'Identifying the melody’s pitches and rhythm…'],
+  hummingReportUnknown: ['未知', 'Unknown'],
+  hummingReportTake: ['哼唱', 'Humming'],
+  hummingReportTempo: ['估计速度', 'Estimated tempo'],
+  hummingReportMeter: ['估计拍号', 'Estimated meter'],
+  hummingReportRange: ['音域', 'Range'],
+  hummingReportNotes: [' 个音符', ' notes'],
+  hummingReportPitches: ['音高顺序', 'Pitch sequence'],
+  hummingReportStyle: ['听感', 'Style'],
   hummingAnalysisSummary: ['哼唱分析结果', 'Humming analysis'],
   hummingWaveformReadComplete: ['已识别音高、音符长短和停顿', 'Identified pitches, note lengths, and pauses'],
   hummingCancelRecognition: ['取消识别', 'Cancel recognition'],
@@ -537,7 +545,7 @@ const S: Record<string, readonly [string, string]> = {
   strudelCode:   ['Strudel 代码', 'Strudel code'],
   lines:         ['行', 'lines'],
   branchFrom:    ['创建分支对话', 'Create branch conversation'],
-  thinking:      ['思考中...', 'Thinking...'],
+  thinking:      ['思考中…', 'Thinking…'],
   routerStageRouting: ['正在理解…', 'Figuring out what you need…'],
   routerStageImage: ['查看图片中…', 'Looking at the image…'],
   routerStageHumming: ['收听哼唱中…', 'Listening to the humming…'],
@@ -546,7 +554,7 @@ const S: Record<string, readonly [string, string]> = {
   routerStageAnalysis: ['正在分析…', 'Analyzing…'],
   routerStagePreview: ['正在试听…', 'Listening…'],
   routerStageComposition: ['正在编排…', 'Arranging…'],
-  routerStageStructure: ['正在构思…', 'Planning the structure…'],
+  routerStageStructure: ['正在构思…', 'Thinking…'],
   routerStageValidation: ['正在检查编曲…', 'Checking the arrangement…'],
   routerStageRepair: ['正在修复代码…', 'Fixing the code…'],
   routerStageReply: ['正在回复…', 'Writing a reply…'],
@@ -729,8 +737,16 @@ const S: Record<string, readonly [string, string]> = {
   featureLoadRetry:     ['重新加载', 'Try again'],
 };
 
-export function t(key: string): string {
+export function isNewSessionTitle(title: string) {
+  return S.newSessionTitle.includes(title);
+}
+
+export function isDefaultHummingInstruction(text: string) {
+  return S.hummingDefaultInstruction.includes(text);
+}
+
+export function t(key: string, language?: string): string {
   const entry = S[key];
   if (!entry) return key;
-  return zh ? entry[0] : entry[1];
+  return (language ? language.split('-')[0] === 'zh' : zh) ? entry[0] : entry[1];
 }

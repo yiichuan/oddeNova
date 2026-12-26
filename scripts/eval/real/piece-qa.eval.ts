@@ -31,13 +31,13 @@ function readEnv(file: string, keys: string[]) {
     process.env[match[1]] = match[2].replace(/^["']|["']$/g, '');
   }
 }
-readEnv(path.resolve('.env.local'), ['OPENROUTER_API_KEY']);
+readEnv(path.resolve('.env.local'), ['AI_GATEWAY_API_KEY']);
 
 const MODEL = 'deepseek/deepseek-v4.1-flash-1017';
-const openrouter = { baseUrl: 'https://openrouter.ai/api/v1', apiKey: process.env.OPENROUTER_API_KEY || '' };
+const gateway = { baseUrl: 'https://ai-gateway.vercel.sh/v1', apiKey: process.env.AI_GATEWAY_API_KEY || '' };
 const runs = Math.max(1, Number(process.env.EVAL_RUNS) || 2);
 const label = process.env.EVAL_LABEL || `piece-qa-${new Date().toISOString().slice(0, 10)}`;
-const enabled = process.env.EVAL_REAL === '1' && Boolean(openrouter.apiKey);
+const enabled = process.env.EVAL_REAL === '1' && Boolean(gateway.apiKey);
 const DIR = path.resolve('scripts/eval/real/piece-qa');
 
 interface Piece { name: string; code: string; facts: PieceFacts }
@@ -193,7 +193,7 @@ describe.skipIf(!enabled)('Router answers questions about the piece', () => {
   });
 
   it('answers each question with the right bars and times', async () => {
-    const llm = createOpenAICaller({ ...openrouter, model: MODEL, maxTokens: 4000, openrouterReasoning: { effort: 'low' } });
+    const llm = createOpenAICaller({ ...gateway, model: MODEL, maxTokens: 4000, gatewayReasoning: { effort: 'low' } });
     const report: string[] = [`# ${label}`, '', `Router ${MODEL}, thinking off, ${runs} run(s) per question.`, ''];
     let passed = 0;
     let total = 0;

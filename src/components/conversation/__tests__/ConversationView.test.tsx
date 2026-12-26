@@ -8,11 +8,16 @@ import type { CodeRevision } from '../../../hooks/useSessions';
 import ConversationView, { type GuidedReply } from '../ConversationView';
 import { DRAFT_SEGMENT_ID } from '../../../lib/draft-diff';
 import { t } from '../../../lib/i18n';
+import { GREETINGS_EN, GREETINGS_ZH } from '../../../lib/greetings';
+import { setLanguagePreference } from '../../../lib/language-preferences';
+import { useLanguage } from '../../../hooks/useLanguage';
+import { useSuggestions } from '../../../hooks/useSuggestions';
 import { hummingAttachment, hummingRecording } from '../../../lib/__tests__/fixtures/humming';
 import { findCandidateSound } from '../../../lib/conversation-sounds';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+vi.mock('../../../lib/image-preview-memory', () => ({ uploadedImagePreview: () => '/favicon.svg' }));
 const hummingMocks = vi.hoisted(() => ({ getHummingAsset: vi.fn() }));
 vi.mock('../../../lib/humming-storage', () => hummingMocks);
 vi.mock('../../../lib/conversation-sounds', async importOriginal => ({
@@ -242,6 +247,50 @@ it.each([true, false])('keeps studio notes readable across completion on mobile=
     act(() => root.unmount());
     container.remove();
     vi.useRealTimers();
+  }
+});
+
+it('translates a bundled greeting and default suggestions, keeping history and live Router progress in their original language', () => {
+  setMobileViewport(false);
+  const greeting: ChatMessage = { id: 'g', role: 'assistant', content: GREETINGS_ZH[0], isGreeting: true, timestamp: 1 };
+  const history: ChatMessage[] = [
+    { id: 'u', role: 'user', content: '开始', timestamp: 2 },
+    { id: 'a', role: 'assistant', content: '原来的回答', timestamp: 3 },
+    { id: 'u2', role: 'user', content: 'continue', replyLanguage: 'en', timestamp: 4 },
+  ];
+  function Conversation({ started }: { started: boolean }) {
+    useLanguage();
+    const { suggestions } = useSuggestions({ key: 'same', currentCode: '' });
+    return <>
+      <output>{suggestions.join(' ')}</output>
+      <ConversationView messages={started ? history : [greeting]} isLoading={started}
+        liveRouterProgress={started ? { turnId: 'turn', stage: 'search', replyLanguage: 'en' } : undefined}
+        onRollback={vi.fn()} onBranch={vi.fn()} onRetry={vi.fn()} />
+    </>;
+  }
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  setLanguagePreference('zh');
+  try {
+    act(() => root.render(<Conversation started={false} />));
+    expect(container.textContent).toContain(GREETINGS_ZH[0]);
+    expect(container.querySelector('output')?.textContent).toMatch(/[一-龥]/u);
+    act(() => setLanguagePreference('en'));
+    expect(container.textContent).toContain(GREETINGS_EN[0]);
+    expect(container.querySelector('output')?.textContent).not.toMatch(/[一-龥]/u);
+    expect(greeting.content).toBe(GREETINGS_ZH[0]);
+    act(() => root.render(<Conversation started />));
+    const heading = container.querySelector('[data-live-reply-heading]')!;
+    expect(heading.textContent).toBe('Searching for sounds…');
+    act(() => setLanguagePreference('zh'));
+    expect(container.querySelector('[data-live-reply-heading]')).toBe(heading);
+    expect(heading.textContent).toBe('Searching for sounds…');
+    expect(container.textContent).toContain('原来的回答');
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    setLanguagePreference('system');
   }
 });
 
@@ -913,7 +962,7 @@ describe('ConversationView chat streaming', () => {
 
     const statusLabel = container.querySelector<HTMLElement>('[data-live-reply-heading] [role="status"]');
 
-    expect(statusLabel?.textContent).toBe('Thinking...');
+    expect(statusLabel?.textContent).toBe('Thinking…');
     expect(statusLabel?.classList.contains('text-text-muted')).toBe(true);
     expect(container.querySelector('[data-live-reply-heading] .agent-stage-indicator')?.classList.contains('text-text-muted')).toBe(true);
   });
@@ -2092,7 +2141,7 @@ describe('ConversationView chat streaming', () => {
     expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
 
     render({}, [user, { ...search, sampleSearchSummary: undefined }]);
-    expect(container.textContent).toContain('Searching sounds…');
+    expect(container.textContent).toContain('Searching for sounds…');
     expect(container.textContent).not.toContain(search.content);
     render({ isLoading: false }, [user, search]);
     expect(container.querySelector('[data-sample-search-summary]')).toBeNull();
@@ -3008,12 +3057,14 @@ describe('ConversationView humming attachments', () => {
     const { container, root, render } = renderConversationView([], vi.fn(), false, undefined, {
       pendingHumming: {
         id: 'pending', text: 'Arrange this', timestamp: 1,
+        images: [{ id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 }],
         takes: [{ id: 'take', audioUrl: 'blob:take', durationSeconds: 2 }],
       },
     });
     roots.push(root);
     const pending = container.querySelector('[data-rollback-bubble="pending"]')!;
     expect(pending.querySelector('.bg-message-user')?.textContent).toBe('Arrange this');
+    expect(pending.querySelector('[data-image-thumbnail="img"]')).not.toBeNull();
     expect(pending.querySelector('audio')?.getAttribute('src')).toBe('blob:take');
 
     // A take Router has not read has no melody to summarize.

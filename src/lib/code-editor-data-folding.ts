@@ -19,9 +19,9 @@
  */
 
 import { StateEffect, StateField, type EditorState, type Extension, type Range } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType, keymap, type DecorationSet } from '@codemirror/view';
+import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet } from '@codemirror/view';
 import { findDataFolds, type DataFold } from './code-data-folds';
-import { zh } from './i18n';
+import { isZh, subscribeLanguage } from './language-preferences';
 
 type Mode = 'default' | 'collapsed' | 'expanded';
 
@@ -37,6 +37,7 @@ interface FoldingState {
 
 const setFold = StateEffect.define<{ key: string; collapsed: boolean }>();
 const setAllFolds = StateEffect.define<boolean>();
+const refreshLanguage = StateEffect.define<null>();
 
 function isCollapsed(state: Pick<FoldingState, 'mode' | 'opened' | 'closed'>, fold: DataFold): boolean {
   if (state.closed.has(fold.key)) return true;
@@ -47,6 +48,7 @@ function isCollapsed(state: Pick<FoldingState, 'mode' | 'opened' | 'closed'>, fo
 }
 
 class SummaryWidget extends WidgetType {
+  readonly chinese = isZh();
   readonly fold: DataFold;
 
   constructor(fold: DataFold) {
@@ -55,7 +57,7 @@ class SummaryWidget extends WidgetType {
   }
 
   eq(other: SummaryWidget): boolean {
-    return other.fold.key === this.fold.key && other.fold.summary === this.fold.summary;
+    return other.chinese === this.chinese && other.fold.key === this.fold.key && other.fold.summary === this.fold.summary;
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -64,8 +66,8 @@ class SummaryWidget extends WidgetType {
     button.className = 'cm-data-fold';
     button.dataset.kind = this.fold.kind;
     button.textContent = this.fold.summary;
-    button.title = zh ? '展开' : 'Expand';
-    button.setAttribute('aria-label', `${zh ? '展开' : 'Expand'} ${this.fold.method}: ${this.fold.summary}`);
+    button.title = this.chinese ? '展开' : 'Expand';
+    button.setAttribute('aria-label', `${button.title} ${this.fold.method}: ${this.fold.summary}`);
     const key = this.fold.key;
     button.addEventListener('mousedown', (event) => event.preventDefault());
     button.addEventListener('click', (event) => {
@@ -86,6 +88,7 @@ class SummaryWidget extends WidgetType {
 }
 
 class CollapseWidget extends WidgetType {
+  readonly chinese = isZh();
   readonly key: string;
 
   constructor(key: string) {
@@ -93,7 +96,7 @@ class CollapseWidget extends WidgetType {
     this.key = key;
   }
 
-  eq(other: CollapseWidget): boolean { return other.key === this.key; }
+  eq(other: CollapseWidget): boolean { return other.chinese === this.chinese && other.key === this.key; }
 
   toDOM(view: EditorView): HTMLElement {
     const button = document.createElement('button');
@@ -101,8 +104,8 @@ class CollapseWidget extends WidgetType {
     button.className = 'cm-data-fold-collapse';
     // lucide `arrow-left-to-line`
     button.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5"/><path d="m13 6-6 6 6 6"/><path d="M7 12h14"/></svg>';
-    button.title = zh ? '收起' : 'Collapse';
-    button.setAttribute('aria-label', zh ? '收起' : 'Collapse');
+    button.title = this.chinese ? '收起' : 'Collapse';
+    button.setAttribute('aria-label', button.title);
     const key = this.key;
     button.addEventListener('mousedown', (event) => event.preventDefault());
     button.addEventListener('click', (event) => {
@@ -144,7 +147,7 @@ function buildDecorations(state: Omit<FoldingState, 'decorations'>): DecorationS
 
 /** A literal still missing its closing backtick would swallow the rest of the script. */
 function visibleFolds(code: string): DataFold[] {
-  return findDataFolds(code, zh).filter((fold) => fold.closed);
+  return findDataFolds(code, isZh()).filter((fold) => fold.closed);
 }
 
 function create(state: EditorState): FoldingState {
@@ -165,7 +168,7 @@ export const dataFoldingField = StateField.define<FoldingState>({
     let closed = value.closed;
     let changed = false;
 
-    if (tr.docChanged) {
+    if (tr.docChanged || tr.effects.some(effect => effect.is(refreshLanguage))) {
       folds = visibleFolds(tr.newDoc.toString());
       changed = true;
     }
@@ -232,6 +235,12 @@ export function setAllDataFolds(view: Pick<EditorView, 'dispatch'>, collapsed: b
 
 export const codeEditorDataFolding: Extension = [
   dataFoldingField,
+  // Refresh only the decorations. Recreating a view would discard local edits,
+  // selections and the user's choice of which runs to keep expanded.
+  ViewPlugin.define(view => {
+    const unsubscribe = subscribeLanguage(() => view.dispatch({ effects: refreshLanguage.of(null) }));
+    return { destroy: unsubscribe };
+  }),
   keymap.of([
     { key: 'Mod-Alt-[', run: (view) => setAllDataFolds(view, true) },
     { key: 'Mod-Alt-]', run: (view) => setAllDataFolds(view, false) },

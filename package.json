@@ -33,8 +33,6 @@
     "preview": "vite preview",
     "postinstall": "patch-package",
     "prepare": "husky",
-    "eval": "node --env-file=scripts/eval/.env --import=tsx/esm scripts/eval/runner.ts",
-    "eval:report": "node --env-file=scripts/eval/.env --import=tsx/esm scripts/eval/report.ts",
     "prompt:diff": "node --import=tsx/esm scripts/prompt-diff.mjs",
     "gen:skill-refs": "node --import=tsx/esm scripts/generate-skill-references.ts",
     "fonts:greetings": "node --import=tsx/esm scripts/build-greeting-font-subset.ts",
@@ -51,7 +49,6 @@
     "nova:service": "node --import tsx/esm server/codex/main.ts"
   },
   "dependencies": {
-    "@airjelly/sdk": "^0.1.0",
     "@anthropic-ai/sdk": "^0.90.0",
     "@breezystack/lamejs": "^1.2.7",
     "@codemirror/language": "6.12.3",
