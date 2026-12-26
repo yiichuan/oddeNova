@@ -7,7 +7,7 @@ import { analyticsError } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { installAppErrorTelemetry } from './lib/app-error-telemetry';
 import { initializeAnalytics } from './lib/analytics';
-import { zh } from './lib/i18n';
+import { subscribeLanguage, zh } from './lib/language-preferences';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
 import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
 
@@ -16,6 +16,8 @@ import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-vi
 // has never picked an editor theme of their own.
 loadAppearancePreferences()
 loadEditorPreferences()
+const unsubscribeLanguage = subscribeLanguage();
+if (import.meta.hot) import.meta.hot.dispose(unsubscribeLanguage);
 consumeOddeNovaBridgeBootstrapHash()
 const localAgentWorkflow = import.meta.env.DEV && isAgentWorkflowPath() && isLoopbackHost(window.location.hostname);
 const localConversationPreview = import.meta.env.DEV && isConversationPreviewPath() && isLoopbackHost(window.location.hostname);

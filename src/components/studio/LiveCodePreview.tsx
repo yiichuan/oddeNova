@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { LiveCodeDraft } from '../../agent/progress';
 import { diffCodeLines } from '../../lib/code-diff';
-import { t, zh } from '../../lib/i18n';
+import { t } from '../../lib/i18n';
+import { useLanguage } from '../../hooks/useLanguage';
 import { highlightOddenovaLines } from '../../lib/oddenova-syntax-highlight';
 import { diffLiveCodeEdits } from './live-code-edits';
 import { previewEffectFolds, sliceTokens } from './live-code-folds';
@@ -126,7 +127,8 @@ export default function LiveCodePreview({ draft, editorRoot, onSettled }: {
   const { target } = step;
   const highlighted = useMemo(() => highlightOddenovaLines(step.rows.map(row => row.text).join('\n')), [step.rows]);
   // Effect runs (velocity, release…) show as their summary while being written.
-  const folds = useMemo(() => previewEffectFolds(step.rows.map(row => row.text), zh), [step.rows]);
+  const { language } = useLanguage();
+  const folds = useMemo(() => previewEffectFolds(step.rows.map(row => row.text), language === 'zh'), [step.rows, language]);
   // A row inside a folded run is not drawn; scrolling to it scrolls to its run.
   const shownId = useMemo(() => {
     const map = new Map<number, number>();

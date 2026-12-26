@@ -36,6 +36,8 @@ export interface ChatMessage {
   content: string;
   /** User message sent directly from a stepwise choice button. */
   selectedChoice?: true;
+  /** Router's resolved language for the turn beginning at this user message. */
+  replyLanguage?: string;
   /** Editor code at send time, when it differs from the last recorded version. */
   manualEditCode?: string;
   images?: ImageAttachment[];
@@ -89,4 +91,4 @@ export interface ChatMessage {
 }
 
 /** What Router found for a user message, kept on it for later turns: searches, image readings, the humming once read. */
-export type MessageFindings = Pick<ChatMessage, 'webResearch' | 'imageReadings' | 'humming'>;
+export type MessageFindings = Pick<ChatMessage, 'webResearch' | 'imageReadings' | 'humming' | 'replyLanguage'>;

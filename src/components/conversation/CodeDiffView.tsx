@@ -2,10 +2,12 @@ import { useMemo, useRef, useState, type ReactNode } from 'react';
 import type { CodeRevision } from '../../hooks/useSessions';
 import { buildCodeDiff, type DiffRow } from '../../lib/code-diff';
 import { t } from '../../lib/i18n';
+import { turnStatus } from '../../lib/turn-status';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { CheckIcon, ChevronRightIcon, CopyIcon, PlayOutlineIcon, PlayStartingMark, StopIcon } from '../icons';
 
 interface CodeDiffViewProps {
+  replyLanguage?: string;
   messageId: string;
   revision: CodeRevision;
   expanded: boolean;
@@ -87,6 +89,7 @@ function highlightedText(text: string, counterpart: string | undefined, kind: 'a
 
 export function CodeDiffView({
   messageId,
+  replyLanguage,
   revision,
   expanded,
   onToggle,
@@ -179,7 +182,7 @@ export function CodeDiffView({
               <span className="text-diff-remove">−{diff.deletions}</span>
             </span>
             {variant === 'turn' && revision.playbackStatus === 'failed' && (
-              <span data-code-diff-playback-failed className="ml-1 truncate text-amber-300/70">{t('revisionPlaybackFailed')}</span>
+              <span data-code-diff-playback-failed className="ml-1 truncate text-amber-300/70">{turnStatus('revisionPlaybackFailed', replyLanguage)}</span>
             )}
           </button>
           <button

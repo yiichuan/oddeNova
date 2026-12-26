@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FavoriteSummary, SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
 import type { FavoriteConversation } from '../lib/favorite-conversations';
+import { setLanguagePreference } from '../lib/language-preferences';
 import { t } from '../lib/i18n';
 import { DRAFT_SEGMENT_ID } from '../lib/draft-diff';
 import { LEAVING_MS, REPORT_LINGER_MS } from '../components/overlays/FavoriteActionDialog';
@@ -14,6 +15,8 @@ import { resetDeviceTiltStateForTests } from '../components/featured/featured-de
 
 const mocks = vi.hoisted(() => ({
   getAllSessions: vi.fn(),
+  runTurn: vi.fn(),
+  generateConversationTitle: vi.fn(),
   deleteSession: vi.fn(async () => undefined),
   importSession: vi.fn(async () => undefined),
   strudel: {
@@ -45,6 +48,7 @@ const mocks = vi.hoisted(() => ({
     updatedAt: 1,
   } as Session,
   sessions: {
+    isReadyForOwner: true,
     isLoading: false,
     isPersistent: true,
     sessions: [] as Session[],
@@ -81,6 +85,7 @@ const mocks = vi.hoisted(() => ({
     truncate: vi.fn(),
     deleteSession: vi.fn(),
     renameSession: vi.fn(),
+    renameSessionForFirstMessage: vi.fn(),
     setSessionFavorite: vi.fn(),
   },
   favorites: {
@@ -238,10 +243,12 @@ vi.mock('../hooks/useReplay', () => ({ useReplay: () => ({ isReplaying: false, r
 vi.mock('../hooks/useAgentRunner', () => ({
   useAgentRunner: (config: Record<string, unknown>) => {
     mocks.agentRunnerConfig = config;
-    return vi.fn();
+    return mocks.runTurn;
   },
 }));
+vi.mock('../services/conversation-title', () => ({ generateConversationTitle: mocks.generateConversationTitle }));
 vi.mock('../hooks/useVideoDemo', () => ({ useVideoDemo: () => ({ isVideoMode: false, videoDemoMsgs: [], videoConvScrollBottom: false, videoTitle: '' }) }));
+vi.mock('../hooks/useIsMobile', () => ({ useIsMobile: () => mocks.isMobile }));
 vi.mock('../hooks/useLayout', () => ({
   VIZ_DIVIDER_HEIGHT: 6,
   useLayout: () => ({
@@ -772,6 +779,7 @@ describe('App session sync boundaries', () => {
     if (root) act(() => root?.unmount());
     root = undefined;
     document.body.innerHTML = '';
+    window.history.replaceState(null, '', '/');
     vi.useRealTimers();
     vi.clearAllMocks();
   });
@@ -782,6 +790,68 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
   }
+
+  it('switches UI language in place without touching playing audio, edits, drafts, messages or a running turn', async () => {
+    mocks.isMobile = false;
+    mocks.strudel.isPlaying = true;
+    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello', replyLanguage: 'en' }];
+    setLanguagePreference('en');
+    try {
+      await renderApp();
+      act(() => {
+        (mocks.agentRunnerConfig?.setLoadingSessions as (value: Set<string>) => void)(new Set(['s-1']));
+      });
+      expect(mocks.sidebarProps?.isLoading).toBe(true);
+      mocks.strudel.code = 'live edits';
+      const messages = mocks.sidebarProps?.messages;
+      const drafts = mocks.sidebarProps?.pendingDrafts;
+      expect(drafts).toBeDefined();
+      mocks.strudel.stop.mockClear();
+      mocks.strudel.setCode.mockClear();
+      const toggle = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('switchLanguage')}"]`)!;
+      await act(async () => toggle.click());
+      expect(document.activeElement).toBe(toggle);
+      expect(document.documentElement.lang).toBe('zh-CN');
+      expect(mocks.sidebarProps?.messages).toEqual(messages);
+      expect(mocks.sidebarProps?.pendingDrafts).toBe(drafts);
+      expect(mocks.sidebarProps?.isLoading).toBe(true);
+      expect(mocks.strudel.code).toBe('live edits');
+      expect(mocks.strudel.stop).not.toHaveBeenCalled();
+      expect(mocks.strudel.setCode).not.toHaveBeenCalled();
+      expect(mocks.strudel.pause).not.toHaveBeenCalled();
+      expect(mocks.runTurn).not.toHaveBeenCalled();
+      expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
+    } finally {
+      act(() => setLanguagePreference('system'));
+    }
+  });
+
+  it('passes the resolved language to the existing title request once and never retargets it on a session switch', async () => {
+    mocks.isMobile = false;
+    const first = { ...mocks.session, title: t('newSessionTitle') };
+    mocks.sessions.currentSession = first;
+    mocks.sessions.sessions = [first];
+    mocks.generateConversationTitle.mockResolvedValueOnce('Open Jam');
+    await renderApp();
+    await act(async () => {
+      await (mocks.sidebarProps!.onSendText as (text: string, entry: string) => Promise<unknown>)('try some music', 'text');
+    });
+    const turn = mocks.runTurn.mock.calls[0][0];
+    expect(mocks.generateConversationTitle).not.toHaveBeenCalled();
+    const second = { ...mocks.session, id: 's-2' };
+    mocks.sessions.currentId = second.id;
+    mocks.sessions.currentSession = second;
+    mocks.sessions.sessions = [first, second];
+    await renderApp();
+    await act(async () => {
+      turn.onFirstUserMessage('first', 'en');
+      turn.onFirstUserMessage('first', 'zh');
+    });
+    expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
+    expect(mocks.generateConversationTitle).toHaveBeenCalledWith('try some music', 'en');
+    expect(mocks.sessions.renameSessionForFirstMessage)
+      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'en');
+  });
 
   it.each([
     ['development', false, true],
@@ -1711,30 +1781,92 @@ describe('App session sync boundaries', () => {
     expect(mocks.strudel.setError).not.toHaveBeenCalledWith(t('requestFailed'));
   });
 
-  it('stops the studio when the workspace it plays in is left behind', async () => {
-    mocks.isMobile = false;
+  it.each([false, true])('opens Explore directly on mobile=%s', async mobile => {
+    mocks.isMobile = mobile;
+    window.history.replaceState(null, '', mobile ? '/explore/?demo=true' : '/explore');
     await renderApp();
+    const link = container.querySelector('a[href="/explore"]');
+    expect(link?.getAttribute('aria-current')).toBe('page');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.querySelector(mobile ? '[data-testid="featured-page-mobile"]' : '[data-testid="featured-page"]')).not.toBeNull();
+    expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
+  });
+
+  it('restores the workspace and canonical on Back and Forward without pushing', async () => {
+    mocks.isMobile = false;
+    const canonical = document.createElement('link');
+    canonical.rel = 'canonical';
+    canonical.href = 'https://www.oddenova.com/';
+    document.head.append(canonical);
+    const originalTitle = document.title;
+    document.title = 'Studio';
+    setLanguagePreference('en');
+    try {
+      await renderApp();
+      const explore = container.querySelector<HTMLAnchorElement>('a[href="/explore"]')!;
+      const settings = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navSettings')}"]`)!;
+      await act(async () => settings.click());
+      await act(async () => explore.click());
+      const depth = history.length;
+      await act(async () => explore.click());
+      expect(canonical.href).toBe('https://www.oddenova.com/explore');
+      expect(document.title).toBe('Featured Music | oddeNova');
+      act(() => setLanguagePreference('zh'));
+      expect(document.title).toBe('精选音乐 | oddeNova');
+      await act(async () => history.back());
+      expect(settings.getAttribute('aria-current')).toBe('page');
+      expect(canonical.href).toBe('https://www.oddenova.com/');
+      expect(document.title).toBe('Studio');
+      await act(async () => history.forward());
+      expect(document.title).toBe('精选音乐 | oddeNova');
+      act(() => setLanguagePreference('en'));
+      expect(document.title).toBe('Featured Music | oddeNova');
+      expect(explore.getAttribute('aria-current')).toBe('page');
+      expect(history.length).toBe(depth);
+      await act(async () => settings.click());
+      const home = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('navHome')}"]`)!;
+      await act(async () => home.click());
+      await act(async () => history.back());
+      expect(explore.getAttribute('aria-current')).toBe('page');
+      await act(async () => history.forward());
+      expect(home.getAttribute('aria-current')).toBe('page');
+    } finally {
+      act(() => setLanguagePreference('system'));
+      document.title = originalTitle;
+      canonical.remove();
+    }
+  });
+
+  it('keeps the studio playing across Explore and retains parameters', async () => {
+    window.history.replaceState({ source: 'test' }, '', '/?demo=true#section');
+    mocks.isMobile = false;
+    mocks.strudel.isPlaying = true;
+    await renderApp();
+    const drafts = mocks.sidebarProps?.pendingDrafts;
+    expect(drafts).toBeDefined();
+    mocks.strudel.code = 'unsaved edits';
     mocks.strudel.stop.mockClear();
 
     const navButton = (labelKey: 'navFeatured' | 'navHome' | 'navSettings') =>
-      container.querySelector<HTMLButtonElement>(`button[aria-label="${t(labelKey)}"]`);
+      container.querySelector<HTMLElement>(`[aria-label="${t(labelKey)}"]`);
 
-    // A transport belongs to the page its controls are on: walking off the
-    // studio silences it rather than leaving it playing out of reach.
-    await act(async () => {
-      navButton('navFeatured')?.click();
-      await Promise.resolve();
-    });
-    expect(mocks.strudel.stop).toHaveBeenCalled();
+    expect(navButton('navFeatured')?.getAttribute('href')).toBe('/explore');
+    await act(async () => navButton('navFeatured')?.click());
+    expect(location.pathname + location.search + location.hash).toBe('/explore?demo=true#section');
+    expect(history.state.source).toBe('test');
+    expect(mocks.strudel.stop).not.toHaveBeenCalled();
 
     mocks.strudel.stop.mockClear();
     await act(async () => {
       navButton('navHome')?.click();
       await Promise.resolve();
     });
-    // Coming back is not leaving.
+    expect(location.pathname + location.search + location.hash).toBe('/?demo=true#section');
     expect(mocks.strudel.stop).not.toHaveBeenCalled();
 
+    expect(mocks.sidebarProps?.pendingDrafts).toBe(drafts);
+    expect(mocks.strudel.code).toBe('unsaved edits');
+    expect(mocks.sessions.switchTo).not.toHaveBeenCalled();
     await act(async () => {
       navButton('navSettings')?.click();
       await Promise.resolve();
@@ -1787,7 +1919,7 @@ describe('App session sync boundaries', () => {
 
       const chromeVar = () => document.documentElement.style.getPropertyValue('--browser-chrome-color');
       const navButton = (labelKey: 'navFeatured' | 'navHome' | 'navFavorites') =>
-        container.querySelector<HTMLButtonElement>(`button[aria-label="${t(labelKey)}"]`);
+        container.querySelector<HTMLElement>(`[aria-label="${t(labelKey)}"]`);
 
       // The studio's own colour, on the page the app always opens on.
       expect(meta.content).toBe('#0D0D0D');
@@ -1832,7 +1964,7 @@ describe('App session sync boundaries', () => {
     await renderApp();
 
     const row = [...container
-      .querySelectorAll<HTMLButtonElement>('[data-testid="mobile-nav-drawer"] button')]
+      .querySelectorAll<HTMLElement>('[data-testid="mobile-nav-drawer"] :is(button, a)')]
       .find((button) => button.textContent?.includes(t('navFeatured')))!;
     expect(row).not.toBeUndefined();
 
@@ -1841,6 +1973,8 @@ describe('App session sync boundaries', () => {
       await Promise.resolve();
     });
 
+    expect(row.getAttribute('href')).toBe('/explore');
+    expect(location.pathname).toBe('/explore');
     expect(requestPermission).toHaveBeenCalledTimes(1);
     /* And the shelf opened without waiting on the answer — the highlight going
        out is the studio no longer being the page in front of the reader. */
@@ -1862,7 +1996,7 @@ describe('App session sync boundaries', () => {
        and these rows are the only way to either gallery. */
     const goToGallery = async (label: string) => {
       const row = [...container
-        .querySelectorAll<HTMLButtonElement>('[data-testid="mobile-nav-drawer"] button')]
+        .querySelectorAll<HTMLElement>('[data-testid="mobile-nav-drawer"] :is(button, a)')]
         .find((button) => button.textContent?.includes(label));
       expect(row).not.toBeUndefined();
       await act(async () => {

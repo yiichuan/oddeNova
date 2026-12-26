@@ -1,24 +1,22 @@
-// A request's verbs and connecting words carry more language information
-// than a track title, a genre or a list of instruments.
-const englishCues = /\b(?:please|can|could|would|you|i|my|me|the|a|an|with|like|for|to|of|this|that|make|create|write|add|remove|change|play|arrange|generate|use|turn|more|less)\b/gi;
-const chineseCues = /请|帮|我|你|把|给|让|的|想|要|用|来|做|写|加|改|调|一下|一点|点|一首|这首|可以|能否|不要|换成|生成|创作|编曲/g;
+// Router supplies the language. Only canonical, recognised language codes
+// cross the boundary into subsequent model instructions.
+const languages = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' });
 
-export function replyLanguage(text: string, fallback: 'zh' | 'en'): 'zh' | 'en' {
-  const plain = text.replace(/https?:\/\/[^\s，。！？]+/gi, ' ');
-  const instruction = plain.replace(/《[^》]*》|“[^”]*”|「[^」]*」|"[^"]*"|`[^`]*`/gu, ' ');
-  // Quoted text can itself be the entire message.
-  const words = /[a-z\p{Script=Han}]/iu.test(instruction) ? instruction : plain;
-  const han = words.match(/\p{Script=Han}/gu)?.length ?? 0;
-  const english = words.match(/[a-z]+(?:['’-][a-z]+)*/gi)?.length ?? 0;
-  if (!han) return english ? 'en' : fallback;
-  if (!english) return 'zh';
+export function parseReplyLanguage(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[a-z]{2,3}(?:-[a-z]{4})?(?:-[a-z]{2}|-\d{3})?$/i.test(value)) return;
+  try {
+    const locale = new Intl.Locale(value);
+    if (locale.language && !['und', 'zxx', 'mul', 'mis'].includes(locale.language)
+      && languages.of(locale.language)) return locale.toString();
+  } catch { /* Unsupported language tag. */ }
+}
 
-  // Compare English words to roughly two-character Chinese words. Give
-  // grammatical cues and a leading request extra weight over borrowed terms.
-  const zhRequest = /^\s*(?:请|帮我|给我|加点|来点|我想|我要)/.test(words);
-  const enRequest = /^\s*(?:please|can you|could you|i want|i need)\b/i.test(words);
-  const zhScore = han / 2 + 2 * (words.match(chineseCues)?.length ?? 0) + (zhRequest ? 3 : 0);
-  const enScore = english + 2 * (words.match(englishCues)?.length ?? 0) + (enRequest ? 3 : 0);
-  if (zhScore === enScore) return fallback;
-  return zhScore > enScore ? 'zh' : 'en';
+export function replyLanguageName(tag: string): string {
+  const language = parseReplyLanguage(tag);
+  if (!language) throw new Error('Invalid reply language');
+  return languages.of(language) ?? languages.of(language.split('-')[0]) ?? language;
+}
+
+export function promptLocale(language: string) {
+  return language.split('-')[0] === 'zh' ? 'zh' : 'en';
 }

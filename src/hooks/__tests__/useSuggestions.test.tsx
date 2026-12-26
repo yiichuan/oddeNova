@@ -5,10 +5,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../services/suggestions', () => ({
-  STATIC_SUGGESTIONS: ['static one', 'static two', 'static three'],
+  staticSuggestions: () => STATIC_SUGGESTIONS,
 }));
 
-import { STATIC_SUGGESTIONS } from '../../services/suggestions';
+const STATIC_SUGGESTIONS = ['static one', 'static two', 'static three'];
 import { useSuggestions } from '../useSuggestions';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });

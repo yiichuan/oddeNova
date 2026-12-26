@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { Submission } from '../lib/turn-storage';
 import type { ImageAttachment } from '../lib/image-types';
 import type { AgentEntryPoint } from '../lib/analytics';
 import {
-  clearHummingDraft,
+  readHummingDrafts,
+  type DraftChange,
   discardHummingDraft,
-  getHummingAsset,
-  getHummingDraft,
-  getEarlierHummingDrafts,
   replaceHummingDraftIfPersistent,
   saveHummingDraft,
 } from '../lib/humming-storage';
@@ -26,7 +25,8 @@ export type HummingInstructionSender = (
   entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
   images: ImageAttachment[] | undefined,
   attachment: HummingAttachment,
-) => boolean | void | Promise<boolean | void>;
+  submission: Submission,
+) => boolean | Promise<boolean>;
 
 export interface PendingHummingSubmission {
   id: string;
@@ -65,11 +65,14 @@ export interface HummingInputController {
   retrySave(): Promise<boolean>;
   discard(id?: string): void;
   cancelSubmission(): void;
-  restoreAttachment(attachment: HummingAttachment): Promise<boolean>;
+  loaded?: boolean;
+  draftVersion?: { current: AbortController };
+  restoreAttachment(attachment?: HummingAttachment): Promise<boolean>;
   submit(
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
     images?: ImageAttachment[],
+    onAccepted?: () => void,
   ): Promise<boolean>;
 }
 
@@ -135,6 +138,12 @@ interface UseHummingInputOptions {
   onSend: HummingInstructionSender;
 }
 
+export function advanceDraft(version: { current: AbortController }) {
+  version.current.abort();
+  version.current = new AbortController();
+  return version.current.signal;
+}
+
 export function useHummingInput({
   ownerKey,
   sessionId,
@@ -144,7 +153,30 @@ export function useHummingInput({
 }: UseHummingInputOptions): HummingInputController {
   const scopeKey = ownerKey + '\u0000' + (sessionId ?? '');
   const [state, setState] = useState<HummingInputState>(() => emptyState(scopeKey, !sessionId));
+  // A → B → A must read A after any pending mutation on its old mount.
+  // The version belongs to a mount, so a late callback cannot borrow a newer
+  // mount's generation. Only the in-flight queue is shared across mounts.
+  const [queues] = useState(() => new Map<string, Promise<void>>());
+  const cursor = useMemo(() => {
+    let version: string | null = null;
+    return {
+      scopeKey,
+      enqueue<T>(work: (change: DraftChange) => Promise<T>) {
+        const tail = queues.get(scopeKey) ?? Promise.resolve();
+        const task = tail.then(() => work({ expected: version, next: crypto.randomUUID() }));
+        const settled = task.then(() => {}, () => {});
+        queues.set(scopeKey, settled);
+        void settled.then(() => {
+          if (queues.get(scopeKey) === settled) queues.delete(scopeKey);
+        });
+        return task;
+      },
+      advance(next: string | null) { version = next; },
+    };
+  }, [queues, scopeKey]);
   const scopeRef = useRef(scopeKey);
+  const draftVersion = useRef(new AbortController());
+  useLayoutEffect(() => () => { advanceDraft(draftVersion); }, [scopeKey]);
   const recorderRef = useRef<{
     scopeKey: string;
     session: HummingRecorderSession;
@@ -183,13 +215,17 @@ export function useHummingInput({
 
   useEffect(() => {
     let active = true;
+    const initialGeneration = recordingGenerationRef.current;
     const cancelledRecordingGenerations = cancelledRecordingGenerationsRef.current;
     if (sessionId) {
-      void Promise.all([
-        getHummingDraft(ownerKey, sessionId),
-        getEarlierHummingDrafts(ownerKey, sessionId),
-      ]).then(([draft, earlier]) => {
-        if (!active) return;
+      void cursor.enqueue(async () => {
+        const snapshot = await readHummingDrafts(ownerKey, sessionId);
+        cursor.advance(snapshot.version);
+        return snapshot;
+      }).then(({ takes, missing }) => {
+        if (!active || initialGeneration !== recordingGenerationRef.current) return;
+        const earlier = [...takes];
+        const draft = earlier.pop() ?? null;
         const audioUrl = draft ? URL.createObjectURL(draft.blob) : null;
         setState((current) => {
           if (
@@ -203,6 +239,7 @@ export function useHummingInput({
           return {
             ...emptyState(scopeKey),
             loaded: true,
+            error: missing ? 'recording_unavailable' : null,
             draft,
             earlierTakes: earlier.map(take => ({
               draft: take, audioUrl: URL.createObjectURL(take.blob), isPersistent: isSessionStoragePersistent(),
@@ -212,9 +249,9 @@ export function useHummingInput({
           };
         });
       }).catch(() => {
-        if (active) {
+        if (active && initialGeneration === recordingGenerationRef.current) {
           setState((current) => current.scopeKey === scopeKey
-            ? { ...current, error: 'draft_load_failed' }
+            ? { ...current, loaded: true, error: 'draft_load_failed' }
             : current);
         }
       });
@@ -255,7 +292,16 @@ export function useHummingInput({
         return emptyState(scopeKey, !sessionId);
       });
     };
-  }, [clearRecordingTimer, ownerKey, scopeKey, sessionId]);
+  }, [clearRecordingTimer, cursor, ownerKey, scopeKey, sessionId]);
+
+  const save = useCallback((draft: LocalHummingDraft, signal?: AbortSignal, replace = false) =>
+    cursor.enqueue(async change => {
+      const result = replace
+        ? await replaceHummingDraftIfPersistent(draft, signal, change)
+        : await saveHummingDraft(draft, true, signal, change);
+      if (result.persistent || (!replace && !isSessionStoragePersistent())) cursor.advance(change.next);
+      return result;
+    }), [cursor]);
 
   const beginRecording = useCallback((mode: 'new' | 'replace') => {
     const replacing = mode === 'replace';
@@ -274,6 +320,7 @@ export function useHummingInput({
       || visibleState.isSavingReplacement
     ) return;
 
+    advanceDraft(draftVersion);
     pauseTransport();
     clearRecordingTimer(scopeKey);
     const controller = new AbortController();
@@ -338,6 +385,7 @@ export function useHummingInput({
         if (cancelledRecordingGenerationsRef.current.delete(generation)) return;
         const stillCurrent = scopeRef.current === scopeKey && recordingGenerationRef.current === generation;
         if (replacing && !stillCurrent) return;
+        if (!stillCurrent && scopeRef.current === scopeKey) return;
         const draft: LocalHummingDraft = {
           ownerKey,
           sessionId,
@@ -356,7 +404,7 @@ export function useHummingInput({
             controller: replacementSaveController,
           };
           try {
-            persistent = (await replaceHummingDraftIfPersistent(draft, replacementSaveController.signal)).persistent;
+            persistent = (await save(draft, replacementSaveController.signal, true)).persistent;
           } catch {
             persistent = false;
           } finally {
@@ -403,7 +451,7 @@ export function useHummingInput({
 
         let persistent = false;
         try {
-          const saved = await saveHummingDraft(draft, true);
+          const saved = await save(draft);
           persistent = saved.persistent;
         } catch {
           persistent = false;
@@ -461,6 +509,7 @@ export function useHummingInput({
     });
   }, [
     busy,
+    save,
     clearRecordingTimer,
     ownerKey,
     pauseTransport,
@@ -519,11 +568,12 @@ export function useHummingInput({
 
   const retrySave = useCallback(async (): Promise<boolean> => {
     const draft = visibleState.draft;
+    const generation = recordingGenerationRef.current;
     if (!draft || visibleState.isSavingDraft) return false;
     setForScope(scopeKey, (current) => ({ ...current, isSavingDraft: true }));
     try {
-      const result = await saveHummingDraft(draft, true);
-      if (scopeRef.current !== scopeKey) return false;
+      const result = await save(draft);
+      if (generation !== recordingGenerationRef.current || scopeRef.current !== scopeKey) return false;
       setForScope(scopeKey, (current) => ({
         ...current,
         isSavingDraft: false,
@@ -532,10 +582,10 @@ export function useHummingInput({
       }));
       return result.persistent;
     } catch {
-      setForScope(scopeKey, (current) => ({ ...current, isSavingDraft: false, error: 'storage_unavailable' }));
+      if (generation === recordingGenerationRef.current) setForScope(scopeKey, (current) => ({ ...current, isSavingDraft: false, error: 'storage_unavailable' }));
       return false;
     }
-  }, [scopeKey, setForScope, visibleState.draft, visibleState.isSavingDraft]);
+  }, [save, scopeKey, setForScope, visibleState.draft, visibleState.isSavingDraft]);
 
   const retrySaveReplacement = useCallback(async (): Promise<boolean> => {
     const candidate = visibleState.replacementCandidate;
@@ -544,7 +594,7 @@ export function useHummingInput({
     replacementSaveControllerRef.current = { scopeKey, controller };
     setForScope(scopeKey, (current) => ({ ...current, isSavingReplacement: true }));
     try {
-      const result = await replaceHummingDraftIfPersistent(candidate, controller.signal);
+      const result = await save(candidate, controller.signal, true);
       if (controller.signal.aborted || scopeRef.current !== scopeKey) return false;
       if (!result.persistent) {
         setForScope(scopeKey, (current) => ({
@@ -584,7 +634,7 @@ export function useHummingInput({
         replacementSaveControllerRef.current = null;
       }
     }
-  }, [scopeKey, setForScope, visibleState.isSavingReplacement, visibleState.replacementCandidate]);
+  }, [save, scopeKey, setForScope, visibleState.isSavingReplacement, visibleState.replacementCandidate]);
 
   const useOriginalRecording = useCallback(() => {
     setForScope(scopeKey, (current) => {
@@ -601,8 +651,12 @@ export function useHummingInput({
   const discard = useCallback((id?: string) => {
     if (visibleState.isSavingDraft || visibleState.isSavingReplacement) return;
     if (id && (visibleState.isStarting || visibleState.isRecording || visibleState.isFinalizingRecording || visibleState.isSubmitting)) return;
+    advanceDraft(draftVersion);
+    if (sessionId) void cursor.enqueue(async change => {
+      await discardHummingDraft(ownerKey, sessionId, id, change);
+      cursor.advance(change.next);
+    }).catch(() => setForScope(scopeKey, current => ({ ...current, error: 'draft_load_failed' })));
     if (id && visibleState.earlierTakes.length > 0) {
-      if (sessionId) void discardHummingDraft(ownerKey, sessionId, id).catch(() => {});
       setForScope(scopeKey, current => {
         if (current.draft?.id === id) {
           const previous = current.earlierTakes.at(-1);
@@ -632,14 +686,13 @@ export function useHummingInput({
     submissionRef.current?.controller.abort();
     submissionRef.current = null;
     submissionGenerationRef.current += 1;
-    if (sessionId) void discardHummingDraft(ownerKey, sessionId).catch(() => {});
     setForScope(scopeKey, (current) => {
       if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
       for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
       if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
       return { ...emptyState(scopeKey, true), isPersistent: current.isPersistent };
     });
-  }, [clearRecordingTimer, ownerKey, scopeKey, sessionId, setForScope, visibleState]);
+  }, [clearRecordingTimer, cursor, ownerKey, scopeKey, sessionId, setForScope, visibleState]);
 
   const cancelSubmission = useCallback(() => {
     if (submissionRef.current?.scopeKey !== scopeKey) return;
@@ -654,58 +707,47 @@ export function useHummingInput({
     }));
   }, [scopeKey, setForScope]);
 
-  const restoreAttachment = useCallback(async (rawAttachment: HummingAttachment): Promise<boolean> => {
-    if (!sessionId) return false;
-    const attachment = projectHummingAttachment(rawAttachment);
-    if (!attachment) return false;
-
+  const restoreAttachment = useCallback(async (rawAttachment?: HummingAttachment): Promise<boolean> => {
+    if (!sessionId || scopeRef.current !== scopeKey) return false;
+    cancelSubmission();
+    cancelActiveRecording();
+    replacementSaveControllerRef.current?.controller.abort();
+    const generation = ++recordingGenerationRef.current;
+    advanceDraft(draftVersion);
+    setState(current => {
+      if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
+      for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
+      if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
+      return emptyState(scopeKey);
+    });
     try {
-      const takes = hummingTakes(attachment);
-      const assets = await Promise.all(takes.map(take => getHummingAsset(ownerKey, take.id)));
-      if (scopeRef.current !== scopeKey) return false;
-      if (assets.some(asset => !asset)) {
-        setForScope(scopeKey, (current) => ({ ...current, error: 'recording_unavailable' }));
-        return false;
-      }
-      const drafts = takes.map((take, index): LocalHummingDraft => ({
-        ...assets[index]!,
-        sessionId,
-        durationSeconds: take.recordingDurationSeconds,
-      }));
-      const restored: DraftTake[] = [];
-      for (const [index, draft] of drafts.entries()) {
-        const saved = await saveHummingDraft(draft, index > 0);
-        if (scopeRef.current !== scopeKey) return false;
-        restored.push({ draft, audioUrl: '', isPersistent: saved.persistent });
-      }
-      if (scopeRef.current !== scopeKey) return false;
-      for (const take of restored) take.audioUrl = URL.createObjectURL(take.draft.blob);
-      const latest = restored.pop()!;
-      setForScope(scopeKey, (current) => {
-        if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
-        for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
-        if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
-        return {
-          ...current,
-          loaded: true,
-          ...latest,
-          earlierTakes: restored,
-                replacementCandidate: null,
-          replacementAudioUrl: null,
-          error: null,
-        };
+      const takes = hummingTakes(projectHummingAttachment(rawAttachment) ?? undefined);
+      const { takes: drafts, missing } = await cursor.enqueue(async change => {
+        const snapshot = await readHummingDrafts(ownerKey, sessionId, { takes, change });
+        cursor.advance(snapshot.version);
+        return snapshot;
       });
-      return true;
+      if (recordingGenerationRef.current !== generation || scopeRef.current !== scopeKey) return false;
+      const restored = drafts.map(draft => ({
+        draft, audioUrl: URL.createObjectURL(draft.blob), isPersistent: isSessionStoragePersistent(),
+      }));
+      const latest = restored.pop();
+      setForScope(scopeKey, current => ({ ...current, ...latest, earlierTakes: restored,
+        loaded: true, error: missing ? 'recording_unavailable' : null }));
+      return !missing;
     } catch {
-      setForScope(scopeKey, (current) => ({ ...current, error: 'draft_load_failed' }));
+      if (recordingGenerationRef.current === generation) {
+        setForScope(scopeKey, current => ({ ...current, loaded: true, error: 'draft_load_failed' }));
+      }
       return false;
     }
-  }, [ownerKey, scopeKey, sessionId, setForScope]);
+  }, [cancelActiveRecording, cancelSubmission, cursor, ownerKey, scopeKey, sessionId, setForScope]);
 
   const submit = useCallback(async (
     text: string,
     entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
     images?: ImageAttachment[],
+    onAccepted?: () => void,
   ): Promise<boolean> => {
     const primaryDraft = visibleState.draft;
     if (
@@ -722,6 +764,7 @@ export function useHummingInput({
       || visibleState.isSavingReplacement
       || visibleState.replacementCandidate
     ) return false;
+    const signal = draftVersion.current.signal;
     const generation = submissionGenerationRef.current + 1;
     submissionGenerationRef.current = generation;
     const controller = new AbortController();
@@ -742,26 +785,40 @@ export function useHummingInput({
       error: null,
     }));
 
+    let accepted = false;
+    // Keep a rollback queued behind the acceptance transaction until its
+    // winner is known. The agent and checkpoint never hold this queue.
+    let releaseDraft: (() => void) | undefined;
     const drafts = [...visibleState.earlierTakes.map(take => take.draft), primaryDraft];
     try {
-      if (!visibleState.isPersistent || visibleState.earlierTakes.some(take => !take.isPersistent)) {
-        // Sending is also the retry path when the attachment has no separate save control.
-        for (const draft of drafts) {
-          // Cancelling stops waiting for a slow save; the take stays a draft either way.
-          const saved = await Promise.race([
-            saveHummingDraft(draft, true).catch(() => ({ persistent: false })),
-            new Promise<null>(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true })),
-          ]);
-          if (controller.signal.aborted || scopeRef.current !== scopeKey
-            || submissionGenerationRef.current !== generation) return false;
-          if (!saved?.persistent) {
-            setForScope(scopeKey, (current) => ({ ...current, error: 'storage_unavailable' }));
-            return false;
+      const prepare = async (stop = controller.signal) => {
+        if (!visibleState.isPersistent || visibleState.earlierTakes.some(take => !take.isPersistent)) {
+          for (const draft of drafts) {
+            controller.signal.throwIfAborted();
+            stop.throwIfAborted();
+            // A delayed DB open may outlive the UI. The save still checks the
+            // signal and generation before writing when it eventually resumes.
+            let cancel!: () => void;
+            const cancelled = new Promise<never>((_, reject) => {
+              cancel = () => reject(stop.reason);
+              stop.addEventListener('abort', cancel, { once: true });
+            });
+            const result = await Promise.race([save(draft, stop), cancelled])
+              .finally(() => stop.removeEventListener('abort', cancel));
+            if (!result.persistent) throw new Error('storage_unavailable');
           }
+          if (!controller.signal.aborted) setForScope(scopeKey, current => ({ ...current, isPersistent: true,
+            earlierTakes: current.earlierTakes.map(take => ({ ...take, isPersistent: true })) }));
         }
-        setForScope(scopeKey, (current) => ({ ...current, isPersistent: true,
-          earlierTakes: current.earlierTakes.map(take => ({ ...take, isPersistent: true })) }));
-      }
+        const prepared = cursor.enqueue(async change => {
+          controller.signal.throwIfAborted();
+          signal.throwIfAborted();
+          return change;
+        });
+        const settled = new Promise<void>(resolve => { releaseDraft = resolve; });
+        void cursor.enqueue(() => settled);
+        return prepared;
+      };
       // The takes go as recordings; Router has their melody read when the request needs it.
       const [first, ...additionalTakes] = drafts.map((draft): HummingAttachment => ({
         kind: 'humming',
@@ -771,35 +828,40 @@ export function useHummingInput({
       }));
       const outgoing = projectHummingAttachment(additionalTakes.length ? { ...first, additionalTakes } : first);
       if (!outgoing) throw new Error('invalid_attachment');
-      setForScope(scopeKey, current => ({ ...current, pendingSubmission: null }));
-      const accepted = await onSend(text, entryPoint, images, outgoing);
-      if (accepted === false) return false;
-      try {
-        await clearHummingDraft(ownerKey, sessionId);
-      } catch {
-        // The message now has a durable melody reference. A stale draft row is
-        // recoverable and must not make the already-accepted turn run twice.
-      }
-      setForScope(scopeKey, (current) => {
-        if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
-        for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
-        if (current.replacementAudioUrl) URL.revokeObjectURL(current.replacementAudioUrl);
-        return {
-          ...emptyState(scopeKey, true),
-          isPersistent: current.isPersistent,
-        };
+      let change: DraftChange | undefined;
+      await onSend(text, entryPoint, images, outgoing, {
+        signal: controller.signal,
+        prepare: async stop => (change = await prepare(stop)),
+        onAccepted: () => {
+          if (accepted) return;
+          accepted = true;
+          if (change) cursor.advance(change.next);
+          releaseDraft?.();
+          const clearVisible = scopeRef.current === scopeKey && !signal.aborted;
+          onAccepted?.();
+          if (!clearVisible) return;
+          setForScope(scopeKey, current => {
+            if (current.audioUrl) URL.revokeObjectURL(current.audioUrl);
+            for (const take of current.earlierTakes) URL.revokeObjectURL(take.audioUrl);
+            return emptyState(scopeKey, true);
+          });
+        },
       });
-      return true;
+      return accepted;
     } catch (error) {
-      if (!controller.signal.aborted) console.error('[humming] submission failed', error);
+      if (accepted) return true;
+      if (signal.aborted || controller.signal.aborted) return false;
+      console.error('[humming] submission failed', error);
       if (scopeRef.current === scopeKey && submissionGenerationRef.current === generation) {
         setForScope(scopeKey, (current) => ({
           ...current,
-          error: errorCode(error),
+          error: ['storage_unavailable', 'recording_unavailable', 'draft_changed'].includes(errorCode(error))
+            ? errorCode(error) : 'send_failed',
         }));
       }
       return false;
     } finally {
+      releaseDraft?.();
       if (submissionRef.current?.controller === controller) submissionRef.current = null;
       if (scopeRef.current === scopeKey && submissionGenerationRef.current === generation) {
         setForScope(scopeKey, (current) => ({
@@ -812,7 +874,8 @@ export function useHummingInput({
   }, [
     busy,
     onSend,
-    ownerKey,
+    cursor,
+    save,
     scopeKey,
     sessionId,
     setForScope,
@@ -831,6 +894,7 @@ export function useHummingInput({
 
   return {
     ...visibleState,
+    draftVersion,
     recordingStream: visibleState.isRecording ? recorderRef.current?.session.stream ?? null : null,
     canRecord: Boolean(sessionId) && visibleState.loaded && !busy
       && visibleState.earlierTakes.length + Number(Boolean(visibleState.draft)) < HUMMING_MAX_TAKES

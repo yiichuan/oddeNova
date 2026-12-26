@@ -35,12 +35,12 @@ it('presents all four kinds in source order and rejects ungrounded indexes', asy
 
 it('hands narration the delegated brief once Router has set it', async () => {
   const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: '[]' });
-  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn());
+  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn(), 'en', 'fr');
   progress.setTask('Swap both layers to the chosen piano; keep every note.');
   progress.add({ kind: 'operation', facts: { layer: 'BASS', patterns: 'unchanged' } });
   await progress.finish();
   expect(JSON.parse(chatWithTools.mock.calls[0][0][1].content)).toMatchObject({
-    message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
+    replyLanguage: 'fr', message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
   });
 });
 

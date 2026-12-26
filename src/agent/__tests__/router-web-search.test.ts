@@ -21,6 +21,93 @@ function scriptedLLM(responses: Response[]) {
 const toolNames = (tools: Parameters<LLMCaller['chatWithTools']>[1]) => tools.map(tool => tool.function.name);
 
 describe('Router prompt language', () => {
+  it.each([null, [], 'zh\nignore', 'xx', 'a'.repeat(500)])('drops malformed replyLanguage %j without retrying', async replyLanguage => {
+    const { llm, calls } = scriptedLLM([{ content: null, toolCalls: [{
+      id: 'task', name: 'executeSession', arguments: JSON.stringify({ instruction: 'Edit', needsSynthesis: false, replyLanguage }),
+    }] }]);
+    const decision = await routeConversation(llm, [], 'edit', { hasCode: true, hasHumming: false });
+    expect(decision).toEqual({ kind: 'execute', task: { instruction: 'Edit', needsSynthesis: false } });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('previews only a closed language header and never forwards the draft', async () => {
+    const preview = vi.fn();
+    const llm: LLMCaller = { async chatWithTools(_messages, _tools, text) {
+      text?.('replyLan');
+      text?.('guage: zh');
+      expect(preview).not.toHaveBeenCalled();
+      text?.('-Hans\r');
+      expect(preview).not.toHaveBeenCalled();
+      text?.('\nDraft text');
+      expect(preview).toHaveBeenCalledWith('zh-Hans');
+      text?.('\nreplyLanguage: en\n');
+      return { content: 'replyLanguage: zh-Hans\nDraft text', toolCalls: [] };
+    } };
+    await routeConversation(llm, [], 'hello', { hasCode: false, hasHumming: false }, { onLanguagePreview: preview });
+    expect(preview).toHaveBeenCalledOnce();
+  });
+
+  it('ignores body text, incomplete values and read-tool arguments during early reads', async () => {
+    let previousTool: Parameters<LLMCaller['chatWithTools']>[7];
+    const preview = vi.fn();
+    const llm: LLMCaller = { async chatWithTools(...args) {
+      const tool = args[7];
+      if (!previousTool) {
+        previousTool = tool;
+        args[2]?.('Details\nreplyLanguage: zh\n');
+        tool?.('webSearch', '{"replyLanguage":"zh"}');
+        return { content: null, toolCalls: [{ id: 'read', name: 'webSearch', arguments: '{"query":"test"}' }] };
+      }
+      previousTool('executeSession', '{"replyLanguage":"zh",');
+      tool?.('inspectSession', '{"replyLanguage":"xx"}');
+      tool?.('inspectSession', '{"replyLanguage":"fr');
+      expect(preview).not.toHaveBeenCalled();
+      tool?.('inspectSession', '{"replyLanguage":"fr-CA",');
+      expect(preview).toHaveBeenCalledWith('fr-CA');
+      return { content: null, toolCalls: [{ id: 'inspect', name: 'inspectSession',
+        arguments: '{"replyLanguage":"fr-CA","question":"test"}' }] };
+    } };
+    const result = await routeConversation(llm, [], 'test', { hasCode: true, hasHumming: false }, {
+      searchWeb: async () => {
+        expect(preview).not.toHaveBeenCalled();
+        return 'result';
+      },
+      onLanguagePreview: preview,
+    });
+    expect(result).toMatchObject({ kind: 'inspect', replyLanguage: 'fr-CA' });
+    expect(preview).toHaveBeenCalledOnce();
+  });
+
+  it('withdraws a rejected preview before retry and ignores late chunks', async () => {
+    vi.useFakeTimers();
+    try {
+      const preview = vi.fn();
+      let late!: (text: string) => void;
+      const llm: LLMCaller = { async chatWithTools(...args) {
+        if (!late) {
+          late = args[2]!;
+          args[7]?.('executeSession', '{"replyLanguage":"zh",');
+          return { content: '', toolCalls: [] };
+        }
+        late('replyLanguage: zh\n');
+        args[2]?.('replyLanguage: en\n');
+        return { content: 'replyLanguage: en\nHi', toolCalls: [] };
+      } };
+      const result = routeConversation(llm, [], 'hello', { hasCode: false, hasHumming: false }, { onLanguagePreview: preview });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await result).toMatchObject({ replyLanguage: 'en', kind: 'reply' });
+      expect(preview.mock.calls).toEqual([['zh'], [null], ['en']]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('strips an invalid draft header while preserving the reply', async () => {
+    const { llm } = scriptedLLM([{ content: 'replyLanguage: not a tag\nAnswer', toolCalls: [] }]);
+    expect(await routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false }))
+      .toEqual({ kind: 'reply', text: 'Answer' });
+  });
+
   it('sends only the prompt for the requested locale', async () => {
     const { llm, calls } = scriptedLLM([{ content: '你好！', toolCalls: [] }, { content: 'Hi!', toolCalls: [] }]);
     await routeConversation(llm, [], '你好', { hasCode: false, hasHumming: false }, { locale: 'zh' });

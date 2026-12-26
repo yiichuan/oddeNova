@@ -3,12 +3,11 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useHummingInput, type HummingInstructionSender } from '../useHummingInput';
-import { hummingDraft } from '../../lib/__tests__/fixtures/humming';
+import { hummingDraft, hummingRecording } from '../../lib/__tests__/fixtures/humming';
 
 const mocks = vi.hoisted(() => ({
-  getHummingDraft: vi.fn(), saveHummingDraft: vi.fn(), clearHummingDraft: vi.fn(),
-  getEarlierHummingDrafts: vi.fn(async () => []),
-  discardHummingDraft: vi.fn(), getHummingAsset: vi.fn(),
+  readHummingDrafts: vi.fn(), saveHummingDraft: vi.fn(),
+  discardHummingDraft: vi.fn(),
   replaceHummingDraftIfPersistent: vi.fn(), startHummingRecording: vi.fn(),
   transcribeHumming: vi.fn(), understandHumming: vi.fn(),
 }));
@@ -27,7 +26,12 @@ const roots: Root[] = [];
 async function renderHook() {
   let hook: ReturnType<typeof useHummingInput>;
   let sessionId: string | null = 'source';
-  const onSend = vi.fn<HummingInstructionSender>(() => true);
+  const onSend = vi.fn<HummingInstructionSender>(async (_text, _entry, _images, _take, submission) => {
+    await submission.prepare?.();
+    submission.signal?.throwIfAborted();
+    submission.onAccepted?.();
+    return true;
+  });
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -80,8 +84,10 @@ function configureRecorderSession() {
 describe('useHummingInput resets', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getHummingDraft.mockResolvedValue(hummingDraft());
-    mocks.clearHummingDraft.mockResolvedValue(undefined);
+    mocks.readHummingDrafts.mockImplementation(async (_owner, sessionId, restore) => ({
+      takes: sessionId === 'source' && (!restore || restore.takes.length) ? [hummingDraft()] : [],
+      version: restore?.change.next ?? 'v1', missing: false,
+    }));
     mocks.discardHummingDraft.mockResolvedValue(undefined);
     mocks.replaceHummingDraftIfPersistent.mockResolvedValue({ persistent: true });
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
@@ -94,13 +100,123 @@ describe('useHummingInput resets', () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['rollback', 'cancel', 'switch', 'failure'])('keeps newer drafts after delayed %s', async scenario => {
+    const { getHook, onSend, switchSession } = await renderHook();
+    let finish!: (accepted: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    onSend.mockReturnValueOnce(pending);
+    let sent!: Promise<boolean>;
+    act(() => { sent = getHook().submit('same', 'text'); });
+    if (scenario === 'rollback') {
+      await act(async () => { await getHook().restoreAttachment(hummingRecording()); });
+    }
+    if (scenario === 'cancel') act(() => getHook().cancelSubmission());
+    if (scenario === 'switch') {
+      await switchSession('other');
+      await switchSession('source');
+    }
+    await act(async () => {
+      finish(scenario !== 'failure');
+      expect(await sent).toBe(false);
+    });
+    expect(getHook().draft?.id).toBe(hummingDraft().id);
+  });
+
+  it('consumes the draft at acceptance and leaves a same-content rollback alone after completion', async () => {
+    const { getHook, onSend } = await renderHook();
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    onSend.mockImplementationOnce(async (_t, _e, _i, _a, submission) => {
+      await submission.prepare?.();
+      submission.onAccepted?.();
+      await delayed;
+      return false;
+    });
+    let sent!: Promise<boolean>;
+    await act(async () => { sent = getHook().submit('same', 'text'); });
+    expect(getHook().draft).toBeNull();
+    await act(async () => { await getHook().restoreAttachment(hummingRecording()); });
+    await act(async () => {
+      release();
+      expect(await sent).toBe(true);
+    });
+    expect(getHook().draft?.id).toBe(hummingRecording().id);
+  });
+
+  it.each([true, false])('orders rollback after the acceptance race (committed: %s)', async committed => {
+    const { getHook, onSend } = await renderHook();
+    let next!: string;
+    let settle!: () => void;
+    const committing = new Promise<void>(resolve => { settle = resolve; });
+    onSend.mockImplementationOnce(async (_t, _e, _i, _a, submission) => {
+      next = (await submission.prepare!()).next;
+      await committing;
+      if (committed) submission.onAccepted?.();
+      return committed;
+    });
+    let sent!: Promise<boolean>;
+    let restored!: Promise<boolean>;
+    await act(async () => { sent = getHook().submit('same', 'text'); });
+    await act(async () => { restored = getHook().restoreAttachment(hummingRecording()); });
+    expect(mocks.readHummingDrafts).toHaveBeenCalledOnce();
+    await act(async () => {
+      settle();
+      expect(await sent).toBe(committed);
+      expect(await restored).toBe(true);
+    });
+    expect(mocks.readHummingDrafts.mock.calls.at(-1)?.[2].change.expected).toBe(committed ? next : 'v1');
+    expect(getHook().draft?.id).toBe(hummingRecording().id);
+  });
+
+  it('serializes identical rollback and clear and blocks recording until restored', async () => {
+    const { getHook } = await renderHook();
+    let finish!: () => void;
+    const read = new Promise<void>(resolve => { finish = resolve; });
+    mocks.readHummingDrafts.mockImplementationOnce(async () => {
+      await read;
+      return { takes: [hummingDraft()], version: 'v2' };
+    });
+    let first!: Promise<boolean>;
+    await act(async () => { first = getHook().restoreAttachment(hummingRecording()); });
+    expect(getHook().loaded).toBe(false);
+    expect(getHook().canRecord).toBe(false);
+    await act(async () => {
+      const second = getHook().restoreAttachment();
+      finish();
+      expect(await first).toBe(false);
+      expect(await second).toBe(true);
+    });
+    expect(getHook().draft).toBeNull();
+    expect(mocks.readHummingDrafts.mock.calls.at(-1)?.[2].change.expected).toBe('v2');
+  });
+
+  it('waits for a delayed restore before reloading A after A → B → A', async () => {
+    const { getHook, switchSession } = await renderHook();
+    let settle!: () => void;
+    const pending = new Promise<void>(resolve => { settle = resolve; });
+    mocks.readHummingDrafts.mockImplementationOnce(async () => {
+      await pending;
+      return { takes: [], version: 'new', missing: false };
+    });
+    let old!: Promise<boolean>;
+    await act(async () => { old = getHook().restoreAttachment(); });
+    await switchSession('other');
+    expect(getHook().loaded).toBe(true);
+    await switchSession('source');
+    expect(getHook().loaded).toBe(false);
+    mocks.readHummingDrafts.mockResolvedValueOnce({ takes: [], version: 'new', missing: false });
+    await act(async () => { settle(); expect(await old).toBe(false); });
+    expect(getHook().loaded).toBe(true);
+    expect(getHook().draft).toBeNull();
+  });
+
   it('can record again after discarding a draft in the same session', async () => {
     const { getHook } = await renderHook();
     expect(getHook().draft).not.toBeNull();
     await act(async () => { getHook().discard(); });
     expect(getHook().draft).toBeNull();
     expect(getHook().canRecord).toBe(true);
-    expect(mocks.getHummingDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.readHummingDrafts).toHaveBeenCalledTimes(1);
   });
 
   it('exposes the sent text and recording while an unsaved take is saved, and restores the draft on cancel', async () => {
@@ -120,7 +236,7 @@ describe('useHummingInput resets', () => {
       text: 'add a bass line',
       takes: [{ audioUrl: 'blob:preview' }],
     });
-    expect(onSend).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledOnce();
 
     await act(async () => {
       getHook().cancelSubmission();
@@ -142,7 +258,7 @@ describe('useHummingInput resets', () => {
     const second = getHook().draft!;
     expect(second.id).not.toBe(first.id);
     expect(getHook().earlierTakes.map(take => take.draft.id)).toEqual([first.id]);
-    expect(mocks.saveHummingDraft).toHaveBeenCalledWith(second, true);
+    expect(mocks.saveHummingDraft).toHaveBeenCalledWith(second, true, undefined, expect.objectContaining({ expected: 'v1' }));
 
     const images = [{ id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 }];
     await act(async () => { expect(await getHook().submit('', 'text', images)).toBe(true); });
@@ -151,7 +267,7 @@ describe('useHummingInput resets', () => {
     expect(onSend).toHaveBeenCalledWith('', 'text', images, {
       kind: 'humming', schemaVersion: 1, id: first.id, recordingDurationSeconds: first.durationSeconds,
       additionalTakes: [{ kind: 'humming', schemaVersion: 1, id: second.id, recordingDurationSeconds: 4.5 }],
-    });
+    }, expect.objectContaining({ onAccepted: expect.any(Function) }));
     expect(getHook().earlierTakes).toEqual([]);
   });
 
@@ -176,7 +292,7 @@ describe('useHummingInput resets', () => {
     const { getHook, onSend } = await renderHook();
     await act(async () => { expect(await getHook().submit('', 'text')).toBe(true); });
     expect(onSend).toHaveBeenCalledOnce();
-    expect(mocks.clearHummingDraft).toHaveBeenCalledWith('guest', 'source');
+    expect(onSend.mock.calls[0][4].onAccepted).toEqual(expect.any(Function));
     expect(getHook().draft).toBeNull();
     expect(getHook().canRecord).toBe(true);
   });
@@ -304,9 +420,6 @@ describe('useHummingInput resets', () => {
         signal?.addEventListener('abort', () => resolve({ persistent: false }), { once: true });
       });
     });
-    mocks.getHummingDraft.mockImplementation(async (_ownerKey, requestedSessionId) => (
-      requestedSessionId === 'source' ? hummingDraft() : null
-    ));
     const { getHook, switchSession } = await renderHook();
 
     await act(async () => {
@@ -331,9 +444,6 @@ describe('useHummingInput resets', () => {
   it('releases a failed replacement candidate when its conversation scope changes', async () => {
     const recorder = configureRecorderSession();
     mocks.replaceHummingDraftIfPersistent.mockResolvedValueOnce({ persistent: false });
-    mocks.getHummingDraft.mockImplementation(async (_ownerKey, requestedSessionId) => (
-      requestedSessionId === 'source' ? hummingDraft() : null
-    ));
     vi.spyOn(URL, 'createObjectURL')
       .mockReturnValueOnce('blob:original')
       .mockReturnValueOnce('blob:candidate');

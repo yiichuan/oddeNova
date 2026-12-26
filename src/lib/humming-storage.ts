@@ -10,7 +10,13 @@ import type { Session } from '../hooks/useSessions';
 import type { LocalHummingAsset, LocalHummingDraft } from '../types/humming';
 import { hummingTakes } from './humming-transfer';
 
-interface StoredHummingDraft {
+export interface DraftChange {
+  expected: string | null;
+  next: string;
+}
+
+export interface StoredHummingDraft {
+  version?: string;
   ownerKey: string;
   sessionId: string;
   id: string;
@@ -18,11 +24,21 @@ interface StoredHummingDraft {
   createdAt: number;
   earlier?: StoredHummingDraft[];
 }
-function referencesFor(draft?: StoredHummingDraft): StoredHummingDraft[] {
-  if (!draft) return [];
+export function referencesFor(draft?: StoredHummingDraft): StoredHummingDraft[] {
+  if (!draft?.id) return [];
   const { earlier, ...latest } = draft;
   return [...(earlier ?? []), latest];
 }
+// Empty rows are version fences. A delayed save that observed an empty
+// composer before a send/rollback must not resurrect that composer's takes.
+export function emptyDraft(ownerKey: string, sessionId: string, version: string): StoredHummingDraft {
+  return { ownerKey, sessionId, id: '', createdAt: 0, durationSeconds: 0, version };
+}
+
+export function checkDraftVersion(row: StoredHummingDraft | undefined, change?: DraftChange) {
+  if (change && change.expected !== (row?.version ?? row?.id ?? null)) throw new Error('draft_changed');
+}
+
 const earlierReferences = (previous: StoredHummingDraft | undefined, id: string) =>
   previous?.id === id ? previous.earlier : referencesFor(previous).filter(take => take.id !== id);
 
@@ -38,10 +54,14 @@ export interface SaveHummingDraftResult {
 export async function saveHummingDraft(
   draft: LocalHummingDraft,
   append = false,
+  signal?: AbortSignal,
+  change?: DraftChange,
 ): Promise<SaveHummingDraftResult> {
   await openDB();
+  signal?.throwIfAborted();
   const db = getStorageDb();
   const reference: StoredHummingDraft = {
+    version: change?.next ?? crypto.randomUUID(),
     ownerKey: draft.ownerKey,
     sessionId: draft.sessionId,
     id: draft.id,
@@ -50,6 +70,7 @@ export async function saveHummingDraft(
   };
 
   if (!db) {
+    checkDraftVersion(memoryDrafts.get(draftKey(draft.ownerKey, draft.sessionId)), change);
     memoryAssets.set(assetKey(draft.ownerKey, draft.id), draft);
     const key = draftKey(draft.ownerKey, draft.sessionId);
     if (append) reference.earlier = earlierReferences(memoryDrafts.get(key), draft.id);
@@ -62,23 +83,28 @@ export async function saveHummingDraft(
     'readwrite',
   );
   const drafts = transaction.objectStore(HUMMING_DRAFT_STORE_NAME);
-  if (append) {
+  const abort = () => {
+    try { transaction.abort(); } catch { /* Commit won. */ }
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
     const previous = await drafts.get([draft.ownerKey, draft.sessionId]) as StoredHummingDraft | undefined;
-    reference.earlier = earlierReferences(previous, draft.id);
+    signal?.throwIfAborted();
+    checkDraftVersion(previous, change);
+    if (append) reference.earlier = earlierReferences(previous, draft.id);
+    await Promise.all([
+      transaction.objectStore(HUMMING_ASSET_STORE_NAME).put(draft),
+      drafts.put(reference),
+      transaction.done,
+    ]);
+    return { persistent: isSessionStoragePersistent() };
+  } catch (error) {
+    abort();
+    await transaction.done.catch(() => {});
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
-  await Promise.all([
-    transaction.objectStore(HUMMING_ASSET_STORE_NAME).put({
-      ownerKey: draft.ownerKey,
-      id: draft.id,
-      sessionId: draft.sessionId,
-      blob: draft.blob,
-      mimeType: draft.mimeType,
-      createdAt: draft.createdAt,
-    }),
-    drafts.put(reference),
-    transaction.done,
-  ]);
-  return { persistent: isSessionStoragePersistent() };
 }
 
 /**
@@ -89,6 +115,7 @@ export async function saveHummingDraft(
 export async function replaceHummingDraftIfPersistent(
   draft: LocalHummingDraft,
   signal?: AbortSignal,
+  change?: DraftChange,
 ): Promise<SaveHummingDraftResult> {
   await openDB();
   if (signal?.aborted) return { persistent: false };
@@ -113,7 +140,9 @@ export async function replaceHummingDraftIfPersistent(
       transaction.objectStore(SESSION_STORE_NAME).getAll() as Promise<(Session & { ownerKey: string })[]>,
     ]);
 
+    checkDraftVersion(previous, change);
     const reference: StoredHummingDraft = {
+      version: change?.next ?? crypto.randomUUID(),
       ownerKey: draft.ownerKey,
       sessionId: draft.sessionId,
       id: draft.id,
@@ -133,7 +162,7 @@ export async function replaceHummingDraftIfPersistent(
       drafts.put(reference),
     ];
 
-    if (previous && previous.id !== draft.id) {
+    if (previous?.id && previous.id !== draft.id && !draft.ownerKey.startsWith('agent-workflow:')) {
       const referencedByMessage = sessions.some((session) => (
         session.ownerKey === draft.ownerKey
         && session.messages.some((message) => hummingTakes(message.humming).some(take => take.id === previous.id))
@@ -149,13 +178,49 @@ export async function replaceHummingDraftIfPersistent(
     }
 
     await Promise.all([...writes, transaction.done]);
-    return signal?.aborted ? { persistent: false } : { persistent: true };
+    return { persistent: true };
   } catch (error) {
+    abortTransaction();
+    await transaction.done.catch(() => {});
     if (signal?.aborted) return { persistent: false };
     throw error;
   } finally {
     signal?.removeEventListener('abort', abortTransaction);
   }
+}
+
+// Read all takes and their generation at one snapshot. A rollback replaces
+// the entire reference list even when the target recordings are unavailable.
+export async function readHummingDrafts(ownerKey: string, sessionId: string, restore?: {
+  takes: { id: string; recordingDurationSeconds: number }[];
+  change: DraftChange;
+}) {
+  await openDB();
+  const db = getStorageDb();
+  const key = draftKey(ownerKey, sessionId);
+  const tx = db?.transaction([HUMMING_ASSET_STORE_NAME, HUMMING_DRAFT_STORE_NAME], restore ? 'readwrite' : 'readonly');
+  const drafts = tx?.objectStore(HUMMING_DRAFT_STORE_NAME);
+  const row: StoredHummingDraft | undefined = drafts ? await drafts.get([ownerKey, sessionId]) : memoryDrafts.get(key);
+  checkDraftVersion(row, restore?.change);
+  const refs = restore ? restore.takes.map(t => ({ id: t.id, durationSeconds: t.recordingDurationSeconds })) : referencesFor(row);
+  const assets = await Promise.all(refs.map(async ({ id, durationSeconds }) => {
+    const asset: LocalHummingAsset | undefined = tx
+      ? await tx.objectStore(HUMMING_ASSET_STORE_NAME).get([ownerKey, id])
+      : memoryAssets.get(assetKey(ownerKey, id));
+    return asset?.blob && asset.blob.size !== 0 ? { ...asset, sessionId, durationSeconds } : null;
+  }));
+  const missing = assets.some(asset => !asset);
+  const takes = missing ? [] : assets.filter(asset => asset !== null);
+  if (restore) {
+    const references = takes.map(({ id, durationSeconds, createdAt }) => ({ ownerKey, sessionId, id, durationSeconds, createdAt }));
+    const latest = references.pop();
+    const next = latest ? { ...latest, earlier: references, version: restore.change.next }
+      : emptyDraft(ownerKey, sessionId, restore.change.next);
+    if (drafts?.put) await drafts.put(next);
+    else memoryDrafts.set(key, next);
+  }
+  await tx?.done;
+  return { takes, missing, version: restore?.change.next ?? row?.version ?? row?.id ?? null };
 }
 
 export async function getHummingDraft(
@@ -293,26 +358,55 @@ export async function deleteHummingDataForSession(
 }
 
 /** Remove the unsent reference after a user message is durably accepted. */
-export async function clearHummingDraft(ownerKey: string, sessionId: string): Promise<void> {
+// Rollback references existing assets. Replace all takes in one write so a
+// superseded restoration cannot leave a partially restored recording.
+export async function setHummingDraftReferences(
+  ownerKey: string, sessionId: string, takes: LocalHummingDraft[], signal?: AbortSignal,
+): Promise<void> {
   await openDB();
+  signal?.throwIfAborted();
+  const refs = takes.map(({ id, durationSeconds, createdAt }) =>
+    ({ ownerKey, sessionId, id, durationSeconds, createdAt }));
+  const latest = refs.pop();
+  const reference = latest && { ...latest, earlier: refs, version: crypto.randomUUID() };
   const db = getStorageDb();
   if (!db) {
-    memoryDrafts.delete(draftKey(ownerKey, sessionId));
+    const key = draftKey(ownerKey, sessionId);
+    if (reference) memoryDrafts.set(key, reference);
+    else memoryDrafts.delete(key);
     return;
   }
-  await db.delete(HUMMING_DRAFT_STORE_NAME, [ownerKey, sessionId]);
+  const tx = db.transaction(HUMMING_DRAFT_STORE_NAME, 'readwrite');
+  const abort = () => {
+    try { tx.abort(); } catch { /* Already committed. */ }
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    await Promise.all([
+      reference ? tx.store.put(reference) : tx.store.delete([ownerKey, sessionId]),
+      tx.done,
+    ]);
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export function clearHummingDraft(ownerKey: string, sessionId: string, signal?: AbortSignal) {
+  return setHummingDraftReferences(ownerKey, sessionId, [], signal);
 }
 
 /** Discard an unsent draft without deleting a recording still used by history. */
-export async function discardHummingDraft(ownerKey: string, sessionId: string, id?: string): Promise<void> {
+export async function discardHummingDraft(ownerKey: string, sessionId: string, id?: string, change?: DraftChange): Promise<void> {
   await openDB();
   const db = getStorageDb();
   if (!db) {
     const key = draftKey(ownerKey, sessionId);
     const reference = memoryDrafts.get(key);
+    checkDraftVersion(reference, change);
     const remaining = referencesFor(reference).filter(take => id !== undefined && take.id !== id);
     const last = remaining.pop();
-    if (last) memoryDrafts.set(key, { ...last, earlier: remaining });
+    if (last) memoryDrafts.set(key, { ...last, earlier: remaining, version: change?.next ?? crypto.randomUUID() });
+    else if (change) memoryDrafts.set(key, emptyDraft(ownerKey, sessionId, change.next));
     else memoryDrafts.delete(key);
     for (const removed of referencesFor(reference).filter(take => id === undefined || take.id === id)) {
       const retained = survivingReferences(
@@ -333,7 +427,8 @@ export async function discardHummingDraft(ownerKey: string, sessionId: string, i
   const drafts = transaction.objectStore(HUMMING_DRAFT_STORE_NAME);
   const assets = transaction.objectStore(HUMMING_ASSET_STORE_NAME);
   const reference = await drafts.get([ownerKey, sessionId]) as StoredHummingDraft | undefined;
-  if (reference) {
+  checkDraftVersion(reference, change);
+  if (reference || change) {
     const [sessions, storedDrafts] = await Promise.all([
       transaction.objectStore(SESSION_STORE_NAME).getAll() as Promise<(Session & { ownerKey: string })[]>,
       drafts.getAll() as Promise<StoredHummingDraft[]>,
@@ -347,8 +442,11 @@ export async function discardHummingDraft(ownerKey: string, sessionId: string, i
     const last = remaining.pop();
     const removals = referencesFor(reference).filter(take => id === undefined || take.id === id);
     await Promise.all([
-      last ? drafts.put({ ...last, earlier: remaining }) : drafts.delete([ownerKey, sessionId]),
+      last ? drafts.put({ ...last, earlier: remaining, version: change?.next ?? crypto.randomUUID() })
+        : change ? drafts.put(emptyDraft(ownerKey, sessionId, change.next)) : drafts.delete([ownerKey, sessionId]),
       ...removals.map(async take => {
+        // Workflow sessions live in memory. Their workspace teardown owns GC.
+        if (ownerKey.startsWith('agent-workflow:')) return;
         const nextSessionId = retained.get(take.id);
         if (!nextSessionId) return assets.delete([ownerKey, take.id]);
         const asset = await assets.get([ownerKey, take.id]) as LocalHummingAsset | undefined;

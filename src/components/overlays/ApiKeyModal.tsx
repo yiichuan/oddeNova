@@ -11,27 +11,26 @@ interface ApiKeyModalProps {
   required?: boolean;
 }
 
-const PROVIDER_ORDER: ProviderType[] = zh
-  ? ['official', 'deepseek', 'glm', 'kimi', 'anthropic', 'openai']
-  : ['official', 'anthropic', 'openai', 'deepseek', 'glm', 'kimi'];
-
 /** Read the saved API Key for each provider separately. */
 function getProviderKey(p: ProviderType): string {
   return localStorage.getItem(`vibe_api_key_${p}`) || '';
 }
 
 export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiKeyModalProps) {
+  const providerOrder: ProviderType[] = zh
+    ? ['official', 'deepseek', 'glm', 'kimi', 'anthropic', 'openai']
+    : ['official', 'anthropic', 'openai', 'deepseek', 'glm', 'kimi'];
   const rawProvider = localStorage.getItem('vibe_provider');
   const savedProvider: ProviderType =
     rawProvider && rawProvider in PROVIDER_PRESETS ? (rawProvider as ProviderType) : 'official';
   const savedKey = getProviderKey(savedProvider);
 
   const [provider, setProvider] = useState<ProviderType>(
-    PROVIDER_ORDER.includes(savedProvider) ? savedProvider : 'official'
+    providerOrder.includes(savedProvider) ? savedProvider : 'official'
   );
   const [apiKey, setApiKey] = useState(getProviderKey(savedProvider));
   const [model, setModel] = useState(getSelectedModel(
-    PROVIDER_ORDER.includes(savedProvider) ? savedProvider : 'official'
+    providerOrder.includes(savedProvider) ? savedProvider : 'official'
   ));
   const apiKeyRequired = isApiKeyRequiredForProvider(provider);
   const communityInvite = getCommunityInviteText();
@@ -105,7 +104,7 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
                 onChange={(e) => handleProviderChange(e.target.value as ProviderType)}
                 className="w-full appearance-none bg-bg-primary text-text-primary text-base rounded-lg px-3 py-2.5 pr-9 outline-none border border-border focus:border-accent/50 cursor-pointer"
               >
-                {PROVIDER_ORDER.map((p) => (
+                {providerOrder.map((p) => (
                   <option key={p} value={p}>{p === 'official' ? t('officialLabel') : PROVIDER_PRESETS[p].label}</option>
                 ))}
               </select>

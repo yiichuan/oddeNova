@@ -85,6 +85,23 @@ describe('useDailySuggestions', () => {
     expect(latest).toBe(pool);
   });
 
+  it('hides the previous language immediately and ignores a late response after another toggle', async () => {
+    const pending = deferred<string[] | null>();
+    fetchDailySuggestionsMock.mockResolvedValueOnce(['first'])
+      .mockReturnValueOnce(pending.promise).mockResolvedValueOnce(['second']);
+    let latest: string[] | undefined;
+    const { root, rerender } = renderProbe(false, value => { latest = value; });
+    roots.push(root);
+    await act(async () => {});
+    expect(latest).toEqual(['first']);
+    rerender(true);
+    expect(latest).toBeUndefined();
+    rerender(false);
+    await act(async () => pending.resolve(['旧的建议']));
+    expect(latest).toEqual(['second']);
+    expect(fetchDailySuggestionsMock.mock.calls[1][1]?.aborted).toBe(true);
+  });
+
   it('remains undefined when the service returns null', async () => {
     fetchDailySuggestionsMock.mockResolvedValue(null);
     let latest: string[] | undefined;

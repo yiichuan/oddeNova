@@ -1,8 +1,10 @@
+import type { Submission } from '../../lib/turn-storage';
+import { imageOwner } from '../../lib/image-owner';
 import { uploadImage, SIGN_IN_REQUIRED_MESSAGE, type ImageAttachment } from '../../lib/image-attachments';
 import MessageImages from './MessageImages';
 import { rememberUploadedImagePreview } from '../../lib/image-preview-memory';
 import { MAX_MESSAGE_IMAGES } from '../../lib/image-types';
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronUp, Globe, LoaderCircle, MessageCircleMore, Mic, MicVocal, Music2, X } from 'lucide-react';
 import { ArrowUpIcon, StopIcon } from '../icons';
 import { ImagePlus } from 'lucide-react';
@@ -14,7 +16,7 @@ import { t } from '../../lib/i18n';
 import { checkAirJellyAvailable } from '../../services/airjelly';
 import { getActiveProvider } from '../../services/llm-config';
 import type { ChatEntryPoint, InputMode } from '../../hooks/useChat';
-import type { HummingInputController } from '../../hooks/useHummingInput';
+import { advanceDraft, type HummingInputController } from '../../hooks/useHummingInput';
 import type { HummingAttachment } from '../../types/humming';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useTypewriter } from '../../hooks/useTypewriter';
@@ -48,7 +50,13 @@ function focusComposer(textarea: HTMLTextAreaElement, preventKeyboardPan: boolea
 }
 
 const IMAGE_UPLOAD_CONCURRENCY = 3;
-type ImageUploadQueue = { jobs: Array<() => Promise<void>>; active: number; disposed: boolean };
+type ImageUploadQueue = { controller: AbortController; jobs: Array<() => Promise<void>>; active: number; disposed: boolean };
+
+function disposeUploads(queue: ImageUploadQueue) {
+  queue.disposed = true;
+  queue.jobs.length = 0;
+  queue.controller.abort();
+}
 
 function drainImageUploads(queue: ImageUploadQueue): void {
   while (!queue.disposed && queue.active < IMAGE_UPLOAD_CONCURRENCY && queue.jobs.length) {
@@ -110,7 +118,18 @@ function resizeTextarea(el: HTMLTextAreaElement) {
   el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT ? 'auto' : 'hidden';
 }
 
+// During preflight a layout change can unmount the input. Keep just the
+// unacknowledged snapshot with its workspace, never in a cross-account cache.
+export type PendingDrafts = Map<string, {
+  text: string;
+  images: ImageAttachment[];
+  trigger?: number;
+  consume?: () => void;
+}>;
+
 interface ChatInputProps {
+  pendingDrafts?: PendingDrafts;
+  sendBusy?: boolean;
   isLoading: boolean;
   engineReady: boolean;
   engineStatus?: 'initializing' | 'ready' | 'failed';
@@ -119,7 +138,8 @@ interface ChatInputProps {
     entryPoint: ChatEntryPoint,
     images?: ImageAttachment[],
     humming?: HummingAttachment,
-  ) => boolean | void | Promise<boolean | void>;
+    submission?: Submission,
+  ) => boolean | Promise<boolean>;
   onReinitEngine: () => void;
   onStop?: () => void;
   prefill?: string;
@@ -145,7 +165,7 @@ interface ChatInputProps {
    * that one specific suggestion and sending it calls this instead of
    * onSendText.
    */
-  onMoodGenerate?: () => Promise<void> | void;
+  onMoodGenerate?: (onAccepted?: () => void) => Promise<boolean> | boolean;
   /**
    * The first-run guide's practice turn. The field holds the one preset
    * sentence and cannot be typed into — the reply it gets is prepared, so any
@@ -197,9 +217,20 @@ export default function ChatInput({
   signedIn = true,
   onRequestSignIn,
   humming,
-  recordingScope,
+  recordingScope = '',
+  pendingDrafts,
+  sendBusy = false,
 }: ChatInputProps) {
-  const [text, setText] = useState('');
+  const [text, updateText] = useState('');
+  const localVersion = useRef(new AbortController());
+  const version = humming?.draftVersion ?? localVersion;
+  const prefillGeneration = useRef(0);
+  const setText = useCallback<typeof updateText>(value => {
+    pendingDrafts?.delete(recordingScope);
+    advanceDraft(version);
+    updateText(value);
+  }, [pendingDrafts, recordingScope, version]);
+  useLayoutEffect(() => () => { prefillGeneration.current++; }, [recordingScope]);
   const webSearchEnabled = useSyncExternalStore(subscribeToWebSearchPreference, isWebSearchEnabled);
   const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
   const sendInProgressRef = useRef(false);
@@ -207,21 +238,30 @@ export default function ChatInput({
   const [pendingImages, setPendingImages] = useState<{ id: string; url: string }[]>([]);
   const [localPreviews, setLocalPreviews] = useState<Record<string, string>>({});
   const previewUrls = useRef(new Set<string>());
-  const uploadQueue = useRef<ImageUploadQueue>({ jobs: [], active: 0, disposed: false });
+  const uploadQueue = useRef<ImageUploadQueue>({ jobs: [], active: 0, disposed: false, controller: new AbortController() });
   const nextImageOrder = useRef(0);
   const imageOrder = useRef(new WeakMap<ImageAttachment, number>());
-  useEffect(() => {
+  const imageCountRef = useRef(0);
+  const owner = imageOwner();
+  const login = owner.signal;
+  useLayoutEffect(() => {
     const urls = previewUrls.current;
-    // Effects can be replayed in StrictMode; each lifetime owns its queue.
-    const queue: ImageUploadQueue = { jobs: [], active: 0, disposed: false };
-    uploadQueue.current = queue;
+    const reset = () => {
+      disposeUploads(uploadQueue.current);
+      // Two auth events can be batched into a single render of the same UID.
+      imageCountRef.current = 0;
+      setImages([]);
+      setPendingImages([]);
+      setLocalPreviews({});
+    };
+    login.addEventListener('abort', reset, { once: true });
     return () => {
-      queue.disposed = true;
-      queue.jobs.length = 0;
+      login.removeEventListener('abort', reset);
+      disposeUploads(uploadQueue.current);
       urls.forEach(url => URL.revokeObjectURL(url));
       urls.clear();
     };
-  }, []);
+  }, [login, recordingScope]);
   useEffect(() => {
     const retained = new Set([...images.map(image => localPreviews[image.id]), ...pendingImages.map(image => image.url)]);
     for (const url of previewUrls.current) {
@@ -231,6 +271,7 @@ export default function ChatInput({
   const sendingImages = pendingSend === 'message';
   const imageBusy = sendingImages || pendingImages.length > 0 || Boolean(humming?.isSubmitting);
   const [imageError, setImageError] = useState('');
+  const [sendError, setSendError] = useState('');
   // Sign-in is one notice for the whole batch, not one per file.
   const [imageNeedsSignIn, setImageNeedsSignIn] = useState(false);
   // Files dragged over the composer light the add-image key. Enter/leave fire
@@ -260,13 +301,14 @@ export default function ChatInput({
     observer.observe(strip);
     return () => observer.disconnect();
   }, []);
-  const imageCountRef = useRef(0);
   const addImages = async (files: File[]) => {
-    if (sendingImages || humming?.isSubmitting || isLoading || presetLock || isVideoMode || !files.length) return;
+    if (login.aborted || sendBusy || sendingImages || humming?.isSubmitting || isLoading || presetLock || isVideoMode || !files.length) return;
     if (!signedIn) { setImageError(''); setImageNeedsSignIn(true); return; }
     if (files.length + imageCountRef.current > MAX_MESSAGE_IMAGES) { setImageError(`每条消息最多 ${MAX_MESSAGE_IMAGES} 张图片`); return; }
     setImageError('');
     setImageNeedsSignIn(false);
+    pendingDrafts?.delete(recordingScope);
+    advanceDraft(version);
     const pending = files.map(file => {
       const url = URL.createObjectURL(file);
       previewUrls.current.add(url);
@@ -278,7 +320,7 @@ export default function ChatInput({
     for (const item of pending) {
       queue.jobs.push(async () => {
         try {
-          const image = await uploadImage(item.file);
+          const image = await uploadImage(item.file, owner, queue.controller.signal);
           if (queue.disposed) return;
           await rememberUploadedImagePreview(image, item.file);
           if (queue.disposed) return;
@@ -509,15 +551,37 @@ export default function ChatInput({
   const showKeyHint = canRevealKeyHint && keyHintFor !== null
     && keyHintFor.index === suggestionIdx && keyHintFor.text === currentSuggestion;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (uploadQueue.current.disposed || prefill || prefillImages) {
+      disposeUploads(uploadQueue.current);
+      uploadQueue.current = { jobs: [], active: 0, disposed: false, controller: new AbortController() };
+    }
+    const held = pendingDrafts?.get(recordingScope);
+    if (held && (!(prefill || prefillImages) || held.trigger === focusTrigger)) {
+      updateText(held.text);
+      setImages(held.images);
+      imageCountRef.current = held.images.length;
+      held.consume = () => {
+        updateText('');
+        setImages([]);
+        imageCountRef.current = 0;
+      };
+      return () => { held.consume = undefined; };
+    }
     if (prefill || prefillImages) {
+      pendingDrafts?.delete(recordingScope);
+      prefillGeneration.current++;
+      setSendError('');
+      setImageError('');
+      setImageNeedsSignIn(false);
+      setPendingImages([]);
       adoptedSuggestionRef.current = null;
-      setText(prefill ?? "");
+      updateText(prefill ?? "");
       setImages(prefillImages ?? []);
       imageCountRef.current = (prefillImages ?? []).length;
       setLocalPreviews({});
     }
-  }, [prefill, prefillImages, focusTrigger]);
+  }, [prefill, prefillImages, focusTrigger, recordingScope, pendingDrafts, login]);
 
   const prevFocusTriggerRef = useRef(focusTrigger);
   useEffect(() => {
@@ -610,12 +674,26 @@ export default function ChatInput({
       || humming?.isSavingReplacement
       || humming?.replacementCandidate
     ) return;
-    if (pendingSend || imageBusy || (!value && !images.length && !humming?.draft)) return;
+    if (sendBusy || humming?.loaded === false || pendingSend || imageBusy || (!value && !images.length && !humming?.draft)) return;
     const pickedOffered = !starterSuggestions && adoptedSuggestionRef.current === value;
     const hummingEntryPoint = pickedOffered ? 'suggestion' : 'text';
+    const generation = prefillGeneration.current;
+    setImageError('');
+    setSendError('');
+    const snapshot = { text, images, trigger: focusTrigger };
+    const consumeSnapshot = () => {
+      const held = pendingDrafts?.get(recordingScope);
+      if (held === snapshot) {
+        pendingDrafts?.delete(recordingScope);
+        held.consume?.();
+      }
+    };
     if (humming?.draft) {
-      void humming.submit(value || t('hummingDefaultInstruction'), hummingEntryPoint, images.length ? images : undefined).then((accepted) => {
-        if (!accepted) return;
+      const signal = version.current.signal;
+      pendingDrafts?.set(recordingScope, snapshot);
+      void humming.submit(value || t('hummingDefaultInstruction'), hummingEntryPoint, images.length ? images : undefined, () => {
+        consumeSnapshot();
+        if (signal.aborted || generation !== prefillGeneration.current) return;
         adoptedSuggestionRef.current = null;
         setText('');
         imageCountRef.current = 0;
@@ -624,29 +702,37 @@ export default function ChatInput({
       });
       return;
     }
-    const sendMood = moodSuggestionActive && value === moodSuggestion;
+    const sendMood = !images.length && moodSuggestionActive && value === moodSuggestion;
     if (!beginSend(sendMood ? 'mood' : 'message')) return;
     const entryPoint: ChatEntryPoint = pickedOffered ? 'suggestion' : 'text';
     adoptedSuggestionRef.current = null;
     setText('');
-    if (sendMood) {
-      void Promise.resolve().then(() => onMoodGenerate!()).finally(finishSend);
-      return;
-    }
+    pendingDrafts?.set(recordingScope, snapshot);
+    const signal = version.current.signal;
     const sentImages = images;
     imageCountRef.current = 0;
     setImages([]);
     setLocalPreviews({});
     void (async () => {
+      let received = false;
       try {
-        await (sentImages.length ? onSendText(value, entryPoint, sentImages) : onSendText(value, entryPoint));
+        const onAccepted = () => { received = true; consumeSnapshot(); };
+        const accepted = sendMood ? await onMoodGenerate!(onAccepted)
+          : await onSendText(value, entryPoint, sentImages.length ? sentImages : undefined, undefined, { onAccepted });
+        if (received || accepted) {
+          consumeSnapshot();
+          return;
+        }
       } catch (error) {
-        setText(value);
-        setImages(sentImages);
-        imageCountRef.current = sentImages.length;
-        setImageError(String(error));
+        if (received || signal.aborted || generation !== prefillGeneration.current) return;
+        setSendError(error instanceof Error ? error.message : t('chatStorageUnavailable'));
       } finally {
         finishSend();
+      }
+      if (!signal.aborted && generation === prefillGeneration.current) {
+        setText(text);
+        setImages(sentImages);
+        imageCountRef.current = sentImages.length;
       }
     })();
   };
@@ -694,7 +780,7 @@ export default function ChatInput({
     };
     el.addEventListener('beforeinput', onBeforeInput);
     return () => el.removeEventListener('beforeinput', onBeforeInput);
-  }, [isMobile, replayValue, suggestionActive, currentSuggestion]);
+  }, [isMobile, replayValue, suggestionActive, currentSuggestion, setText]);
 
   // Only the card's non-interactive blank space pulls focus back to the
   // textarea. Interactive controls and the recording pill opt out.
@@ -710,7 +796,7 @@ export default function ChatInput({
     if (textareaRef.current) focusComposer(textareaRef.current, preventKeyboardPan);
   };
 
-  const inputDisabled = (isLoading || moodPending || Boolean(humming?.isSubmitting))
+  const inputDisabled = (sendBusy || isLoading || moodPending || Boolean(humming?.isSubmitting))
     && replayValue === undefined;
   const recordingAvailable = !isVideoMode && !presetLock && replayValue === undefined;
   const voiceEnabled = recordingAvailable && voiceSpeech.supported;
@@ -767,6 +853,8 @@ export default function ChatInput({
     replacement_storage_unavailable: 'hummingReplacementStorageUnavailable',
     storage_unavailable: 'hummingStorageUnavailable',
     draft_load_failed: 'hummingStorageUnavailable',
+    draft_changed: 'agentTurnChangedInAnotherTab',
+    send_failed: 'chatStorageUnavailable',
     no_melody_detected: 'hummingNoMelody',
     too_many_notes: 'hummingNoMelody',
     timeout: 'hummingTimeout',
@@ -814,8 +902,8 @@ export default function ChatInput({
                         <button
                           type="button"
                           title={`${t('removeImage')} ${image.name}`}
-                          disabled={imageBusy || isLoading}
-                          onClick={() => { imageCountRef.current -= 1; setImages(previous => previous.filter(item => item.id !== image.id)); }}
+                          disabled={imageBusy || inputDisabled}
+                          onClick={() => { pendingDrafts?.delete(recordingScope); advanceDraft(version); imageCountRef.current -= 1; setImages(previous => previous.filter(item => item.id !== image.id)); }}
                           className="opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:pointer-events-none group-hover/attachment:opacity-100 group-hover/attachment:pointer-events-auto group-focus-within/attachment:opacity-100 group-focus-within/attachment:pointer-events-auto absolute -right-1.5 -top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full border border-border bg-surface-hover text-text-secondary shadow-sm transition-[opacity,color,background-color] hover:bg-surface-hover hover:text-text-primary focus-visible:outline-2 focus-visible:outline-brand-accent disabled:cursor-not-allowed disabled:opacity-50 after:absolute after:-inset-1"
                         >
                           <X size={12} aria-hidden="true" />
@@ -846,6 +934,7 @@ export default function ChatInput({
             {imageError && <p role="alert" className="px-4 pb-2 text-xs leading-relaxed text-error">{imageError}</p>}
           </>
         )}
+        {sendError && <p role="alert" className="px-4 pb-2 text-xs leading-relaxed text-error">{sendError}</p>}
         {/* The fade of the waiting state is taken on the card's contents, not
             on the card. Held on the card it also took the hairline with it,
             and on paper that ring is only a few levels off the fill it is
@@ -1139,7 +1228,7 @@ export default function ChatInput({
                     hoverLabel={captureActive || recordingMenuOpen ? false : t('startVoiceInput')}
                     aria-expanded={captureActive ? undefined : recordingMenuOpen}
                     aria-haspopup={captureActive ? undefined : 'menu'}
-                    disabled={captureActive ? !micRecording : isLoading || moodPending || humming?.isSubmitting}
+                    disabled={captureActive ? !micRecording : inputDisabled}
                     onClick={captureActive
                       ? (activeHumming ? activeHumming.stopRecording : voiceSpeech.stop)
                       : () => setRecordingMenuOpen(open => !open)}
@@ -1199,7 +1288,7 @@ export default function ChatInput({
                   data-onboarding-target="send"
                   disabled={presetLock ? presetLock.busy : (
                     (!text.trim() && !images.length && !humming?.draft)
-                    || pendingSend !== null || imageBusy
+                    || sendBusy || humming?.loaded === false || pendingSend !== null || imageBusy
                     || voiceSpeech.mode !== 'idle' || voiceSpeech.isStarting
                     || Boolean(humming?.isStarting)
                     || Boolean(humming?.isRecording)

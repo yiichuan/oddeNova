@@ -1,3 +1,4 @@
+import { changeImageOwner } from '../lib/image-owner';
 import { useCallback, useEffect, useState } from 'react';
 import {
   getCurrentUser,
@@ -32,8 +33,10 @@ export function useAuth(): UseAuthState {
   useEffect(() => {
     let cancelled = false;
 
+    let receivedAuthEvent = false;
     getCurrentUser().then((user) => {
-      if (!cancelled) {
+      if (!cancelled && !receivedAuthEvent) {
+        changeImageOwner(user?.id ?? null);
         setState((current) => ({
           user,
           configured: isAuthConfigured(),
@@ -45,6 +48,8 @@ export function useAuth(): UseAuthState {
     });
 
     const unsubscribe = onAuthStateChange((event, session) => {
+      receivedAuthEvent = true;
+      changeImageOwner(session?.user.id ?? null);
       setState((current) => ({
         user: session?.user
           ? {

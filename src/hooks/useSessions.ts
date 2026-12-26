@@ -20,7 +20,8 @@ import {
   rebindBridgeSessionState as dbRebindBridgeSessionState,
   type StoredBridgeCheckpoint,
 } from '../lib/session-storage';
-import { t } from '../lib/i18n';
+import { isNewSessionTitle, t } from '../lib/i18n';
+import { turnStatus } from '../lib/turn-status';
 import { deriveSessionTitle, normalizeSessionTitle, titleWithSuffix } from '../lib/session-title';
 import { pickGreeting } from '../lib/greetings';
 import {
@@ -49,6 +50,7 @@ import {
   type PendingSessionOperations,
 } from '../lib/session-sync-storage';
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
+import { acceptTurn as storeTurn, sameTurnBase, type Acceptance } from '../lib/turn-storage';
 import { deleteHummingDataForSession } from '../lib/humming-storage';
 import { draftBaseCode } from '../lib/draft-diff';
 import type { IssueFailure } from '../../shared/issue-report';
@@ -170,6 +172,8 @@ export interface Session {
   revisions?: CodeRevision[];
   /** Local recovery marker for a routed turn whose reply has not been saved. */
   pendingAgentMessageId?: string;
+  /** Local write generation. Retries reuse the message ID but never the turn ID. */
+  localTurnId?: string;
   /**
    * Next-step suggestion chips, bound to the code they were generated for.
    * Persisted so a page refresh can restore them without regenerating.
@@ -361,7 +365,7 @@ export function recoverInterruptedAgentTurn(session: Session): Session {
     pendingAgentMessageId: undefined,
     messages: [...session.messages, {
       id: `interrupted-${pendingId}`, role: 'assistant',
-      content: t('agentTurnRecovered'), timestamp: lastConversation.timestamp,
+      content: turnStatus('agentTurnRecovered', lastConversation.replyLanguage), timestamp: lastConversation.timestamp,
     }],
   };
 }
@@ -492,12 +496,14 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     ...s.messages[index],
     role: 'user' as const,
     content: newContent,
+    // The same user bubble starts a new attempt with a new language decision.
+    replyLanguage: undefined,
     // Resent now: the turn's elapsed time starts here, not at the first send.
     timestamp: Date.now(),
     ...(newContent !== s.messages[index].content ? { selectedChoice: undefined } : {}),
   };
   const messages = [...before, newMsg];
-  const shouldDeriveTitle = !before.some((m) => m.role === 'user') && s.title === t('newSessionTitle');
+  const shouldDeriveTitle = !before.some((m) => m.role === 'user') && isNewSessionTitle(s.title);
   const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
   return {
     ...s,
@@ -672,6 +678,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const sessionsRef = useRef<Session[]>(sessions);
   // Closes the window before sessionsRef sees a just-queued first user message.
   const pendingFirstUserMessageSessionIdsRef = useRef(new Set<string>());
+  // A manual rename wins even if the user later puts the exact fallback back.
+  const manuallyNamed = useRef(new Set<string>());
   const [currentId, setCurrentId] = useState<string | null>(null);
   const currentIdRef = useRef<string | null>(currentId);
   const ownerKeyRef = useRef(ownerKey);
@@ -714,6 +722,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   useEffect(() => {
     if (ownerKeyRef.current !== ownerKey) {
       pendingFirstUserMessageSessionIdsRef.current.clear();
+      manuallyNamed.current.clear();
     }
     ownerKeyRef.current = ownerKey;
   }, [ownerKey]);
@@ -1006,16 +1015,28 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   // One rate limiter per owner: the store is keyed by owner, so a sign-in must
   // not let a write scheduled for the previous account land under the new one.
+  // Block only this session's ordinary writes while a checked acceptance
+  // is committing. A pre-acceptance snapshot must never overwrite its receipt.
+  const { writeBarriers, superseded } = useMemo(() => ({
+    ownerKey,
+    writeBarriers: new Map<string, Promise<void>>(),
+    superseded: new Map<string, string | undefined>(),
+  }), [ownerKey]);
   const localWrites = useMemo(
     () => createSessionWriteThrottle<{
       id: string;
       session: Session;
       telemetry: NonNullable<Parameters<typeof dbPutSession>[2]>;
     }>(
-      ({ session, telemetry }) => dbPutSession(session, ownerKey, telemetry),
+      async ({ session, telemetry }) => {
+        const barrier = writeBarriers.get(session.id);
+        if (barrier) await barrier;
+        if (superseded.has(session.id) && superseded.get(session.id) === session.localTurnId) return;
+        await dbPutSession(session, ownerKey, telemetry);
+      },
       LOCAL_WRITE_THROTTLE_MS,
     ),
-    [ownerKey],
+    [ownerKey, writeBarriers, superseded],
   );
 
   const flushLocalWrites = useCallback(async (sessionId?: string): Promise<void> => {
@@ -1156,7 +1177,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const acceptCloudDetail = useCallback(async (session: Session, options: { activate?: boolean } = {}): Promise<Session | undefined> => {
     if (!ownerLoaded) return;
     const workingCopy = sessionsRef.current.find((existing) => existing.id === session.id);
-    const adoptedSession = preserveLocalHummingAttachments(session, workingCopy);
+    const restored = preserveLocalHummingAttachments(session, workingCopy);
+    // The cloud format omits the local generation. An authoritative refresh
+    // must not put a working copy back into a superseded generation.
+    const adoptedSession = workingCopy?.localTurnId ? { ...restored, localTurnId: workingCopy.localTurnId } : restored;
     const workingCopyIsAhead = workingCopy !== undefined
       && workingCopy.updatedAt > session.updatedAt;
     const adopted = !workingCopyIsAhead
@@ -1250,7 +1274,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       const isFirstUserMessage = Boolean(
         targetSession
         && !pendingFirstUserMessageSessionIdsRef.current.has(targetSession.id)
-        && targetSession.title === t('newSessionTitle')
+        && isNewSessionTitle(targetSession.title)
         && !targetSession.messages.some((message) => message.role === 'user'),
       );
       if (isFirstUserMessage && targetSession) {
@@ -1274,7 +1298,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           },
         ];
         // Auto-rename on first user message.
-        const shouldDeriveTitle = !s.messages.some((m) => m.role === 'user') && s.title === t('newSessionTitle');
+        const shouldDeriveTitle = !s.messages.some((m) => m.role === 'user') && isNewSessionTitle(s.title);
         const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
         return { ...s, messages, title };
       });
@@ -1282,6 +1306,86 @@ export function useSessions(options: UseSessionsOptions = {}) {
     },
     [getApply]
   );
+
+  const acceptTurn = useCallback(async (text: string, options: AddUserMessageOptions, request: {
+    base: Session;
+    snapshot: Session;
+    turnId: string;
+    retryId?: string;
+    draft?: Acceptance['draft'];
+    signal: AbortSignal;
+    replacements?: Map<string, ImageAttachment>;
+  }) => {
+    const { base, snapshot, turnId, retryId, draft, signal, replacements } = request;
+    const id = base.id;
+    const current = () => ownerLoaded && !isLoading && ownerKeyRef.current === ownerKey
+      && currentIdRef.current === id && sessionsRef.current.some(s => sameTurnBase(s, base));
+    if (!current() || writeBarriers.has(id)) throw new Error(t('agentTurnChangedInAnotherTab'));
+    const messageId = retryId ?? newMessageId();
+    const { codeAtSend, ...attachments } = options;
+    const first = !retryId && !manuallyNamed.current.has(id) && isNewSessionTitle(base.title) && !base.messages.some(m => m.role === 'user');
+    const now = Date.now();
+    const manualBase = draftBaseCode(snapshot.messages);
+    const user: ChatMessage = {
+      id: messageId, role: 'user', content: text, timestamp: now,
+      ...(manualBase !== null && manualBase !== codeAtSend ? { manualEditCode: codeAtSend } : {}),
+      ...attachments,
+    };
+    if (retryId && !base.messages.some(m => m.id === retryId && m.role === 'user')) throw new Error('invalid_target');
+    const prepared = retryId ? applyTruncateAndEdit(base, retryId, text)
+      : { ...snapshot, messages: [...snapshot.messages, user] };
+    const messages = replacements?.size ? prepared.messages.map(message => message.images
+      ? { ...message, images: message.images.map(image => replacements.get(image.id) ?? image) } : message)
+      : prepared.messages;
+    const next: Session = {
+      ...prepared, messages, updatedAt: now, localTurnId: turnId, pendingAgentMessageId: messageId,
+      title: first ? deriveTitle(messages) : prepared.title,
+      code: retryId ? codeAtSend ?? base.code : base.code,
+    };
+    const mode = inMemory ? 'workflow' : isPersistent ? 'persistent' : 'memory';
+    // Drain previously scheduled snapshots only. This is not a receipt.
+    const earlier = localWrites.flush(id);
+    let release!: () => void;
+    writeBarriers.set(id, new Promise(resolve => { release = resolve; }));
+    try {
+      await earlier;
+      await storeTurn({ ownerKey, base, next, mode, draft, retry: Boolean(retryId), signal, current,
+        requireExisting: persistedSessionIdsRef.current.has(id) });
+      superseded.set(id, base.localTurnId);
+      if (ownerKeyRef.current === ownerKey) {
+        if (mode === 'persistent') persistedSessionIdsRef.current.add(id);
+        const publish = (session: Session) => {
+          if (session.id !== id || session.localTurnId !== base.localTurnId || ownerKeyRef.current !== ownerKey) return session;
+          // Preserve edits made while IndexedDB was busy. A rollback owns
+          // its replacement history, even if the transaction won cancellation.
+          if (session.messages.at(-1)?.id !== base.messages.at(-1)?.id) return session;
+          const merged = {
+            ...next,
+            ...(session.code !== base.code && { code: session.code }),
+            ...((session.title !== base.title || manuallyNamed.current.has(id)) && { title: session.title }),
+            favoritedAt: session.favoritedAt,
+          };
+          return merged;
+        };
+        sessionsRef.current = sessionsRef.current.map(publish);
+        setSessions(previous => previous.map(session => {
+          const merged = publish(session);
+          if (session !== base && session !== merged) persistLocalSession(merged);
+          return merged;
+        }));
+        // A sync observer cannot turn a committed local receipt into a rejection.
+        try {
+          sessionCloudSync?.noteLocal(next);
+        } catch (error) {
+          console.error('[sessions] unable to register accepted turn for cloud sync', error);
+        }
+      }
+      return { id: messageId, isFirstUserMessage: first };
+    } finally {
+      writeBarriers.delete(id);
+      release();
+    }
+  }, [inMemory, isLoading, isPersistent, localWrites, ownerKey, ownerLoaded, persistLocalSession, sessionCloudSync, superseded, writeBarriers]);
 
   const truncateAndEdit = useCallback(
     (targetMessageId: string, newContent: string): void => {
@@ -1292,7 +1396,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const truncate = useCallback(
     (targetMessageId: string): void => {
-      updateCurrent((s) => applyTruncate(s, targetMessageId));
+      const generation = crypto.randomUUID();
+      updateCurrent(s => {
+        const truncated = applyTruncate(s, targetMessageId);
+        return truncated === s ? s : { ...truncated, localTurnId: generation };
+      });
     },
     [updateCurrent]
   );
@@ -1384,7 +1492,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
           return previous;
         }
         const latestUser = session.messages.findLast(message => message.role === 'user');
-        if (latestUser?.id !== ref.messageId || session.code !== expectedCode
+        if ((session.localTurnId && session.localTurnId !== ref.turnId)
+          || latestUser?.id !== ref.messageId || session.code !== expectedCode
           || session.revisions?.at(-1)?.id !== expectedRevisionId) {
           resolve(null);
           return previous;
@@ -1438,7 +1547,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   /** Keeps what Router found (on the web, in images) with the user message it was for. */
   const setMessageFindings = useCallback((ref: TurnRef, findings: MessageFindings): void => {
-    updateSession(ref.sessionId, session => session.messages.some(message => message.id === ref.messageId && message.role === 'user')
+    updateSession(ref.sessionId, session => (!session.localTurnId || session.localTurnId === ref.turnId)
+      && session.messages.some(message => message.id === ref.messageId && message.role === 'user')
       ? { ...session, messages: session.messages.map(message => message.id === ref.messageId ? { ...message, ...findings } : message) }
       : session);
   }, [updateSession]);
@@ -1653,6 +1763,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     (sessionId: string, title: string): Promise<void> => {
       const nextTitle = title.trim();
       if (!nextTitle) return Promise.resolve();
+      manuallyNamed.current.add(sessionId);
       return new Promise((resolve) => {
         setSessions((previous) => {
           const next = previous.map((session) => {
@@ -1677,15 +1788,19 @@ export function useSessions(options: UseSessionsOptions = {}) {
       firstMessageContent: string,
       expectedTitle: string,
       nextTitle: string,
+      expectedLanguage: string,
     ): Promise<Session | undefined> => new Promise<Session | undefined>((resolve) => {
       setSessions((previous) => {
         let updatedSession: Session | undefined;
         const next = previous.map((session) => {
-          if (session.id !== sessionId || session.title !== expectedTitle) return session;
+          if (ownerKeyRef.current !== ownerKey || manuallyNamed.current.has(sessionId)
+            || session.id !== sessionId || session.title !== expectedTitle) return session;
           const firstUserMessage = session.messages.find((message) => message.role === 'user');
           if (
             firstUserMessage?.id !== firstMessageId
             || firstUserMessage.content !== firstMessageContent
+            // Retrying can keep both the message ID and the original text.
+            || firstUserMessage.replyLanguage !== expectedLanguage
           ) return session;
 
           const title = normalizeSessionTitle(nextTitle, session.title);
@@ -1698,7 +1813,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         return next;
       });
     }),
-    [persistSession],
+    [ownerKey, persistSession],
   );
 
   /**
@@ -2340,6 +2455,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
   return {
     sessions: sessionsForOwner,
     currentSession,
+    // The empty title is interface copy. Never rename a stored conversation
+    // or write a language preference into its history.
+    currentDisplayTitle: currentSession && !manuallyNamed.current.has(currentSession.id)
+      && currentSession.messages.every(message => message.isGreeting)
+      && isNewSessionTitle(currentSession.title) ? t('newSessionTitle') : currentSession?.title,
     liveRouterProgress: currentSession ? liveRouterBySession[currentSession.id] : undefined,
     updateLiveRouterProgress,
     currentSyncStatus: currentSession
@@ -2361,6 +2481,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     isReadyForOwner: ownerLoaded && !isLoading,
     isPersistent,
     addUserMessage,
+    acceptTurn,
     replaceSessionImages,
     truncateAndEdit,
     truncate,

@@ -2,6 +2,7 @@ import { useEffectEvent, useLayoutEffect, useState, type RefObject } from 'react
 import { ROUTER_STREAM_BATCH_MS } from '../../agent/progress';
 
 interface StreamSnapshot {
+  attemptId?: string;
   replyComplete?: boolean;
 }
 
@@ -16,10 +17,10 @@ export function useStreamBatch<T extends StreamSnapshot>(
   const [completed, setCompleted] = useState<{ value: T; turnId: string | undefined } | null>(null);
   if (active && value.replyComplete && completed?.value !== value) {
     setCompleted({ value, turnId });
-  } else if (completed && (completed.turnId !== turnId || (active && !value.replyComplete))) {
+  } else if (completed && (completed.turnId !== turnId || (active && (!value.replyComplete || value.attemptId !== completed.value.attemptId)))) {
     setCompleted(null);
   }
-  const reset = batch.turnId !== turnId || (!batch.active && active);
+  const reset = batch.turnId !== turnId || (active && (!batch.active || batch.value.attemptId !== value.attemptId));
   if (reset) setBatch({ value, active, turnId, finishing: false });
 
   // The persisted final message can arrive while the last complete streaming

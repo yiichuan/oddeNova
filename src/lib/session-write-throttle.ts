@@ -36,15 +36,18 @@ export function createSessionWriteThrottle<T extends { id: string }>(
 ): SessionWriteThrottle<T> {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const trailing = new Map<string, T>();
-  const inFlight = new Map<string, Promise<void>>();
+  const inFlight = new Map<string, Set<Promise<void>>>();
 
   const issue = (value: T): Promise<void> => {
+    const writes = inFlight.get(value.id) ?? new Set<Promise<void>>();
     const run: Promise<void> = write(value)
       .catch(() => undefined)
       .finally(() => {
-        if (inFlight.get(value.id) === run) inFlight.delete(value.id);
+        writes.delete(run);
+        if (writes.size === 0) inFlight.delete(value.id);
       });
-    inFlight.set(value.id, run);
+    writes.add(run);
+    inFlight.set(value.id, writes);
     return run;
   };
 
@@ -73,10 +76,9 @@ export function createSessionWriteThrottle<T extends { id: string }>(
     const next = trailing.get(id);
     if (next !== undefined) {
       trailing.delete(id);
-      await issue(next);
-      return;
+      void issue(next);
     }
-    await inFlight.get(id);
+    await Promise.all(inFlight.get(id) ?? []);
   };
 
   return {

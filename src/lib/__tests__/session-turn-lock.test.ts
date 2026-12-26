@@ -58,3 +58,21 @@ describe('routed session turn lock', () => {
     await first;
   });
 });
+
+it('keeps the same-page gate from preflight through checkpoint without Web Locks', async () => {
+  let release!: () => void;
+  let checkpoint!: () => void;
+  const preflight = new Promise<void>(resolve => { release = resolve; });
+  const completed = new Promise<void>(resolve => { checkpoint = resolve; });
+  const read = async () => session;
+  const retry = vi.fn(async () => {});
+  const send = withSessionTurnLock('guest', session, read, async () => { await preflight; await completed; });
+  await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toThrow();
+  release();
+  await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toThrow();
+  expect(retry).not.toHaveBeenCalled();
+  checkpoint();
+  await send;
+  await withSessionTurnLock('guest', session, read, retry);
+  expect(retry).toHaveBeenCalledOnce();
+});

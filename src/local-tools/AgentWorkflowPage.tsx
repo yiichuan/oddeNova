@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import ChatInput from '../components/conversation/ChatInput';
+import ChatInput, { type PendingDrafts } from '../components/conversation/ChatInput';
 import ConversationView from '../components/conversation/ConversationView';
 import AccountModal from '../components/overlays/AccountModal';
 import ApiKeyModal from '../components/overlays/ApiKeyModal';
@@ -19,7 +19,8 @@ import { codeBeforeMessage } from '../lib/draft-diff';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { deleteHummingDataForSession } from '../lib/humming-storage';
 import type { ImageAttachment } from '../lib/image-attachments';
-import { t, zh } from '../lib/i18n';
+import { t } from '../lib/i18n';
+import { useLanguage } from '../hooks/useLanguage';
 import { fetchMoodContext } from '../services/airjelly';
 import { allowProviderChoice, getActiveModelConfig, hasApiKeyConfigured } from '../services/llm-config';
 
@@ -27,6 +28,8 @@ import { allowProviderChoice, getActiveModelConfig, hasApiKeyConfigured } from '
 allowProviderChoice();
 import { resetClient } from '../services/llm-loader';
 import { parseStepwiseChoice } from '../services/suggestions';
+import type { Submission } from '../lib/turn-storage';
+import { imageOwner } from '../lib/image-owner';
 import type { HummingAttachment } from '../types/humming';
 import AgentTraceTimeline, { type TracedTurn } from './AgentTraceTimeline';
 
@@ -75,8 +78,10 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
   const [loadingSessions, setLoadingSessions] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState(false);
   const activeSend = useRef(false);
+  const [pendingDrafts] = useState<PendingDrafts>(() => new Map());
   const available = useRef(true);
   const [commitSuggestions, setCommitSuggestions] = useState<string[] | null>(null);
+  const [prefillSession, setPrefillSession] = useState<string>();
   const [prefill, setRollbackPrefill] = useState('');
   const [prefillImages, setPrefillImages] = useState<ImageAttachment[]>();
   const [focusTrigger, setFocusTrigger] = useState(0);
@@ -91,17 +96,20 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     (id: string, canPublish?: () => boolean) => createBatchedAgentProgressHandler(sessions, id, canPublish),
     [sessions],
   );
+  const draftCode = useRef(code);
+  // The workflow has no live editor. Keep the turn baseline until playback
+  // finishes even when accepting the revision already changed session.code.
+  if (!busy) draftCode.current = code;
   const runTurn = useAgentRunner({
     localDiagnostics: true,
     analyticsOwnerKey: ownerKey,
     strudel,
     sessions,
-    getLiveEditorCode: () => code,
+    getLiveEditorCode: () => draftCode.current,
     abortControllersRef,
     currentIdRef,
     setLoadingSessions,
     setCommitSuggestions,
-    setRollbackPrefill: value => { setRollbackPrefill(value); setPrefillImages(undefined); },
     makeProgressHandler,
   });
   const { stop, setCode } = strudel;
@@ -124,7 +132,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     };
   }, [ownerKey, stop]);
 
-  const withTrace = async (title: string, run: (trace: AgentTraceSink) => Promise<void>) => {
+  const withTrace = async <T,>(title: string, run: (trace: AgentTraceSink) => Promise<T>) => {
     if (activeSend.current || !sessionId) throw new Error(t('chatSendInProgress'));
     if (!hasApiKeyConfigured()) {
       setModelSettings(true);
@@ -142,7 +150,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
       setTurns(previous => previous.map(turn => turn.id === id ? { ...turn, events: [...turn.events, entry] } : turn));
     };
     try {
-      await run(trace);
+      return await run(trace);
     } catch (error) {
       trace({ from: 'client', label: '输入或运行异常', failed: true, data: traceError(error) });
       throw error;
@@ -155,18 +163,32 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     }
   };
 
-  const send = (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment) =>
-    withTrace(text || '图片消息', trace => runTurn({
+  const send = async (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment, input?: Submission) => {
+    let accepted = false;
+    const login = imageOwner();
+    await withTrace(text || '图片消息', trace => runTurn({
       text, images, humming, trace, entryPoint: entryPoint === 'choice' ? 'suggestion' : entryPoint,
       selectedChoice: entryPoint === 'choice' ? true : undefined,
       includeHistory: true,
+      submission: { ...input, signal: input?.signal ? AbortSignal.any([input.signal, login.signal]) : login.signal,
+        onAccepted: () => {
+          accepted = true;
+          if (entryPoint !== 'choice' && prefillSession === sessionId) {
+            setRollbackPrefill('');
+            setPrefillImages(undefined);
+          }
+          input?.onAccepted?.();
+        } },
     }));
+    return accepted;
+  };
 
   const humming = useHummingInput({
     ownerKey, sessionId, busy, pauseTransport: strudel.pause,
     onSend: send,
   });
-  const defaults = useDailySuggestions(zh);
+  const { language } = useLanguage();
+  const defaults = useDailySuggestions(language === 'zh');
   const { suggestions, startersOnly } = useSuggestions({
     key: sessionId ?? '',
     currentCode: code,
@@ -180,9 +202,12 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
   const choice = latest?.inputMode === 'choice' ? parseStepwiseChoice(latest.content) : null;
 
   const showError = (error: unknown) => setError(traceError(error).message);
-  const mood = async () => {
+  const mood = async (onAccepted?: () => void) => {
+    let accepted = false;
+    const login = imageOwner();
+    const instruction = getDemoMoodInstruction();
     try {
-      await withTrace(getDemoMoodInstruction(), async trace => {
+      await withTrace(instruction, async trace => {
         const unavailable = getEngineUnavailableMessage(strudel.engineStatus);
         if (unavailable) throw new Error(unavailable);
         trace({ from: 'client', label: '从 AirJelly 获取心情上下文' });
@@ -190,13 +215,15 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
         if (!available.current) return;
         trace({ from: 'client', label: '收到心情上下文', data: { moodContext } });
         await runTurn({
-          text: getDemoMoodInstruction(), moodContext: moodContext ?? undefined,
+          text: instruction, moodContext: moodContext ?? undefined,
           entryPoint: 'mood', includeHistory: false, trace,
+          submission: { uiLanguage: language, signal: login.signal, onAccepted: () => { accepted = true; onAccepted?.(); } },
         });
       });
     } catch (error) {
       if (available.current) showError(error);
     }
+    return accepted;
   };
 
   function rewind(messageId: string) {
@@ -214,11 +241,11 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     const rewound = rewind(messageId);
     if (!rewound) return;
     sessions.truncate(messageId);
+    setPrefillSession(sessionId ?? undefined);
     setRollbackPrefill(rewound.target.selectedChoice ? '' : rewound.target.content);
-    setPrefillImages(rewound.target.images);
+    setPrefillImages(rewound.target.images ?? []);
     setFocusTrigger(n => n + 1);
-    humming.discard();
-    if (rewound.target.humming) void humming.restoreAttachment(rewound.target.humming);
+    void humming.restoreAttachment(rewound.target.humming);
   }
 
   function retry(replyId: string) {
@@ -227,18 +254,23 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     const target = replyIndex < 0 ? undefined : messages.slice(0, replyIndex).findLast(message => message.role === 'user');
     if (!target) return;
     void withTrace(target.content || '重试图片消息', trace => {
-      const rewound = rewind(target.id);
-      if (!rewound) return Promise.resolve();
+      const previous = codeBeforeMessage(messages, session?.revisions, target.id, code);
+      if (previous === null) return Promise.resolve();
       const index = messages.indexOf(target);
-      sessions.truncateAndEdit(target.id, target.content);
       const input: AgentTurnInput = {
         text: target.content, images: target.images, humming: target.humming, trace,
         entryPoint: 'retry', includeHistory: true, skipAddMessage: true, messageId: target.id,
-        initialCode: rewound.beforeCode,
+        submission: { signal: imageOwner().signal, onAccepted: () => {
+          if (!available.current || sessionId !== currentIdRef.current) return;
+          strudel.stop();
+          strudel.setCode(previous);
+          draftCode.current = previous;
+        } },
+        initialCode: previous,
         initialRevisionId: messages.slice(0, index).findLast(message => message.revisionId)?.revisionId,
         suppliedHistory: conversationHistoryBefore(messages, target.id),
       };
-      return runTurn(input);
+      return runTurn(input).then(() => undefined);
     }).catch(showError);
   }
 
@@ -279,9 +311,9 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
               onRequestSignIn={openAccount} isLoading={loading || sessions.isLoading}
               engineReady={strudel.engineReady} engineStatus={strudel.engineStatus} onReinitEngine={strudel.reinit}
               onStop={() => { if (sessionId) abortControllersRef.current.get(sessionId)?.abort(); }}
-              onSendText={send} onMoodGenerate={mood} humming={humming}
+              pendingDrafts={pendingDrafts} sendBusy={busy} onSendText={send} onMoodGenerate={mood} humming={humming}
               inputMode={choice ? 'choice' : 'normal'} suggestions={suggestions} starterSuggestions={startersOnly}
-              prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} />
+              prefill={prefillSession === sessionId ? prefill : undefined} prefillImages={prefillSession === sessionId ? prefillImages : undefined} focusTrigger={focusTrigger} />
           </div>
         </section>
         <AgentTraceTimeline turns={turns} model={modelName} />

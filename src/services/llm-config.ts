@@ -79,7 +79,7 @@ export const PROVIDER_PRESETS: Record<ProviderType, ProviderPreset> = {
     apiKeyPlaceholder: 'sk-ant-api…',
   },
   official: {
-    label: t('officialLabel'),
+    get label() { return t('officialLabel'); },
     baseURL: '/api/official/v1',
     model: 'deepseek-flash',
     protocol: 'openai',

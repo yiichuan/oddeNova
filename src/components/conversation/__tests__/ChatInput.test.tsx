@@ -3,6 +3,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useLanguage } from '../../../hooks/useLanguage';
+import { setLanguagePreference } from '../../../lib/language-preferences';
+import { t } from '../../../lib/i18n';
+import LanguageToggle from '../../nav/LanguageToggle';
 import ChatInput from '../ChatInput';
 
 import type { HummingInputController } from '../../../hooks/useHummingInput';
@@ -206,6 +210,47 @@ describe('ChatInput engine initialization status', () => {
     mobileState.value = false;
   });
 
+  it.each([false, true])('updates labels without replacing the composer or its draft (mobile=%s)', mobile => {
+    mobileState.value = mobile;
+    const send = vi.fn();
+    function Studio() {
+      useLanguage();
+      return <>
+        <LanguageToggle />
+        <ChatInput isLoading={false} engineReady engineStatus="ready" onSendText={send} onReinitEngine={vi.fn()} />
+      </>;
+    }
+    setLanguagePreference('zh');
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    try {
+      act(() => root.render(<Studio />));
+      const input = container.querySelector('textarea')!;
+      const toggle = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('switchLanguage')}"]`)!;
+      const value = '继续写这一段';
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!;
+        setter.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.setSelectionRange(1, 3);
+      });
+      for (const language of ['en', 'zh']) {
+        act(() => toggle.click());
+        expect(document.activeElement).toBe(toggle);
+        expect(container.querySelector('textarea')).toBe(input);
+        expect(input.value).toBe(value);
+        expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+        expect(input.placeholder).toBe(t('inputPlaceholder', language));
+        expect(getSubmitButton(container).title).toBe(t('send', language));
+        expect(send).not.toHaveBeenCalled();
+      }
+    } finally {
+      act(() => setLanguagePreference('system'));
+    }
+  });
+
   it('shows initializing status without retry and keeps send available for text', () => {
     const { container, root } = renderChatInput({
       engineReady: false,
@@ -399,7 +444,7 @@ describe('ChatInput engine initialization status', () => {
       }));
     });
 
-    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'suggestion');
+    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'suggestion', undefined, undefined, expect.objectContaining({ onAccepted: expect.any(Function) }));
   });
 
   it('sends an adopted starter suggestion as the user\'s own text', () => {
@@ -420,7 +465,7 @@ describe('ChatInput engine initialization status', () => {
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
 
-    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'text');
+    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove', 'text', undefined, undefined, expect.objectContaining({ onAccepted: expect.any(Function) }));
   });
 
   it('reports manually edited text as the text entry point', () => {
@@ -451,7 +496,7 @@ describe('ChatInput engine initialization status', () => {
       }));
     });
 
-    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove with brushes', 'text');
+    expect(onSendText).toHaveBeenCalledWith('Try a sparse jazz groove with brushes', 'text', undefined, undefined, expect.objectContaining({ onAccepted: expect.any(Function) }));
   });
 
   it('shows a delayed Return keycap only while the mobile input is focused', () => {
@@ -942,7 +987,8 @@ describe('ChatInput humming recording controls', () => {
     }
   });
 
-  it('opens the recording menu and starts humming only after selection', () => {
+  it.each([false, true])('opens the recording menu and starts humming only after selection (mobile: %s)', mobile => {
+    mobileState.value = mobile;
     const humming = controller();
     const { container, root } = renderChatInput({ humming });
     roots.push(root);
@@ -1086,15 +1132,32 @@ describe('ChatInput humming recording controls', () => {
     }
   });
 
+  it.each(['same', 'different', 'none'])('protects rollback after a delayed humming send with %s original image', async original => {
+    const image = { id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 };
+    let finish!: (accepted: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    const humming = controller({ draft: hummingDraft(), submit: async (_t, _e, _i, accept) => { await pending; accept?.(); return true; } });
+    const props = { humming, prefill: 'same', isLoading: false, engineReady: true, onSendText: vi.fn(), onReinitEngine: vi.fn() };
+    const pictures = [image];
+    const { container, root } = renderChatInput({ ...props, focusTrigger: 1, prefillImages: original === 'none'
+      ? undefined : original === 'same' ? pictures : [{ ...image, id: 'old' }] });
+    roots.push(root);
+    act(() => getSubmitButton(container).click());
+    act(() => root.render(<ChatInput {...props} focusTrigger={2} prefillImages={pictures} />));
+    await act(async () => finish(true));
+    expect(container.querySelector('textarea')?.value).toBe('same');
+    expect(container.textContent).toContain('Remove score.jpg');
+  });
+
   it('submits the image with the humming draft and clears it only on acceptance', async () => {
     const image = { id: 'img', name: 'score.jpg', path: 'owner/img.jpg', mimeType: 'image/jpeg', width: 100, height: 100, size: 100 };
-    const submit = vi.fn<HummingInputController['submit']>().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const submit = vi.fn<HummingInputController['submit']>().mockResolvedValueOnce(false).mockImplementationOnce(async (_t, _e, _i, accept) => { accept?.(); return true; });
     const humming = controller({ draft: hummingDraft(), audioUrl: 'blob:draft', canRecord: false, submit });
     const { container, root } = renderChatInput({ humming, prefill: '', prefillImages: [image], focusTrigger: 1 });
     roots.push(root);
     for (const accepted of [false, true]) {
       await act(async () => { getSubmitButton(container).click(); });
-      expect(submit).toHaveBeenLastCalledWith('Write out this melody', 'text', [image]);
+      expect(submit).toHaveBeenLastCalledWith('Write out this melody', 'text', [image], expect.any(Function));
       expect(container.textContent?.includes('Remove score.jpg')).toBe(!accepted);
     }
   });
@@ -1112,7 +1175,7 @@ describe('ChatInput humming recording controls', () => {
     expect([...container.querySelectorAll('button')].map(button => button.textContent?.trim()))
       .not.toContain('Analyze');
     act(() => getSubmitButton(container).click());
-    expect(humming.submit).toHaveBeenCalledWith('Write out this melody', 'text', undefined);
+    expect(humming.submit).toHaveBeenCalledWith('Write out this melody', 'text', undefined, expect.any(Function));
   });
 
   it('keeps recognition progress and cancellation on the recording card', () => {
