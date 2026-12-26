@@ -76,7 +76,12 @@ try {
   const { content } = await rpc('tools/call', { name: 'listen', arguments: { start: 65, seconds: 7.98 } });
   assert.equal(content[0].mimeType, 'audio/mpeg');
   assert.ok(Buffer.from(content[0].data, 'base64').length > 150000);
-  console.log('Music MCP smoke OK');
+  await open('setcpm(30)\nstack(note("c4").s("sine"))');
+  const full = await listen(0, 300);
+  assert.equal(full.content[0].mimeType, 'audio/mpeg');
+  const size = Buffer.from(full.content[0].data, 'base64').length;
+  assert.ok(size >= 6_000_000 && size < 6_010_000);
+  console.log('Music MCP smoke OK, 300s MP3 bytes:', size);
 } finally {
   await endpoint?.close();
   await rm(dir, { force: true, recursive: true });

@@ -162,6 +162,7 @@ it.each([true, false])('keeps studio notes readable across completion on mobile=
   ];
   const loop: ChatMessage[] = [
     { id: 'beat', role: 'user', content: 'Simple beat', timestamp: 1 },
+    progress('initial', { kind: 'strategy', title: 'Initial form', durationMs: 18500, detail: 'Two bars' }),
     progress('loop', { kind: 'strategy', title: 'Loop', showForm: false, formBars: 4, bpm: 92, summary: 'Simple loop', detail: 'Four bars' }),
   ];
   const { container, root, render } = renderConversationView(loop, vi.fn(), true, undefined, {
@@ -173,7 +174,7 @@ it.each([true, false])('keeps studio notes readable across completion on mobile=
     expect(form()?.open).toBe(true);
     expect(form()?.querySelector('summary')?.textContent).toBe(t('reasoningTitle'));
     expect(container.textContent).not.toContain('92 BPM');
-    expect(container.textContent).toContain('Four bars');
+    expect(form()?.querySelector('.font-mono')?.textContent).toBe('Two bars\n\nFour bars');
     expect(container.textContent).not.toContain('Simple loop');
     render({ isLoading: true, liveRouterProgress: { stage: 'composition' } }, [
       ...messages.slice(0, 2),

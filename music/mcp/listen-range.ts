@@ -1,8 +1,6 @@
 export const defaultSeconds = 8;
-// Keep tool audio close to the tested 160 KB payload. Multi-MB WAVs can
-// disappear from the model input even when the shell exits successfully.
-export const maxSeconds = 8;
 export const maxEnd = 300;
+export const maxSeconds = maxEnd;
 
 // Render and slice on the same PCM frame boundaries, before any conversion to cycles.
 export function frameAt(seconds: number, rate: number) {

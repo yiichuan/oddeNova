@@ -190,6 +190,12 @@ it('requires a new matching tool audio for each review and a changed draft for r
     expect((await turn.auditions.begin('first', 1, 3, '')).meta.replayOf).toBeUndefined();
     expect((await turn.auditions.begin('next', 0, 3, '')).meta.replayOf).toBeUndefined();
     expect((await turn.auditions.begin('next', 1, 3, '')).meta.replayOf).toBe(1);
+
+    const full = await turn.auditions.begin('next', 0, 300, '');
+    const url = 'data:audio/mpeg;base64,' + 'A'.repeat(8_000_640);
+    full.rendered(url);
+    await writeFile(path, receipt(url), { flag: 'a' });
+    expect(await review()).toEqual({ recorded: true });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -269,7 +275,7 @@ it.each([true, false])('exposes and delivers MCP audio only for enabled turns (l
       return;
     }
     expect(endpoint.names).toContain('listen');
-    expect((await call(9)).result.isError).toBe(true);
+    expect((await call(301)).result.isError).toBe(true);
     expect(render).not.toHaveBeenCalled();
     const { result } = await call(1);
     expect(result.content).toEqual([{ type: 'audio', mimeType: 'audio/mpeg', data: expect.any(String) }]);

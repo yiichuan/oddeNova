@@ -224,13 +224,14 @@ export class MusicService {
     let project: Project | undefined;
     let run: StudioRun | undefined;
     const record = runMetrics();
-    // Studio exposes tool boundaries instead of the Session loop's iteration start.
-    let iterationStarted: number | undefined;
+    // Measure the first published form once per Session turn, including tool work.
+    let compositionStarted: number | undefined;
     const emit = (event: Update) => {
-      if (event.type === 'started' || (event.type === 'activity' && event.stage === 'completed'
-        && event.kind !== 'tokens' && !event.kind.startsWith('agent '))) iterationStarted = performance.now();
-      if (event.type === 'form' && iterationStarted !== undefined) {
-        send({ ...event, durationMs: performance.now() - iterationStarted });
+      if (event.type === 'started') compositionStarted = performance.now();
+      if (event.type === 'form' && event.form.length && compositionStarted !== undefined) {
+        const durationMs = performance.now() - compositionStarted;
+        compositionStarted = undefined;
+        send({ ...event, durationMs });
         return;
       }
       if (run && (event.type === 'activity' || event.type === 'scoreWritten' || event.type === 'draft')) run.metrics = record(run.startedAt, event);

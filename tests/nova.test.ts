@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { excerpt, listenRange, maxSeconds } from '../music/mcp/listen';
+import { excerpt, listenRange, defaultSeconds } from '../music/mcp/listen';
+import { agentTools } from '../music/mcp/agent';
 import { frameAt } from '../music/mcp/listen-range';
 import { readPcm16 } from '../music/mcp/pcm';
 import { samples } from '../music/mcp/samples';
@@ -54,8 +55,8 @@ describe('studio MCP music tools', () => {
     const clip = excerpt(both, 1, 1);
     expect(clip.equals(excerpt(tail, 0, 1))).toBe(true);
     expect(clip.equals(excerpt(both, 0, 1))).toBe(false);
-    const pcm = new Float32Array(rate * maxSeconds);
-    const full = excerpt(Buffer.from(encodeWav16([pcm, pcm], rate)), 0, maxSeconds);
+    const pcm = new Float32Array(rate * defaultSeconds);
+    const full = excerpt(Buffer.from(encodeWav16([pcm, pcm], rate)), 0, defaultSeconds);
     expect(full.length).toBeGreaterThan(150000);
     expect(full.length).toBeLessThan(165000);
     expect(() => excerpt(both, 1.5, 1)).toThrow(/不完整/);
@@ -71,13 +72,25 @@ describe('studio MCP music tools', () => {
     }
   });
 
-  it('rejects invalid listening requests before rendering', () => {
+  it('advertises the same five-minute window and eight-second default in both languages', () => {
+    for (const zh of [true, false]) {
+      expect(agentTools(zh, { listening: true }).find(tool => tool.name === 'listen')).toMatchObject({
+        inputSchema: { properties: { seconds: { minimum: 0.1, maximum: 300, default: 8 } } },
+      });
+    }
+  });
+
+  it('bounds listening by the end of the first five minutes', () => {
+    expect(listenRange(0, 10)).toBe(10);
+    expect(listenRange(0, 300)).toBe(300);
+    expect(listenRange(60, 240)).toBe(300);
     for (const [start, duration] of [
       [-1, 1],
       [NaN, 1],
       [0, NaN],
       [0, 0],
-      [0, 9],
+      [0, 0.09],
+      [0, 300.01],
       [299, 2],
     ])
       expect(() => listenRange(start, duration)).toThrow();

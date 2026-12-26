@@ -8,12 +8,16 @@ import { Project } from '../server/codex/project';
 import { defaultRouterSettings, type RouterSettings } from '../shared/studio-agent';
 
 import type { ToolRequest, ToolResponse } from '../server/codex/rpc';
-import { NativeRouter } from '../server/codex/native-router';
+import { NativeRouter, routerInstructions } from '../server/codex/native-router';
 
 type Call = (request: ToolRequest) => Promise<ToolResponse>;
 let simulate: ((call: Call) => Promise<string>) | undefined;
 const registrations: unknown[] = [];
-const turns: { threadId: string; model: string; effort: string }[] = [];
+const turns: {
+  threadId: string; model: string; effort: string;
+  additionalContext: { router_phase: { kind: string; value: string } };
+  input: { text: string }[];
+}[] = [];
 vi.mock('../server/codex/rpc', () => ({
   Rpc: class extends EventEmitter {
     onTool?: Call;
@@ -101,7 +105,7 @@ it('registers actual schemas, returns reader evidence and accepts a single nativ
   try {
     const result = await router.wake({ ...nativeWake, read, onDecisionFailure }, AbortSignal.timeout(5000), vi.fn(), 'dummy');
     expect(JSON.parse(result)).toEqual({ name: 'executeSession', arguments: {} });
-    expect(registrations.at(-1)).toMatchObject({ developerInstructions: expect.stringContaining('本轮任务'),
+    expect(registrations.at(-1)).toMatchObject({ developerInstructions: routerInstructions.zh,
       dynamicTools: tools.map(tool => ({ name: tool.name, inputSchema: tool.parameters })) });
     expect(read).toHaveBeenCalledOnce();
     expect(onDecisionFailure).toHaveBeenCalledOnce();
@@ -121,5 +125,25 @@ it('shares three corrections across invalid native calls and text masquerading a
       .rejects.toThrow('decision_invalid');
     expect(onDecisionFailure.mock.calls.map(([f]) => f.retryCount)).toEqual([0, 1, 2, 3]);
     expect(read).not.toHaveBeenCalled();
+    expect(turns.at(-1)?.additionalContext.router_phase.value).toContain('上次决策未通过校验');
   } finally { simulate = undefined; await router.drain(); }
+});
+
+it.each(['zh', 'en'] as const)('sends each phase through turn context on the same thread (%s)', async locale => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  const phases = ['decision', 'progress', 'progress', 'delivery'];
+  const start = turns.length;
+  try {
+    for (const [index, phase] of phases.entries()) {
+      const messages = [{ role: 'user', content: String(index) }];
+      const input = JSON.stringify({ phase: 'ignored', instructions: 'template-' + phase, messages });
+      await router.wake({ ...nativeWake, phase, locale, input, sequence: index + 1 }, AbortSignal.timeout(5000), vi.fn(), 'dummy');
+      const turn = turns[start + index];
+      expect(turn.additionalContext).toEqual({
+        router_phase: { kind: 'application', value: phase + '\n' + 'template-' + phase },
+      });
+      expect(JSON.parse(turn.input[0].text)).toEqual({ phase, messages });
+    }
+    expect(registrations.at(-1)).toMatchObject({ developerInstructions: routerInstructions[locale] });
+  } finally { await router.drain(); }
 });

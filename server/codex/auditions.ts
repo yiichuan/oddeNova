@@ -14,7 +14,8 @@ async function delivered(path: string, offset: number, expected: string) {
   const file = await open(path, 'r');
   try {
     const length = (await file.stat()).size - offset;
-    if (length <= 0 || length > 8_000_000) return false;
+    // Five minutes at 160 kbps takes ~8 MB in Base64, plus JSON and surrounding events.
+    if (length <= 0 || length > 16 * 1024 * 1024) return false;
     const bytes = Buffer.alloc(length);
     const { bytesRead } = await file.read(bytes, 0, length, offset);
     for (const line of bytes.toString('utf8', 0, bytesRead).split('\n')) {

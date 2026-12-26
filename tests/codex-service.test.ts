@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile, readFile, unlink, symlink, mkdir, realpath, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,6 +47,15 @@ async function setup(acceptTimeout = 5000) {
       await start(id);
       emit({ type: 'text', delta: 'working' });
       if (text === 'chat') return 'reply';
+      if (text === 'revise form') {
+        emit({ type: 'form', form: [] });
+        emit({ type: 'activity', kind: 'music head', stage: 'completed' });
+        emit({ type: 'activity', kind: 'samples details', picker: true, stage: 'completed' });
+        emit({ type: 'form', form: [{ name: 'A', from: 1, to: 4 }] });
+        emit({ type: 'activity', kind: 'music score', stage: 'completed' });
+        emit({ type: 'form', form: [{ name: 'B', from: 1, to: 8 }] });
+        return 'reply';
+      }
       if (text === 'unexpected file') {
         await writeFile(note, text);
         return 'reply';
@@ -101,6 +110,24 @@ async function setup(acceptTimeout = 5000) {
 }
 
 describe('Codex music service with actual Git workspaces', () => {
+  it('times only the first form from Session start across main and picker tools', async () => {
+    const { service, accept } = await setup();
+    const input = { ...base, text: 'revise form' };
+    const forms: Extract<Update, { type: 'form' }>[] = [];
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      await service.turn(input, event => {
+        if (event.type === 'started') now += 10_000;
+        if (event.type === 'activity') now += event.picker ? 500 : 8_000;
+        if (event.type === 'form') forms.push(event);
+        accept(input)(event);
+      });
+    } finally { clock.mockRestore(); }
+    expect(forms.map(event => event.form[0]?.name)).toEqual([undefined, 'A', 'B']);
+    expect(forms.map(event => event.durationMs)).toEqual([undefined, 18_500, undefined]);
+  });
+
   it('retires only bundled skills before a turn and again after restoring an old Git snapshot', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'nova-migration-')));
     roots.push(root);
