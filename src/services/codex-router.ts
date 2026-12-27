@@ -1,19 +1,19 @@
-import type { AuditionRequest, StudioAudition } from '../../shared/studio-audition';
+import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition';
 import { findCandidateSound, formatScoreVoiceSound } from '../lib/conversation-sounds';
-import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/studio-decision';
+import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
 import { InvalidRouterResponse } from '../agent/router';
 import type { LLMCaller } from '../agent/loop';
 import { zh } from '../lib/i18n';
 import { post, readEvents } from './codex-client';
 import type { ConversationRequest } from './llm';
 
-type ResponseMessage = import('../../shared/studio-decision').RouterRead | import('../../shared/studio-research').ResearchEvent | { type: 'decision_failure'; data: DecisionFailure } | { type: 'delta' | 'result'; text: string; deepSeekSession?: boolean } | { type: 'error'; error: string };
+type ResponseMessage = import('../../shared/codex-decision').RouterRead | import('../../shared/codex-research').ResearchEvent | { type: 'decision_failure'; data: DecisionFailure } | { type: 'delta' | 'result'; text: string; deepSeekSession?: boolean } | { type: 'error'; error: string };
 
 function decisionFailure() {
-  return Error(zh ? '创作助手暂时无法完成请求，请重试。' : 'The assistant could not complete your request. Please try again.');
+  return Error(zh ? '对话 Agent 暂时无法完成请求，请重试。' : 'The Router could not complete your request. Please try again.');
 }
 
-export function parseStudioDecision(text: string, functions: RouterFunction[]) {
+export function parseCodexDecision(text: string, functions: RouterFunction[]) {
   try {
     const result = validateDecision(text, functions, zh);
     if (result.reply !== undefined) return { content: result.reply, toolCalls: [] };
@@ -24,7 +24,7 @@ export function parseStudioDecision(text: string, functions: RouterFunction[]) {
   }
 }
 
-export function createStudioRouter(request: ConversationRequest, onSession?: (deepSeek: boolean) => void) {
+export function createCodexRouter(request: ConversationRequest, onSession?: (deepSeek: boolean) => void) {
   const runId = crypto.randomUUID();
   const sessionId = JSON.stringify([request.ownerKey ?? 'guest', request.ref.sessionId]);
   let sequence = 0;
@@ -41,18 +41,18 @@ export function createStudioRouter(request: ConversationRequest, onSession?: (de
         const functions = tools.map(tool => tool.function);
         const input = JSON.stringify(audition ? { phase, audition } : { phase, instructions: messages[0]?.content, ...(functions.length && { functions }),
           messages: phase === 'decision' ? messages.slice(1) : messages.slice(-1) });
-        const body = { sessionId, runId, researchScope: phase === 'decision' ? request.studioResearch?.scope : undefined, webTurnId: request.ref.turnId, sequence: String(++sequence), phase, locale: zh ? 'zh' : 'en', input };
-        request.trace?.({ from: 'router', label: 'Studio Router · ' + phase, data: { runId, sequence, chars: input.length } });
+        const body = { sessionId, runId, researchScope: phase === 'decision' ? request.codexResearch?.scope : undefined, webTurnId: request.ref.turnId, sequence: String(++sequence), phase, locale: zh ? 'zh' : 'en', input };
+        request.trace?.({ from: 'router', label: 'Codex Agent · ' + phase, data: { runId, sequence, chars: input.length } });
         const failed = new AbortController();
         const signal = AbortSignal.any([cancellation, failed.signal, AbortSignal.timeout(routerTimeouts[phase].client)]);
-        const handle = async (event: import('../../shared/studio-decision').RouterRead) => {
+        const handle = async (event: import('../../shared/codex-decision').RouterRead) => {
           if (phase !== 'decision' || !read || !functions.some(fn => fn.name === event.tool)) throw decisionFailure();
           const started = performance.now();
           const reply = await read(event.tool, event.args).then(result => ({ result }), () => ({
             failed: 'yes', result: zh ? '本次读取失败，未取得资料。' : 'This read failed. No evidence returned.',
           }));
           signal.throwIfAborted();
-          request.trace?.({ from: 'tool', label: 'Studio Router · ' + event.tool, failed: 'failed' in reply,
+          request.trace?.({ from: 'tool', label: 'Codex Agent · ' + event.tool, failed: 'failed' in reply,
             durationMs: performance.now() - started, data: { args: event.args } });
           await post('router', { phase: 'readResult', sessionId, runId, webTurnId: body.webTurnId,
             sequence: body.sequence, token: event.token, ...reply }, signal, request.trace);
@@ -67,19 +67,19 @@ export function createStudioRouter(request: ConversationRequest, onSession?: (de
             continue;
           }
           if (event.type === 'research' || event.type === 'researchStatus') {
-            request.studioResearch?.receive(event, 'router');
+            request.codexResearch?.receive(event, 'router');
             continue;
           }
           if (event.type === 'decision_failure') {
-            request.trace?.({ from: 'router', label: 'Studio Router · decision 校验失败', failed: true, durationMs: event.data.durationMs,
+            request.trace?.({ from: 'router', label: 'Codex Agent · decision 校验失败', failed: true, durationMs: event.data.durationMs,
               data: { runId, sequence, ...event.data } });
             continue;
           }
           if (event.type === 'error') {
             if (event.error === 'decision_invalid' || event.error === 'router_timeout') throw decisionFailure();
-            if (event.error === 'deepseek_unavailable') throw Error(zh ? '请配置 Studio Router 的服务端 DEEPSEEK_API_KEY。' : 'Set DEEPSEEK_API_KEY on the Studio Router server.');
-            if (event.error === 'router_admin_required') throw Error(zh ? '请使用管理员账号登录 Studio。' : 'Sign in to Studio as an administrator.');
-            throw Error(zh ? '创作助手暂时无法回复，请检查 Studio 的 DeepSeek 配置。' : 'Check the DeepSeek settings for Studio.');
+            if (event.error === 'deepseek_unavailable') throw Error(zh ? '请在 Codex Agent 服务端为对话 Agent 配置 DEEPSEEK_API_KEY。' : 'Set DEEPSEEK_API_KEY for the Router on the Codex Agent server.');
+            if (event.error === 'router_admin_required') throw Error(zh ? '请使用管理员账号登录后再使用 Codex Agent。' : 'Sign in as an administrator to use Codex Agent.');
+            throw Error(zh ? '对话 Agent 暂时无法回复，请检查 Codex Agent 的 DeepSeek 配置。' : 'Check the DeepSeek settings for Codex Agent.');
           }
           if (event.type === 'delta' && phase !== 'decision') onDelta?.(event.text);
           if (event.type === 'result') {
@@ -88,8 +88,8 @@ export function createStudioRouter(request: ConversationRequest, onSession?: (de
           }
         }
         signal.throwIfAborted();
-        if (phase === 'decision') return parseStudioDecision(result, functions);
-        if (!result.trim()) throw Error(zh ? '创作助手未返回结果' : 'No Router response');
+        if (phase === 'decision') return parseCodexDecision(result, functions);
+        if (!result.trim()) throw Error(zh ? '对话 Agent 未返回结果' : 'No Router response');
         return { content: result, toolCalls: [] };
       });
       tail = run.then(() => {}, () => {});
@@ -97,9 +97,9 @@ export function createStudioRouter(request: ConversationRequest, onSession?: (de
     },
   });
   return Object.assign(caller, {
-    async audition(task: AuditionRequest): Promise<StudioAudition> {
+    async audition(task: AuditionRequest): Promise<CodexAudition> {
       const result = await caller('delivery', task).chatWithTools([], []);
-      const preview: StudioAudition = JSON.parse(result.content ?? '{}');
+      const preview: CodexAudition = JSON.parse(result.content ?? '{}');
       if (!Array.isArray(preview.candidates)) throw decisionFailure();
       const checked = await Promise.all(preview.candidates.map(async pick => {
         const sound = await findCandidateSound(pick.variantId).catch(() => undefined);

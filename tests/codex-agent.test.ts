@@ -3,14 +3,14 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { defaultAgent, studioSettings } from '../server/codex/studio-settings';
+import { defaultAgent, codexSettings } from '../server/codex/settings';
 import { musicOperation } from '../server/codex/music-tools';
 import { MusicService } from '../server/codex/service';
-import { defaultRouterSettings } from '../shared/studio-agent';
+import { defaultRouterSettings } from '../shared/codex-agent';
 
 const dirs: string[] = [];
 async function temp() {
-  const dir = await mkdtemp(join(tmpdir(), 'studio-test-'));
+  const dir = await mkdtemp(join(tmpdir(), 'codex-agent-test-'));
   dirs.push(dir);
   return dir;
 }
@@ -31,9 +31,9 @@ it('reads retired preferences as Codex DeepSeek but only accepts Codex on save',
   const retired = { engine: 'claude-code', model: flash.model };
   await writeFile(file, JSON.stringify(retired));
   expect(await defaultAgent(file)).toEqual(flash);
-  await expect(studioSettings(retired, file, env)).rejects.toThrow('invalid_agent');
-  await expect(studioSettings({ ...flash, model: 'other' }, file, env)).rejects.toThrow('invalid_agent');
-  const status = await studioSettings({ ...flash, key: 'secret' }, file, env);
+  await expect(codexSettings(retired, file, env)).rejects.toThrow('invalid_agent');
+  await expect(codexSettings({ ...flash, model: 'other' }, file, env)).rejects.toThrow('invalid_agent');
+  const status = await codexSettings({ ...flash, key: 'secret' }, file, env);
   expect(status).toEqual({ agent: flash, keyConfigured: true });
   expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(flash);
   expect(await defaultAgent(file)).toEqual(flash);
@@ -80,10 +80,10 @@ it('starts a Codex thread for a stored DeepSeek song and rewinds across the thre
 it('validates all Router phases and requires the server key even for ChatGPT composition', async () => {
   const file = join(await temp(), 'settings.json');
   const agent = { engine: 'codex', router: { ...defaultRouterSettings, progress: { model: 'deepseek-v4-pro', effort: 'max' } } };
-  await expect(studioSettings(agent, file, {})).rejects.toThrow('deepseek_unavailable');
-  await studioSettings(agent, file, {}, true);
+  await expect(codexSettings(agent, file, {})).rejects.toThrow('deepseek_unavailable');
+  await codexSettings(agent, file, {}, true);
   for (const progress of [undefined, { model: 'unknown', effort: 'none' }, { model: 'deepseek-flash', effort: 'bad' }]) {
-    await expect(studioSettings({ ...agent, router: { ...agent.router, progress } }, file, {}, true)).rejects.toThrow('invalid_agent');
+    await expect(codexSettings({ ...agent, router: { ...agent.router, progress } }, file, {}, true)).rejects.toThrow('invalid_agent');
   }
   expect(await defaultAgent(file)).toEqual(agent);
 });
@@ -150,16 +150,16 @@ it('allows Codex DeepSeek without ChatGPT, rejects forged settings and pins the 
   const dir = await temp();
   const file = join(dir, 'settings.json');
   const agent = { engine: 'codex', provider: 'deepseek', model: 'deepseek-flash' } as const;
-  await expect(studioSettings(agent, file, {})).rejects.toThrow('deepseek_unavailable');
+  await expect(codexSettings(agent, file, {})).rejects.toThrow('deepseek_unavailable');
   for (const invalid of [{ ...agent, model: 'other' }, { ...agent, provider: 'custom' }, { engine: 'codex', model: 'other' }])
-    await expect(studioSettings(invalid, file, {})).rejects.toThrow('invalid_agent');
+    await expect(codexSettings(invalid, file, {})).rejects.toThrow('invalid_agent');
   const env = { DEEPSEEK_API_KEY: 'mock-key' };
-  expect(await studioSettings({ ...agent, key: 'fake' }, file, env))
+  expect(await codexSettings({ ...agent, key: 'fake' }, file, env))
     .toEqual({ agent, keyConfigured: true });
   const options = { effort: 'max', pickerModel: 'deepseek-v4-pro', pickerEffort: 'low' };
   for (const bad of [{ effort: 'other' }, { pickerModel: 'unknown' }, { pickerEffort: 'medium' }])
-    await expect(studioSettings({ ...agent, options: { ...options, ...bad } }, file, env)).rejects.toThrow('invalid_agent');
-  await studioSettings({ ...agent, options }, file, env);
+    await expect(codexSettings({ ...agent, options: { ...options, ...bad } }, file, env)).rejects.toThrow('invalid_agent');
+  await codexSettings({ ...agent, options }, file, env);
   expect(await defaultAgent(file)).toEqual({ ...agent, options });
   let last: string | undefined;
   const runtime = vi.fn(() => ({
@@ -179,7 +179,7 @@ it('allows Codex DeepSeek without ChatGPT, rejects forged settings and pins the 
     if (e.type === 'candidate') service.accept(input.sessionId, input.messageId, { ...input, token: e.token });
   });
   expect(runtime).toHaveBeenLastCalledWith(expect.any(String), { model: agent.model, options, key: env.DEEPSEEK_API_KEY });
-  await studioSettings({ engine: 'codex' }, file, env);
+  await codexSettings({ engine: 'codex' }, file, env);
   await make().rewind(input.sessionId, input.messageId, input.messageId, result.turnId);
   expect(runtime).toHaveBeenLastCalledWith(expect.any(String), { model: agent.model, options });
   expect(last).toBeUndefined();
@@ -242,8 +242,8 @@ it('persists both Codex role preferences and rejects unsupported effort names', 
   const file = join(await temp(), 'settings.json');
   const openai = { mainModel: 'model-one', effort: 'ultra', pickerModel: 'model-two', pickerEffort: 'medium' };
   const agent = { engine: 'codex', openai };
-  await studioSettings(agent, file, {}, true);
-  await expect(studioSettings({ ...agent, openai: { ...openai, effort: 'bad' } }, file)).rejects.toThrow('invalid_agent');
+  await codexSettings(agent, file, {}, true);
+  await expect(codexSettings({ ...agent, openai: { ...openai, effort: 'bad' } }, file)).rejects.toThrow('invalid_agent');
   expect(await defaultAgent(file)).toEqual(agent);
 });
 

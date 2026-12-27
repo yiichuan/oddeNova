@@ -90,6 +90,10 @@ it('retries a received failure with its own attachment, leaving unrelated compos
   expect(run.mock.calls.at(-1)?.[0].images).toBeUndefined();
 });
 
+it('identifies the built-in workflow independently of its selected model', () => {
+  expect(el.querySelector('h1')?.textContent).toBe('内置 Agent 工作流');
+});
+
 it('does not carry a rollback attachment into a branch', async () => {
   await send('first');
   await send('second', true);

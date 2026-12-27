@@ -2,13 +2,14 @@
 // title, status and model, then every event in order with its timing, actors
 // and full payload as JSON, so the run can be saved and read outside the page.
 
+import { t } from '../lib/i18n';
 import type { TraceActor } from '../lib/agent-trace';
 import type { TracedTurn } from './AgentTraceTimeline';
 
 export const ACTOR_NAMES: Record<TraceActor, string> = {
   client: '会话运行器',
-  router: 'Router',
-  session: 'Session',
+  router: t('agentRouter', 'zh'),
+  session: t('agentSession', 'zh'),
   model: '模型',
   tool: '工具',
 };
@@ -36,7 +37,7 @@ function splitReasoning(data: unknown): { payload: unknown; reasoning?: string }
 
 export function formatTraceTurnMarkdown(turn: TracedTurn, meta: { model?: string; exportedAt: Date }): string {
   const lines = [
-    `# Agent 工作流 · 回合 ${turn.id}`,
+    `# 内置 Agent 工作流 · 回合 ${turn.id}`,
     '',
     `- 输入：${turn.title}`,
     `- 状态：${turn.ended ? '已结束' : '进行中（导出时尚未结束）'}`,

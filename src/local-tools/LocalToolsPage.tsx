@@ -25,12 +25,12 @@ const tools = [
     href: '/local-tools/prompt-compare',
   },
   ...(isLoopbackHost(window.location.hostname) ? [{
-    title: 'Codex Agent 运行环境',
+    title: '本机 Codex Agent 运行环境',
     description: '浏览会话文件、共享知识库和工具，查看 Codex 运行信息。',
     href: CODEX_ENVIRONMENT_PATH,
   }, {
-    title: '双 Agent 工作流',
-    description: '发送真实测试消息，对照对话、路由决策和音乐执行记录。',
+    title: '内置 Agent 工作流',
+    description: '发送真实测试消息，查看对话 Agent 的决策和创作 Agent 的执行记录。',
     href: AGENT_WORKFLOW_PATH,
   }, {
     title: 'Agent 回复样式',

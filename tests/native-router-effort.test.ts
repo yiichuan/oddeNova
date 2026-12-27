@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MusicService } from '../server/codex/service';
 import { Project } from '../server/codex/project';
-import { defaultRouterSettings, type RouterSettings } from '../shared/studio-agent';
+import { defaultRouterSettings, type RouterSettings } from '../shared/codex-agent';
 
 import type { ToolRequest, ToolResponse } from '../server/codex/rpc';
 import { NativeRouter, routerInstructions } from '../server/codex/native-router';

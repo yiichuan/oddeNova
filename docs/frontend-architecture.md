@@ -15,7 +15,7 @@ src/
 ├── components/           # UI 组件（纯展示/交互）
 ├── hooks/                # 状态钩子（useStrudel、useSessions 是核心）
 ├── services/             # 外部系统对接（LLM、音频引擎、语音）
-├── agent/                # AI Agent 内部逻辑（loop、tools、parser、executor）
+├── agent/                # 共用的对话逻辑和内置 Agent 的创作循环
 ├── lib/                  # 工具库（IndexedDB、采样白名单、soundfont）
 ├── prompts/              # 系统提示词
 └── demo/                 # Demo 模式配置
@@ -25,6 +25,8 @@ src/
 
 ## 架构全景
 
+工作室（Studio）默认使用内置 Agent（Built-in Agent）。下图展示它的创作流程。选择 Codex Agent 时，`useAgentRunner` 通过 `services/codex-router.ts` 和 `services/codex-client.ts` 连接本机或云端工作区。两种执行方式的职责对照见[架构说明](design/router-session-architecture.zh.md)。
+
 ```
 用户输入（ChatInput）
     │
@@ -33,7 +35,7 @@ App.tsx handleInstruction()
     │
     ├── sessions.addUserMessage()   → useSessions（IndexedDB 持久化）
     │
-    ├── hooks/useAgentRunner.ts → services/llm.ts runConversationTurn()（Router 判断，交给 Session）
+    ├── hooks/useAgentRunner.ts → services/llm.ts runConversationTurn()（对话 Agent 判断，按需交给创作 Agent）
     │       │
     │       └── agent/loop.ts runAgentLoop()
     │               │
@@ -106,7 +108,7 @@ interface Session {
 
 ---
 
-### 3. `src/agent/` — AI Agent 内部
+### 3. `src/agent/` — 内置 Agent 的工具和执行循环
 
 ```
 agent/
@@ -181,7 +183,7 @@ agent/
 2. 在 `src/hooks/useSessions.ts` 的 `addProgress()` 调用处传新 kind
 3. 在 `src/components/ConversationView.tsx` 加对应渲染分支
 
-### 场景 C：给 Agent 增加新工具
+### 场景 C：给内置 Agent 增加新工具
 
 1. 在 `src/agent/tools.ts` 的 `TOOLS` 数组末尾追加新的 `ToolDef` 对象  
    - 必须有 `name`、`description`、`parameters`（OpenAI function schema）、`handler`

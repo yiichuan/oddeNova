@@ -1,10 +1,10 @@
 import { createReadTools } from '../../src/agent/read-tools';
-import type { StudioReader } from '../../shared/studio-research';
+import type { CodexReader } from '../../shared/codex-research';
 import { defaultSeconds } from '../../music/mcp/listen-range';
 import { userWebUrls } from '../../shared/web-reader';
 import { beatsPerBar, headerBpm, headerMeter, parseScore } from '../../src/agent/parser';
 import { applyScoreEdits } from '../../src/agent/score-edits';
-import type { MusicStep, StudioActivity } from '../../src/lib/codex-progress';
+import type { MusicStep, CodexActivity } from '../../src/lib/codex-progress';
 import { runMusicJob } from './audio';
 import { agentTools } from '../../music/mcp/agent';
 import { randomBytes } from 'node:crypto';
@@ -66,7 +66,7 @@ export async function musicOperation(project: ScoreTurn['project'], score: Score
   if (score.auditionOnly && mode !== 'piece') throw Error('Read-only audition');
   switch (mode) {
     case 'samples': {
-      if (args.index === undefined) throw Error('Select a numbered preview by index. For new candidates delegate to the picker.');
+      if (args.index === undefined) throw Error('Select a numbered preview by index. For new candidates delegate to the Sound Picker.');
       if (typeof args.index !== 'number') throw Error('Expected a preview index');
       return score.choose(args.index);
     }
@@ -156,7 +156,7 @@ export async function musicOperation(project: ScoreTurn['project'], score: Score
 
 // Both clients use a per-turn loopback endpoint. Serialize parallel model calls.
 export async function musicEndpoint(project: ScoreTurn['project'], score: ScoreTurn, zh: boolean, signal: AbortSignal,
-  client?: { readMaterial?: StudioReader; report?: (step: MusicStep) => void; listening: boolean; pages?: boolean; readHumming?: (takes?: number[]) => Promise<string> }, activity?: (step: StudioActivity) => void) {
+  client?: { readMaterial?: CodexReader; report?: (step: MusicStep) => void; listening: boolean; pages?: boolean; readHumming?: (takes?: number[]) => Promise<string> }, activity?: (step: CodexActivity) => void) {
   const token = randomBytes(32).toString('hex');
   const context: Context = { signal, report: client?.report, listening: client?.listening,
     links: client && client.pages !== false ? new Set<string>() : undefined };
@@ -210,7 +210,7 @@ export async function musicEndpoint(project: ScoreTurn['project'], score: ScoreT
           const start = Date.now();
           const call = { type: 'activity' as const, kind, id: String(++seq), sampleSearch: lookup || undefined };
           activity?.({ ...call, stage: 'started' });
-          const metrics: Partial<StudioActivity> = {};
+          const metrics: Partial<CodexActivity> = {};
           let failure: string | undefined;
           try {
             signal.throwIfAborted();
@@ -236,10 +236,10 @@ export async function musicEndpoint(project: ScoreTurn['project'], score: ScoreT
               const args = params.arguments ?? {};
               if (typeof args !== 'object' || Array.isArray(args)) throw Error('Expected an argument object');
               if (pickerOnly(params.name) !== (thread !== owner))
-                throw Error(pickerOnly(params.name) ? 'Only the picker can select sounds' : 'Only the main thread can get picks');
+                throw Error(pickerOnly(params.name) ? 'Only the Sound Picker can select sounds' : 'Only the main thread can get picks');
               if (thread !== owner) {
                 pickerThread ??= thread;
-                if (thread !== pickerThread) throw Error('Reuse the original picker');
+                if (thread !== pickerThread) throw Error('Reuse the original Sound Picker');
               }
               let queries: string[] | undefined;
               const started = (terms: string[]) => {

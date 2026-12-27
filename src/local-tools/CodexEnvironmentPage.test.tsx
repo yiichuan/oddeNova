@@ -24,6 +24,8 @@ it('retries a failed local read and distinguishes launch defaults from a closed 
     const refresh = () => act(async () => container.querySelector<HTMLButtonElement>('details button')!.click());
     await refresh();
     expect(container.textContent).toContain('默认启动配置');
+    expect(container.querySelector('h1')?.textContent).toBe('本机 Codex Agent 运行环境');
+    expect(container.querySelector('a[href="/?agent=codex"]')?.textContent).toContain('本机 Codex Agent');
     await refresh();
     expect(container.textContent).toContain('已关闭');
     expect(container.textContent).toContain('test-model');

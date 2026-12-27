@@ -1,4 +1,4 @@
-import type { StudioAudition } from '../../shared/studio-audition';
+import type { CodexAudition } from '../../shared/codex-audition';
 import { findCandidateSound, formatScoreVoiceSound } from '../lib/conversation-sounds';
 import { toolProgressFacts } from '../agent/router-progress';
 import { parseScore } from '../agent/parser';
@@ -7,7 +7,7 @@ import { flushCodexRollbacks, pendingCodexRollback } from './codex-rollback';
 import { cloudCodex } from '../lib/codex-mode';
 import { codexMaterials, playableAnswer } from './codex-materials';
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
-import { changedPartNotes, draftChanges, type HummingWaveformEvent, type StudioActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
+import { changedPartNotes, draftChanges, type HummingWaveformEvent, type CodexActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
 import type { ConversationRequest, ConversationResult } from './llm';
 import { t, zh } from '../lib/i18n';
 import { sampleSearchPlan, type RouterStage, type RouterProgress } from '../agent/progress';
@@ -20,10 +20,10 @@ type Progress =
   | { type: 'commentary'; text: string }
   | { type: 'started'; threadId: string; turnId: string }
   | { type: 'text'; delta: string }
-  | StudioActivity
+  | CodexActivity
   | { type: 'validating' };
 type Candidate = Pick<ConversationRequest['current'], 'intent' | 'scoreSource'> & {
-  audition?: StudioAudition;
+  audition?: CodexAudition;
   layerNotes?: Record<string, string>;
   suggestions?: string[];
   type: 'candidate';
@@ -33,7 +33,7 @@ type Candidate = Pick<ConversationRequest['current'], 'intent' | 'scoreSource'> 
   token: string;
 };
 type Event =
-  | import('../../shared/studio-research').ResearchEvent
+  | import('../../shared/codex-research').ResearchEvent
   | { type: 'readMaterial'; token: string; tool: string; args: Record<string, unknown> }
   | { type: 'readHumming'; token: string; takes?: number[] }
   | Progress
@@ -41,13 +41,13 @@ type Event =
   | { type: 'error'; error: string }
   | { type: 'completed'; messageId: string; changed: boolean; turnId: string; revisionId: string | null };
 type Base = { code: string; revisionId: string | null };
-export type CodexResult = { audition?: StudioAudition; routed: ConversationResult; summary?: string; undo: () => Promise<void> };
+export type CodexResult = { audition?: CodexAudition; routed: ConversationResult; summary?: string; undo: () => Promise<void> };
 const key = (owner: string | undefined, id: string) => JSON.stringify([owner ?? 'guest', id]);
 const unavailable = () => cloudCodex
-  ? (zh ? '云端创作服务无法连接，请在 /console 检查 Agent 配置。' : 'Cloud studio unavailable. Check the agent settings at /console.')
+  ? (zh ? '无法连接云端 Codex Agent，请在 /console 检查配置。' : 'Cloud Codex Agent is unavailable. Check its settings at /console.')
   : zh
-    ? '本地 Codex 无法连接，请检查 codex login 和开发服务器终端。'
-    : 'Local Codex is unavailable. Check codex login and the dev server terminal.';
+    ? '无法连接本机 Codex Agent，请检查 codex login 和开发服务器终端。'
+    : 'Local Codex Agent is unavailable. Check codex login and the dev server terminal.';
 
 const busy = '当前作品正在处理另一项操作';
 function localError(reason: unknown) {
@@ -72,10 +72,10 @@ function localError(reason: unknown) {
   if (cloudCodex && reason === 'chatgpt_required')
     return Error(zh ? '请在 /console 连接 ChatGPT 后再创作。' : 'Connect ChatGPT at /console before composing.');
   if (cloudCodex && typeof reason === 'string' && reason !== 'codex_unavailable')
-    return Error(zh ? '云端 Codex 未能完成本轮，请重试。' : 'Cloud Codex could not complete this turn. Please retry.');
+    return Error(zh ? '云端 Codex Agent 未能完成本轮，请重试。' : 'Cloud Codex Agent could not complete this turn. Please retry.');
   if (reason === 'codex_unavailable' || !reason) return Error(unavailable());
   return Error(
-    zh ? '本地 Codex 未能完成本轮，请重试。' : 'Local Codex could not complete this turn. Please retry.',
+    zh ? '本机 Codex Agent 未能完成本轮，请重试。' : 'Local Codex Agent could not complete this turn. Please retry.',
   );
 }
 
@@ -83,7 +83,7 @@ class LegacyTurn extends Error {}
 
 // The developer timeline is independent of the condensed music progress UI.
 // Never include candidate tokens, binary payloads, or shell scripts.
-function recordStudioEvent(trace: NonNullable<ConversationRequest['trace']>, event: Event) {
+function recordCodexEvent(trace: NonNullable<ConversationRequest['trace']>, event: Event) {
   if (event.type === 'text' || event.type === 'readHumming') return;
   if (event.type === 'activity') {
     const { kind, stage, id, exitCode, durationMs, error } = event;
@@ -98,7 +98,7 @@ function recordStudioEvent(trace: NonNullable<ConversationRequest['trace']>, eve
     return;
   }
   if (event.type === 'error') {
-    trace({ from: 'session', label: 'Studio 服务失败', failed: true, data: { error: String(event.error).slice(0, 2000) } });
+    trace({ from: 'session', label: 'Codex Agent 服务失败', failed: true, data: { error: String(event.error).slice(0, 2000) } });
     return;
   }
   if (event.type === 'candidate') {
@@ -110,7 +110,7 @@ function recordStudioEvent(trace: NonNullable<ConversationRequest['trace']>, eve
     return;
   }
   if (event.type === 'research' || event.type === 'researchStatus' || event.type === 'readMaterial') return;
-  const labels = { hummingWaveform: '哼唱波形分析', started: 'Studio 开始', commentary: '执行说明', form: '曲式', scoreRead: '读取乐谱',
+  const labels = { hummingWaveform: '哼唱波形分析', started: 'Codex Agent 开始', commentary: '执行说明', form: '曲式', scoreRead: '读取乐谱',
     scoreWritten: '写入乐谱', feedback: '试听反馈', draft: '草稿更新', validating: '校验作品', completed: '服务端确认' };
   trace({ from: 'session', label: labels[event.type], data: event.type === 'draft' ? { chars: event.code.length } : event });
 }
@@ -132,7 +132,7 @@ export async function post(route: string, body: object, signal = AbortSignal.tim
     const error = await response.json().catch(() => null);
     if (route === 'turn' && 'rewind' in body && response.status === 400 && error?.error === '无效字段 revisionId')
       throw new LegacyTurn();
-    trace?.({ from: 'client', label: 'Studio HTTP · ' + route, failed: true,
+    trace?.({ from: 'client', label: 'Codex Agent HTTP · ' + route, failed: true,
       data: { status: response.status, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
     throw localError(error?.error);
   }
@@ -194,7 +194,7 @@ function createProgress(request: ConversationRequest, base: Base, delegated: boo
       if (delegated || !event.changed || !event.layerNotes || audition) return;
       const notes = changedPartNotes(base.code, event.code, event.layerNotes);
       if (notes.length) send({ kind: 'session_progress', entry: {
-        kind: 'operation', studioToolAction: 'nova-arrange', facts: { layerNotes: notes },
+        kind: 'operation', codexToolAction: 'nova-arrange', facts: { layerNotes: notes },
       } });
       return;
     }
@@ -256,7 +256,7 @@ function createProgress(request: ConversationRequest, base: Base, delegated: boo
       } else {
         const changes = draftChanges(previous, event.code, zh);
         if (changes.length) send({ kind: 'session_progress', entry: {
-          kind: 'operation', studioToolAction: 'nova-review-diff', studioDetail: changes.join('\n'),
+          kind: 'operation', codexToolAction: 'nova-review-diff', codexDetail: changes.join('\n'),
           facts: { auditionId: audition, draftChanges: changes },
         } });
       }
@@ -266,7 +266,7 @@ function createProgress(request: ConversationRequest, base: Base, delegated: boo
     }
     if (event.type === 'feedback') {
       if (audition && event.auditionId === audition) send({ kind: 'session_progress', entry: {
-        kind: 'operation', studioToolAction: 'nova-review-feedback',
+        kind: 'operation', codexToolAction: 'nova-review-feedback',
         facts: { auditionId: audition, observation: event.observation, decision: event.decision },
       } });
       return;
@@ -359,7 +359,7 @@ function createProgress(request: ConversationRequest, base: Base, delegated: boo
     if (action === 'listen' && event.auditionId) phase = 'analysis';
     if (action === 'samples') {
       send({ kind: 'session_progress', entry: {
-        kind: 'tool', studioToolAction: 'searchSamples',
+        kind: 'tool', codexToolAction: 'searchSamples',
         facts: { action: 'searchSamples', phase: 'finished', queries: event.sampleQueries, searchEvidence: event.sampleDescriptions ?? [] },
       } });
       return;
@@ -374,7 +374,7 @@ function createProgress(request: ConversationRequest, base: Base, delegated: boo
     if (action === 'listen') {
       if (event.auditionId) audition = event.auditionId;
       send({ kind: 'session_progress', entry: {
-        kind: 'tool', studioToolAction: event.auditionId ? 'nova-review-clip' : 'nova-listen',
+        kind: 'tool', codexToolAction: event.auditionId ? 'nova-review-clip' : 'nova-listen',
         facts: { action: 'prepare listening excerpt', phase: 'finished', startSeconds: event.start,
           durationSeconds: event.seconds, purpose: event.purpose, auditionId: event.auditionId, replayOf: event.replayOf },
       } });
@@ -450,7 +450,7 @@ export async function runCodexTurn(
   signal.throwIfAborted();
   const input = {
     ...media,
-    ...(request.studioResearch && { researchScope: request.studioResearch.scope, web: request.studioResearch.scope.web }),
+    ...(request.codexResearch && { researchScope: request.codexResearch.scope, web: request.codexResearch.scope.web }),
     ...(readHumming && { hummingReader: true }),
     sessionBrief,
     ...(sessionMode === 'audition' && { sessionMode }),
@@ -508,11 +508,11 @@ export async function runCodexTurn(
     if (stopped) cancel();
     for await (const event of readEvents(stream)) {
       if (event.type === 'research' || event.type === 'researchStatus') {
-        request.studioResearch?.receive(event, 'session');
+        request.codexResearch?.receive(event, 'session');
         continue;
       }
       if (event.type === 'readMaterial') {
-        const reader = request.studioResearch?.reader;
+        const reader = request.codexResearch?.reader;
         if (!reader || candidate || !event.token || !['readResearch', 'readWebPage', 'readImage'].includes(event.tool)) throw Error(unavailable());
         const reply = await reader(event.tool, event.args).then(result => ({ result }), () => ({
           failed: 'yes', result: zh ? '资料读取失败。' : 'Could not read this source.',
@@ -535,7 +535,7 @@ export async function runCodexTurn(
         await post('humming', { ...ids, token: event.token, ...reply }, AbortSignal.any([signal, streamSignal]), request.trace);
         continue;
       }
-      if (request.trace) recordStudioEvent(request.trace, event);
+      if (request.trace) recordCodexEvent(request.trace, event);
       if (event.type === 'started') {
         if (!nativeId && pending) {
           pending.acknowledge();

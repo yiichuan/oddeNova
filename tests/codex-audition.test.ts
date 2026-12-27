@@ -24,6 +24,10 @@ it.each([true, false])('exposes only reads and picker tools for audition zh=%s',
   const tools = agentTools(zh, { auditionOnly: true, listening: true });
   expect(tools[0].inputSchema.properties).toMatchObject({ mode: { enum: ['piece'] } });
   expect(Object.keys(tools[0].inputSchema.properties)).toEqual(['mode', 'view', 'args']);
+  const description = (name: string) => tools.find(tool => tool.name === name)?.description;
+  expect(description('readSampleDetails')).toContain(zh ? '选音助手' : 'Sound Picker');
+  expect(description('returnCandidates')).toContain(zh ? '创作 Agent' : 'Session Agent');
+  expect(description('getPickedSamples')).toContain(zh ? '仅创作 Agent' : 'Session Agent only');
   expect(auditionWorkflow(true)[zh ? 'zh' : 'en']).toContain('getPickedSamples');
   expect(materials({ sessionMode: 'audition' }).sessionMode).toBe('audition');
   expect(() => materials({ sessionMode: 'audition', selectedId: 'a' })).toThrow();

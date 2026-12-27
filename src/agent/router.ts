@@ -1,4 +1,4 @@
-import { auditionFields, readAuditionQuery, type AuditionQuery } from '../../shared/studio-audition';
+import { auditionFields, readAuditionQuery, type AuditionQuery } from '../../shared/codex-audition';
 import { parseReplyLanguage } from '../lib/reply-language';
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import type { PromptLanguage } from '../prompts/modules/types';

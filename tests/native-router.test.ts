@@ -1,8 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { stat } from 'node:fs/promises';
 import { NativeRouter, type Wake } from '../server/codex/native-router';
-import { parseStudioAgent, defaultRouterSettings } from '../shared/studio-agent';
-import { parseStudioDecision, createStudioRouter } from '../src/services/studio-router';
+import { parseCodexAgentConfig, defaultRouterSettings } from '../shared/codex-agent';
+import { parseCodexDecision, createCodexRouter } from '../src/services/codex-router';
 import { InvalidRouterResponse, routeConversation, answerWithSessionResult } from '../src/agent/router';
 import { createRouterProgress } from '../src/agent/router-progress';
 import { listen } from '../server/codex/http';
@@ -12,9 +12,9 @@ const input: Wake = { sessionId: '["user:a","song"]', runId: 'r', webTurnId: 'w'
   locale: 'zh', input: '{}', adminId: 'a' };
 
 it('pins the engine independently and checks the administrator before invoking the driver', async () => {
-  const agent = parseStudioAgent({ engine: 'codex', router: 'claude-code' });
+  const agent = parseCodexAgentConfig({ engine: 'codex', router: 'claude-code' });
   expect(agent.router).toBeUndefined();
-  expect(() => parseStudioAgent({ engine: 'codex', router: 'bad' })).toThrow();
+  expect(() => parseCodexAgentConfig({ engine: 'codex', router: 'bad' })).toThrow();
   const driver = vi.fn();
   const router = new NativeRouter(async () => agent, driver);
   try {
@@ -67,9 +67,9 @@ it('rejects empty, ambiguous, oversized, malformed and unavailable decisions', (
     '{"name":"executeSession","arguments":{"instruction":"write","needsSynthesis":true,"extra":1}}',
     '{"name":"executeSession","arguments":{"instruction":"write"}}',
     JSON.stringify({ reply: 'a'.repeat(100001) })]) {
-    expect(() => parseStudioDecision(value, functions)).toThrow(InvalidRouterResponse);
+    expect(() => parseCodexDecision(value, functions)).toThrow(InvalidRouterResponse);
   }
-  expect(parseStudioDecision('{"reply":"hi"}', [])).toEqual({ content: 'hi', toolCalls: [] });
+  expect(parseCodexDecision('{"reply":"hi"}', [])).toEqual({ content: 'hi', toolCalls: [] });
 });
 
 it.each([true, false])('retries a flat decision on the server with scoped feedback (corrected %s)', async corrected => {
@@ -90,7 +90,7 @@ it.each([true, false])('retries a flat decision on the server with scoped feedba
   vi.stubGlobal('fetch', fetch);
   try {
     const signal = AbortSignal.timeout(5000);
-    const router = createStudioRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'piano', signal, current: { code: '' } });
+    const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'piano', signal, current: { code: '' } });
     const result = routeConversation(router('decision'), [], 'piano', { hasCode: false, hasHumming: true,
       hummingTakes: [{ number: 1, from: 'this message', durationSeconds: 7, read: false }] }, { signal, readHumming });
     if (corrected) await expect(result).resolves.toMatchObject({ kind: 'execute', replyLanguage: 'en', task: args });
@@ -125,7 +125,7 @@ it('carries decisions, live events and a receipt over the Router endpoint in one
   });
   try {
     const signal = AbortSignal.timeout(5000);
-    const router = createStudioRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: '鼓点', signal, current: { code: '' } });
+    const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: '鼓点', signal, current: { code: '' } });
     const decision = await routeConversation(router('decision'), [], '鼓点', { hasCode: false, hasHumming: false }, { signal });
     expect(decision.kind).toBe('execute');
     const publish = vi.fn();
@@ -190,7 +190,7 @@ it.each([true, false])('correlates concurrent reads once through malformed decis
       return url.split('/').pop()!;
     });
     const onRetry = vi.fn();
-    const router = createStudioRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: '江南', signal, trace, current: { code: '' } });
+    const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: '江南', signal, trace, current: { code: '' } });
     const result = routeConversation(router('decision'), [], '江南', { hasCode: false, hasHumming: false }, { signal, readWebPage, onRetry });
     if (recovered) await expect(result).resolves.toMatchObject({ kind: 'reply', text: '找到了' });
     else await expect(result).rejects.toThrow(/暂时无法完成请求|could not complete/);
@@ -243,7 +243,7 @@ it.each([35_000, 210_000])('bounds corrections by the %i ms deadline', async ms 
   }
 });
 
-it('starts Studio client timers only when the serialized phase is sent', async () => {
+it('starts Codex Agent client timers only when the serialized phase is sent', async () => {
   const first = Promise.withResolvers<Response>();
   const response = (text: string) => new Response(JSON.stringify({ type: 'result', text }) + '\n',
     { headers: { 'Content-Type': 'application/x-ndjson' } });
@@ -252,7 +252,7 @@ it('starts Studio client timers only when the serialized phase is sent', async (
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   try {
     const signal = new AbortController().signal;
-    const router = createStudioRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'hi', signal, current: { code: '' } });
+    const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'hi', signal, current: { code: '' } });
     const decision = routeConversation(router('decision'), [], 'hi', { hasCode: false, hasHumming: false }, { signal });
     const progress = router('progress').chatWithTools([], []);
     const delivery = answerWithSessionResult(router('delivery'), [], 'hi', {}, signal);

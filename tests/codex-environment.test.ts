@@ -118,7 +118,8 @@ it.each(['zh', 'en'] as const)('isolates DeepSeek threads from the ChatGPT catal
   expect(instructions.endsWith('\n' + guide)).toBe(true);
   expect(instructions).toContain(locale === 'zh' ? '音色导览' : 'Sound guide');
   const brief = instructions.slice(0, -guide.length);
-  expect(brief).toContain(locale === 'zh' ? '文件查阅指引只供主创使用' : 'file lookup instructions apply only to the composer');
+  expect(brief).toContain(locale === 'zh' ? '文件查阅指引只供创作 Agent 使用' : 'file lookup instructions apply only to the Session Agent');
+  expect(brief).toContain(locale === 'zh' ? '你是选音助手' : 'You are the Sound Picker');
   expect(brief).toContain('readSampleDetails');
   expect(brief).toContain('returnCandidates');
   expect(brief).not.toMatch(/exec_command|samples\/selection\.md/);
@@ -136,13 +137,16 @@ it.each(['zh', 'en'] as const)('isolates DeepSeek threads from the ChatGPT catal
   await mismatch.close();
 });
 
-it.each(['zh', 'en'] as const)('shares the studio delivery policy across Codex providers (%s)', async locale => {
-  const { studioReply } = await import('../shared/studio-reply');
+it.each(['zh', 'en'] as const)('shares the Codex Agent delivery policy across Codex providers (%s)', async locale => {
+  const { codexReply } = await import('../shared/codex-reply');
   for (const deepSeek of [undefined, { model: 'deepseek-flash' as const, key: 'fake' }]) {
     const runtime = new AppRuntime('/song', undefined, undefined, deepSeek);
     await runtime.open(undefined, undefined, locale);
     const instructions = opened.mock.calls.at(-1)![1].developerInstructions;
-    expect(instructions.split(studioReply[locale])).toHaveLength(2);
+    expect(instructions.split(codexReply[locale])).toHaveLength(2);
+    expect(instructions).toContain(locale === 'zh' ? '创作 Agent' : 'Session Agent');
+    expect(instructions).toContain(locale === 'zh' ? '对话 Agent（Router）' : 'Router');
+    expect(instructions).toContain(locale === 'zh' ? '选音助手' : 'Sound Picker');
     expect(instructions).toContain('music.strudel');
     expect(instructions).toContain('score/');
     expect(instructions).toContain('.nova-knowledge');
@@ -196,7 +200,7 @@ it('validates the ChatGPT model and effort pair for each role before launching',
   } finally { await invalid.close(); }
 });
 
-it.each(['zh', 'en'] as const)('keeps the picker but hides writing and listening for a Studio audition (%s)', async locale => {
+it.each(['zh', 'en'] as const)('keeps the picker but hides writing and listening for a Codex Agent audition (%s)', async locale => {
   const runtime = new AppRuntime('/song', undefined, { resolve: async () => 'gpt-6.3-astra' });
   try {
     await runtime.open('privateThread', { auditions: {}, auditionOnly: true } as ScoreTurn, locale, true);

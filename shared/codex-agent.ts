@@ -32,10 +32,10 @@ function parsePhase(input: unknown): RouterSettings[RouterPhase] {
   return { model, effort };
 }
 
-export type StudioAgent = ({ engine: 'codex'; provider?: 'openai'; openai?: CodexOptions } | CodexDeepSeek) & { router?: RouterSettings };
-export type StudioSettings = { agent: StudioAgent; keyConfigured: boolean };
+export type CodexAgentConfig = ({ engine: 'codex'; provider?: 'openai'; openai?: CodexOptions } | CodexDeepSeek) & { router?: RouterSettings };
+export type CodexSettings = { agent: CodexAgentConfig; keyConfigured: boolean };
 
-export function parseStudioAgent(input: unknown): StudioAgent {
+export function parseCodexAgentConfig(input: unknown): CodexAgentConfig {
   const agent = parseEngine(input);
   if (!input || typeof input !== 'object' || !('router' in input)) return agent;
   const { router } = input;
@@ -47,7 +47,7 @@ export function parseStudioAgent(input: unknown): StudioAgent {
   } };
 }
 
-function parseEngine(input: unknown): StudioAgent {
+function parseEngine(input: unknown): CodexAgentConfig {
   if (input && typeof input === 'object' && 'engine' in input) {
     const provider = 'provider' in input ? input.provider : undefined;
     if (input.engine === 'codex' && (provider === 'openai' || (provider === undefined && !('model' in input))))
@@ -62,21 +62,21 @@ function parseEngine(input: unknown): StudioAgent {
   throw Error('invalid_agent');
 }
 
-export interface StudioRun {
-  metrics?: StudioMetrics;
+export interface CodexRun {
+  metrics?: CodexMetrics;
   id: string;
   workspace: string;
   title?: string;
   startedAt: number;
   endedAt?: number;
   status: 'running' | 'completed' | 'failed' | 'cancelled';
-  engine: StudioAgent['engine'];
+  engine: CodexAgentConfig['engine'];
   provider: 'openai' | 'deepseek';
   models: string[];
   source: 'thread' | 'requested' | 'unknown';
 }
 
-export type StudioMetrics = {
+export type CodexMetrics = {
   firstScoreMs?: number;
   firstDraftMs?: number;
   firstBindingMs?: number;

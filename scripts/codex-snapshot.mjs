@@ -10,7 +10,7 @@ process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const files = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'music', 'src', 'shared', 'server', 'patches',
   'public/sample-annotations', 'public/sample-index', 'tsconfig*.json', 'package*.json'], { encoding: 'utf8' })
   .split('\0').filter(path => existsSync(path) && /\.(?:tsx?|m?js|json|patch|md|html)$/.test(path));
-for (const required of ['server/codex/cloud-main.ts', 'server/codex/native-router.ts', 'server/codex/music-tools.ts', 'music/mcp/agent.ts', 'server/codex/studio-settings.ts', 'shared/studio-agent.ts', 'server/codex/cloud-relay.mjs', 'music/mcp/piece.ts', 'server/codex/materials.ts']) {
+for (const required of ['server/codex/cloud-main.ts', 'server/codex/native-router.ts', 'server/codex/music-tools.ts', 'music/mcp/agent.ts', 'server/codex/settings.ts', 'shared/codex-agent.ts', 'server/codex/cloud-relay.mjs', 'music/mcp/piece.ts', 'server/codex/materials.ts']) {
   if (!files.includes(required)) throw Error('Missing runtime file: ' + required);
 }
 

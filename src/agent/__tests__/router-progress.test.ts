@@ -156,7 +156,7 @@ it('keeps the score images a step found or read, http(s) only', () => {
   expect(webImagesOf({})).toEqual([]);
 });
 
-it('keeps the original Studio form when the Router omits the detail', async () => {
+it('keeps the original Codex Agent form when the Router omits the detail', async () => {
   const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: JSON.stringify([
     { index: 0, title: 'Form', summary: 'Incomplete narration', detail: ' ' },
   ]) });
@@ -177,14 +177,14 @@ it('keeps narrated review rows in order and preserves measured draft changes und
   const publish = vi.fn();
   const progress = createRouterProgress({ chatWithTools }, 'Beat', { name: 'Studio' }, new AbortController().signal, publish);
   const form = { kind: 'strategy' as const, title: 'Form', studio: true, detail: 'Bars 1–4', bpm: 92 };
-  progress.add({ kind: 'tool', facts: { action: 'searchSamples' }, studioToolAction: 'searchSamples' });
+  progress.add({ kind: 'tool', facts: { action: 'searchSamples' }, codexToolAction: 'searchSamples' });
   progress.add({ kind: 'strategy', facts: { bars: 4 }, durationMs: 49000, fallback: form });
-  progress.add({ kind: 'operation', studioToolAction: 'nova-review-feedback',
+  progress.add({ kind: 'operation', codexToolAction: 'nova-review-feedback',
     facts: { auditionId: 1, observation: 'Piano masks flute', decision: 'Reduce gain' } });
   const change = 'Piano · Gain 0.4 → 0.3';
-  progress.add({ kind: 'operation', studioToolAction: 'nova-review-diff', studioDetail: change,
+  progress.add({ kind: 'operation', codexToolAction: 'nova-review-diff', codexDetail: change,
     facts: { auditionId: 1, draftChanges: [change] } });
-  progress.add({ kind: 'operation', studioToolAction: 'nova-review-diff', facts: { auditionId: 2 } });
+  progress.add({ kind: 'operation', codexToolAction: 'nova-review-diff', facts: { auditionId: 2 } });
   await progress.finish();
   expect(publish.mock.calls.map(([row]) => row)).toEqual([
     { ...form, durationMs: 49000, detail: 'The opening leaves space.', summary: 'Quiet opening' },
@@ -193,7 +193,7 @@ it('keeps narrated review rows in order and preserves measured draft changes und
     { kind: 'operation', studio: true, toolAction: 'nova-review-diff', title: 'Lower the piano', detail: change },
   ]);
   expect(chatWithTools).toHaveBeenCalledOnce();
-  expect(chatWithTools.mock.calls[0][0][1].content).not.toMatch(/fallback|studioToolAction|studioDetail|nova-review/);
+  expect(chatWithTools.mock.calls[0][0][1].content).not.toMatch(/fallback|codexToolAction|codexDetail|nova-review/);
 });
 
 it('keeps distinct narrated titles for repeated searches and skips omitted rows', async () => {
@@ -205,7 +205,7 @@ it('keeps distinct narrated titles for repeated searches and skips omitted rows'
   const progress = createRouterProgress({ chatWithTools }, '笛子', { name: 'Studio' }, new AbortController().signal, publish, 'zh');
   for (let i = 0; i < 3; i++) {
     progress.add({ kind: 'tool', facts: { action: 'searchSamples', queries: ['gm_shakuhachi', 'gm_pan_flute'] },
-      studioToolAction: 'searchSamples' });
+      codexToolAction: 'searchSamples' });
   }
   await progress.finish();
   expect(chatWithTools).toHaveBeenCalledOnce();
@@ -221,13 +221,13 @@ it.each([0, 1])('checks a singleton progress object against the only event (%i)'
   const publish = vi.fn();
   const progress = createRouterProgress({ chatWithTools }, '打击乐', { name: 'Test' }, new AbortController().signal, publish);
   progress.add({ kind: 'operation', facts: { action: '手鼓' },
-    studioToolAction: 'nova-arrange' });
+    codexToolAction: 'nova-arrange' });
   await progress.finish();
   expect(publish).toHaveBeenCalledTimes(index === 0 ? 1 : 0);
   if (index === 0) expect(publish.mock.calls[0][0]).toMatchObject({ studio: true, toolAction: 'nova-arrange', title: '手鼓' });
 });
 
-it.each([true, false])('narrates Studio intent before fast searches even if the Router omits rows (plan returned: %s)', async returned => {
+it.each([true, false])('narrates Codex Agent intent before fast searches even if the Router omits rows (plan returned: %s)', async returned => {
   const chatWithTools = vi.fn()
     .mockResolvedValueOnce({ toolCalls: [], content: returned ? '[{"index":0,"title":"我先给笛子留出呼吸。"}]' : '[]' })
     .mockResolvedValueOnce({ toolCalls: [], content: JSON.stringify([
@@ -249,7 +249,7 @@ it.each([true, false])('narrates Studio intent before fast searches even if the 
   ]);
 });
 
-it('narrates studio tools from observations and preserves the clip group and source URL', async () => {
+it('narrates Codex Agent tools from observations and preserves the clip group and source URL', async () => {
   const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: JSON.stringify([
     { index: 0, title: '查了笛子的音区', detail: '中音区音色较柔和。', sources: [{ url: 'https://wrong.example' }] },
     { index: 1, title: '截取笛子进入的四秒', detail: '片段从第三秒开始。', toolAction: 'validate' },
@@ -258,7 +258,7 @@ it('narrates studio tools from observations and preserves the clip group and sou
   const progress = createRouterProgress({ chatWithTools }, '笛子', { name: 'Studio' }, new AbortController().signal, publish, 'zh');
   progress.add({ kind: 'tool', facts: { action: 'read a web page', sources: [{ url: 'https://example.org/flute' }],
     observation: '中音区音色较柔和。' } });
-  progress.add({ kind: 'tool', studioToolAction: 'nova-review-clip',
+  progress.add({ kind: 'tool', codexToolAction: 'nova-review-clip',
     facts: { action: 'prepare listening excerpt', startSeconds: 3, durationSeconds: 4 } });
   await progress.finish();
   expect(publish.mock.calls.map(([row]) => row)).toMatchObject([

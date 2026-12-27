@@ -1,6 +1,6 @@
-# 网页音乐创作运行环境
+# Codex Agent 音乐创作运行环境
 
-Codex 通过每轮独立的 MCP 服务调用音乐工具。会话工作区、权限、模型和回滚见[服务说明](../server/codex/README.md)。
+Codex Agent 通过每轮独立的 MCP 服务调用音乐工具。会话工作区、权限、模型和回滚见[服务说明](../server/codex/README.md)。
 
 ## 本地构建
 

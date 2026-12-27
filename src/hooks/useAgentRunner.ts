@@ -10,7 +10,7 @@ import type { TurnRef } from '../agent/router';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
-import type { ConversationRequest, ConversationResult, EarlierHumming, StudioTask } from '../services/llm';
+import type { ConversationRequest, ConversationResult, EarlierHumming, SessionExecutionTask } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
 import type { ChatMessage, InputMode, MessageFindings } from './useChat';
 import { conversationHistoryFromMessages } from '../lib/conversation-history';
@@ -307,7 +307,7 @@ async function applyRoutedExecution(
 
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
-      trace?.({ from: 'client', to: 'router', label: '交给 Router 综合回复', data: receipt });
+      trace?.({ from: 'client', to: 'router', label: '交给对话 Agent 综合回复', data: receipt });
       const answer = await synthesize(receipt);
       if (ownsTurn() && !signal.aborted) {
         trace?.({ from: 'router', to: 'client', label: '返回综合回复', data: { answer, revisionId } });
@@ -523,21 +523,21 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     };
     const expectedRevisionId = input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id;
     if (deps.codex) {
-      const { createStudioRouter } = await import('../services/studio-router');
-      const { StudioResearch } = await import('../services/studio-research');
+      const { createCodexRouter } = await import('../services/codex-router');
+      const { CodexResearch } = await import('../services/codex-research');
       const prior = snapshot?.messages ?? [];
       const cut = prior.findIndex(m => m.id === ref.messageId);
-      request.studioResearch = new StudioResearch(request,
+      request.codexResearch = new CodexResearch(request,
         (cut < 0 ? prior : prior.slice(0, cut)).flatMap(m => m.studioResearch ?? []),
         refs => router.saveFindings?.(ref, { studioResearch: refs }));
       let deepSeekSession = false;
-      const studioRouter = createStudioRouter(request, value => { deepSeekSession = value; });
-      request.nativeRouter = studioRouter;
-      request.auditionSession = studioRouter.audition;
-      const runStudio = async ({ instruction, onProgress, readers, selectedId }: StudioTask) => {
+      const codexRouter = createCodexRouter(request, value => { deepSeekSession = value; });
+      request.nativeRouter = codexRouter;
+      request.auditionSession = codexRouter.audition;
+      const runCodexSession = async ({ instruction, onProgress, readers, selectedId }: SessionExecutionTask) => {
         const readHumming = deepSeekSession && readers?.schemas.some(s => s.function.name === 'readHumming')
           ? (takes?: number[]) => readers.read('readHumming', { takes }) : undefined;
-        if (request.studioResearch && readers) request.studioResearch.reader = readers.read;
+        if (request.codexResearch && readers) request.codexResearch.reader = readers.read;
         const { runCodexTurn } = await import('../services/codex-client');
         codexResult = await runCodexTurn({ ...request, onProgress }, {
           sessionTitle: snapshot?.title, code: beforeCode, revisionId: expectedRevisionId ?? null,
@@ -551,7 +551,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         return codexResult;
       };
       request.executeSession = async task => {
-        const { routed, summary } = await runStudio(task);
+        const { routed, summary } = await runCodexSession(task);
         if (routed.kind === 'reply') {
           return { code: beforeCode, explanation: routed.text, committed: false, iterations: 1, terminationReason: 'text_reply' };
         }

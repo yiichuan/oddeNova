@@ -1,7 +1,7 @@
 import { checkScope, digest } from './research';
-import type { ResearchEvent } from '../../shared/studio-research';
-import type { DecisionFailure } from '../../shared/studio-decision';
-import type { StudioSettings } from '../../shared/studio-agent';
+import type { ResearchEvent } from '../../shared/codex-research';
+import type { DecisionFailure } from '../../shared/codex-decision';
+import type { CodexSettings } from '../../shared/codex-agent';
 import { browseCodexFiles } from '../codex-files';
 import { materials } from './materials';
 import { isPieceIntent } from '../../src/agent/piece-form';
@@ -65,7 +65,7 @@ export async function listen(
   workspace?: {
     root: string;
     latest: () => string | undefined;
-    settings?: (selection: unknown, keyConfigured: boolean) => Promise<StudioSettings>;
+    settings?: (selection: unknown, keyConfigured: boolean) => Promise<CodexSettings>;
   },
 ) {
   if (token.length < 32) throw Error('本机服务密钥过短');

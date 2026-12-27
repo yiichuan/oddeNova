@@ -7,7 +7,7 @@ import ModelConsolePage from './ModelConsolePage';
 import { consoleApi, type ConsoleState } from './console-api';
 
 vi.mock('../services/cloud-codex', () => ({ cloudPost: vi.fn() }));
-vi.mock('../lib/i18n', () => ({ zh: true }));
+vi.mock('../lib/language-preferences', () => ({ zh: true, isZh: () => true }));
 const mode = vi.hoisted(() => ({ cloudCodex: true }));
 vi.mock('../lib/codex-mode', () => mode);
 vi.mock('../services/auth-service', () => ({ getAccessToken: async () => 'admin-token', onAuthStateChange: () => () => {} }));
@@ -63,20 +63,22 @@ it('keeps edits and test results across pages and filters, and saves only a test
     ...state, roles: [{ ...state.roles[0], model: 'deepseek:test', source: 'console' }, state.roles[1]],
   });
   await act(async () => root.render(<ModelConsolePage />));
+  expect(container.querySelector('h1')!.textContent).toBe('内置 Agent');
+  expect(container.querySelector('tbody th')?.textContent).toContain('创作 Agent');
   expect(container.querySelectorAll('tbody button')).toHaveLength(1);
   await editModel();
   expect(button('保存').disabled).toBe(true);
   await click('测试');
   expect(cloudPost).not.toHaveBeenCalled();
   vi.mocked(cloudPost).mockResolvedValueOnce(defaults()).mockResolvedValueOnce(Response.json({ state: 'offline' }));
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(cloudPost).toHaveBeenCalledWith('account', {}, expect.anything());
   expect(container.querySelector('table')!.closest('[hidden]')).toBeTruthy();
   expect(button('连接 ChatGPT').closest('[hidden]')).toBeNull();
   await click('调用上限');
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(cloudPost).toHaveBeenCalledTimes(2);
-  await click('模型配置');
+  await click('内置 Agent');
   await click('可配置');
   expect(container.querySelector('table')!.textContent).not.toContain('backup');
   expect(button('保存').disabled).toBe(false);
@@ -100,26 +102,31 @@ it('links missing storage to diagnostics and blocks role and limit saves while a
   expect(button('保存上限').disabled).toBe(true);
 });
 
-it('opens only the local studio in development without an environment switch', async () => {
+it('opens only the local Codex Agent in development without an environment switch', async () => {
   mode.cloudCodex = false;
   vi.mocked(consoleApi.state).mockResolvedValue(state);
   const fetch = vi.fn().mockResolvedValueOnce(Response.json({ models: ['test'] })).mockResolvedValueOnce(Response.json({ agent: { engine: 'codex' }, keyConfigured: true }));
   vi.stubGlobal('fetch', fetch);
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
-  expect(container.querySelector('h1')!.textContent).toBe('创作 Agent');
+  await click('Codex Agent');
+  expect(container.querySelector('h1')!.textContent).toBe('Codex Agent');
   expect(container.querySelector('nav')?.textContent).not.toContain('云端 Codex');
   expect(container.querySelector('.mc-heading button')).toBeNull();
   expect(container.textContent).toContain('本机工作目录');
   expect(container.textContent).not.toContain('云端工作目录');
   const groups = container.querySelectorAll('fieldset');
   expect(Array.from(groups, group => group.querySelector('h3')?.textContent))
-    .toEqual(['Router · Codex + DeepSeek', '创作执行']);
+    .toEqual(['对话 Agent · DeepSeek', '创作与选音']);
   expect(groups[0].querySelectorAll('select')).toHaveLength(6);
   expect(groups[1].contains(field('provider'))).toBe(true);
+  expect(field('mainModel').closest('[role=group]')?.getAttribute('aria-label')).toBe('创作 Agent');
+  expect(field('pickerModel').closest('[role=group]')?.getAttribute('aria-label')).toBe('选音助手');
+  expect(field('pickerModel').options[0].textContent).toBe('跟随创作 Agent');
   expect(cloudPost).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(2);
-  expect(container.querySelector('a[href="/?agent=studio"]')!.closest('[hidden]')).toBeNull();
+  const link = container.querySelector('a[href="/?agent=codex"]')!;
+  expect(link.closest('[hidden]')).toBeNull();
+  expect(link.textContent).toBe('进入本机 Codex Agent');
 });
 
 it('shows progress and allows manual retry after an automatic check fails', async () => {
@@ -128,7 +135,7 @@ it('shows progress and allows manual retry after an automatic check fails', asyn
   const check = new Promise<Response>(resolve => { finish = resolve; });
   vi.mocked(cloudPost).mockResolvedValueOnce(defaults()).mockReturnValueOnce(check).mockResolvedValueOnce(Response.json({ state: 'offline' }));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(container.textContent).toContain('正在检查 ChatGPT 连接');
   await act(async () => finish(new Response(null, { status: 502 })));
   expect(container.querySelector('[role=alert]')).toBeTruthy();
@@ -147,25 +154,25 @@ it('saves a local Codex DeepSeek default without sending a provider key and allo
   });
   vi.stubGlobal('fetch', fetch);
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   await changeField('provider', 'deepseek');
   await changeField('mainModel', 'deepseek-v4-pro');
   await changeField('effort', 'none');
   await changeField('pickerModel', 'deepseek-v4-pro');
   await changeField('pickerEffort', 'max');
-  await click('模型配置');
-  await click('创作 Agent');
+  await click('内置 Agent');
+  await click('Codex Agent');
   expect(field('mainModel')).toHaveProperty('value', 'deepseek-v4-pro');
   await click('保存设置');
   expect(fetch).toHaveBeenLastCalledWith('/api/local/codex/agent', expect.objectContaining({
     body: JSON.stringify({ agent: { engine: 'codex', provider: 'deepseek', model: 'deepseek-v4-pro',
       options: { effort: 'none', pickerModel: 'deepseek-v4-pro', pickerEffort: 'max' } } }),
   }));
-  expect(container.querySelector('h2')?.textContent).toContain('Codex / deepseek-v4-pro');
-  expect(container.querySelector('a[href="/?agent=studio"]')).toBeTruthy();
+  expect(container.querySelector('h2')?.textContent).toContain('本机 · deepseek-v4-pro');
+  expect(container.querySelector('a[href="/?agent=codex"]')).toBeTruthy();
   await changeField('provider', 'openai');
   await click('保存设置');
-  expect(container.querySelector('h2')?.textContent).toContain('Codex');
+  expect(container.querySelector('h2')?.textContent).toContain('本机 · OpenAI');
 });
 
 it('browses local sessions from both Codex providers', async () => {
@@ -185,11 +192,11 @@ it('browses local sessions from both Codex providers', async () => {
     .mockResolvedValueOnce(Response.json({ content: '.gain(1)', truncated: false }));
   vi.stubGlobal('fetch', fetch);
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(fetch).toHaveBeenCalledTimes(2);
   await click('浏览工作目录');
   expect(container.querySelectorAll('.cf-list button')).toHaveLength(2);
-  expect(container.querySelector('.cf-list')?.textContent).toContain('Codex · deepseek-flash');
+  expect(container.querySelector('.cf-list')?.textContent).toContain('Codex Agent · deepseek-flash');
   await click(deepSeekSong.slice(0, 12));
   expect(container.querySelector('.mc-path')?.textContent).toContain('/local/workspaces/' + deepSeekSong + '/song');
   await click('music.strudel');
@@ -219,21 +226,22 @@ it('configures cloud Codex DeepSeek without a ChatGPT connection and browses its
       { name: 'b'.repeat(64), directory: true, modified: 2, agent: { engine: 'codex' } },
     ] }));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(post).toHaveBeenCalledWith('agent', {}, expect.anything());
+  expect(field('provider').selectedOptions[0].textContent).toBe('OpenAI（ChatGPT 登录）');
   await changeField('provider', 'deepseek');
   expect(container.querySelector('option[value="codex"]')).toBeNull();
   await changeField('mainModel', agent.model);
   expect(post).toHaveBeenCalledTimes(2);
   await click('保存设置');
   expect(post).toHaveBeenLastCalledWith('agent', { agent }, expect.anything());
-  expect(container.querySelector('h2')?.textContent).toContain('Codex / deepseek-v4-pro');
+  expect(container.querySelector('h2')?.textContent).toContain('云端 · deepseek-v4-pro');
   expect(container.querySelector('.mc-heading button')).toBeNull();
   expect(container.textContent).not.toContain('本机工作目录');
-  expect(container.querySelector('a[href="/?agent=studio"]')?.textContent).toBe('进入云端创作');
+  expect(container.querySelector('a[href="/?agent=codex"]')?.textContent).toBe('进入云端 Codex Agent');
   await click('浏览工作目录');
   expect(post).toHaveBeenLastCalledWith('files', { path: ['songs'] }, expect.anything());
-  expect(container.querySelector('.cf-list')?.textContent).toContain('Codex · deepseek-v4-pro');
+  expect(container.querySelector('.cf-list')?.textContent).toContain('Codex Agent · deepseek-v4-pro');
 });
 
 it('keeps cloud Codex available when the DeepSeek key is missing', async () => {
@@ -242,8 +250,8 @@ it('keeps cloud Codex available when the DeepSeek key is missing', async () => {
     agent: { engine: 'codex' }, keyConfigured: false,
   })).mockResolvedValueOnce(Response.json({ state: 'offline' }));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
-  expect(field('decision.model').closest('fieldset')?.textContent).toContain('Router 需要 DEEPSEEK_API_KEY');
+  await click('Codex Agent');
+  expect(field('decision.model').closest('fieldset')?.textContent).toContain('对话 Agent 需要 DEEPSEEK_API_KEY');
   await changeField('provider', 'deepseek');
   expect(button('保存设置').disabled).toBe(true);
   expect(container.textContent).toContain('Vercel');
@@ -263,7 +271,7 @@ it('selects Codex with DeepSeek without ChatGPT, then switches back', async () =
   post.mockResolvedValueOnce(Response.json(defaults)).mockResolvedValueOnce(Response.json({ state: 'offline' }))
     .mockResolvedValueOnce(Response.json({ ...defaults, agent })).mockResolvedValueOnce(Response.json(defaults));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   await changeField('provider', 'deepseek');
   await changeField('mainModel', agent.model);
   expect(['effort', 'pickerModel', 'pickerEffort', 'decision.model', 'decision.effort',
@@ -277,7 +285,7 @@ it('selects Codex with DeepSeek without ChatGPT, then switches back', async () =
   await changeField('pickerEffort', 'low');
   await click('保存设置');
   expect(post).toHaveBeenLastCalledWith('agent', { agent }, expect.anything());
-  expect(container.querySelector('h2')?.textContent).toContain('Codex / deepseek-v4-pro');
+  expect(container.querySelector('h2')?.textContent).toContain('云端 · deepseek-v4-pro');
   expect(button('保存设置').disabled).toBe(true);
   await changeField('pickerEffort', 'none');
   expect(button('保存设置').disabled).toBe(false);
@@ -299,7 +307,7 @@ it('opens admin-only runtime records on demand and navigates straight to the mat
       engine: 'codex', provider: 'deepseek', models: ['reported-model'], source: 'thread',
     }] })).mockResolvedValueOnce(Response.json({ root: '/cloud/workspaces', entries: [] }));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   expect(post).toHaveBeenCalledTimes(2);
   await click('查看记录');
   expect(post).toHaveBeenLastCalledWith('runs', {}, expect.anything());
@@ -320,7 +328,7 @@ it('uses the ChatGPT catalog for both roles and drops incompatible effort when s
       models: ['large', 'small'], selected: '', defaultModel: 'large', efforts: { large: ['high', 'ultra'], small: ['low'] },
     } })).mockResolvedValueOnce(Response.json({ agent }));
   await act(async () => root.render(<ModelConsolePage />));
-  await click('创作 Agent');
+  await click('Codex Agent');
   await changeField('mainModel', 'large');
   await changeField('effort', 'ultra');
   await changeField('pickerEffort', 'high');

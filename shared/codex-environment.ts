@@ -1,4 +1,4 @@
-import type { StudioAgent } from './studio-agent';
+import type { CodexAgentConfig } from './codex-agent';
 
 export interface CodexEnvironment {
   host: string;
@@ -22,7 +22,7 @@ export interface CodexEnvironment {
 }
 
 export interface CodexFileEntry {
-  agent?: StudioAgent;
+  agent?: CodexAgentConfig;
   name: string;
   directory: boolean;
   modified: number;

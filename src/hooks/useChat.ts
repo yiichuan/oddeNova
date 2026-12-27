@@ -86,7 +86,8 @@ export interface ChatMessage {
   humming?: HummingAttachment;
   /** For a user message: what Router looked up on the web for it, kept for later turns. */
   webResearch?: WebResearch[];
-  studioResearch?: import('../../shared/studio-research').ResearchRef[];
+  /** Codex Agent references. This key is part of the saved message and transfer format. */
+  studioResearch?: import('../../shared/codex-research').ResearchRef[];
   /** For a user message: what Router read from images for it, kept for later turns. */
   imageReadings?: ImageReading[];
 }

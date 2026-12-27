@@ -109,7 +109,7 @@ if (modelConsole) {
     .then(([, appModule, allowed]) => {
       if (!allowed) {
         root.render(<main className="p-8">
-          {zh ? '请先使用管理员账号登录，并检查云端创作服务是否已启用。' : 'Sign in as an administrator and check that the cloud studio is enabled.'}
+          {zh ? '请先使用管理员账号登录，并检查云端 Codex Agent 是否已启用。' : 'Sign in as an administrator and check that the cloud Codex Agent is enabled.'}
           {' '}<a className="underline" href="/">{zh ? '回到首页' : 'Home'}</a>
         </main>);
         return;

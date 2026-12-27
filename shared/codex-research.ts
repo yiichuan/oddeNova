@@ -23,4 +23,4 @@ export const researchTool = (zh: boolean) => ({
   parameters: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
 });
 
-export type StudioReader = (tool: Reading, args: Record<string, unknown>) => Promise<string>;
+export type CodexReader = (tool: Reading, args: Record<string, unknown>) => Promise<string>;

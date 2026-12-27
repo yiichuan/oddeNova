@@ -122,20 +122,14 @@ Open your browser at `http://localhost:5173`. On first use, select a provider an
 
 ## How It Works
 
-Every text message you send triggers an AI Agent inference loop:
+In the Studio, the **Router** handles each message. It can reply, inspect the piece or brief the **Session Agent** to compose or edit music. The **Sound Picker** supplies candidates when needed. After validation and saving, the browser plays the piece through Strudel and WebAudio.
 
-```
-User text input
-    ↓
-AI Agent (multi-round tool call loop, up to 30 rounds)
-    ├── setCode(code)             Write or modify the complete Strudel code
-    ├── validate(code)            Validate code syntax and runtime
-    └── commit(explanation)       Commit final code and play
-    ↓
-Strudel engine executes → Browser WebAudio playback
-```
+| Engine | Runs in | Entry point |
+| --- | --- | --- |
+| [Built-in Agent](docs/design/router-session-architecture.zh.md) | Browser | Default home page `/` |
+| [Codex Agent](server/codex/README.md) | Local or cloud workspace | After setup, administrators open the local or cloud Codex Agent from `/console` |
 
-The Agent manages the complete Strudel code directly via `setCode`. Each conversation writes a new version, which is validated with `validate`, and finally `commit` triggers a hot-reload. Track layers are marked with `/* @layer NAME */` comments inside the code, enabling structured incremental editing.
+The Built-in Agent uses `/* @layer NAME */` comments in Strudel code to identify and edit individual tracks.
 
 **Anyone can get started — no music theory or coding knowledge required:**
 
@@ -168,6 +162,8 @@ The Agent manages the complete Strudel code directly via `setCode`. Each convers
 | Deployment | Vercel (with Serverless Functions) |
 
 ## System Architecture
+
+The diagram shows how the Built-in Agent handles a composition task in the browser. See the [Codex Agent service guide](server/codex/README.md) for its runtime and tools.
 
 ```
 ┌─────────────────────────────────────────────────────┐
@@ -208,9 +204,9 @@ See [docs/frontend-architecture.md](docs/frontend-architecture.md) for details.
 src/
 ├── App.tsx                  # Main application component
 ├── agent/
-│   ├── tools.ts             # Agent tool definitions (3 tools)
+│   ├── tools.ts             # Built-in Agent tools
 │   ├── executor.ts          # Tool executor
-│   ├── loop.ts              # Agent inference loop (up to 30 rounds)
+│   ├── loop.ts              # Built-in Agent loop (up to 30 rounds)
 │   └── parser.ts            # Strudel code parsing (layer extraction)
 ├── components/              # UI components
 │   ├── ChatInput.tsx        # Text input

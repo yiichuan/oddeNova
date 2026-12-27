@@ -134,20 +134,20 @@ export function musicGroups(messages: readonly ChatMessage[], start = 0, live = 
   const rows = new Map<string, Group | null>();
   const groups = new Map<MusicSection, Group>();
   const turn = messages.slice(start);
-  const studio = turn.some(m => m.routerProgress?.studio || m.routerProgress?.toolAction?.startsWith('nova-'));
+  const codex = turn.some(m => m.routerProgress?.studio || m.routerProgress?.toolAction?.startsWith('nova-'));
   const reviewed = turn.some(m => m.routerProgress?.toolAction === 'nova-review-feedback');
   for (const { id, routerProgress: entry } of turn) {
     if (!entry) continue;
     const action = entry.toolAction;
     let kind: MusicSection;
-    if (entry.kind === 'strategy' && studio) kind = 'strategy';
+    if (entry.kind === 'strategy' && codex) kind = 'strategy';
     else if (action?.startsWith('nova-review-')) {
       kind = reviewed ? 'review' : action === 'nova-review-clip' ? 'completion' : 'arrangement';
     } else if (isCompletionTool(entry)) kind = 'completion';
     else if (entry.kind === 'operation') kind = 'arrangement';
     else continue;
 
-    if (live && !studio && kind === 'arrangement') continue;
+    if (live && !codex && kind === 'arrangement') continue;
     const group = groups.get(kind);
     if (group) {
       group.entries.push(entry);

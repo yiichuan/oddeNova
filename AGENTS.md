@@ -68,18 +68,26 @@ Scale verification to the risk of the change:
 
 ## Architecture
 
-oddeNova is a browser-only (no backend except a thin Vercel proxy) AI agent
-that writes and plays [Strudel](https://strudel.cc/) live-coding music
-patterns. Each user message goes to the Router, which reads the piece and
-any material (web pages, images, humming), then replies or hands a brief to
-the Session Agent; a Session run ends by committing a complete Strudel script
-that gets executed via WebAudio. Full design:
-`docs/design/router-session-architecture.zh.md`.
+Studio (工作室) is the shared browser interface for writing and playing
+[Strudel](https://strudel.cc/) music. Both engines use a Router (对话 Agent)
+for conversation and a Session Agent (创作 Agent) for music. The Sound Picker
+(选音助手) finds sounds for the Session Agent.
+
+- **Built-in Agent (内置 Agent)** runs the default workflow in the browser.
+  See `docs/design/router-session-architecture.zh.md`.
+- **Codex Agent** runs in a workspace on the local machine (本机 Codex Agent)
+  or in a Vercel Sandbox (云端 Codex Agent). The entry is `/?agent=codex`.
+  `src/lib/codex-mode.ts` checks availability and accepts older links.
+  `useAgentRunner` supplies the Router and Session implementations via
+  `src/services/codex-router.ts` and `src/services/codex-client.ts`.
+  See `server/codex/README.md` for the service and model settings.
+
+The Built-in Agent follows this path.
 
 ```
 ChatInput → App.tsx handleInstruction() → hooks/useAgentRunner.ts
   → services/llm.ts runConversationTurn() → agent/router.ts   // reply, inspect, or executeSession
-  → services/llm.ts executeMusic()   // the Session run for an executeSession brief
+  → services/llm.ts executeBuiltInSession()   // the Session run for an executeSession brief
     → agent/loop.ts runAgentLoop()        // up to 30 iterations
         → LLMCaller.chatWithTools()       // Anthropic or OpenAI-protocol call
         → agent/executor.ts dispatchToolCall()
@@ -91,7 +99,7 @@ ChatInput → App.tsx handleInstruction() → hooks/useAgentRunner.ts
 
 Key modules:
 
-- **`src/agent/`** — the agent itself, independent of any specific LLM SDK.
+- **`src/agent/`** — shared Router logic and the Built-in Agent loop, independent of any specific LLM SDK.
   - `tools.ts` — the Session's tools: look-ups (`styleGuide`, `strudelDocs`,
     `searchSamples` and the same material reads as the Router), writing (`writeScore` for pitched
     voices in ABC and drums as a grid, translated note by note into tracks;
@@ -148,7 +156,7 @@ Key modules:
   editor toggles). Never construct `new AudioContext()` — context lifecycle is
   owned by superdough's `getAudioContext()`/`setAudioContext()`.
 
-- **`src/prompts/`** — every agent's system prompt (map in
+- **`src/prompts/`** — shared Router and Built-in Agent prompts (map in
   `src/prompts/README.md`). The Session prompt is a versioned base plus
   modules: `versions/v{N}.ts` (v32 on) holds only the generic part (identity,
   Router contract, language, workflow, budget, commit rules) and the order in

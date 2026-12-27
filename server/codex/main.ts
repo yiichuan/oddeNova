@@ -4,7 +4,7 @@ import { mkdir, symlink, unlink, readlink } from 'node:fs/promises';
 import { MusicService } from './service';
 import { listen } from './http';
 import { AppRuntime, localEnvironment } from './runtime';
-import { defaultAgent } from './studio-settings';
+import { defaultAgent } from './settings';
 import { Rpc } from './rpc';
 
 const deepSeekKey = process.env.DEEPSEEK_API_KEY?.trim();

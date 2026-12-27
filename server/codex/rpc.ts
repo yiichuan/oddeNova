@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import type { CodexDeepSeek } from '../../shared/studio-agent';
+import type { CodexDeepSeek } from '../../shared/codex-agent';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter, once } from 'node:events';

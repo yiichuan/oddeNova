@@ -159,11 +159,11 @@ export function createRouterProgress(
       const images = source.kind === 'tool' ? webImagesOf(source.facts) : [];
       return [index, {
         kind: source.kind, title: display(text.slice(0, 180)),
-        ...(source.kind !== 'plan' && { detail: source.studioDetail ?? display(detail) }),
+        ...(source.kind !== 'plan' && { detail: source.codexDetail ?? display(detail) }),
         ...(application && { application: display(application) }),
         ...(summary && { summary }),
         ...(typeof action === 'string' && { toolAction: action }),
-        ...(source.studioToolAction && { studio: true, toolAction: source.studioToolAction }),
+        ...(source.codexToolAction && { studio: true, toolAction: source.codexToolAction }),
         ...(sources.length && { sources }),
         ...(images.length && { images }),
         ...(source.durationMs !== undefined && { durationMs: source.durationMs }),

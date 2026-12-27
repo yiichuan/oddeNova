@@ -1,6 +1,6 @@
 import { History } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { StudioRun } from '../../shared/studio-agent';
+import type { CodexRun } from '../../shared/codex-agent';
 import { zh } from '../lib/i18n';
 import CodexFiles from '../local-tools/CodexFiles';
 import { getAccessToken } from '../services/auth-service';
@@ -18,7 +18,7 @@ const sources = {
   unknown: text('无模型回执', 'No model reported'),
 };
 
-async function readRuns(cloud: boolean, signal: AbortSignal): Promise<StudioRun[]> {
+async function readRuns(cloud: boolean, signal: AbortSignal): Promise<CodexRun[]> {
   const token = cloud ? undefined : await getAccessToken();
   if (!cloud && !token) throw Error();
   const response = cloud ? await cloudPost('runs', {}, signal) : await fetch('/api/local/codex/runs', {
@@ -32,7 +32,7 @@ async function readRuns(cloud: boolean, signal: AbortSignal): Promise<StudioRun[
 }
 
 function RunList({ cloud }: { cloud: boolean }) {
-  const [runs, setRuns] = useState<StudioRun[]>();
+  const [runs, setRuns] = useState<CodexRun[]>();
   const [failed, setFailed] = useState(false);
   const [revision, refresh] = useState(0);
   const [folder, setFolder] = useState('');
@@ -62,7 +62,7 @@ function RunList({ cloud }: { cloud: boolean }) {
           <div className="mc-run-row">
             <div><strong>{run.title || run.workspace.slice(0, 12)}</strong>
               <small>{new Date(run.startedAt).toLocaleString(zh ? 'zh-CN' : 'en-US')}</small></div>
-            <div>Codex · {run.provider === 'openai' ? 'OpenAI' : 'DeepSeek'}
+            <div>Codex Agent · {run.provider === 'openai' ? 'OpenAI' : 'DeepSeek'}
               <small>{run.models.join(', ') || '—'} · {sources[run.source]}</small></div>
             <div>{statuses[run.status]}
               <small>{cloud ? text('云端', 'Cloud') : text('本机', 'Local')}
@@ -73,7 +73,7 @@ function RunList({ cloud }: { cloud: boolean }) {
           </div>
           {run.metrics && <small>
             {run.metrics.firstScoreMs !== undefined && text('首笔写谱 ', 'First score ') + (run.metrics.firstScoreMs / 1000).toFixed(1) + ' s · '}
-            {run.metrics.pickerStartedMs !== undefined && text('原生选音 · ', 'Native picker · ')}
+            {run.metrics.pickerStartedMs !== undefined && text('选音助手 · ', 'Sound Picker · ')}
             {text('音色查询 ', 'Lookups ')}{run.metrics.queries}
             {text('（重复 ', ' (repeated ')}{run.metrics.repeated}{text('）', ') ')}
             {text('候选命中 ', 'Matching sounds ')}{run.metrics.adopted}/{run.metrics.resolved}
@@ -81,16 +81,16 @@ function RunList({ cloud }: { cloud: boolean }) {
             {' · '}{text('混音 ', 'Mixes ')}{run.metrics.mixes}
             {run.metrics.listeningClips !== undefined && <> · {text('试听片段 ', 'Listening clips ')}{run.metrics.listeningClips}</>}
           </small>}
-          {folder === run.id && <CodexFiles studio workspace={run.workspace} cloud={cloud ? loadFiles : undefined} />}
+          {folder === run.id && <CodexFiles inConsole workspace={run.workspace} cloud={cloud ? loadFiles : undefined} />}
         </article>
       ))}
     {runs && runs.length > limit && <button className="px-3" onClick={() => setLimit(limit + 10)}>{text('显示更多', 'Show more')}</button>}
   </>;
 }
 
-export function StudioRuns({ environment }: { environment: 'local' | 'cloud' }) {
+export function CodexRuns({ environment }: { environment: 'local' | 'cloud' }) {
   const [open, setOpen] = useState(false);
-  return <section className="mc-panel mc-studio-tool">
+  return <section className="mc-panel mc-codex-tool">
     <div className="mc-tool-heading">
       <History size={19} aria-hidden />
       <h2>{text('实际运行记录', 'Run history')}</h2>

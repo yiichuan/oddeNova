@@ -4,9 +4,9 @@ import { NativeRouter } from '../server/codex/native-router';
 import { audition, parsePicks } from '../server/codex/sound-audition';
 import { openAudition } from '../server/codex/sound-retrieval';
 import { routeConversation } from '../src/agent/router';
-import { defaultRouterSettings } from '../shared/studio-agent';
+import { defaultRouterSettings } from '../shared/codex-agent';
 import { pickerCatalog } from '../music/mcp/samples';
-import type { AuditionRequest } from '../shared/studio-audition';
+import type { AuditionRequest } from '../shared/codex-audition';
 
 const request: AuditionRequest = { userRequest: '帮我找几个钢琴的音色', task: '钢琴',
   query: {}, previous: [], persona: 'voice' };
@@ -133,7 +133,7 @@ it('stops repeated invalid requests without authorizing guessed playback', async
   expect(api).toHaveBeenCalledTimes(2);
 });
 
-it.each([true, false])('limits Studio inspect to audition context, without keyword filters (hasCode=%s)', async hasCode => {
+it.each([true, false])('limits Codex Agent inspect to audition context, without keyword filters (hasCode=%s)', async hasCode => {
   const result = await routeConversation({ bindRouterReader() {}, async chatWithTools(_, tools) {
     const schemas = tools.map(t => t.function);
     const properties = schemas.find(s => s.name === 'inspectSession')?.parameters.properties;

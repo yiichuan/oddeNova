@@ -1,0 +1,1529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>oddeNova · Agent 架构</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiI+CiAgPGRlZnM+CiAgICA8IS0tIFRoZSBuYXYgbWFyaydzIGxpdC1tZXRhbCBncmFkaWVudCwgbGlmdGVkIGEgc3RlcCBzbyBpdCBob2xkcyB1cCBhdCB0YWIgc2l6ZSBvbiBibGFjay4gLS0+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9Im8iIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxMjYiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjRjRGNEY0Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzhDOEM4QyIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3Qgd2lkdGg9IjEwMjQiIGhlaWdodD0iMTAyNCIgZmlsbD0iIzAwMDAwMCIvPgogIDxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKDIxOS4zIDIwMikgc2NhbGUoNC45MikiPgogICAgPHBhdGggZmlsbD0idXJsKCNvKSIgZD0iTTQzLjQ3MDcgMTI1LjU4MkMzMy40NTI3IDEyNS41ODIgMjUuMjIzNyAxMjMuNTI1IDE4Ljc4MzYgMTE5LjQxQzEyLjM0MzUgMTE1LjI5NiA3LjYwMjg5IDEwOS44MzkgNC41NjE3MyAxMDMuMDQyQzEuNTIwNTggOTYuMjQzNyAwIDg4LjgxOTcgMCA4MC43Njk1QzAgNzEuNDY3MiAxLjg3ODM2IDYyLjA3NTQgNS42MzUwOCA1Mi41OTQxQzkuMzkxODEgNDMuMTEyOSAxNC42NjkxIDM0LjQzNjYgMjEuNDY3IDI2LjU2NTRDMjguMjY0OSAxOC41MTUzIDM2LjIyNTUgMTIuMDc1MiA0NS4zNDkgNy4yNDUxMkM1NC42NTE0IDIuNDE1MDQgNjQuNzU4OCAwIDc1LjY3MTEgMEM4NS44NjggMCA5NC4wOTcgMi4wNTcyNSAxMDAuMzU4IDYuMTcxNzZDMTA2Ljc5OCAxMC4yODYzIDExMS40NDkgMTUuNzQyNSAxMTQuMzEyIDIyLjU0MDNDMTE3LjM1MyAyOS4xNTkzIDExOC44NzMgMzYuNDA0NCAxMTguODczIDQ0LjI3NTdDMTE4Ljg3MyA1My41NzggMTE2Ljk5NSA2Mi45Njk4IDExMy4yMzggNzIuNDUxMUMxMDkuNjYxIDgxLjkzMjMgMTA0LjQ3MyA5MC42OTggOTcuNjc0OCA5OC43NDgyQzkwLjg3NjkgMTA2Ljc5OCA4Mi45MTYyIDExMy4zMjggNzMuNzkyOCAxMTguMzM3QzY0LjY2OTMgMTIzLjE2NyA1NC41NjE5IDEyNS41ODIgNDMuNDcwNyAxMjUuNTgyWk00Mi4xMjkgMTE5LjY3OEM0OS4xMDU3IDExOS42NzggNTUuNTQ1OCAxMTcuNzExIDYxLjQ0OTMgMTEzLjc3NUM2Ny4zNTI3IDEwOS44MzkgNzIuNjMgMTA0Ljc0MSA3Ny4yODEyIDk4LjQ3OThDODIuMTExMiA5Mi4wMzk3IDg2LjEzNjMgODUuMDYyOSA4OS4zNTYzIDc3LjU0OTVDOTIuNzU1MyA2OS44NTcyIDk1LjM0OTIgNjIuMzQzNyA5Ny4xMzgxIDU1LjAwOTJDOTguOTI3IDQ3LjQ5NTcgOTkuODIxNSA0MC42OTc4IDk5LjgyMTUgMzQuNjE1NUM5OS44MjE1IDI2Ljc0NDMgOTguMDMyNiAyMC4wMzU5IDk0LjQ1NDcgMTQuNDkwMkM5MS4wNTU4IDguNzY1NjkgODUuMTUyNCA1LjkwMzQzIDc2Ljc0NDUgNS45MDM0M0M2OS43Njc3IDUuOTAzNDMgNjMuMzI3NiA3Ljg3MTI0IDU3LjQyNDIgMTEuODA2OUM1MS41MjA4IDE1Ljc0MjUgNDYuMTU0IDIwLjkzMDMgNDEuMzI0IDI3LjM3MDRDMzYuNjcyOCAzMy42MzE2IDMyLjY0NzcgNDAuNjA4NCAyOS4yNDg4IDQ4LjMwMDdDMjYuMDI4NyA1NS44MTQyIDIzLjUyNDIgNjMuMzI3NiAyMS43MzUzIDcwLjg0MTFDMTkuOTQ2NCA3OC4zNTQ1IDE5LjA1MiA4NS4wNjI5IDE5LjA1MiA5MC45NjY0QzE5LjA1MiA5OC42NTg3IDIwLjc1MTQgMTA1LjM2NyAyNC4xNTA0IDExMS4wOTJDMjcuNzI4MiAxMTYuODE2IDMzLjcyMTEgMTE5LjY3OCA0Mi4xMjkgMTE5LjY3OFoiLz4KICA8L2c+Cjwvc3ZnPgo=">
+<style>
+:root{
+  --bg:#faf7f2;--ink:#1a1816;--muted:#686259;--line:#ddd6ca;--panel:#f3eee5;
+  --red:#c54222;--teal:#1d5d66;--red-soft:#f8e6e0;--teal-soft:#e2eff0;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
+  line-height:1.7;font-size:16px;-webkit-font-smoothing:antialiased;
+}
+code,.mono{font-family:var(--mono);font-size:.9em}
+code{overflow-wrap:anywhere;background:var(--panel);padding:.1em .38em;border-radius:3px;border:1px solid var(--line)}
+a{color:var(--teal);text-decoration:none;border-bottom:1px solid transparent}
+a:hover{border-bottom-color:var(--teal)}
+
+/* Topbar */
+.topbar{
+  position:sticky;top:0;z-index:20;background:rgba(250,247,242,.94);
+  backdrop-filter:blur(6px);border-bottom:1px solid var(--line);
+}
+.topbar-in{
+  max-width:1100px;margin:0 auto;padding:12px 24px;
+  display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+}
+.wordmark{display:flex;align-items:center;border:0}
+.skip{position:fixed;top:-100px;left:12px;z-index:40;padding:10px 14px;background:#fff}
+.skip:focus{top:10px}
+:focus-visible{outline:3px solid var(--teal);outline-offset:4px}
+.nav{display:flex;gap:16px;margin-left:auto;flex-wrap:wrap;font-size:13px}
+.nav a{color:var(--muted);border:none;padding:2px 0}
+.nav a:hover{color:var(--ink)}
+.btn-print{
+  font:inherit;font-size:13px;padding:4px 12px;cursor:pointer;
+  background:transparent;color:var(--ink);border:1px solid var(--ink);border-radius:3px;
+}
+.btn-print:not([hidden]){display:inline-flex;align-items:center;gap:6px}
+.btn-print:hover{background:var(--ink);color:var(--bg)}
+
+/* Layout */
+.wrap{max-width:1100px;margin:0 auto;padding:24px 24px 72px}
+section{margin-bottom:56px;scroll-margin-top:68px}
+.sec-head{
+  display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);
+  padding-bottom:10px;margin-bottom:20px;
+}
+.sec-num{font-family:var(--mono);font-size:12px;color:var(--red);font-weight:700}
+h2{margin:0;font-size:21px;font-weight:600}
+.sec-tag{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.sec-tag.hint{font:inherit;font-size:14px}
+
+/* 01 · Architecture. Native buttons keep the same order and names at every width. */
+#modes{margin-bottom:36px}
+.atlas-head,.atlas-toolbar,.atlas-guide,.atlas-links,.engines,.routes,.step-controls,.map-key{
+  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+}
+.atlas-head{justify-content:space-between;margin-bottom:16px}
+.atlas-head h1{font-size:clamp(24px,3vw,32px);font-weight:650;line-height:1.3}
+:where(#modes) button,:where(#modes) select{font:inherit;color:inherit;cursor:pointer}
+.engines,.routes,.step-controls{gap:0}
+.engines{padding:3px;background:#ece8e0;border:1px solid var(--line);border-radius:7px;font-size:15px}
+.atlas-head button,.atlas-toolbar button,.atlas-guide button,.atlas-toolbar select{
+  border:0;border-radius:4px;padding:5px 14px;background:transparent;
+}
+.engines button[aria-pressed="true"]{background:white;box-shadow:0 1px 3px #3a301320;font-weight:600}
+.atlas{
+  --primary:#83e5c0;--blue:#80d8ec;--tint:#d5f0f7;--coral:#f3ab9d;--tile:#e6ebed;
+  --arrow:#354644;--active:#005c51;
+  background:white;border:1px solid var(--line);border-radius:5px;color:#112723;
+}
+.atlas-toolbar,.atlas-guide{padding:10px 18px;justify-content:space-between;font-size:14px}
+.atlas-toolbar{border-bottom:1px solid #e1e8e6}
+.atlas-toolbar button{padding:4px 13px}
+.atlas-toolbar button[aria-pressed="true"]{color:#fff;background:#194940;font-weight:600}
+.atlas-toolbar button[aria-pressed="false"]:hover,.atlas-guide button:hover:not(:disabled){background:#e3f6ee}
+.atlas-toolbar select,.atlas-guide button{border:1px solid #becdc9}
+.atlas-toolbar select{background:white;padding:2px 6px;margin-left:4px}
+.atlas-tip,.atlas-links{font-size:13px;color:var(--muted)}
+.atlas-links{margin-top:10px;gap:6px 20px}
+.atlas-links span{margin-right:auto}
+.architecture{margin:0;padding:0 2.3% 2.3%;container-type:inline-size;scroll-margin-top:200px}
+.architecture figcaption{font-size:14px;color:#425652;text-align:center;padding:15px 0 21px}
+.architecture figcaption strong{color:var(--ink);margin-right:1em}
+.atlas.interactive figcaption strong{display:none}
+.blueprint{
+  display:grid;grid-template-columns:136fr 90fr 166fr 90fr 144fr 90fr 166fr 48fr 150fr;
+  grid-template-rows:12.2cqw 5.15cqw 6.3cqw 5.15cqw 14.3cqw;
+  font-size:1.57cqw;line-height:1.25;
+}
+.blueprint button{
+  display:grid;align-content:center;justify-items:center;gap:.35em;
+  border:none;border-radius:2px;padding:0;background:var(--tile);min-width:0;
+}
+.blueprint .primary{background:var(--primary);font-size:1.78cqw;font-weight:600}
+.primary small{font-size:1.32cqw;font-weight:400}
+.blueprint .blue{background:var(--blue)}
+.blueprint .coral{background:var(--coral)}
+.chat{grid-area:3/1}
+.incoming{grid-area:3/2}
+.router{grid-area:3/3}
+.dispatch{grid-area:3/4}
+.bridge{grid-area:3/5}
+.execution{grid-area:3/6}
+.session{grid-area:3/7}
+.voice{grid-area:1/1}
+.to-chat{grid-area:2/1}
+.humming{grid-area:5/1;flex-direction:column-reverse}
+.from-hum{grid-area:4/1}
+.output{grid-area:1/3}
+.to-output{grid-area:2/3}
+.persona{grid-area:1/5;align-self:center;height:4.5cqw}
+.to-router{grid-area:1/3/3/6;place-self:end center;width:43%;height:51%;margin:0 0 .6cqw 1.5cqw}
+.to-router .narrow{display:none}
+.context{grid-area:1/7;gap:1.1cqw;padding-block:1.05cqw}
+.to-session{grid-area:2/7}
+.reading{grid-area:5/3;grid-template-columns:repeat(2,1fr);margin-inline:-3.1cqw}
+.to-read{grid-area:4/3}
+.results{grid-area:5/5;margin-inline:-1.1cqw}
+.to-results{grid-area:4/5}
+.tools{grid-area:5/7}
+.to-tools{grid-area:4/7}
+.to-process{grid-area:3/8}
+.process{grid-area:1/9/6/10}
+.stacked{display:flex;justify-content:center}
+.voice,.context{flex-direction:column}
+.stacked button{height:4.55cqw}
+.stacked i{flex:1;align-self:center}
+.cluster{
+  display:grid;grid-template-rows:auto 1fr 1fr;gap:.85cqw;padding:1.1cqw;
+  text-align:center;background:var(--tint);font-size:1.48cqw;
+}
+.cluster b{grid-column:1/-1;font-weight:500;font-size:1.5cqw}
+.process{grid-template-rows:auto 1.4fr 1fr 1.4fr 1fr 1.4fr 1fr 1.4fr;gap:0}
+.process b{padding:.65cqw 0 1.75cqw}
+
+/* Links point in the direction of the message. */
+.blueprint [data-link]{color:var(--arrow);pointer-events:none}
+.blueprint i,.exchange span{display:flex;position:relative;align-items:center;justify-content:center}
+.blueprint i{margin:.65cqw 0;justify-self:center;width:1px;background:currentColor}
+.blueprint i::after,.exchange span::after{
+  content:"";position:absolute;width:.5cqw;height:.5cqw;border:solid currentColor;border-width:0 1px 1px 0;
+}
+.blueprint i::after{bottom:0;transform:rotate(45deg)}
+.blueprint .to-output,.blueprint .from-hum,.humming i{transform:rotate(180deg)}
+.blueprint .to-process{width:auto;height:1px;margin:0 .6cqw;align-self:center;justify-self:stretch}
+.blueprint .to-process::after{inset:auto 0 auto auto;transform:rotate(-45deg)}
+.exchange{display:flex;flex-direction:column;justify-content:center;gap:.85cqw;font-size:1.28cqw}
+.exchange span{margin-inline:.5cqw;line-height:1.8;white-space:nowrap}
+.exchange span:first-child{border-bottom:1px solid currentColor}
+.exchange span:first-child::after{right:0;bottom:-.3cqw;transform:rotate(-45deg)}
+.exchange span+span{border-top:1px solid currentColor}
+.exchange span+span::after{left:0;top:-.3cqw;transform:rotate(135deg)}
+
+.atlas-guide{border-top:1px solid #e1e8e6;min-height:62px;gap:10px 20px}
+.map-key{justify-content:center;gap:6px 24px;width:100%;font-size:13px;color:#43534e}
+.map-key span{display:inline-flex;align-items:center;gap:6px}
+.map-key span::before{content:"";width:15px;height:12px;background:var(--primary)}
+.map-key span:nth-child(2)::before{background:var(--blue)}
+.map-key span:nth-child(3)::before{background:var(--coral)}
+.map-key span:nth-child(4)::before{background:var(--tile)}
+.step-explanation{flex:1;min-width:0;line-height:1.6}
+.step-explanation strong{color:var(--active);margin-right:.4em}
+.step-controls{font-size:13px;gap:10px}
+.step-count{font-variant-numeric:tabular-nums}
+.atlas-guide button{padding:4px 10px}
+.atlas-guide button:disabled{opacity:.42;cursor:default}
+#engine-comparison{scroll-margin-top:110px}
+.input-table p{color:var(--muted);margin:3px 0 0}
+@media screen{
+  .atlas.interactive .architecture:not(.shown){display:none}
+  .blueprint button,.blueprint [data-link],.exchange span{transition:opacity .16s,box-shadow .16s}
+  .blueprint .faded{opacity:.36}
+  .blueprint button:hover,.blueprint button:focus-visible,.blueprint button.lit{
+    opacity:1;outline:2px solid var(--active);outline-offset:2px;
+  }
+  .blueprint [data-link].lit{color:var(--active);font-weight:600}
+  .blueprint i.lit{box-shadow:0 0 0 .6px currentColor}
+  .atlas-guide:has(.step-explanation:not([hidden])){
+    position:sticky;bottom:0;z-index:2;background:white;box-shadow:0 -5px 14px #19382908;
+  }
+  .blueprint button{scroll-margin-block:120px 175px}
+}
+
+/* Interactive Overview */
+.prompt-bar{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.prompt-btn{
+  text-align:left;padding:12px 14px;background:#fff;border:1px solid var(--line);
+  border-radius:4px;cursor:pointer;transition:border-color .15s,background .15s;
+  font-family:var(--sans);color:var(--ink);
+}
+.prompt-btn:hover{border-color:var(--ink)}
+.prompt-btn[aria-pressed="true"]{border-color:var(--red);background:var(--red-soft)}
+.prompt-btn[data-mode="inspect"][aria-pressed="true"]{border-color:var(--teal);background:var(--teal-soft)}
+.prompt-btn[data-mode="direct"][aria-pressed="true"]{border-color:var(--ink);background:var(--panel)}
+.p-tag{
+  display:block;font-size:13px;margin-bottom:5px;
+  color:var(--muted);text-transform:uppercase;letter-spacing:.06em;
+}
+.prompt-btn[data-mode="execute"][aria-pressed="true"] .p-tag{color:var(--red)}
+.prompt-btn[data-mode="inspect"][aria-pressed="true"] .p-tag{color:var(--teal)}
+.prompt-btn[aria-pressed="true"] .p-tag::after{
+  content:"";display:inline-block;width:8px;height:4px;margin:0 0 3px 6px;
+  border:solid currentColor;border-width:0 0 2px 2px;transform:rotate(-45deg);
+}
+.p-text{display:block;font-size:15px;font-weight:600;line-height:1.4}
+
+.diagram-card{
+  background:radial-gradient(#eae4db .7px,transparent .8px) 0 0/16px 16px,#fffdf9;border:1px solid var(--line);border-radius:4px;padding:18px 16px 14px;
+}
+.diagram-svg{width:100%;height:auto;display:block}
+.node rect{fill:#faf7f2;stroke:#bfb7aa;stroke-width:1.4;transition:all .2s}
+.node text{fill:var(--ink);transition:fill .2s}
+.node text:not(.sub){font-size:16px}
+.node .sub{fill:#565148;font-size:13px}
+.node.dim rect{fill:#fffdf9;stroke:#d3cdc2}
+.node.dim text{fill:var(--muted)}
+.node.active-ink rect{fill:#f3eee5;stroke:var(--ink);stroke-width:2}
+.node.active-teal rect{fill:var(--teal-soft);stroke:var(--teal);stroke-width:2}
+.node.active-red rect{fill:var(--red-soft);stroke:var(--red);stroke-width:2}
+.edge{fill:none;stroke:#cbc3b6;stroke-width:1.5;transition:stroke .2s,opacity .2s,stroke-width .2s}
+.edge.dim{opacity:.62}
+.edge.active-ink{stroke:var(--ink);stroke-width:2.3}
+.edge.active-teal{stroke:var(--teal);stroke-width:2.3}
+.edge.active-red{stroke:var(--red);stroke-width:2.3}
+.edge-lbl{font-family:var(--mono);font-size:12.5px;fill:var(--muted);transition:opacity .2s,fill .2s}
+.edge-lbl.dim{fill:var(--muted)}
+.edge-lbl.active-ink{fill:var(--ink);font-weight:600}
+.edge-lbl.active-teal{fill:var(--teal);font-weight:600}
+.edge-lbl.active-red{fill:var(--red);font-weight:600}
+
+.explain-box{margin-top:14px;display:grid;gap:12px}
+.case{padding:14px 18px;background:var(--panel);border-left:3px solid var(--ink);font-size:15px}
+.case h3{font-size:16px;margin:0 0 2px}
+.case p{margin:0;color:#353029}
+.case.inspect{background:var(--teal-soft);border-color:var(--teal)}
+.case.execute{background:var(--red-soft);border-color:var(--red)}
+#trace[data-mode="execute"]{--route:var(--red)}
+#trace[data-mode="direct"]{--route:var(--ink)}
+#trace[data-mode="inspect"]{--route:var(--teal)}
+.compact-route,.sequence-list{display:none}
+/* Print and script-free copies show all three explanations. */
+@media screen{[data-inactive]{display:none}}
+
+/* Execution details */
+.cmp-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.mode-card{
+  background:#fff;border:1px solid var(--line);border-radius:4px;padding:20px;
+  border-top:3px solid var(--teal);
+}
+.mode-card.codex{border-top-color:var(--red)}
+.mode-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px}
+.mode-head h3{margin:0;font-size:19px}
+.mode-head h3 span{color:var(--muted);font:normal 13px var(--mono);white-space:nowrap}
+.environment{display:grid;grid-template-columns:1fr 1fr 1.18fr;gap:22px;padding:18px 20px;background:var(--panel);margin:14px 0 0;font-size:14px}
+.environment dt{font-weight:700;margin-bottom:4px}
+.environment dd{margin:0;color:#4e4841}
+.badge{font-family:var(--mono);font-size:12px;white-space:nowrap;padding:2px 7px;border-radius:3px;background:var(--panel);color:var(--muted)}
+.kv{margin:12px 0 0;padding:0;list-style:none}
+.kv li{
+  padding:8px 0;border-top:1px dashed var(--line);
+  display:grid;grid-template-columns:44px minmax(0,1fr);gap:10px;font-size:14px;
+}
+.kv li:first-child{border-top:none}
+.kv b{font-family:var(--mono);font-size:12px;color:var(--muted);font-weight:600;padding-top:2px}
+
+.flow-strip{
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:12px 0 6px;
+  font-family:var(--mono);font-size:11.5px;
+}
+.flow-strip span{padding:3px 7px;background:var(--panel);border:1px solid var(--line);border-radius:3px}
+.flow-strip em{font-style:normal;color:var(--muted)}
+.flow-note{margin:12px 0;padding:10px 14px;border-left:3px solid var(--red);background:var(--bg);font-size:14px}
+.flow-note p{margin:0}
+.flow-note p+p{margin-top:6px}
+.router-phases{scroll-margin-top:110px;margin-top:24px;font-size:15px;break-inside:avoid}
+.router-phases h3{font-size:19px;margin:0 0 6px}
+.router-phases p{margin:0}
+.router-phases dl{margin:14px 0;border-block:1px solid var(--line)}
+.router-phases dl>div{display:grid;grid-template-columns:110px minmax(0,1fr);gap:12px;padding:10px 0}
+.router-phases dl>div+div{border-top:1px dashed var(--line)}
+.router-phases dt code{color:var(--teal);font-weight:600}
+.router-phases dd{margin:0}
+.router-phases p:last-child{padding-left:12px;border-left:3px solid var(--red)}
+
+/* Section 3: Sequence */
+.seq-intro{margin:0 0 18px;max-width:50em}
+.sequence-asides{font-size:14px;fill:#565148}
+.sequence-list .router-call{--route:var(--red)}
+.sequence-list .router-call code{color:var(--red);font-weight:600}
+.seq-wrap .edge-lbl{font-size:14px;paint-order:stroke;stroke:#fff;stroke-width:4px}
+.seq-wrap{background:#fff;border:1px solid var(--line);border-radius:4px;padding:18px 16px}
+.seq-notes{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px}
+.note-box{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:12px 14px;font-size:14px}
+.note-box h3{margin:0 0 6px;font-size:15px}
+.receipt{margin:0}
+.receipt div{display:flex;gap:8px;align-items:baseline;justify-content:space-between}
+.receipt dd{margin:0;font:13px var(--mono)}
+.note-box.warn{border-left:3px solid var(--red);background:var(--red-soft)}
+
+/* Section 4: Source Map */
+.index-note{margin:0 0 16px;font-size:14px;color:var(--muted)}
+.map-table .mono{overflow-wrap:anywhere;font-size:13px}
+.map-table tbody tr:hover{background:var(--teal-soft)}
+.map-table th:nth-child(2){width:41%}
+.input-table th:nth-child(2){width:73%}
+.map-table{width:100%;table-layout:fixed;border-collapse:collapse;background:#fff;border:1px solid var(--line)}
+.map-table th,.map-table td{
+  text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px;vertical-align:top;
+}
+.map-table th{
+  font-family:var(--mono);font-size:13px;text-transform:uppercase;letter-spacing:.06em;
+  background:var(--panel);color:var(--muted);
+}
+.map-table tr:last-child td{border-bottom:none}
+.deep-read{
+  margin-top:16px;padding:14px 16px;background:var(--panel);border:1px solid var(--line);
+  border-radius:4px;display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;font-size:14px;
+}
+.deep-read strong{font-family:var(--mono);font-size:12px;color:var(--muted);text-transform:uppercase}
+
+footer{
+  margin-top:48px;padding-top:16px;border-top:1px solid var(--line);
+  display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;
+  font-family:var(--mono);font-size:11.5px;color:var(--muted);
+}
+
+/* Keep the full sequence available to screen readers on wide screens. */
+@media screen and (min-width:901px){
+  .sequence-list{display:block;position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+}
+@media screen and (max-width:900px){
+  .wrap{padding:26px 20px 48px}
+  .topbar-in{padding:10px 20px}
+  .diagram-svg{display:none}
+  .diagram-card,.seq-wrap{padding:15px}
+  .compact-route,.sequence-list{display:grid;list-style:none;gap:0;margin:0;padding:0;counter-reset:item}
+  .compact-route li,.sequence-list li{position:relative;padding:0 0 17px 39px;font-size:15px;counter-increment:item}
+  .compact-route li:last-child,.sequence-list li:last-child{padding-bottom:0}
+  .compact-route li::before,.sequence-list li::before{
+    position:absolute;top:1px;left:0;width:25px;height:25px;background:var(--route,var(--teal));
+    color:#fff;font:13px/25px var(--mono);text-align:center;border-radius:50%;content:counter(item);
+  }
+  .compact-route li:not(:last-child)::after,.sequence-list li:not(:last-child)::after{
+    content:"";position:absolute;left:12px;top:26px;bottom:0;border-left:1px solid var(--line);
+  }
+  .compact-route b{color:var(--route)}
+  .mode-card{padding:16px}
+  .mode-head{flex-wrap:wrap}
+  .mode-head h3 span{display:block;margin-top:3px}
+  .flow-strip{font-size:11px;gap:4px}
+  .seq-notes,.environment{grid-template-columns:1fr;gap:12px}
+  .receipt{max-width:300px}
+}
+@media screen and (max-width:720px){
+  .wrap{padding:24px 16px 32px}
+  .router-phases dl>div{grid-template-columns:1fr;gap:4px}
+  .topbar-in{padding:12px 16px 6px;gap:7px}
+  .btn-print{margin-left:auto;font-size:13px}
+  .nav{order:3;width:100%;margin:0;gap:8px;justify-content:space-between;font-size:clamp(11px,3.05vw,14px)}
+  .nav a{padding:5px 0}
+  section{scroll-margin-top:110px;margin-bottom:42px}
+  h2{font-size:20px;line-height:1.45}
+  .sec-head{gap:9px;align-items:baseline;flex-wrap:wrap;margin-bottom:14px}
+  .sec-tag:not(.hint){display:none}
+  .sec-tag.hint{width:100%;margin:0;color:var(--muted);font-size:13px}
+  .prompt-bar,.cmp-grid{grid-template-columns:1fr}
+  .prompt-bar{gap:7px;margin-bottom:12px}
+  .prompt-btn{padding:10px;display:grid;grid-template-columns:92px minmax(0,1fr);align-items:baseline;gap:6px}
+  .p-text{font-size:14px;line-height:1.55}
+  .p-tag{margin:0;font-size:12px;letter-spacing:0}
+  .case{padding:11px 13px;font-size:14px}
+  .mode-head{align-items:center}
+  .mode-head h3 span{display:inline-block}
+  .map-table,.map-table tbody,.map-table tr,.map-table td{display:block}
+  .map-table thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .map-table tr{padding:11px 12px}
+  .map-table td{padding:0;border:0}
+  .map-table td+td{padding-top:4px}
+  .map-table tr+tr{border-top:1px solid var(--line)}
+  .deep-read{display:grid;gap:8px}
+}
+@media screen and (max-width:365px){
+  .nav{font-size:12px;gap:6px}
+  .nav .nav-num{display:none}
+  .prompt-btn{grid-template-columns:1fr;gap:3px}
+  .kv li{grid-template-columns:1fr;gap:2px}
+  .mode-head h3 span{display:block}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{transition:none!important}
+}
+@media print{
+  @page{size:A4;margin:14mm}
+  body{background:#fff;font-size:12px;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  .topbar,.skip,.prompt-bar,.hint,footer{display:none}
+  .wrap{max-width:none;padding:0}
+  .sec-head{margin-bottom:12px}
+  section{break-inside:avoid;margin-bottom:24px}
+  #modes{break-inside:auto}
+  #modes .sec-head,#engine-comparison{break-after:avoid}
+  .cmp-grid,.environment{break-inside:avoid}
+  .diagram-card,.mode-card,.seq-wrap,.map-table{border-color:#bbb;padding:12px}
+  .case{padding:10px 12px}
+  .kv li,.flow-note,.case,.environment,.router-phases,.seq-intro,.note-box,.map-table td,.map-table .mono{font-size:12px}
+  .case h3,.note-box h3,.receipt dd{font-size:13px}
+  .edge.dim{opacity:1;stroke:#65605a}
+  .edge.dim,.edge.active-ink,.edge.active-teal,.edge.active-red{stroke-width:1.6}
+  .node.dim rect{stroke:#787069}
+  .mode-head{flex-wrap:wrap}
+  .kv li{grid-template-columns:36px 1fr}
+  .seq-notes,.environment,.cmp-grid{gap:10px}
+  .receipt div{gap:3px;flex-wrap:wrap}
+  .flow-strip{font-size:10px;gap:3px}
+  .flow-strip span{padding:3px}
+  tr,.note-box,.case{break-inside:avoid}
+  a{color:#000;border:none}
+}
+/* On narrow screens read the green path from top to bottom. */
+@media screen and (max-width:840px){
+  .atlas-tip{display:none}
+  .atlas-toolbar,.atlas-guide{padding:9px 12px;gap:8px;justify-content:center}
+  .atlas-toolbar label{font-size:13px}
+  .architecture{max-width:520px;margin:auto;padding-inline:14px;scroll-margin-top:235px}
+  .architecture figcaption{padding:12px 0 16px;line-height:1.45;font-size:13px}
+  .blueprint{
+    grid-template-columns:45fr 10fr 45fr;
+    grid-template-rows:86px 24px 48px 68px 48px 72px 58px 66px 58px 22px auto;
+    font-size:14px;
+  }
+  .blueprint .primary{font-size:15px;gap:2px}
+  .primary small{font-size:12px}
+  .stacked button{height:32px}
+  .humming{grid-area:1/3;flex-direction:column}
+  .blueprint .from-hum{grid-area:2/3;transform:none}
+  .humming i{transform:none}
+  .chat{grid-area:3/1/4/4}
+  .incoming{grid-area:4/1}
+  .router{grid-area:5/1}
+  .dispatch{grid-area:6/1}
+  .bridge{grid-area:7/1}
+  .execution{grid-area:8/1}
+  .session{grid-area:9/1}
+  .cluster{gap:4px;padding:5px;font-size:clamp(11px,3.6cqw,14px);margin:0}
+  .cluster:not(.process) b{display:none}
+  .cluster:not(.process){grid-template-rows:1fr 1fr;gap:4px;padding:3px 5px}
+  .output{grid-area:4/3;margin-block:5px}
+  .persona{grid-area:5/3;height:34px}
+  .reading{grid-area:6/3;margin-block:6px}
+  .results{grid-area:7/3}
+  .context{grid-area:8/3;padding-block:6px;gap:4px;font-size:13px}
+  .tools{grid-area:9/3}
+  .process{
+    grid-area:11/1/12/4;grid-template-rows:auto 38px;
+    grid-template-columns:1fr 12px 1fr 12px 1.1fr 12px 1fr;gap:2px;
+  }
+  .process b{font-size:13px;padding:2px 0 4px}
+  .blueprint i{margin:4px 0}
+  .blueprint i::after,.exchange span::after{width:5px;height:5px}
+  .exchange{flex-direction:row;gap:10px;font-size:clamp(11px,3.6cqw,13px)}
+  .exchange span{margin:6px 0;flex:1;line-height:1.35}
+  .exchange span:first-child{justify-content:flex-end;border:0;border-right:1px solid;padding-right:6px}
+  .exchange span+span{justify-content:flex-start;border:0;border-left:1px solid;padding-left:6px}
+  .exchange span:first-child::after{bottom:0;right:-3.5px;transform:rotate(45deg)}
+  .exchange span+span::after{top:0;left:-3.5px;transform:rotate(225deg)}
+  .blueprint .to-process{grid-area:10/1;place-self:stretch center;width:1px;height:auto;margin:4px 0}
+  .blueprint .to-process::after{inset:auto auto 0;transform:rotate(45deg)}
+  .blueprint :is(.to-output,.to-read,.to-results,.to-session,.to-tools,.process i){
+    width:auto;height:1px;place-self:center stretch;margin:0 4px;transform:none;
+  }
+  .blueprint :is(.to-output,.to-read,.to-results,.to-session,.to-tools,.process i)::after{
+    inset:auto 0 auto auto;transform:rotate(-45deg);
+  }
+  .blueprint .process i{margin:0 1px}
+  .blueprint .to-output{grid-area:5/2;transform:translateY(-30px) rotate(-55deg) scaleX(1.6)}
+  .blueprint .to-read{grid-area:5/2;transform:translateY(30px) rotate(55deg) scaleX(1.6)}
+  .to-router{grid-area:5/2;margin:0;width:88%;height:32%}
+  .to-router path{display:none}
+  .to-router .narrow{display:inline}
+  .blueprint .to-results{grid-area:7/2}
+  .blueprint .to-session{grid-area:9/2;transform:translateY(-30px) rotate(125deg) scaleX(1.6)}
+  .blueprint .to-tools{grid-area:9/2}
+  .step-explanation{flex:0 0 100%}
+  .map-key{font-size:12px;gap:5px 10px}
+  .map-key span{gap:4px}
+  .map-key span::before{width:10px;height:10px}
+  .atlas-links{gap:4px 14px}
+  .atlas-links span{width:100%}
+}
+@media screen and (max-width:520px){
+  .wrap{padding-top:16px}
+  .atlas-head{gap:8px;margin-bottom:12px}
+  .atlas-head h1{font-size:21px}
+  .engines{font-size:13px}
+  .engines button{padding:4px 7px}
+  .atlas-toolbar{padding-inline:4px}
+  .atlas-toolbar button{padding:5px 2.15vw;font-size:13px}
+  .architecture{padding:0 10px 10px}
+  .map-key{display:grid;grid-template-columns:auto auto;column-gap:24px}
+}
+@media print{
+  .engines,.atlas-toolbar,.atlas-guide,.atlas-links{display:none}
+  .architecture{break-inside:avoid;padding-bottom:14px}
+  .architecture figcaption{padding:8px 0;font-size:12px}
+  .atlas.interactive figcaption strong{display:inline}
+  #materials{break-inside:auto}
+}
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#modes">跳到架构图</a>
+
+<header class="topbar">
+  <div class="topbar-in">
+    <a class="wordmark" aria-label="oddeNova，回到页首" href="#top"><img alt="oddeNova" width="120" height="20" src="data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTE3NSIgaGVpZ2h0PSIxOTYiIHZpZXdCb3g9IjAgMCAxMTc1IDE5NiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTExNzUgMTkyLjczNUgxMTU0LjA3QzExNDUuODQgMTkyLjczNSAxMTM5LjQgMTg5Ljk2MiAxMTM0Ljc1IDE4NC40MTZDMTEzMC4yOCAxNzguODcxIDExMjcuODYgMTcxLjk4MyAxMTI3LjUgMTYzLjc1NEgxMTM1LjI5QzExMzEuODkgMTczLjU5MyAxMTI2LjM0IDE4MS4zNzUgMTExOC42NSAxODcuMUMxMTExLjE0IDE5Mi42NDUgMTEwMS40OCAxOTUuNDE4IDEwODkuNjcgMTk1LjQxOEMxMDc5LjgzIDE5NS40MTggMTA3MC45OCAxOTMuODk4IDEwNjMuMSAxOTAuODU3QzEwNTUuNDEgMTg3LjYzNiAxMDQ5LjMzIDE4Mi44OTYgMTA0NC44NiAxNzYuNjM1QzEwNDAuMzggMTcwLjE5NSAxMDM4LjE1IDE2Mi4wNTUgMTAzOC4xNSAxNTIuMjE2QzEwMzguMTUgMTQzLjI3MSAxMDM5Ljg1IDEzNS45MzcgMTA0My4yNSAxMzAuMjEyQzEwNDYuODIgMTI0LjMwOSAxMDUxLjQ4IDExOS43NDcgMTA1Ny4yIDExNi41MjdDMTA2Mi45MiAxMTMuMzA3IDEwNjkuMTkgMTExLjA3MSAxMDc1Ljk4IDEwOS44MTlDMTA4Mi43OCAxMDguMzg4IDEwODkuNDkgMTA3LjY3MiAxMDk2LjExIDEwNy42NzJIMTEyNy41Vjk5Ljg5MDJDMTEyNy41IDkyLjM3NjcgMTEyNS42MyA4Ni44MzExIDExMjEuODcgODMuMjUzMkMxMTE4LjI5IDc5LjQ5NjUgMTExMi40OCA3Ny42MTgyIDExMDQuNDMgNzcuNjE4MkMxMDk1Ljg0IDc3LjYxODIgMTA4OS43NiA3OS4xMzg3IDEwODYuMTggODIuMTc5OUMxMDgyLjYgODUuMjIxMSAxMDgwLjM3IDg5Ljg3MjIgMTA3OS40NyA5Ni4xMzM0SDEwNDMuNTJDMTA0NC4wNSA4Ni40NzMzIDEwNDcuMTggNzguMjQ0MyAxMDUyLjkxIDcxLjQ0NjRDMTA1OC42MyA2NC42NDg1IDEwNjYuMDYgNTkuNTUwMSAxMDc1LjE4IDU2LjE1MTJDMTA4NC4zIDUyLjU3MzMgMTA5NC4zMiA1MC43ODQ0IDExMDUuMjMgNTAuNzg0NEMxMTExLjE0IDUwLjc4NDQgMTExNy40IDUxLjUgMTEyNC4wMiA1Mi45MzExQzExMzAuNjQgNTQuMzYyMyAxMTM2LjgxIDU2Ljk1NjIgMTE0Mi41MyA2MC43MTI5QzExNDguNDQgNjQuNDY5NiAxMTUzLjI3IDY5LjY1NzUgMTE1Ny4wMiA3Ni4yNzY1QzExNjAuNzggODIuODk1NSAxMTYyLjY2IDkxLjQ4MjMgMTE2Mi42NiAxMDIuMDM3VjE2NC41NTlIMTE3NVYxOTIuNzM1Wk0xMDczLjAzIDE1MC42MDZDMTA3My4wMyAxNTYuNjg4IDEwNzQuNzMgMTYxLjI1IDEwNzguMTMgMTY0LjI5MUMxMDgxLjUzIDE2Ny4xNTMgMTA4Ni45OSAxNjguNTg1IDEwOTQuNSAxNjguNTg1QzExMDUuMDUgMTY4LjU4NSAxMTEzLjE5IDE2Ni4wOCAxMTE4LjkyIDE2MS4wNzFDMTEyNC42NCAxNTUuODgzIDExMjcuNSAxNDguOTA2IDExMjcuNSAxNDAuMTQxVjEzMi4wOTFIMTA5Ni4zOEMxMDg4LjE1IDEzMi4wOTEgMTA4Mi4xNiAxMzMuNzAxIDEwNzguNCAxMzYuOTIxQzEwNzQuODIgMTM5Ljk2MiAxMDczLjAzIDE0NC41MjQgMTA3My4wMyAxNTAuNjA2WiIgZmlsbD0iIzFhMTgxNiIgc3R5bGU9ImZpbGw6IzFhMTgxNjtmaWxsOmNvbG9yKGRpc3BsYXktcDMgMC41NjI5IDAuNTYyOSAwLjU2MjkpO2ZpbGwtb3BhY2l0eToxOyIvPgo8cGF0aCBkPSJNOTc3LjIxOSAxOTIuNzMzSDk0Mi4wNjZMODg4LjkzNiA1My40NjU5SDkyNi4yMzRMOTU5LjI0IDE1Mi43NTFIOTYwLjA0NUw5OTMuMDUgNTMuNDY1OUgxMDMwLjM1TDk3Ny4yMTkgMTkyLjczM1oiIGZpbGw9IiMxYTE4MTYiIHN0eWxlPSJmaWxsOiMxYTE4MTY7ZmlsbDpjb2xvcihkaXNwbGF5LXAzIDAuNTYyOSAwLjU2MjkgMC41NjI5KTtmaWxsLW9wYWNpdHk6MTsiLz4KPHBhdGggZD0iTTgxMS4wMzIgMTk1LjQxOEM3ODkuNTY1IDE5NS40MTggNzcyLjQ4MSAxODkuMjQ3IDc1OS43OCAxNzYuOTAzQzc0Ny4yNTcgMTY0LjM4MSA3NDAuOTk2IDE0Ni40OTEgNzQwLjk5NiAxMjMuMjM2Qzc0MC45OTYgOTkuOTc5NiA3NDcuMzQ3IDgyLjA5MDUgNzYwLjA0OCA2OS41NjhDNzcyLjc0OSA1Ny4wNDU2IDc4OS43NDQgNTAuNzg0NCA4MTEuMDMyIDUwLjc4NDRDODI1LjE2NSA1MC43ODQ0IDgzNy40MTkgNTMuNjQ2NyA4NDcuNzk0IDU5LjM3MTJDODU4LjM0OSA2NC45MTY5IDg2Ni41NzggNzMuMDU2NCA4NzIuNDgxIDgzLjc4OTlDODc4LjM4NSA5NC41MjM0IDg4MS4zMzcgMTA3LjY3MiA4ODEuMzM3IDEyMy4yMzZDODgxLjMzNyAxNDYuNDkxIDg3NC44OTYgMTY0LjM4MSA4NjIuMDE2IDE3Ni45MDNDODQ5LjMxNSAxODkuMjQ3IDgzMi4zMiAxOTUuNDE4IDgxMS4wMzIgMTk1LjQxOFpNODExLjAzMiAxNjcuMjQzQzgyMi42NiAxNjcuMjQzIDgzMS4yNDcgMTYzLjY2NSA4MzYuNzkzIDE1Ni41MDlDODQyLjUxNyAxNDkuMTc1IDg0NS4zNzkgMTM4LjA4NCA4NDUuMzc5IDEyMy4yMzZDODQ1LjM3OSAxMDguMzg4IDg0Mi41MTcgOTcuMjk2MiA4MzYuNzkzIDg5Ljk2MTdDODMxLjI0NyA4Mi42MjcxIDgyMi42NiA3OC45NTk5IDgxMS4wMzIgNzguOTU5OUM3OTkuNTgzIDc4Ljk1OTkgNzkwLjk5NiA4Mi42MjcxIDc4NS4yNzIgODkuOTYxN0M3NzkuNzI2IDk3LjI5NjIgNzc2Ljk1MyAxMDguMzg4IDc3Ni45NTMgMTIzLjIzNkM3NzYuOTUzIDEzOC4wODQgNzc5LjcyNiAxNDkuMTc1IDc4NS4yNzIgMTU2LjUwOUM3OTAuOTk2IDE2My42NjUgNzk5LjU4MyAxNjcuMjQzIDgxMS4wMzIgMTY3LjI0M1oiIGZpbGw9IiMxYTE4MTYiIHN0eWxlPSJmaWxsOiMxYTE4MTY7ZmlsbDpjb2xvcihkaXNwbGF5LXAzIDAuNTYyOSAwLjU2MjkgMC41NjI5KTtmaWxsLW9wYWNpdHk6MTsiLz4KPHBhdGggZD0iTTcxMS44MTEgMTkyLjczNUg2NzcuNzMyTDU5NS4wODQgNjAuOTgxN0g1OTQuNTQ4VjE5Mi43MzVINTU4LjMyMlYzLjAyMDg3SDU5Mi40MDFMNjc1LjU4NiAxMzUuMDQzSDY3Ni4xMjJWMy4wMjA4N0g3MTEuODExVjE5Mi43MzVaIiBmaWxsPSIjMWExODE2IiBzdHlsZT0iZmlsbDojMWExODE2O2ZpbGw6Y29sb3IoZGlzcGxheS1wMyAwLjU2MjkgMC41NjI5IDAuNTYyOSk7ZmlsbC1vcGFjaXR5OjE7Ii8+CjxwYXRoIGQ9Ik00NzMuNDI2IDE5NS4wNzhDNDYxLjI2MiAxOTUuMDc4IDQ1MS41MTIgMTkwLjk2NCA0NDQuMTc4IDE4Mi43MzVDNDM2Ljg0MyAxNzQuNTA2IDQzMy4xNzYgMTYzLjU5MyA0MzMuMTc2IDE0OS45OThDNDMzLjE3NiAxMzkuODAxIDQzNS4xNDQgMTI5Ljk2MiA0MzkuMDc5IDEyMC40OEM0NDMuMTk0IDExMC44MiA0NDguNzM5IDEwMi4yMzMgNDU1LjcxNiA5NC43MkM0NjIuNjkzIDg3LjIwNjYgNDcwLjQ3NSA4MS4yMTM3IDQ3OS4wNjEgNzYuNzQxNEM0ODcuNjQ4IDcyLjI2OTIgNDk2LjUwMyA3MC4wMzMgNTA1LjYyNyA3MC4wMzNDNTE0LjM5MyA3MC4wMzMgNTIxLjI4IDcyLjA5MDMgNTI2LjI4OSA3Ni4yMDQ4QzUzMS4yOTggODAuMzE5MyA1MzMuODAyIDg2LjA0MzggNTMzLjgwMiA5My4zNzg0QzUzMy44MDIgMTAyLjg2IDUyOS4xNTEgMTEwLjgyIDUxOS44NDkgMTE3LjI2QzUxMC41NDYgMTIzLjUyMiA0OTcuNTc3IDEyNy41NDcgNDgwLjk0IDEyOS4zMzZMNDU1LjE3OSAxMzIuMDE5TDQ1NS45ODQgMTI2LjM4NEw0NzUuMzA1IDEyMy43QzQ4OC4wMDYgMTIxLjkxMiA0OTguMjAzIDExNy44ODcgNTA1Ljg5NSAxMTEuNjI1QzUxMy41ODggMTA1LjE4NSA1MTcuNDM0IDk3LjU4MjMgNTE3LjQzNCA4OC44MTY2QzUxNy40MzQgNzkuODcyIDUxMy40MDkgNzUuMzk5OCA1MDUuMzU5IDc1LjM5OThDNDk5LjQ1NSA3NS4zOTk4IDQ5My4zNzMgNzcuODE0OCA0ODcuMTEyIDgyLjY0NDlDNDgxLjAyOSA4Ny4yOTYgNDc1LjM5NCA5My41NTczIDQ3MC4yMDYgMTAxLjQyOEM0NjUuMDE4IDEwOS4xMjEgNDYwLjgxNSAxMTcuNjE4IDQ1Ny41OTQgMTI2LjkyMUM0NTQuMzc0IDEzNi4yMjMgNDUyLjc2NCAxNDUuNDM2IDQ1Mi43NjQgMTU0LjU1OUM0NTIuNzY0IDE2NC43NTYgNDU0LjgyMiAxNzIuNzE3IDQ1OC45MzYgMTc4LjQ0MUM0NjMuMjMgMTg0LjE2NiA0NjkuMjIyIDE4Ny4wMjggNDc2LjkxNSAxODcuMDI4QzQ4Mi42MzkgMTg3LjAyOCA0ODguMzY0IDE4NS4zMjkgNDk0LjA4OCAxODEuOTNDNDk5Ljk5MiAxNzguMzUyIDUwNS4zNTkgMTczLjQzMiA1MTAuMTg5IDE2Ny4xNzFMNTE0Ljc1IDE3MC45MjhDNTA5LjAyNiAxNzkuMTU3IDUwMi42NzUgMTg1LjIzOSA0OTUuNjk4IDE4OS4xNzVDNDg4LjkgMTkzLjExIDQ4MS40NzYgMTk1LjA3OCA0NzMuNDI2IDE5NS4wNzhaIiBmaWxsPSIjMWExODE2IiBzdHlsZT0iZmlsbDojMWExODE2O2ZpbGw6Y29sb3IoZGlzcGxheS1wMyAwLjU2MjkgMC41NjI5IDAuNTYyOSk7ZmlsbC1vcGFjaXR5OjE7Ii8+CjxwYXRoIGQ9Ik0zMTcuMDM3IDE5NS4wODFDMzA2LjEyNCAxOTUuMDgxIDI5Ny42MjcgMTkxLjc3MiAyOTEuNTQ1IDE4NS4xNTNDMjg1LjY0MSAxNzguNTM0IDI4Mi42ODkgMTY5LjMyMSAyODIuNjg5IDE1Ny41MTRDMjgyLjY4OSAxNDYuNzgxIDI4NC45MjYgMTM2LjIyNiAyODkuMzk4IDEyNS44NUMyOTMuODcgMTE1LjI5NiAyOTkuNzc0IDEwNS44MTQgMzA3LjEwOCA5Ny40MDY1QzMxNC42MjIgODguODE5NyAzMjIuOTQgODIuMDIxOCAzMzIuMDY0IDc3LjAxMjhDMzQxLjE4NyA3Mi4wMDM5IDM1MC40IDY5LjQ5OTQgMzU5LjcwMiA2OS40OTk0QzM2OS4wMDUgNjkuNDk5NCAzNzUuODkyIDcyLjE4MjggMzgwLjM2NCA3Ny41NDk1QzM4NS4wMTUgODIuOTE2MyAzODcuMzQxIDkwLjc4NzUgMzg3LjM0MSAxMDEuMTYzTDM4NC4xMjEgMTAyLjIzN0w0MDguODA4IDI2LjU2NTRDNDExLjMxMiAxOS4wNTIgNDExLjc2IDEzLjk1MzYgNDEwLjE1IDExLjI3MDJDNDA4LjcxOSA4LjU4NjgyIDQwNC44NzIgNy4yNDUxMyAzOTguNjExIDcuMjQ1MTNIMzkxLjM2NkwzOTMuMjQ0IDAuODA1MDMzTDQzNi43MTUgMS41MjU4OGUtMDVMMzgxLjk3NCAxNjguNTE2QzM3OC4yMTggMTgwLjMyMyAzNzkuMDIzIDE4Ni4yMjYgMzg0LjM4OSAxODYuMjI2QzM4Ny4yNTIgMTg2LjIyNiAzOTAuNTYxIDE4NC41MjcgMzk0LjMxOCAxODEuMTI4QzM5OC4yNTMgMTc3LjU1IDQwMS42NTIgMTczLjE2NyA0MDQuNTE1IDE2Ny45NzlMNDA5LjM0NSAxNzEuMTk5QzQwNC42OTQgMTc5LjA3IDM5OS41OTUgMTg1LjA2MyAzOTQuMDQ5IDE4OS4xNzhDMzg4LjUwNCAxOTMuMTEzIDM4Mi42IDE5NS4wODEgMzc2LjMzOSAxOTUuMDgxQzM3Mi41ODIgMTk1LjA4MSAzNjkuNDUyIDE5NC4yNzYgMzY2Ljk0NyAxOTIuNjY2QzM2NC42MjIgMTkxLjA1NiAzNjMuMDEyIDE4OC43MzEgMzYyLjExNyAxODUuNjg5QzM2MS40MDIgMTgyLjQ2OSAzNjEuMzEyIDE3OC41MzQgMzYxLjg0OSAxNzMuODgzQzM2Mi4zODYgMTY5LjIzMSAzNjMuNzI3IDE2My43NzUgMzY1Ljg3NCAxNTcuNTE0TDM2Ny43NTIgMTU5LjEyNEMzNjIuMDI4IDE3MC41NzMgMzU0LjY5MyAxNzkuNDI4IDM0NS43NDkgMTg1LjY4OUMzMzYuOTgzIDE5MS45NTEgMzI3LjQxMiAxOTUuMDgxIDMxNy4wMzcgMTk1LjA4MVpNMzIxLjA2MiAxODcuNTY4QzMyNy41MDIgMTg3LjU2OCAzMzQuMDMxIDE4NS4zMzIgMzQwLjY1IDE4MC44NTlDMzQ3LjI2OSAxNzYuMzg3IDM1My40NDEgMTcwLjMwNSAzNTkuMTY2IDE2Mi42MTJDMzY0Ljg5IDE1NC43NDEgMzY5LjcyIDE0NS43MDcgMzczLjY1NiAxMzUuNTFDMzc2LjE2IDEyOC44OTEgMzc4LjAzOSAxMjIuNDUxIDM3OS4yOTEgMTE2LjE5QzM4MC43MjIgMTA5LjkyOSAzODEuNDM4IDEwNC40NzMgMzgxLjQzOCA5OS44MjE1QzM4MS40MzggOTIuMzA4MSAzNzkuODI4IDg2LjQ5NDEgMzc2LjYwOCA4Mi4zNzk2QzM3My4zODggNzguMjY1MSAzNjguNzM2IDc2LjIwNzggMzYyLjY1NCA3Ni4yMDc4QzM1Ny4yODcgNzYuMjA3OCAzNTEuNzQyIDc3LjgxNzkgMzQ2LjAxNyA4MS4wMzc5QzM0MC40NzEgODQuMjU4IDMzNS4xMDUgODguNzMwMiAzMjkuOTE3IDk0LjQ1NDhDMzI0LjkwOCAxMDAgMzIwLjM0NiAxMDYuMzUxIDMxNi4yMzIgMTEzLjUwN0MzMTIuMTE3IDEyMC42NjIgMzA4LjgwOCAxMjguMjY1IDMwNi4zMDMgMTM2LjMxNUMzMDMuOTc4IDE0NC4xODcgMzAyLjYzNiAxNTIuMDU4IDMwMi4yNzggMTU5LjkyOUMzMDEuNzQxIDE3OC4zNTUgMzA4LjAwMyAxODcuNTY4IDMyMS4wNjIgMTg3LjU2OFoiIGZpbGw9IiMxYTE4MTYiIHN0eWxlPSJmaWxsOiMxYTE4MTY7ZmlsbDpjb2xvcihkaXNwbGF5LXAzIDAuNTYyOSAwLjU2MjkgMC41NjI5KTtmaWxsLW9wYWNpdHk6MTsiLz4KPHBhdGggZD0iTTE2OS41MDMgMTk1LjA4MUMxNTguNTkxIDE5NS4wODEgMTUwLjA5NCAxOTEuNzcyIDE0NC4wMTEgMTg1LjE1M0MxMzguMTA4IDE3OC41MzQgMTM1LjE1NiAxNjkuMzIxIDEzNS4xNTYgMTU3LjUxNEMxMzUuMTU2IDE0Ni43ODEgMTM3LjM5MiAxMzYuMjI2IDE0MS44NjUgMTI1Ljg1QzE0Ni4zMzcgMTE1LjI5NiAxNTIuMjQgMTA1LjgxNCAxNTkuNTc1IDk3LjQwNjVDMTY3LjA4OCA4OC44MTk3IDE3NS40MDcgODIuMDIxOCAxODQuNTMgNzcuMDEyOEMxOTMuNjU0IDcyLjAwMzkgMjAyLjg2NyA2OS40OTk0IDIxMi4xNjkgNjkuNDk5NEMyMjEuNDcxIDY5LjQ5OTQgMjI4LjM1OSA3Mi4xODI4IDIzMi44MzEgNzcuNTQ5NUMyMzcuNDgyIDgyLjkxNjMgMjM5LjgwOCA5MC43ODc1IDIzOS44MDggMTAxLjE2M0wyMzYuNTg4IDEwMi4yMzdMMjYxLjI3NSAyNi41NjU0QzI2My43NzkgMTkuMDUyIDI2NC4yMjcgMTMuOTUzNiAyNjIuNjE3IDExLjI3MDJDMjYxLjE4NSA4LjU4NjgyIDI1Ny4zMzkgNy4yNDUxMyAyNTEuMDc4IDcuMjQ1MTNIMjQzLjgzM0wyNDUuNzExIDAuODA1MDMzTDI4OS4xODIgMS41MjU4OGUtMDVMMjM0LjQ0MSAxNjguNTE2QzIzMC42ODQgMTgwLjMyMyAyMzEuNDg5IDE4Ni4yMjYgMjM2Ljg1NiAxODYuMjI2QzIzOS43MTggMTg2LjIyNiAyNDMuMDI4IDE4NC41MjcgMjQ2Ljc4NSAxODEuMTI4QzI1MC43MiAxNzcuNTUgMjU0LjExOSAxNzMuMTY3IDI1Ni45ODEgMTY3Ljk3OUwyNjEuODExIDE3MS4xOTlDMjU3LjE2IDE3OS4wNyAyNTIuMDYyIDE4NS4wNjMgMjQ2LjUxNiAxODkuMTc4QzI0MC45NzEgMTkzLjExMyAyMzUuMDY3IDE5NS4wODEgMjI4LjgwNiAxOTUuMDgxQzIyNS4wNDkgMTk1LjA4MSAyMjEuOTE5IDE5NC4yNzYgMjE5LjQxNCAxOTIuNjY2QzIxNy4wODkgMTkxLjA1NiAyMTUuNDc5IDE4OC43MzEgMjE0LjU4NCAxODUuNjg5QzIxMy44NjkgMTgyLjQ2OSAyMTMuNzc5IDE3OC41MzQgMjE0LjMxNiAxNzMuODgzQzIxNC44NTIgMTY5LjIzMSAyMTYuMTk0IDE2My43NzUgMjE4LjM0MSAxNTcuNTE0TDIyMC4yMTkgMTU5LjEyNEMyMTQuNDk1IDE3MC41NzMgMjA3LjE2IDE3OS40MjggMTk4LjIxNiAxODUuNjg5QzE4OS40NSAxOTEuOTUxIDE3OS44NzkgMTk1LjA4MSAxNjkuNTAzIDE5NS4wODFaTTE3My41MjggMTg3LjU2OEMxNzkuOTY5IDE4Ny41NjggMTg2LjQ5OCAxODUuMzMyIDE5My4xMTcgMTgwLjg1OUMxOTkuNzM2IDE3Ni4zODcgMjA1LjkwOCAxNzAuMzA1IDIxMS42MzIgMTYyLjYxMkMyMTcuMzU3IDE1NC43NDEgMjIyLjE4NyAxNDUuNzA3IDIyNi4xMjMgMTM1LjUxQzIyOC42MjcgMTI4Ljg5MSAyMzAuNTA1IDEyMi40NTEgMjMxLjc1OCAxMTYuMTlDMjMzLjE4OSAxMDkuOTI5IDIzMy45MDQgMTA0LjQ3MyAyMzMuOTA0IDk5LjgyMTVDMjMzLjkwNCA5Mi4zMDgxIDIzMi4yOTQgODYuNDk0MSAyMjkuMDc0IDgyLjM3OTZDMjI1Ljg1NCA3OC4yNjUxIDIyMS4yMDMgNzYuMjA3OCAyMTUuMTIxIDc2LjIwNzhDMjA5Ljc1NCA3Ni4yMDc4IDIwNC4yMDggNzcuODE3OSAxOTguNDg0IDgxLjAzNzlDMTkyLjkzOCA4NC4yNTggMTg3LjU3MSA4OC43MzAyIDE4Mi4zODQgOTQuNDU0OEMxNzcuMzc1IDEwMCAxNzIuODEzIDEwNi4zNTEgMTY4LjY5OCAxMTMuNTA3QzE2NC41ODQgMTIwLjY2MiAxNjEuMjc0IDEyOC4yNjUgMTU4Ljc3IDEzNi4zMTVDMTU2LjQ0NCAxNDQuMTg3IDE1NS4xMDMgMTUyLjA1OCAxNTQuNzQ1IDE1OS45MjlDMTU0LjIwOCAxNzguMzU1IDE2MC40NjkgMTg3LjU2OCAxNzMuNTI4IDE4Ny41NjhaIiBmaWxsPSIjMWExODE2IiBzdHlsZT0iZmlsbDojMWExODE2O2ZpbGw6Y29sb3IoZGlzcGxheS1wMyAwLjU2MjkgMC41NjI5IDAuNTYyOSk7ZmlsbC1vcGFjaXR5OjE7Ii8+CjxwYXRoIGQ9Ik00My40NzA3IDE5NS4wOEMzMy40NTI3IDE5NS4wOCAyNS4yMjM3IDE5My4wMjMgMTguNzgzNiAxODguOTA4QzEyLjM0MzUgMTg0Ljc5NCA3LjYwMjg5IDE3OS4zMzggNC41NjE3MyAxNzIuNTRDMS41MjA1OCAxNjUuNzQyIDAgMTU4LjMxOCAwIDE1MC4yNjhDMCAxNDAuOTY1IDEuODc4MzYgMTMxLjU3NCA1LjYzNTA4IDEyMi4wOTJDOS4zOTE4MSAxMTIuNjExIDE0LjY2OTEgMTAzLjkzNSAyMS40NjcgOTYuMDYzNkMyOC4yNjQ5IDg4LjAxMzUgMzYuMjI1NSA4MS41NzM0IDQ1LjM0OSA3Ni43NDMzQzU0LjY1MTQgNzEuOTEzMyA2NC43NTg4IDY5LjQ5ODIgNzUuNjcxMSA2OS40OTgyQzg1Ljg2OCA2OS40OTgyIDk0LjA5NyA3MS41NTU1IDEwMC4zNTggNzUuNjdDMTA2Ljc5OCA3OS43ODQ1IDExMS40NDkgODUuMjQwNyAxMTQuMzEyIDkyLjAzODZDMTE3LjM1MyA5OC42NTc1IDExOC44NzMgMTA1LjkwMyAxMTguODczIDExMy43NzRDMTE4Ljg3MyAxMjMuMDc2IDExNi45OTUgMTMyLjQ2OCAxMTMuMjM4IDE0MS45NDlDMTA5LjY2MSAxNTEuNDMxIDEwNC40NzMgMTYwLjE5NiA5Ny42NzQ4IDE2OC4yNDZDOTAuODc2OSAxNzYuMjk3IDgyLjkxNjIgMTgyLjgyNiA3My43OTI4IDE4Ny44MzVDNjQuNjY5MyAxOTIuNjY1IDU0LjU2MTkgMTk1LjA4IDQzLjQ3MDcgMTk1LjA4Wk00Mi4xMjkgMTg5LjE3N0M0OS4xMDU3IDE4OS4xNzcgNTUuNTQ1OCAxODcuMjA5IDYxLjQ0OTMgMTgzLjI3M0M2Ny4zNTI3IDE3OS4zMzggNzIuNjMgMTc0LjIzOSA3Ny4yODEyIDE2Ny45NzhDODIuMTExMiAxNjEuNTM4IDg2LjEzNjMgMTU0LjU2MSA4OS4zNTYzIDE0Ny4wNDhDOTIuNzU1MyAxMzkuMzU1IDk1LjM0OTIgMTMxLjg0MiA5Ny4xMzgxIDEyNC41MDdDOTguOTI3IDExNi45OTQgOTkuODIxNSAxMTAuMTk2IDk5LjgyMTUgMTA0LjExNEM5OS44MjE1IDk2LjI0MjUgOTguMDMyNiA4OS41MzQxIDk0LjQ1NDcgODMuOTg4NEM5MS4wNTU4IDc4LjI2MzkgODUuMTUyNCA3NS40MDE2IDc2Ljc0NDUgNzUuNDAxNkM2OS43Njc3IDc1LjQwMTYgNjMuMzI3NiA3Ny4zNjk1IDU3LjQyNDIgODEuMzA1MUM1MS41MjA4IDg1LjI0MDcgNDYuMTU0IDkwLjQyODUgNDEuMzI0IDk2Ljg2ODZDMzYuNjcyOCAxMDMuMTMgMzIuNjQ3NyAxMTAuMTA3IDI5LjI0ODggMTE3Ljc5OUMyNi4wMjg3IDEyNS4zMTIgMjMuNTI0MiAxMzIuODI2IDIxLjczNTMgMTQwLjMzOUMxOS45NDY0IDE0Ny44NTMgMTkuMDUyIDE1NC41NjEgMTkuMDUyIDE2MC40NjVDMTkuMDUyIDE2OC4xNTcgMjAuNzUxNCAxNzQuODY1IDI0LjE1MDQgMTgwLjU5QzI3LjcyODIgMTg2LjMxNCAzMy43MjExIDE4OS4xNzcgNDIuMTI5IDE4OS4xNzdaIiBmaWxsPSIjMWExODE2IiBzdHlsZT0iZmlsbDojMWExODE2O2ZpbGw6Y29sb3IoZGlzcGxheS1wMyAwLjU2MjkgMC41NjI5IDAuNTYyOSk7ZmlsbC1vcGFjaXR5OjE7Ii8+Cjwvc3ZnPgo="></a>
+    <nav class="nav" aria-label="章节导航">
+      <a href="#modes"><span class="nav-num">01 </span>架构图</a>
+      <a href="#materials"><span class="nav-num">02 </span>输入与工具</a>
+      <a href="#sequence"><span class="nav-num">03 </span>创作时序</a>
+      <a href="#roadmap"><span class="nav-num">04 </span>源码索引</a>
+    </nav>
+    <button class="btn-print" type="button" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6z"/></svg>打印</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- 01 · The same positions let readers compare the two execution paths. -->
+  <section id="modes" aria-labelledby="map-title">
+    <div class="atlas-head">
+      <h1 id="map-title">Agent 架构图</h1>
+      <div class="engines" role="group" aria-label="选择执行方式" hidden>
+        <button type="button" data-engine="builtin" aria-controls="builtin-architecture">内置 Agent</button>
+        <button type="button" data-engine="codex" aria-controls="codex-architecture">Codex Agent</button>
+      </div>
+    </div>
+    <div class="atlas">
+      <div class="atlas-toolbar" hidden>
+        <div class="routes" role="group" aria-label="选择演示场景">
+          <button type="button" data-path="all">总览</button>
+          <button type="button" data-path="edit">改曲</button>
+          <button type="button" data-path="web">联网</button>
+          <button type="button" data-path="hum">哼唱</button>
+          <button type="button" data-path="voice">语音输入</button>
+        </div>
+        <span class="atlas-tip">点方块看职责，选场景看步骤</span>
+        <label hidden>联网设置
+          <select id="net-setting">
+            <option value="on">开启搜索</option>
+            <option value="link">关闭搜索 · 附链接</option>
+            <option value="off">关闭搜索 · 无链接</option>
+          </select>
+        </label>
+        <label hidden>创作模型
+          <select id="hum-model">
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI（支持音频）</option>
+          </select>
+        </label>
+      </div>
+
+      <figure class="architecture" id="builtin-architecture">
+        <figcaption><strong>内置 Agent</strong>对话 Agent 先判断需求。要写歌或改曲时，浏览器启动创作循环，按需调用模型。</figcaption>
+        <div class="blueprint" role="group" aria-label="内置 Agent 的模块与数据流">
+          <!-- Conversation and creation. The browser owns the hand-off in both modes. -->
+          <button class="primary chat" data-point="chat">用户对话<small>工作室 · Studio</small></button>
+          <div class="exchange incoming" data-link="chat router"><span>发消息</span><span>回复</span></div>
+          <button class="primary router" data-point="router">对话 Agent<small>Router</small></button>
+          <div class="exchange dispatch" data-link="router bridge"><span>创作简报</span><span>进度与回执</span></div>
+          <button class="primary bridge" data-point="bridge">浏览器调度<small>运行创作循环</small></button>
+          <div class="exchange execution" data-link="bridge session"><span>启动创作</span><span>进度与候选</span></div>
+          <button class="primary session" data-point="session">创作 Agent<small>Session Agent</small></button>
+
+          <!-- Voice is text before sending. Humming stays an attachment. -->
+          <div class="stacked voice">
+            <button class="blue" data-point="voice">语音输入</button>
+            <i data-link="voice asr"></i>
+            <button class="blue" data-point="asr">转成文字</button>
+          </div>
+          <i class="to-chat" data-link="asr chat"></i>
+          <div class="stacked humming">
+            <button class="blue" data-point="hum">哼唱录音</button>
+            <i data-link="hum take"></i>
+            <button class="blue" data-point="take">旋律附件</button>
+          </div>
+          <i class="from-hum" data-link="take chat"></i>
+
+          <!-- Context and output -->
+          <div class="cluster output">
+            <b>对话输出</b>
+            <button data-point="progress">进度说明</button>
+            <button data-point="reply">最终回复</button>
+          </div>
+          <i class="to-output" data-link="router progress reply"></i>
+          <button class="coral persona" data-point="persona">角色设定</button>
+          <svg class="to-router" viewBox="0 0 204 102" preserveAspectRatio="none" aria-hidden="true" data-link="persona router">
+            <path d="M201 2 5 99m5-9-5 9 10 1" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
+            <path class="narrow" d="M198 50 H8 l35 -26 M8 50 l35 26" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
+          </svg>
+          <div class="stacked context">
+            <button class="coral" data-point="knowledge">编曲知识</button>
+            <button class="coral" data-point="syntax">Strudel 语法</button>
+          </div>
+          <i class="to-session" data-link="knowledge syntax session"></i>
+
+          <!-- Tools and hand-off -->
+          <div class="cluster reading">
+            <b>共用读取工具</b>
+            <button data-point="web">联网搜索</button>
+            <button data-point="page">读网页</button>
+            <button data-point="image">图片识别</button>
+            <button data-point="hear">读哼唱</button>
+          </div>
+          <i class="to-read" data-link="router web page image hear"></i>
+          <div class="cluster results">
+            <b>作品交付</b>
+            <button data-point="save">保存版本</button>
+            <button data-point="play">尝试播放</button>
+          </div>
+          <i class="to-results" data-link="bridge save play"></i>
+          <div class="cluster tools">
+            <b>创作工具</b>
+            <button data-point="picker">选音助手</button>
+            <button data-point="edit">写谱与编辑</button>
+          </div>
+          <i class="to-tools" data-link="session picker edit"></i>
+          <i class="to-process" data-link="session form score tracks check"></i>
+          <div class="cluster process">
+            <b>编曲示例</b>
+            <button class="blue" data-point="form">曲式与配器</button>
+            <i data-link="form score"></i>
+            <button class="blue" data-point="score">写乐谱</button>
+            <i data-link="score tracks"></i>
+            <button class="blue" data-point="tracks">Strudel 音轨</button>
+            <i data-link="tracks check"></i>
+            <button class="blue" data-point="check">校验草稿</button>
+          </div>
+        </div>
+      </figure>
+
+      <figure class="architecture" id="codex-architecture">
+        <figcaption><strong>Codex Agent</strong>浏览器先请对话 Agent 判断需求。要写歌或改曲时，创作 Agent 在本机或云端工作区执行。</figcaption>
+        <div class="blueprint" role="group" aria-label="Codex Agent 的模块与数据流">
+          <!-- Conversation and creation. The browser owns the hand-off in both modes. -->
+          <button class="primary chat" data-point="chat">用户对话<small>工作室 · Studio</small></button>
+          <div class="exchange incoming" data-link="chat router"><span>/router</span><span>回复</span></div>
+          <button class="primary router" data-point="router">对话 Agent<small>Router</small></button>
+          <div class="exchange dispatch" data-link="router bridge"><span>创作简报</span><span>进度与回执</span></div>
+          <button class="primary bridge" data-point="bridge">浏览器调度<small>调用会话服务</small></button>
+          <div class="exchange execution" data-link="bridge session"><span>/turn</span><span>进度与候选</span></div>
+          <button class="primary session" data-point="session">创作 Agent<small>Session Agent</small></button>
+
+          <!-- Voice is text before sending. Humming stays an attachment. -->
+          <div class="stacked voice">
+            <button class="blue" data-point="voice">语音输入</button>
+            <i data-link="voice asr"></i>
+            <button class="blue" data-point="asr">转成文字</button>
+          </div>
+          <i class="to-chat" data-link="asr chat"></i>
+          <div class="stacked humming">
+            <button class="blue" data-point="hum">哼唱录音</button>
+            <i data-link="hum take"></i>
+            <button class="blue" data-point="take">旋律附件</button>
+          </div>
+          <i class="from-hum" data-link="take chat"></i>
+
+          <!-- Context and output -->
+          <div class="cluster output">
+            <b>对话输出</b>
+            <button data-point="progress">进度说明</button>
+            <button data-point="reply">最终回复</button>
+          </div>
+          <i class="to-output" data-link="router progress reply"></i>
+          <button class="coral persona" data-point="persona">角色设定</button>
+          <svg class="to-router" viewBox="0 0 204 102" preserveAspectRatio="none" aria-hidden="true" data-link="persona router">
+            <path d="M201 2 5 99m5-9-5 9 10 1" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
+            <path class="narrow" d="M198 50 H8 l35 -26 M8 50 l35 26" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
+          </svg>
+          <div class="stacked context">
+            <button class="coral" data-point="knowledge">工作区资料</button>
+            <button class="coral" data-point="syntax">写谱规范</button>
+          </div>
+          <i class="to-session" data-link="knowledge syntax session"></i>
+
+          <!-- Tools and hand-off -->
+          <div class="cluster reading">
+            <b>共用读取工具</b>
+            <button data-point="web">联网搜索</button>
+            <button data-point="page">读网页</button>
+            <button data-point="image">图片识别</button>
+            <button data-point="hear">读哼唱</button>
+          </div>
+          <i class="to-read" data-link="router web page image hear"></i>
+          <div class="cluster results">
+            <b>作品交付</b>
+            <button data-point="save">保存版本</button>
+            <button data-point="play">尝试播放</button>
+          </div>
+          <i class="to-results" data-link="bridge save play"></i>
+          <div class="cluster tools">
+            <b>创作工具与助手</b>
+            <button data-point="picker">选音助手</button>
+            <button data-point="edit">Nova MCP 写谱</button>
+          </div>
+          <i class="to-tools" data-link="session picker edit"></i>
+          <i class="to-process" data-link="session form score tracks check"></i>
+          <div class="cluster process">
+            <b>编曲示例</b>
+            <button class="blue" data-point="form">曲式与配器</button>
+            <i data-link="form score"></i>
+            <button class="blue" data-point="score">写乐谱</button>
+            <i data-link="score tracks"></i>
+            <button class="blue" data-point="tracks">Strudel 音轨</button>
+            <i data-link="tracks check"></i>
+            <button class="blue" data-point="check">校验草稿</button>
+          </div>
+        </div>
+      </figure>
+
+      <div class="atlas-guide" hidden>
+        <div class="map-key">
+          <span>主流程</span><span>输入与处理</span><span>角色与知识</span><span>工具与结果</span>
+        </div>
+        <div class="step-explanation" hidden aria-live="polite" aria-atomic="true">
+          <strong></strong> <span></span>
+        </div>
+        <div class="step-controls" hidden>
+          <button type="button" data-move="back">上一步</button>
+          <span class="step-count"></span>
+          <button type="button" data-move="next">下一步</button>
+        </div>
+        <button type="button" data-move="reset" hidden>返回总览</button>
+      </div>
+    </div>
+    <div class="atlas-links">
+      <span>离线演示，不会录音、联网或修改作品。</span>
+      <a href="#trace">消息怎么分流？</a>
+      <a href="#engine-comparison">对照执行方式</a>
+      <a href="#router-phases">了解 /router</a>
+    </div>
+  </section>
+
+  <!-- 02 · Inputs and permissions -->
+  <section id="materials">
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <h2>联网、哼唱和语音输入</h2>
+      <span class="sec-tag">INPUTS &amp; TOOLS</span>
+    </div>
+    <table class="map-table input-table" aria-label="联网设置和两种录音输入">
+      <thead>
+        <tr>
+          <th scope="col">从哪里开始</th>
+          <th scope="col">接下来发生什么</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>
+            <strong>联网开启</strong>
+            <p>“帮我查一下 Bossa Nova 的常见节奏，先别改曲子。”</p>
+          </td>
+          <td>打开开关后，对话和创作 Agent 都可以按需搜索。只查资料时，Router 根据来源回答，作品保持原样。<br>内置 Agent 用 <code>webSearch</code> 请求 <code>web-reader</code>，再按需用 <code>readWebPage</code> 读正文、用 <code>readImage</code> 识图。Codex Agent 使用原生 <code>web_search</code>，也能按索引复用已有资料。</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>联网关闭</strong>
+            <p>“只看我贴的网页和附件，帮我整理和弦进行。”</p>
+          </td>
+          <td>关闭后不发起新搜索。仍可尝试读取本条消息中明确提供的公开网页和图片链接（HTTP 或 HTTPS）。服务会检查每次跳转，不会顺着网页里的其他链接继续查找。随消息上传的附件仍可读取。</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>哼唱</strong>
+            <p>“把我刚哼的旋律写进副歌，保留中间的停顿。”</p>
+          </td>
+          <td>工作室先给录音编号。对话 Agent 和内置创作 Agent 都可以用 <code>readHumming</code> 读取或复用转写，了解音高、时值和停顿。只分析哼唱不会改动作品。<br>Codex 使用 DeepSeek 创作时，浏览器通过 <code>/humming</code> 回传文字报告。支持音频的 OpenAI 创作模型可收到本轮单声道 WAV 和从波形估算的音符信息。</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>语音输入</strong>
+            <p>口述“把副歌的鼓点放轻一点”，检查文字后再发送。</p>
+          </td>
+          <td>浏览器把录音交给 <code>DeepSeek ASR</code> 做语音识别，将转好的文字追加到输入框。你可以先编辑，点发送后文字才交给 Router。这段人声不会成为哼唱附件。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="trace" data-mode="execute">
+    <div class="sec-head">
+      <h2>一条消息怎么走？</h2>
+      <span class="sec-tag hint" hidden>选一句示例，查看处理路径</span>
+    </div>
+
+    <div class="prompt-bar" role="group" aria-label="切换示例消息" hidden>
+      <button class="prompt-btn" aria-controls="flow explain" type="button" data-mode="direct" aria-pressed="false">
+        <span class="p-tag">A &nbsp; 直接对话</span>
+        <span class="p-text">你能帮我做什么？</span>
+      </button>
+      <button class="prompt-btn" aria-controls="flow explain" type="button" data-mode="inspect" aria-pressed="false">
+        <span class="p-tag">B &nbsp; 只读查询</span>
+        <span class="p-text">跟上一版相比，鼓改了什么？</span>
+      </button>
+      <button class="prompt-btn" aria-controls="flow explain" type="button" data-mode="execute" aria-pressed="true">
+        <span class="p-tag">C &nbsp; 创作修改</span>
+        <span class="p-text">只给副歌加一条贝斯，鼓和速度不变。</span>
+      </button>
+    </div>
+
+    <div class="diagram-card" id="flow">
+      <svg class="diagram-svg" viewBox="0 0 960 350" role="img" aria-label="工作室将消息交给对话 Agent。它可直接回复、只读查询，或将任务交给创作 Agent，按需由选音助手提供候选。结果由对话 Agent 回复给用户。">
+        <defs>
+          <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1 L9 5 L1 9 z" fill="#827c72"/>
+          </marker>
+          <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1 L9 5 L1 9 z" fill="#1a1816"/>
+          </marker>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1 L9 5 L1 9 z" fill="#1d5d66"/>
+          </marker>
+          <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1 L9 5 L1 9 z" fill="#c54222"/>
+          </marker>
+        </defs>
+
+        <!-- Subtle grid rails -->
+        <line x1="20" y1="175" x2="940" y2="175" stroke="#efe9df" stroke-dasharray="3 4"/>
+
+        <!-- Edges -->
+        <!-- Studio -> Router -->
+        <path id="e-in" class="edge" d="M 185 162 L 295 162" marker-end="url(#arr-muted)"/>
+        <text id="l-in" class="edge-lbl" x="240" y="150" text-anchor="middle">发送消息</text>
+
+        <!-- Router -> Direct -->
+        <path id="e-direct" class="edge" d="M 375 125 V 76 Q 375 64 387 64 H 565" marker-end="url(#arr-muted)"/>
+        <text id="l-direct" class="edge-lbl" x="472" y="51" text-anchor="middle">直接对话</text>
+
+        <!-- Router -> Inspect -->
+        <path id="e-inspect" class="edge" d="M 455 158 H 565" marker-end="url(#arr-muted)"/>
+        <text id="l-inspect" class="edge-lbl" x="510" y="146" text-anchor="middle">inspectSession</text>
+
+        <!-- Router -> Execute -->
+        <path id="e-exec" class="edge" d="M 420 205 V 256 Q 420 268 432 268 H 565" marker-end="url(#arr-muted)"/>
+        <text id="l-exec" class="edge-lbl" x="495" y="254" text-anchor="middle">executeSession</text>
+
+        <!-- Execute <-> Sound Picker -->
+        <path id="e-picker" class="edge" d="M 745 268 L 792 268" stroke-dasharray="4 3" marker-end="url(#arr-muted)" marker-start="url(#arr-muted)"/>
+        <text id="l-picker" class="edge-lbl" x="768" y="254" text-anchor="middle">按需</text>
+
+        <!-- Return paths to Router -->
+        <path id="e-ret-direct" class="edge" d="M 655 96 L 655 112 L 420 112 L 420 125" stroke-dasharray="4 3" marker-end="url(#arr-muted)"/>
+        <path id="e-ret-inspect" class="edge" d="M 565 182 H 455" stroke-dasharray="4 3" marker-end="url(#arr-muted)"/>
+        <path id="e-ret-exec" class="edge" d="M 655 304 L 655 326 L 375 326 L 375 205" stroke-dasharray="4 3" marker-end="url(#arr-muted)"/>
+        <text id="l-ret" class="edge-lbl" x="515" y="340" text-anchor="middle">创作结果与回执</text>
+
+        <!-- Router -> Studio Final Reply -->
+        <path id="e-out" class="edge" d="M 295 186 L 185 186" marker-end="url(#arr-muted)"/>
+        <text id="l-out" class="edge-lbl" x="240" y="204" text-anchor="middle">回复用户</text>
+
+        <!-- Nodes -->
+        <g id="n-studio" class="node">
+          <rect x="25" y="122" width="160" height="104" rx="5"/>
+          <text x="105" y="152" text-anchor="middle" font-weight="700" font-size="14">工作室</text>
+          <text x="105" y="172" text-anchor="middle" class="sub">Studio</text>
+          <text x="105" y="192" text-anchor="middle" class="sub">作品 · 历史 · 素材</text>
+          <text x="105" y="210" text-anchor="middle" class="sub">Strudel / WebAudio</text>
+        </g>
+
+        <g id="n-router" class="node">
+          <rect x="295" y="125" width="160" height="80" rx="5"/>
+          <text x="375" y="154" text-anchor="middle" font-weight="700" font-size="14">对话 Agent</text>
+          <text x="375" y="173" text-anchor="middle" class="sub">Router</text>
+          <text x="375" y="191" text-anchor="middle" class="sub">判断意图并组织回复</text>
+        </g>
+
+        <g id="n-direct" class="node">
+          <rect x="565" y="32" width="180" height="64" rx="5"/>
+          <text x="655" y="59" text-anchor="middle" font-weight="700" font-size="13.5">回答或追问</text>
+          <text x="655" y="79" text-anchor="middle" class="sub">不修改作品</text>
+        </g>
+
+        <g id="n-inspect" class="node">
+          <rect x="565" y="132" width="180" height="66" rx="5"/>
+          <text x="655" y="159" text-anchor="middle" font-weight="700" font-size="13.5">只读查询</text>
+          <text x="655" y="179" text-anchor="middle" class="sub">比较版本或试听音色</text>
+        </g>
+
+        <g id="n-exec" class="node">
+          <rect x="565" y="232" width="180" height="72" rx="5"/>
+          <text x="655" y="256" text-anchor="middle" font-weight="700" font-size="13.5">创作 Agent</text>
+          <text x="655" y="274" text-anchor="middle" class="sub">Session Agent</text>
+          <text x="655" y="292" text-anchor="middle" class="sub">写谱、编曲与修改</text>
+        </g>
+
+        <g id="n-picker" class="node">
+          <rect x="792" y="236" width="144" height="64" rx="5"/>
+          <text x="864" y="262" text-anchor="middle" font-weight="700" font-size="13">选音助手</text>
+          <text x="864" y="281" text-anchor="middle" class="sub">Sound Picker</text>
+        </g>
+      </svg>
+
+      <ol class="compact-route" aria-label="消息的处理顺序">
+        <li><b>工作室</b> 带上当前作品、对话历史和素材引用。</li>
+        <li><b>对话 Agent</b> 判断用户这次想做什么。</li>
+        <li data-route="direct"><b>直接回复</b> 回答问题或请用户补充信息。</li>
+        <li data-route="inspect"><b>只读查询</b> 通过 inspectSession 比较作品或提供音色试听。</li>
+        <li data-route="execute"><b>创作 Agent</b> 接到 executeSession 任务，写谱和编曲。选音助手按需提供候选。</li>
+        <li><b>对话 Agent</b> 在工作室里向用户回复。</li>
+      </ol>
+      <div id="explain" class="explain-box" aria-live="polite" aria-atomic="true">
+        <div class="case direct" data-route="direct">
+          <h3>直接对话 · 回答能力问题</h3>
+          <p>对话 Agent（Router）介绍能做的事，例如写旋律、编配器乐或修改现有段落。如果用户的要求还不明确，它会先追问，作品保持原样。</p>
+        </div>
+        <div class="case inspect" data-route="inspect">
+          <h3>只读查询 · 对照两版鼓轨</h3>
+          <p>Router 调用 <code>inspectSession</code>，根据当前版和上一版的鼓轨回答。想先听几种音色时也走这条路。试听和比较都不会新增音乐版本。</p>
+        </div>
+        <div class="case execute" data-route="execute">
+          <h3>创作修改 · 只动副歌贝斯</h3>
+          <p>Router 用 <code>executeSession</code> 派单，把原话、任务简报、起始版本和素材引用一起交给创作 Agent（Session Agent）。它保留鼓和速度，按需请选音助手提供贝斯音色。最后，Router 根据保存和播放回执告知用户结果。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="engine-comparison">
+    <div class="sec-head"><h2>执行方式对照</h2></div>
+    <div class="cmp-grid">
+      <article class="mode-card">
+        <div class="mode-head">
+          <h3>内置 Agent <span lang="en">Built-in Agent</span></h3>
+          <span class="badge">浏览器</span>
+        </div>
+        <div class="flow-strip" aria-label="内置 Agent 的创作路径">
+          <span>runAgentLoop</span><em>→</em>
+          <span>validate</span><em>→</em>
+          <span>commit</span>
+        </div>
+        <ul class="kv">
+          <li><b>入口</b><span>默认首页 <code>/</code>。浏览器负责运行创作循环，按设置调用模型。</span></li>
+          <li><b>对话</b><span>Router 根据消息和可读取的作品信息决定要不要派单。</span></li>
+          <li><b>创作</b><span><code>runAgentLoop</code> 调用工具。<code>writeScore</code> 把 ABC 乐谱和鼓谱转成 Strudel 音轨，也可以用 <code>editCode</code> 局部修改或用 <code>setCode</code> 写整份代码。</span></li>
+          <li><b>选音</b><span><code>searchSamples</code> 按声部和听感向选音模型请求候选。</span></li>
+          <li><b>交付</b><span><code>validate</code> 校验草稿。<code>commit</code> 结束创作循环，运行器检查基线后再保存。</span></li>
+        </ul>
+      </article>
+
+      <article class="mode-card codex">
+        <div class="mode-head">
+          <h3>Codex Agent</h3>
+          <span class="badge">本机 / 云端</span>
+        </div>
+        <div class="flow-strip" aria-label="Codex Agent 的创作路径">
+          <span>/router</span><em>→</em>
+          <span>/turn</span><em>→</em>
+          <span>/accept</span><em>→</em>
+          <span>completed</span>
+        </div>
+        <div class="flow-note">
+          <p>Router 是对话 Agent 的角色名，<code>/router</code> 是调用它的接口路径。</p>
+          <p>图中前三项是 HTTP POST 接口，开头的 <code>/</code> 表示从服务根路径算起，本机代理下会发起 <code>POST /api/local/codex/router</code>。</p>
+          <p><code>completed</code> 是 <code>/turn</code> 响应流里的事件，表示服务已保存本轮，因此不带前导 <code>/</code>。</p>
+        </div>
+        <ul class="kv">
+          <li><b>入口</b><span>管理员从 <code>/console</code> 进入 <code>/?agent=codex</code>。</span></li>
+          <li><b>对话</b><span>对话 Agent 在本轮临时线程里调用 <code>DeepSeek</code>。浏览器调用 <code>/router</code> 时用 <a href="#router-phases"><code>phase</code> 参数</a> 指定阶段，只有派单创作才调用 <code>/turn</code>。</span></li>
+          <li><b>创作</b><span>Codex App Server 在会话的独立 Git 工作区里续用作品线程，通过 Nova MCP 查询、写谱和校验。</span></li>
+          <li><b>选音</b><span>创作 Agent 可以在写谱时并行委派只读的选音助手（Sound Picker），再为声部绑定音色。</span></li>
+          <li><b>交付</b><span>浏览器核对候选后调用 <code>/accept</code> 确认接收。音乐版本写入与播放另行确认，详见第 03 节 <a href="#sequence">时序图</a>。</span></li>
+        </ul>
+      </article>
+    </div>
+
+    <dl class="environment">
+      <div><dt>本机 Codex Agent</dt><dd>开发环境使用回环地址（如 <code>localhost</code>）时，应用自动连接本机的会话服务。</dd></div>
+      <div><dt>云端 Codex Agent</dt><dd>生产构建启用 <code>VITE_CODEX_CLOUD=1</code> 后，工作区运行在 Vercel Sandbox。</dd></div>
+      <div><dt>创作和选音模型</dt><dd>两种环境都可使用 OpenAI 或 DeepSeek。会话首次创作时绑定设置，修改默认值适用于新会话。</dd></div>
+    </dl>
+
+    <article id="router-phases" class="router-phases">
+      <h3>浏览器怎么决定用哪个 <code>phase</code>？</h3>
+      <p>浏览器向 Codex 会话服务发起 <code>POST /router</code> 时，根据当前流程与收到的事件在 JSON 请求体里指定 <code>phase</code> 字段，例如 <code>"phase": "progress"</code>。下列三个值对应同一接口的不同阶段。</p>
+      <dl>
+        <div><dt><code>decision</code></dt><dd>用户发来消息时，浏览器请求 Router 判断意图，决定直接回答、只读查询或派单创作。</dd></div>
+        <div><dt><code>progress</code></dt><dd>浏览器把工具或创作事件分批交给 Router 生成进度文案。一轮中可以跳过这个阶段，也可以调用多次。</dd></div>
+        <div><dt><code>delivery</code></dt><dd>浏览器拿到回复草稿、查询结果或创作的保存与播放回执后，请 Router 组织最终回复。</dd></div>
+      </dl>
+      <p>用户问“你能帮我做什么？”时，浏览器可以从 <code>decision</code> 直接进入 <code>delivery</code>，跳过 <code>/turn</code>。</p>
+      <p>查资料时还可能看到两个辅助请求。浏览器用 <code>readResult</code> 回传工具读取结果，用 <code>research</code> 存取资料记录。它们也通过 <code>/router</code> 的 <code>phase</code> 字段区分。</p>
+    </article>
+  </section>
+
+  <!-- Section 3 -->
+  <section id="sequence">
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <h2>从一句改曲要求到最终回复</h2>
+      <span class="sec-tag">CODEX AGENT</span>
+    </div>
+
+    <p class="seq-intro">以“只给副歌加一条贝斯，鼓和速度不变”为例。浏览器在判断意图、展示进度和生成最终回复时调用同一个 <code>/router</code> 接口。括号里是请求体的 <a href="#router-phases"><code>phase</code> 值</a>，其中 <code>progress</code> 可以跳过，也可以多次调用。</p>
+    <div class="seq-wrap">
+      <svg class="diagram-svg" viewBox="0 0 960 544" role="img" aria-hidden="true">
+        <defs>
+          <marker id="s-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M1 1 L9 5 L1 9 z" fill="#c54222"/>
+          </marker>
+          <marker id="s-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M1 1 L9 5 L1 9 z" fill="#1d5d66"/>
+          </marker>
+          <marker id="s-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M1 1 L9 5 L1 9 z" fill="#1a1816"/>
+          </marker>
+        </defs>
+
+        <!-- Swimlane headers -->
+        <g font-family="var(--sans)" font-size="15" font-weight="700">
+          <rect x="40" y="10" width="180" height="34" rx="4" fill="#f3eee5" stroke="#1a1816"/>
+          <text x="130" y="32" text-anchor="middle">工作室 · 浏览器</text>
+
+          <rect x="390" y="10" width="180" height="34" rx="4" fill="#f8e6e0" stroke="#c54222"/>
+          <text x="480" y="32" text-anchor="middle">Codex 会话服务</text>
+
+          <rect x="740" y="10" width="180" height="34" rx="4" fill="#e2eff0" stroke="#1d5d66"/>
+          <text x="830" y="32" text-anchor="middle">播放引擎 · 浏览器</text>
+        </g>
+
+        <!-- Lifelines -->
+        <line x1="130" y1="44" x2="130" y2="532" stroke="#d5cdc0" stroke-dasharray="4 4"/>
+        <line x1="480" y1="44" x2="480" y2="532" stroke="#d5cdc0" stroke-dasharray="4 4"/>
+        <line x1="830" y1="44" x2="830" y2="532" stroke="#d5cdc0" stroke-dasharray="4 4"/>
+
+        <g class="sequence-steps">
+          <line x1="130" y1="82" x2="472" y2="82" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="75" text-anchor="middle" class="edge-lbl active-red">01  POST /router (decision)</text>
+          <text x="505" y="79" class="sequence-asides">Router 判断意图，决定派单创作</text>
+
+          <line x1="130" y1="122" x2="472" y2="122" stroke="#1a1816" stroke-width="1.8" marker-end="url(#s-ink)"/>
+          <text x="305" y="115" text-anchor="middle" class="edge-lbl active-ink">02  POST /turn</text>
+          <text x="505" y="119" class="sequence-asides">启动创作 Agent，打开 NDJSON 事件流</text>
+
+          <line x1="480" y1="162" x2="138" y2="162" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="155" text-anchor="middle" class="edge-lbl active-teal">03  activity</text>
+          <text x="505" y="159" class="sequence-asides">浏览器持续接收创作事件</text>
+
+          <line x1="130" y1="202" x2="472" y2="202" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="195" text-anchor="middle" class="edge-lbl active-red">04  POST /router (progress)</text>
+          <text x="505" y="199" class="sequence-asides">按批生成进度文案，可多次调用或跳过</text>
+
+          <line x1="480" y1="242" x2="138" y2="242" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="235" text-anchor="middle" class="edge-lbl active-teal">05  返回进度文案</text>
+          <text x="505" y="239" class="sequence-asides">工作室显示进度，/turn 流仍在继续</text>
+
+          <line x1="480" y1="282" x2="138" y2="282" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="275" text-anchor="middle" class="edge-lbl active-teal">06  candidate</text>
+          <text x="505" y="279" class="sequence-asides">浏览器核对候选的会话、消息与起始版本</text>
+
+          <line x1="130" y1="322" x2="472" y2="322" stroke="#1a1816" stroke-width="1.8" marker-end="url(#s-ink)"/>
+          <text x="305" y="315" text-anchor="middle" class="edge-lbl active-ink">07  POST /accept</text>
+          <text x="505" y="319" class="sequence-asides">确认接收候选，继续等 /turn 返回结果</text>
+
+          <line x1="480" y1="362" x2="138" y2="362" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="355" text-anchor="middle" class="edge-lbl active-teal">08  completed</text>
+          <text x="505" y="359" class="sequence-asides">服务已保存本轮，/turn 流返回此事件</text>
+
+          <line x1="130" y1="402" x2="822" y2="402" stroke="#1d5d66" stroke-width="1.8" marker-end="url(#s-teal)"/>
+          <text x="480" y="395" text-anchor="middle" class="edge-lbl active-teal">09  changed 为真且基线复核通过，浏览器保存修订与乐谱，再尝试播放</text>
+
+          <line x1="830" y1="442" x2="138" y2="442" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="480" y="435" text-anchor="middle" class="edge-lbl active-teal">10  按 revisionId 记录实际播放结果</text>
+
+          <line x1="130" y1="482" x2="472" y2="482" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="475" text-anchor="middle" class="edge-lbl active-red">11  POST /router (delivery)</text>
+          <text x="505" y="479" class="sequence-asides">Router 根据保存与播放回执组织回复</text>
+
+          <line x1="480" y1="522" x2="138" y2="522" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="515" text-anchor="middle" class="edge-lbl active-teal">12  返回最终回复</text>
+          <text x="505" y="519" class="sequence-asides">浏览器在工作室里显示回复</text>
+        </g>
+      </svg>
+
+      <ol class="sequence-list">
+
+        <li class="router-call">浏览器向服务端发送 <code>POST /router (decision)</code>，Router 判断意图并决定派单创作。</li>
+        <li>浏览器发起 <code>POST /turn</code> 启动创作 Agent，并持续读取服务端返回的 NDJSON 事件流。</li>
+        <li>服务端持续返回 <code>activity</code> 事件，报告创作进展。</li>
+        <li class="router-call">浏览器分批整理事件，调用 <code>POST /router (progress)</code> 生成进度文案。这个请求可以跳过，也可以重复。</li>
+        <li>工作室显示 Router 返回的进度文案。此时 <code>/turn</code> 仍在传回创作事件。</li>
+        <li>收到 <code>candidate</code> 候选结果后，浏览器核对会话、消息和起始版本。</li>
+        <li>核对通过后，浏览器单独发送 <code>POST /accept</code> 确认接收候选，继续等待原请求的结果。</li>
+        <li>服务端保存本轮记录后，通过原 <code>/turn</code> 响应流返回 <code>completed</code>。只有 <code>changed</code> 为真才继续写入修订。</li>
+        <li>浏览器复核版本基线，保存音乐修订与乐谱，随后在当前会话尝试播放。</li>
+        <li>浏览器按 <code>revisionId</code> 记录实际播放结果。</li>
+        <li class="router-call">浏览器调用 <code>POST /router (delivery)</code>，请 Router 根据保存与播放回执组织最终回复。</li>
+        <li>Router 返回最终回复，浏览器在工作室里显示给用户。</li>
+      </ol>
+
+      <div class="seq-notes">
+        <div class="note-box">
+          <h3>等待期间改了作品</h3>
+          浏览器在接收前和写入前都会检查起始版本。如果内容已经变化，保留用户的修改，避免用旧草稿覆盖。
+        </div>
+        <div class="note-box">
+          <h3>中途断开连接</h3>
+          接收结果不明时，用 <code>/status</code> 核对消息和轮次标识。确认是同一轮后，才能用 <code>/rewind</code> 回退。
+        </div>
+        <div class="note-box warn">
+          <h3>保存成功也可能播放失败</h3>
+          两种 Agent 都由浏览器通过 Strudel 和 WebAudio 播放。
+          <dl class="receipt">
+            <div><dt>已播放</dt><dd>played</dd></div>
+            <div><dt>播放失败</dt><dd>failed</dd></div>
+            <div><dt>未尝试</dt><dd>not_attempted</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4 -->
+  <section id="roadmap">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <h2>按问题查源码</h2>
+      <span class="sec-tag">SOURCE INDEX</span>
+    </div>
+
+    <p class="index-note">路径从仓库根目录算起。在仓库内打开本文档，可以直接跳到对应文件。</p>
+    <table class="map-table" aria-label="架构问题与源码位置">
+      <thead>
+        <tr>
+          <th scope="col">问题</th>
+          <th scope="col">源码位置</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>如何判断执行方式和本机、云端环境？</td>
+          <td><a class="mono" href="../../src/lib/codex-mode.ts">src/lib/codex-mode.ts</a></td>
+        </tr>
+        <tr>
+          <td>哪里检查编辑器基线、写入修订并更新播放回执？</td>
+          <td><a class="mono" href="../../src/hooks/useAgentRunner.ts">src/hooks/useAgentRunner.ts</a></td>
+        </tr>
+        <tr>
+          <td>两种执行方式在哪里共用 <code>runConversationTurn</code>？</td>
+          <td><a class="mono" href="../../src/services/llm.ts">src/services/llm.ts</a></td>
+        </tr>
+        <tr>
+          <td>内置 Agent 的 Router 如何判断意图与派单？</td>
+          <td><a class="mono" href="../../src/agent/router.ts">src/agent/router.ts</a></td>
+        </tr>
+        <tr>
+          <td>内置 Agent 如何循环调用创作工具？</td>
+          <td><a class="mono" href="../../src/agent/loop.ts">src/agent/loop.ts</a></td>
+        </tr>
+        <tr>
+          <td>Codex Agent 在哪里发送 <code>/router</code> 请求、解析决策？</td>
+          <td><a class="mono" href="../../src/services/codex-router.ts">src/services/codex-router.ts</a></td>
+        </tr>
+        <tr>
+          <td>Codex Agent 如何在本轮复用对话线程？</td>
+          <td><a class="mono" href="../../server/codex/native-router.ts">server/codex/native-router.ts</a></td>
+        </tr>
+        <tr>
+          <td>谁读取候选、确认接收并处理断流？</td>
+          <td><a class="mono" href="../../src/services/codex-client.ts">src/services/codex-client.ts</a></td>
+        </tr>
+        <tr>
+          <td>服务端如何管理会话、接受候选或回退？</td>
+          <td><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a></td>
+        </tr>
+        <tr>
+          <td>如何启动 Codex App Server 并恢复作品线程？</td>
+          <td><a class="mono" href="../../server/codex/runtime.ts">server/codex/runtime.ts</a></td>
+        </tr>
+        <tr>
+          <td>Nova MCP 的音乐工具如何执行写谱和校验操作？</td>
+          <td><a class="mono" href="../../server/codex/music-tools.ts">server/codex/music-tools.ts</a></td>
+        </tr>
+        <tr>
+          <td>联网开关如何限制搜索与链接读取？</td>
+          <td><a class="mono" href="../../src/services/web-reader.ts">src/services/web-reader.ts</a><br><a class="mono" href="../../src/services/codex-research.ts">src/services/codex-research.ts</a></td>
+        </tr>
+        <tr>
+          <td>语音在哪里转成可编辑文字？</td>
+          <td><a class="mono" href="../../src/hooks/useDeepSeekSpeech.ts">src/hooks/useDeepSeekSpeech.ts</a><br><a class="mono" href="../../src/services/deepseek-asr.ts">src/services/deepseek-asr.ts</a><br><a class="mono" href="../../src/components/conversation/ChatInput.tsx">src/components/conversation/ChatInput.tsx</a></td>
+        </tr>
+        <tr>
+          <td>哼唱如何转写？Codex 如何接收录音或报告？</td>
+          <td><a class="mono" href="../../src/services/humming-reader.ts">src/services/humming-reader.ts</a><br><a class="mono" href="../../src/services/codex-materials.ts">src/services/codex-materials.ts</a><br><a class="mono" href="../../server/codex/materials.ts">server/codex/materials.ts</a><br><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a></td>
+        </tr>
+        <tr>
+          <td>浏览器如何通过 Strudel 播放代码？</td>
+          <td><a class="mono" href="../../src/services/strudel.ts">src/services/strudel.ts</a></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="deep-read">
+      <strong>深入阅读</strong>
+      <a href="router-session-architecture.zh.md">内置 Agent 工作流</a>
+      <a href="../../server/codex/README.md">Codex Agent 服务与配置</a>
+      <a href="score-code-sync.zh.md">乐谱与代码同步</a>
+    </div>
+  </section>
+
+  <footer>
+    <span>oddeNova · Agent 架构</span>
+    <a href="#top">回到页首 ↑</a>
+  </footer>
+</main>
+
+<script>
+// These examples only update this document. No studio session, microphone or network is used.
+(function(){
+  const root = document.getElementById('modes');
+  const find = selector => root.querySelector(selector);
+  const figures = [...root.querySelectorAll('.architecture')];
+  const atlas = find('.atlas');
+  const net = find('#net-setting');
+  const model = find('#hum-model');
+  const guide = find('.step-explanation');
+  const back = find('[data-move="back"]');
+  const next = find('[data-move="next"]');
+  let codex = false;
+  let path = 'all';
+  let point = '';
+  let step = 0;
+
+  function explain(){
+    return {
+      chat: '工作室是两种 Agent 共用的界面。输入文字或带上素材，点发送才开始一轮对话。',
+      router: codex
+        ? '浏览器调用 /router。DeepSeek 在本轮对话线程里判断该直接回答、查作品，还是请创作 Agent 动手。'
+        : '浏览器运行 Router。它能直接回答，也能用 inspectSession 只读查询。只有 executeSession 会启动创作。',
+      bridge: codex
+        ? '浏览器把简报交给 /turn，接收创作事件，核对候选后发 /accept，再把保存和播放结果交给 /router。'
+        : '浏览器把原话、简报、起始版本和素材交给创作循环。收到候选后，它先确认作品没有被改动。',
+      session: codex
+        ? 'Codex App Server 在会话的 Git 工作区续用作品线程，通过 Nova MCP 读谱、编曲和校验。'
+        : '浏览器里的 runAgentLoop 按配置调用创作模型，反复使用工具修改草稿，直到 commit 交回候选。',
+      voice: '用语音说出要求，例如“把副歌的鼓点放轻一点”。浏览器用 MediaRecorder 录下人声。',
+      asr: '选择 DeepSeek 且有自己的密钥时，浏览器直连语音识别服务。其他情况走 /api/official/v1/tools/asr 代理。识别出的文字先留在输入框。',
+      hum: '浏览器将录音保存在本机，供这次或以后的消息引用。分析时可将录音交给音频模型补充风格信息。',
+      take: '录音带着编号和时长作为音乐附件随消息提交。可以指明用哪一段，以及要分析还是写进作品。',
+      progress: codex
+        ? '浏览器把创作事件分批交给 /router，设置 phase 为 progress。一轮可以有多条进度，也可以没有。'
+        : '浏览器收到工具和创作事件后，可以请 Router 把正在做的事写成进度说明。',
+      reply: codex
+        ? '浏览器用 /router 的 delivery 阶段生成回复。如果改了作品，就分别说明版本是否保存、播放是否成功。'
+        : 'Router 根据回答草稿、查询结果或作品的保存与播放回执，组织给用户的最终回复。',
+      persona: '角色设定影响对话 Agent 怎样跟用户说话。是否启动创作，由它根据本轮请求决定。',
+      knowledge: codex
+        ? '创作 Agent 可在工作区查阅只读音乐资料，按需了解风格、编曲和音色。'
+        : '创作模型可以参考编曲知识和风格卡，安排段落、声部和节奏。',
+      syntax: codex
+        ? '工作区提供写谱规范。创作 Agent 用 Nova MCP 的音乐工具把谱面变成音轨。'
+        : '创作模型参考 Strudel 语法资料。遇到不确定的函数，可以用 strudelDocs 查用法。',
+      web: codex
+        ? '打开联网后，Codex 可按需调用原生 web_search。已有资料足够时可复用来源，不必重复搜索。'
+        : '打开联网后，Router 和创作 Agent 可以按需调用 webSearch，经 /api/official/v1/tools/web-reader 取得搜索结果。',
+      page: '读网页会取回正文和图片引用。关闭搜索时，仍可尝试读取本条消息里明确给出的公开网址。',
+      image: '按需识别附件或获准读取的网页图片，例如图里的乐谱。能否直接接收图片还取决于创作模型。',
+      hear: codex
+        ? 'DeepSeek 创作时按需取得转写报告。支持音频的 OpenAI 模型可收到本轮原音和波形估计。选“哼唱”可切换模型。'
+        : 'readHumming 按编号取录音。浏览器测量波形，转写模型估算音高、时值和停顿。已有报告可复用。',
+      save: codex
+        ? '服务端返回 completed 后，浏览器再次确认起始版本仍匹配。作品确有变化才写入新的音乐版本。'
+        : 'commit 交回候选。浏览器核对编辑器里的起始版本，确认没有冲突且作品有变化后再保存。',
+      play: '工作室用 Strudel 和 Web Audio 尝试播放，记录本次结果。即使播放失败，已保存的版本仍会保留。',
+      picker: codex
+        ? '创作 Agent 可以边写谱边委派只读的选音助手查找音色，最后自己决定用哪一个。'
+        : '创作 Agent 用 searchSamples 描述声部和听感，由选音模型返回候选音色。',
+      edit: codex
+        ? '创作 Agent 通过 Nova MCP 读取当前作品、写谱、调音色和混音。支持试听的模型还可以听草稿片段。'
+        : 'writeScore 负责写谱。需要直接改代码时，可用 editCode 局部修改或用 setCode 写入整份代码。',
+      form: '先确定要改哪一段、哪些乐器负责哪一声部。例如只给副歌加贝斯，保留鼓和速度。',
+      score: '用 ABC 乐谱记录有音高的声部，用鼓谱记录打击乐。局部改曲也可以直接编辑已有内容。',
+      tracks: '程序将乐谱转换为 Strudel 音轨，创作 Agent 再为声部选择音色、安排演奏。',
+      check: '检查草稿能否正确执行，发现问题可以继续修改。通过校验后才能进入候选确认和保存流程。'
+    }[point];
+  }
+
+  // Each step names the highlighted nodes, the action and what crosses the boundary.
+  function steps(){
+    const deliver = ['bridge router reply chat', '回复用户', codex
+      ? '浏览器把保存和播放回执交给 /router（delivery），对话 Agent 据此说明结果。'
+      : '对话 Agent 根据回执说明副歌改了什么、是否已保存、有没有成功播放。'];
+    if (path === 'edit') return [
+      ['chat router', '提出修改', codex
+        ? '“只给副歌加贝斯，鼓和速度不变。”浏览器调用 /router（decision）判断意图。'
+        : '“只给副歌加贝斯，鼓和速度不变。”对话 Agent 判断这次要修改作品。'],
+      ['router bridge session', '交给创作 Agent', codex
+        ? '对话 Agent 给出创作简报，浏览器才调用 /turn，在本机或云端的工作区启动创作。'
+        : '对话 Agent 用 executeSession 给出简报。浏览器把要求和当前作品交给 runAgentLoop。'],
+      ['session picker edit', '写谱、选音', '创作 Agent 编辑副歌贝斯，可以请选音助手找合适的音色。鼓和速度保持原样。'],
+      ['session bridge router progress', '报告进度', codex
+        ? '/turn 持续返回事件。浏览器按需调用 /router（progress）生成进度说明，这一步可重复或跳过。'
+        : '浏览器根据工具事件展示进度。写谱和选音可以继续进行。'],
+      ['session check bridge', '接收候选', codex
+        ? '收到 candidate 后，浏览器确认起始版本没变，发 /accept。原来的 /turn 流随后返回 completed。'
+        : '创作 Agent 校验草稿后用 commit 交回候选，浏览器检查用户有没有同时修改作品。'],
+      ['bridge save play', '保存并尝试播放', '浏览器确认作品确有变化且没有冲突，保存音乐版本，再用 Strudel 尝试播放。两项结果分别记录。'],
+      deliver
+    ];
+    if (path === 'web'){
+      const search = net.value === 'on';
+      const link = net.value === 'link';
+      return [
+        ['chat router', '看本轮权限', link
+          ? '“帮我读一下这篇文章里的节奏说明。”这条消息附了一个公开网址，联网搜索已关闭。'
+          : '“帮我查一下 Bossa Nova 的常见节奏，先别改曲子。”浏览器在发送时读取联网开关。'],
+        ...(search ? [
+          ['router web', '按需搜索', codex
+            ? '浏览器把联网权限交给会话服务。已有资料不够时，Codex 可调用原生 web_search 找来源。'
+            : '已有资料不够时，对话 Agent 可以调用 webSearch，经 web-reader 查找来源。'],
+          ['router page image', '核对来源', '根据需要读网页正文或识别图里的乐谱。已有来源可以复用，打开联网也不要求每次都重新搜索。']
+        ] : link ? [
+          ['router page', '只读给定链接', '不发起新搜索。服务会检查网址及每次重定向，只尝试读取本条消息明确给出的公开地址。']
+        ] : [
+          ['router', '不发起搜索', '搜索已关闭，本条消息也没有链接。对话 Agent 仍能读已有资料和附件，资料不足时可以请用户提供来源。']
+        ]),
+        ['router reply chat', '只回答问题', search || link
+          ? '对话 Agent 根据实际读到的来源回答。只查资料不会启动创作，也不会新增音乐版本。'
+          : '回复会说明没有做新搜索。创作 Agent 没有收到修改任务，作品保持原样。']
+      ];
+    }
+    if (path === 'hum') return [
+      ['hum take', '录下旋律', '用哼唱入口录一段旋律。工作室保留这段录音，把编号和时长放在音乐附件里。'],
+      ['take chat router', '带着附件发送', '“把刚哼的旋律写进副歌，保留中间的停顿。”如果只问哼了什么，对话 Agent 可以读取后直接回答。'],
+      ['router bridge session', '转交创作任务', codex
+        ? '用户明确要求写入，浏览器把创作简报交给 /turn。下一步收到什么，取决于创作模型。'
+        : '对话 Agent 将简报和素材引用交给创作 Agent。它可以按录音编号取需要的那一段。'],
+      codex && model.value === 'openai'
+        ? ['take bridge session', '录音 → 创作模型', '浏览器把本轮录音转为单声道 WAV，随 /turn 提交。会话服务附上从波形估算的音高、时值与停顿，供音频模型参考。']
+        : ['hear session', '转写报告 → 创作模型', codex
+          ? 'DeepSeek 创作线程用 readHumming 请求浏览器读取或复用转写。浏览器通过 /humming 回传文字报告，原音不进入这个创作线程。'
+          : 'readHumming 先找已有的转写。需要新转写时，浏览器测量波形，转写模型据此估计音高、时值和停顿。'],
+      ['session score tracks', '写进副歌', '创作 Agent 参考旋律写谱，生成 Strudel 音轨。只有校验并确认有实际改动后，才会保存新版本。']
+    ];
+    if (path === 'voice') return [
+      ['voice asr', '说出要求', '在语音输入里说“把副歌的鼓点放轻一点”。浏览器录下人声，交给 DeepSeek ASR 转为文字。'],
+      ['asr chat', '核对文字', '识别结果追加到输入框。现在可以改字或删除，对话 Agent 还没有收到消息。'],
+      ['chat router', '确认发送', codex
+        ? '点击发送后，浏览器用 /router（decision）提交文字。这段人声不会作为哼唱附件传给创作 Agent。'
+        : '点击发送后，文字和键盘输入走同一条路径。对话 Agent 收到修改要求，不会把人声当作旋律。'],
+      ['router bridge session', '按文字改曲', '用户要求调整鼓点，对话 Agent 才交给创作 Agent 处理。后面的保存与播放过程可在“改曲”里查看。']
+    ];
+    return [];
+  }
+
+  function render(){
+    const frames = steps();
+    step = Math.min(step, Math.max(0, frames.length - 1));
+    const frame = point ? null : frames[step];
+    const route = frame ? frame[0].split(' ') : point ? [point] : [];
+    const active = new Set(route);
+    const engine = codex ? 'codex' : 'builtin';
+    const figure = find('#' + engine + '-architecture');
+    figures.forEach(el => el.classList.toggle('shown', el === figure));
+    root.querySelectorAll('[data-engine]').forEach(el =>
+      el.setAttribute('aria-pressed', String(el.dataset.engine === engine)));
+    root.querySelectorAll('[data-path]').forEach(el =>
+      el.setAttribute('aria-pressed', String(el.dataset.path === path)));
+    figure.querySelectorAll('[data-point]').forEach(el => {
+      const name = el.dataset.point;
+      el.classList.toggle('lit', active.has(name));
+      el.classList.toggle('faded', active.size > 0 && !active.has(name));
+      el.setAttribute('aria-pressed', String(point === name));
+    });
+    figure.querySelectorAll('[data-link]').forEach(el => {
+      const keys = el.dataset.link.split(' ');
+      const lit = point ? keys.includes(point) : active.has(keys[0]) && keys.slice(1).some(k => active.has(k));
+      el.classList.toggle('lit', lit);
+      el.classList.toggle('faded', active.size > 0 && !lit);
+      if (el.classList.contains('exchange')){
+        const forward = route.indexOf(keys[0]) < route.indexOf(keys[1]);
+        el.firstElementChild.classList.toggle('faded', Boolean(frame && lit && !forward));
+        el.lastElementChild.classList.toggle('faded', Boolean(frame && lit && forward));
+      }
+    });
+
+    net.parentElement.hidden = path !== 'web';
+    model.parentElement.hidden = !(codex && path === 'hum');
+    find('.atlas-tip').hidden = !net.parentElement.hidden || !model.parentElement.hidden;
+    find('.map-key').hidden = active.size > 0;
+    guide.hidden = !active.size;
+    guide.querySelector('strong').textContent = frame ? frame[1] : point
+      ? figure.querySelector('[data-point="' + point + '"]').firstChild.textContent : '';
+    guide.querySelector('span').textContent = frame ? frame[2] : point ? explain() : '';
+    const reset = find('[data-move="reset"]');
+    reset.hidden = !point;
+    reset.textContent = frames.length ? '继续演示' : '返回总览';
+    find('.step-controls').hidden = !frame;
+    back.disabled = step === 0;
+    next.textContent = step + 1 === frames.length ? '返回总览' : '下一步';
+    find('.step-count').textContent = (step + 1) + ' / ' + frames.length;
+  }
+
+  function choose(name){
+    path = name;
+    step = 0;
+    point = '';
+    render();
+  }
+
+  function syncHash(){
+    const hash = window.location.hash;
+    if (hash === '#codex-architecture' || hash === '#builtin-architecture'){
+      codex = hash === '#codex-architecture';
+    }
+    render();
+  }
+
+  root.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const { engine, path: selected, point: node, move } = button.dataset;
+    if (engine){
+      codex = engine === 'codex';
+      render();
+      // Keep links from the Markdown guide usable when opened from disk as well as over HTTP.
+      const hash = '#' + engine + '-architecture';
+      try { window.history.replaceState(null, '', hash); }
+      catch { window.location.hash = hash; }
+    } else if (selected) choose(selected);
+    else if (node){
+      point = point === node ? '' : node;
+      render();
+    } else if (move === 'reset'){
+      const source = find('.shown [data-point="' + point + '"]');
+      point = '';
+      render();
+      source.focus({preventScroll:true});
+    } else if (move === 'next' && step + 1 === steps().length){
+      choose('all');
+      find('[data-path="all"]').focus({preventScroll:true});
+    } else if (move){
+      step += move === 'next' ? 1 : -1;
+      render();
+    }
+  });
+  root.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (point) find('[data-move="reset"]').click();
+    else choose('all');
+  });
+  net.addEventListener('change', () => choose('web'));
+  model.addEventListener('change', render);
+  window.addEventListener('hashchange', syncHash);
+  syncHash();
+  atlas.classList.add('interactive');
+  root.querySelectorAll('.engines, .atlas-toolbar, .atlas-guide').forEach(el => el.hidden = false);
+})();
+</script>
+
+<script>
+(function(){
+  const SCENARIOS = {
+    direct: {
+      cls: 'active-ink',
+      marker: 'url(#arr-ink)',
+      nodes: ['n-studio', 'n-router', 'n-direct'],
+      edges: ['e-in', 'e-direct', 'e-ret-direct', 'e-out'],
+      labels: ['l-in', 'l-direct', 'l-out'],
+    },
+    inspect: {
+      cls: 'active-teal',
+      marker: 'url(#arr-teal)',
+      nodes: ['n-studio', 'n-router', 'n-inspect'],
+      edges: ['e-in', 'e-inspect', 'e-ret-inspect', 'e-out'],
+      labels: ['l-in', 'l-inspect', 'l-out'],
+    },
+    execute: {
+      cls: 'active-red',
+      marker: 'url(#arr-red)',
+      nodes: ['n-studio', 'n-router', 'n-exec', 'n-picker'],
+      edges: ['e-in', 'e-exec', 'e-picker', 'e-ret-exec', 'e-out'],
+      labels: ['l-in', 'l-exec', 'l-picker', 'l-ret', 'l-out'],
+    }
+  };
+
+  const trace = document.getElementById('trace');
+  const buttons = trace.querySelectorAll('.prompt-btn');
+  const elements = trace.querySelectorAll('.node, .edge, .edge-lbl');
+  const descriptions = trace.querySelectorAll('[data-route]');
+
+  function apply(mode){
+    const s = SCENARIOS[mode] || SCENARIOS.execute;
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+
+    trace.dataset.mode = mode;
+    descriptions.forEach(el => el.toggleAttribute('data-inactive', el.dataset.route !== mode));
+    const active = new Set([...s.nodes, ...s.edges, ...s.labels]);
+    elements.forEach(el => {
+      const on = active.has(el.id);
+      el.classList.remove('dim', 'active-ink', 'active-teal', 'active-red');
+      el.classList.add(on ? s.cls : 'dim');
+      if (!el.classList.contains('edge')) return;
+      const marker = on ? s.marker : 'url(#arr-muted)';
+      el.setAttribute('marker-end', marker);
+      if (el.id === 'e-picker') el.setAttribute('marker-start', marker);
+    });
+  }
+
+  buttons.forEach(b => b.addEventListener('click', () => apply(b.dataset.mode)));
+  apply('execute');
+  trace.querySelector('.prompt-bar').hidden = false;
+  trace.querySelector('.hint').hidden = false;
+  const print = document.querySelector('.btn-print');
+  print.hidden = false;
+  print.addEventListener('click', () => window.print());
+})();
+</script>
+</body>
+</html>

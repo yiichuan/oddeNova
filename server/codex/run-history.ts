@@ -1,22 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import type { StudioActivity } from '../../src/lib/codex-progress';
-import type { StudioAgent, StudioMetrics, StudioRun } from '../../shared/studio-agent';
+import type { CodexActivity } from '../../src/lib/codex-progress';
+import type { CodexAgentConfig, CodexMetrics, CodexRun } from '../../shared/codex-agent';
 
 // One music daemon owns a workspace root. Keep this outside song folders and
 // their rollback ledgers so history never becomes part of a client receipt.
 export class RunHistory {
   private file: string;
-  private active = new Map<string, StudioRun>();
+  private active = new Map<string, CodexRun>();
   private writes = Promise.resolve();
 
   constructor(root: string) {
+    // Keep previously recorded Codex Agent runs in the same file.
     this.file = join(root, '.studio-runs.json');
   }
 
-  start(dir: string, title: string | undefined, agent: StudioAgent, model?: string) {
-    const run: StudioRun = {
+  start(dir: string, title: string | undefined, agent: CodexAgentConfig, model?: string) {
+    const run: CodexRun = {
       id: randomUUID(), workspace: basename(dir), title: title?.trim().slice(0, 100) || undefined,
       startedAt: Date.now(), status: 'running', engine: agent.engine,
       provider: 'model' in agent ? 'deepseek' : 'openai',
@@ -27,7 +28,7 @@ export class RunHistory {
     return run;
   }
 
-  private async saved(): Promise<StudioRun[]> {
+  private async saved(): Promise<CodexRun[]> {
     try {
       return JSON.parse(await readFile(this.file, 'utf8'));
     } catch (error) {
@@ -36,7 +37,7 @@ export class RunHistory {
     }
   }
 
-  finish(run: StudioRun, status: Exclude<StudioRun['status'], 'running'>) {
+  finish(run: CodexRun, status: Exclude<CodexRun['status'], 'running'>) {
     run.status = status;
     run.endedAt = Date.now();
     this.active.delete(run.id);
@@ -45,7 +46,7 @@ export class RunHistory {
       const tmp = this.file + '.' + randomUUID();
       await writeFile(tmp, JSON.stringify(records), { flag: 'wx', mode: 0o600 });
       await rename(tmp, this.file);
-    }).catch(() => { console.warn('Could not save studio run history'); });
+    }).catch(() => { console.warn('Could not save Codex Agent run history'); });
     return this.writes;
   }
 
@@ -63,10 +64,10 @@ export class RunHistory {
 
 // Per-run aggregates only. Never persist catalog rows, generated notes or agent messages.
 export function runMetrics() {
-  const data: StudioMetrics = { waitMs: 0, queries: 0, repeated: 0, lookupChars: 0, mainLookupChars: 0,
+  const data: CodexMetrics = { waitMs: 0, queries: 0, repeated: 0, lookupChars: 0, mainLookupChars: 0,
     resolved: 0, adopted: 0, scores: 0, mixes: 0, listeningClips: 0 };
   const waits = new Map<string, number>();
-  return (start: number, event: StudioActivity | { type: 'scoreWritten' } | { type: 'draft' }) => {
+  return (start: number, event: CodexActivity | { type: 'scoreWritten' } | { type: 'draft' }) => {
     const elapsed = Date.now() - start;
     if (event.type === 'draft') {
       data.firstDraftMs ??= elapsed;

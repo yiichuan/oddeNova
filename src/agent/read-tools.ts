@@ -1,4 +1,4 @@
-import { researchTool } from '../../shared/studio-research';
+import { researchTool } from '../../shared/codex-research';
 import { searchDomains } from '../../shared/web-reader';
 import type { LLMCaller } from './loop';
 import { PIECE_READ_TOOLS, type PieceReadTool } from './piece-query';

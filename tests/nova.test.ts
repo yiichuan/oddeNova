@@ -23,7 +23,7 @@ async function writeScore(abc?: string, drums?: string) {
   return { code, result, ...turn.view(code) };
 }
 
-describe('studio MCP music tools', () => {
+describe('Codex Agent MCP music tools', () => {
   it('writes both notations independently and together', async () => {
     expect((await writeScore(abc)).scored).toEqual(['KEYS']);
     await expect(writeScore(undefined, grid)).rejects.toThrow(/Q:/);

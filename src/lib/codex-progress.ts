@@ -6,7 +6,7 @@ export type HummingWaveformEvent = {
   takes: import('../types/humming').HummingWaveformEstimate[];
 };
 
-export type StudioActivity = {
+export type CodexActivity = {
   type: 'activity';
   kind: string;
   stage: 'started' | 'completed';

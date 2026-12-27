@@ -124,20 +124,14 @@ npm run dev
 
 ## 工作原理
 
-你输入的每一条文字都会触发一个 AI Agent 推理循环：
+在工作室（Studio）里，**对话 Agent（Router）** 处理每条消息。它可以直接回答、查阅作品，或把写曲和修改任务交给**创作 Agent（Session Agent）**。需要挑选音色时，选音助手（Sound Picker）提供候选。作品通过校验并保存后，由浏览器使用 Strudel 和 WebAudio 播放。
 
-```
-用户文字输入
-    ↓
-AI Agent（多轮工具调用循环，最多 30 轮）
-    ├── setCode(code)             编写或修改完整 Strudel 代码
-    ├── validate(code)            验证代码语法与运行时
-    └── commit(explanation)       提交最终代码并播放
-    ↓
-Strudel 引擎执行 → 浏览器 WebAudio 播放
-```
+| 执行方式 | 运行位置 | 入口 |
+| --- | --- | --- |
+| [内置 Agent（Built-in Agent）](docs/design/router-session-architecture.zh.md) | 浏览器 | 默认首页 `/` |
+| [Codex Agent](server/codex/README.md) | 本机或云端的会话工作区 | 配置完成后，管理员从 `/console` 进入本机或云端 Codex Agent |
 
-Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入新版本后经 `validate` 校验，最终 `commit` 触发热重载播放。代码内以 `/* @layer NAME */` 注释标记各音轨层，实现结构化的增量编辑。
+内置 Agent 通过 Strudel 代码里的 `/* @layer NAME */` 注释识别音轨，方便单独修改指定声部。
 
 **简单上手——你可以不明白编曲，也可以看不懂代码：**
 
@@ -170,6 +164,8 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 | 部署 | Vercel（含 Serverless Functions） |
 
 ## 系统架构
+
+下图展示内置 Agent 在浏览器中执行创作任务的流程。Codex Agent 的运行环境和工具见[服务说明](server/codex/README.md)。
 
 ```
 ┌─────────────────────────────────────────────────────┐
@@ -210,9 +206,9 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 src/
 ├── App.tsx                  # 应用主组件
 ├── agent/
-│   ├── tools.ts             # Agent 工具定义（3 个工具）
+│   ├── tools.ts             # 内置 Agent 工具定义
 │   ├── executor.ts          # 工具执行器
-│   ├── loop.ts              # Agent 推理循环（最多 30 轮）
+│   ├── loop.ts              # 内置 Agent 推理循环（最多 30 轮）
 │   └── parser.ts            # Strudel 代码解析（layer 提取）
 ├── components/              # UI 组件
 │   ├── ChatInput.tsx        # 文字输入

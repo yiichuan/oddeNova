@@ -1,13 +1,17 @@
 # src/prompts — agent 提示词
 
-oddeNova 每个模型调用的系统提示词都在这里。修改 Session 系统提示词前先读
+这里维护两种执行方式共用的对话 Agent（Router）提示词，以及内置 Agent 的创作 Agent（Session Agent，简称 Session）提示词。
+
+Codex Agent 的创作和选音助手（Sound Picker）提示词见 [workflow.ts](../../server/codex/workflow.ts)，交接说明见 [codex-reply.ts](../../shared/codex-reply.ts)。
+
+修改内置 Agent 的 Session 系统提示词前先读
 [`docs/ai/edit-system-prompt.md`](../../docs/ai/edit-system-prompt.md)。
 
 ## 目录
 
 ```
 src/prompts/
-├── active.ts                 Session 系统提示词的版本指针（当前 v36）
+├── active.ts                 Session 系统提示词的版本指针
 ├── system-prompt.ts          转发 shim，消费方从这里 import，禁止编辑
 ├── build-system-prompt.ts    选语言、注入人格块和心情上下文
 ├── versions/                 Session 系统提示词的基础版本
@@ -29,7 +33,7 @@ src/prompts/
 
 ## Session 系统提示词怎样拼起来
 
-`versions/v36.ts`（当前 active）按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
+`active.ts` 选中的基础版本按下面的顺序组装，`{lang}` 是 `zh` 或 `en`：
 
 1. 人格块（若有；`persona/oddenova.ts` 或用户自定义人格）
 2. 基础：身份与职责边界、输入、语言、工作方式（查资料、写入、校验、提交、报告、轮次）

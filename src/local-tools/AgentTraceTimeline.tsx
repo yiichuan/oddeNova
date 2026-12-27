@@ -13,7 +13,7 @@ export type TracedTurn = {
 };
 
 const englishActors: Record<TraceActor, string> = {
-  client: 'Client', router: 'Router', session: 'Session', model: 'Model', tool: 'Tool',
+  client: 'Client', router: t('agentRouter', 'en'), session: t('agentSession', 'en'), model: 'Model', tool: 'Tool',
 };
 
 function Actor({ name }: { name: TraceActor }) {
@@ -43,7 +43,7 @@ export default function AgentTraceTimeline({ turns, model, snapshot, actions }: 
     <section className="agent-workflow__trace" aria-labelledby={heading}>
       <header className="agent-workflow__panel-header">
         <div>
-          <h2 id={heading}>{snapshot ? t('agentTraceView') : 'Agent 工作流'}</h2>
+          <h2 id={heading}>{snapshot ? t('agentTraceView') : '内置 Agent 工作流'}</h2>
           {!snapshot && <p>按实际发生顺序排列。展开查看请求、代码和返回值。</p>}
         </div>
         <div className="agent-trace__controls">

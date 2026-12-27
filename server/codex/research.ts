@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ResearchScope } from '../../shared/studio-research';
+import type { ResearchScope } from '../../shared/codex-research';
 import { Project } from './project';
 
 export function digest(input: string) {

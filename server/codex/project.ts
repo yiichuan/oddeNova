@@ -1,4 +1,4 @@
-import type { StudioAgent } from '../../shared/studio-agent';
+import type { CodexAgentConfig } from '../../shared/codex-agent';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -17,7 +17,7 @@ export type Entry = {
   revisionId: string | null;
 };
 export type Ledger = {
-  agent?: StudioAgent;
+  agent?: CodexAgentConfig;
   threadId?: string;
   /** Earlier snapshots have no corresponding turns in this Codex thread. */
   threadStart?: number;

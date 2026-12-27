@@ -1,23 +1,24 @@
 import { defaultCodexOptions, validCodexOptions, type CodexModelSettings } from '../../shared/codex-models';
 import { ArrowUpRight, ChevronDown, FolderOpen, Info, AudioLines, Music2, ArrowRight, Layers, MessageCircleMore } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { defaultRouterSettings, defaultDeepSeekOptions, deepSeekEfforts, deepSeekModels, parseStudioAgent, type DeepSeekModel, type StudioAgent, type StudioSettings } from '../../shared/studio-agent';
-import { StudioRuns } from './StudioRuns';
+import { defaultRouterSettings, defaultDeepSeekOptions, deepSeekEfforts, deepSeekModels, parseCodexAgentConfig, type DeepSeekModel, type CodexAgentConfig, type CodexSettings } from '../../shared/codex-agent';
+import { CodexRuns } from './CodexRuns';
 import CodexFiles from '../local-tools/CodexFiles';
 import { getAccessToken, onAuthStateChange } from '../services/auth-service';
 import { cloudPost } from '../services/cloud-codex';
-import { zh } from '../lib/i18n';
+import { t, zh } from '../lib/i18n';
+import { CODEX_AGENT_URL } from '../lib/routes';
 
 const text = (cn: string, en: string) => zh ? cn : en;
 
 type Environment = 'local' | 'cloud';
 
-async function settings(environment: Environment, signal: AbortSignal, agent?: StudioAgent): Promise<StudioSettings> {
+async function settings(environment: Environment, signal: AbortSignal, agent?: CodexAgentConfig): Promise<CodexSettings> {
   if (environment === 'cloud') {
     const response = await cloudPost('agent', agent ? { agent } : {}, signal);
     if (!response.ok) throw Error();
     const data = await response.json();
-    return { agent: parseStudioAgent(data.agent), keyConfigured: data.keyConfigured === true };
+    return { agent: parseCodexAgentConfig(data.agent), keyConfigured: data.keyConfigured === true };
   }
   return localRequest({ agent }, signal);
 }
@@ -43,7 +44,7 @@ function LocalWorkspace() {
       owner = session?.user.id;
     });
   }, []);
-  return <section className="mc-panel mc-studio-tool">
+  return <section className="mc-panel mc-codex-tool">
     <div className="mc-tool-heading">
       <FolderOpen size={19} aria-hidden />
       <div>
@@ -55,7 +56,7 @@ function LocalWorkspace() {
         {open ? text('收起目录', 'Hide files') : text('浏览工作目录', 'Browse files')}
       </button>
     </div>
-    {open && <CodexFiles studio />}
+    {open && <CodexFiles inConsole />}
   </section>;
 }
 
@@ -64,12 +65,12 @@ const levels: Record<string, string> = {
   high: text('高', 'High'), xhigh: text('很高', 'Extra high'), max: 'Max', ultra: 'Ultra', persistent: 'Persistent',
 };
 
-export function StudioAgentPanel({ environment, cloudCatalog }: { environment: Environment; cloudCatalog?: CodexModelSettings | null }) {
+export function CodexAgentPanel({ environment, cloudCatalog }: { environment: Environment; cloudCatalog?: CodexModelSettings | null }) {
   const [localCatalog, setLocalCatalog] = useState<CodexModelSettings | null>();
   const [openai, setOpenai] = useState(defaultCodexOptions);
   const local = environment === 'local';
   const [session, setSession] = useState<AbortController>();
-  const [current, setCurrent] = useState<StudioSettings>();
+  const [current, setCurrent] = useState<CodexSettings>();
   const [router, setRouter] = useState(defaultRouterSettings);
   const [provider, setProvider] = useState<'openai' | 'deepseek'>('openai');
   const [model, setModel] = useState<DeepSeekModel>('deepseek-flash');
@@ -108,7 +109,7 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
   }, [reload, environment, local]);
 
   const custom = Object.values(openai).some(Boolean);
-  const selection: StudioAgent = provider === 'deepseek'
+  const selection: CodexAgentConfig = provider === 'deepseek'
     ? { engine: 'codex', provider, model, options } : { engine: 'codex', ...(custom && { openai }) };
 
   async function save() {
@@ -150,8 +151,9 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
   }
   const selected = deepSeek ? { ...options, mainModel: model } : openai;
   const modelChoices = deepSeek ? deepSeekModels : catalog?.models ?? [];
-  return <><section className="mc-panel mc-studio">
-    <h2>{text('创作设置', 'Studio settings')} <span>Codex{'model' in current.agent ? ' / ' + current.agent.model : ' / ' + (savedOpenAI.mainModel || 'ChatGPT')}</span></h2>
+  const savedModel = 'model' in current.agent ? current.agent.model : savedOpenAI.mainModel || 'OpenAI';
+  return <><section className="mc-panel mc-codex">
+    <h2>{text('模型配置', 'Model settings')} <span>{local ? text('本机', 'Local') : text('云端', 'Cloud')} · {savedModel}</span></h2>
     <div className="mc-agent-flow">
       <span><Layers aria-hidden />{text('需求决策', 'Decision')}</span>
       <ArrowRight aria-hidden />
@@ -159,9 +161,9 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
       <ArrowRight aria-hidden />
       <span><MessageCircleMore aria-hidden />{text('最终回复', 'Final reply')}</span>
     </div>
-    <fieldset disabled={busy} className="mc-panel mc-agent-fields" aria-labelledby="studio-router">
+    <fieldset disabled={busy} className="mc-panel mc-agent-fields" aria-labelledby="codex-router">
       <div className="mc-agent-heading">
-        <h3 id="studio-router">Router · Codex + DeepSeek</h3>
+        <h3 id="codex-router">{t('agentRouter')} · DeepSeek</h3>
         <p>{text('所有会话从下一轮对话起生效 · 由服务端 DeepSeek 账户计费',
           'Applies to all sessions from the next turn · Billed to the server’s DeepSeek account')}</p>
       </div>
@@ -191,17 +193,17 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
         </div>
       ))}
       {!deepSeek && !current.keyConfigured && <p role="alert">{local
-          ? text('Router 需要 DEEPSEEK_API_KEY，请在 .env.local 配置后重启服务。', 'Router requires DEEPSEEK_API_KEY in .env.local. Restart the service after adding it.')
-          : text('Router 需要 DEEPSEEK_API_KEY，请在 Vercel 配置后重新部署。', 'Router requires DEEPSEEK_API_KEY in Vercel. Redeploy after adding it.')}</p>}
+          ? text('对话 Agent 需要 DEEPSEEK_API_KEY，请在 .env.local 配置后重启服务。', 'Router requires DEEPSEEK_API_KEY in .env.local. Restart the service after adding it.')
+          : text('对话 Agent 需要 DEEPSEEK_API_KEY，请在 Vercel 配置后重新部署。', 'Router requires DEEPSEEK_API_KEY in Vercel. Redeploy after adding it.')}</p>}
     </fieldset>
-    <fieldset disabled={busy} className="mc-panel mc-agent-fields" aria-labelledby="studio-creation">
+    <fieldset disabled={busy} className="mc-panel mc-agent-fields" aria-labelledby="codex-creation">
       <div className="mc-agent-heading">
-        <h3 id="studio-creation">{text('创作执行', 'Creation')}</h3>
+        <h3 id="codex-creation">{text('创作与选音', 'Composition and sound selection')}</h3>
         <p>{text('仅对新会话生效', 'Applies to new sessions only')}</p>
         <label className="mc-agent-provider">{text('模型供应商', 'Model provider')}
           <span className="mc-agent-select">
             <select name="provider" value={provider} onChange={e => setProvider(e.target.value === 'deepseek' ? 'deepseek' : 'openai')}>
-              <option value="openai">{local ? text('OpenAI（本机登录）', 'OpenAI (local sign-in)') : 'ChatGPT'}</option>
+              <option value="openai">{local ? text('OpenAI（本机登录）', 'OpenAI (local sign-in)') : text('OpenAI（ChatGPT 登录）', 'OpenAI (ChatGPT sign-in)')}</option>
               <option value="deepseek">DeepSeek API</option>
             </select>
             <ChevronDown size={16} aria-hidden />
@@ -210,8 +212,8 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
       </div>
       <AgentColumns title={text('角色', 'Role')} />
       {([
-        { title: text('主创作', 'Main agent'), detail: text('负责作曲与编曲', 'Composes and arranges'), Icon: Music2, picker: false },
-        { title: text('选音助手', 'Sound picker'), detail: text('为主创作筛选音色', 'Finds sounds for the main agent'), Icon: AudioLines, picker: true },
+        { title: t('agentSession'), detail: text('负责作曲与编曲', 'Composes and arranges'), Icon: Music2, picker: false },
+        { title: t('agentSoundPicker'), detail: text('为创作 Agent 筛选音色', 'Finds sounds for the Session Agent'), Icon: AudioLines, picker: true },
       ] as const).map(({ title, detail, Icon, picker }) => {
         const chosen = picker ? selected.pickerModel : selected.mainModel;
         const effort = picker ? selected.pickerEffort : selected.effort;
@@ -226,7 +228,7 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
             <span className="mc-agent-select">
               <select name={picker ? 'pickerModel' : 'mainModel'} value={chosen} disabled={!deepSeek && !catalog && !chosen}
                 onChange={e => chooseModel(picker, e.target.value)}>
-                {!deepSeek && <option value="">{picker ? text('跟随主创作', 'Same as main')
+                {!deepSeek && <option value="">{picker ? text('跟随创作 Agent', 'Same as Session Agent')
                   : text('跟随 Codex 默认', 'Use Codex default') + (catalog?.selected || catalog?.defaultModel ? ' (' + (catalog.selected || catalog.defaultModel) + ')' : '')}</option>}
                 {chosen && !modelChoices.some(id => id === chosen) && <option disabled value={chosen}>{chosen} · {text('不可用', 'Unavailable')}</option>}
                 {modelChoices.map(id => <option key={id} value={id}>{id}</option>)}
@@ -272,10 +274,10 @@ export function StudioAgentPanel({ environment, cloudCatalog }: { environment: E
       <button className="mc-primary px-4 disabled:opacity-60" disabled={!ready || busy || !changed} onClick={() => void save()}>
         {busy ? text('保存中…', 'Saving…') : text('保存设置', 'Save settings')}
       </button>
-      <a href="/?agent=studio">{local ? text('进入本机创作', 'Open local studio') : text('进入云端创作', 'Open cloud studio')}<ArrowUpRight size={16} aria-hidden /></a>
+      <a href={CODEX_AGENT_URL}>{local ? text('进入本机 Codex Agent', 'Open local Codex Agent') : text('进入云端 Codex Agent', 'Open cloud Codex Agent')}<ArrowUpRight size={16} aria-hidden /></a>
     </div>
   </section>
-    <StudioRuns environment={environment} />
+    <CodexRuns environment={environment} />
     {local && <LocalWorkspace />}
   </>;
 }

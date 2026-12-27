@@ -1,4 +1,4 @@
-export type StudioSound = {
+export type CodexSound = {
   variantId: string;
   sound: string;
   description?: string;
@@ -6,9 +6,9 @@ export type StudioSound = {
   label?: string;
 };
 
-export type StudioAudition = {
+export type CodexAudition = {
   status: 'unavailable' | 'empty' | 'ready';
-  candidates: StudioSound[];
+  candidates: CodexSound[];
   search?: {
     guideChars: number;
     reads: { names: string[]; midi: number; added: number }[];

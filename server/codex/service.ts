@@ -1,10 +1,10 @@
 import { Research } from './research';
 import { alphaRelay } from './alpha-search';
-import type { ResearchEvent, ResearchScope, Reading } from '../../shared/studio-research';
+import type { ResearchEvent, ResearchScope, Reading } from '../../shared/codex-research';
 import { soundPreview } from './sound-preview';
-import { studioDelivery } from './delivery';
-import { storedAgent } from './studio-settings';
-import { parseStudioAgent, type StudioAgent } from '../../shared/studio-agent';
+import { codexDelivery } from './delivery';
+import { storedAgent } from './settings';
+import { parseCodexAgentConfig, type CodexAgentConfig, type CodexRun } from '../../shared/codex-agent';
 import type { DeepSeekRuntime } from './rpc';
 import { ScoreTurn } from './score';
 import type { Materials } from './materials';
@@ -15,7 +15,6 @@ import { setTimeout as waitFor } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { AppRuntime, type Runtime, type Progress } from './runtime';
 import { RunHistory, runMetrics } from './run-history';
-import type { StudioRun } from '../../shared/studio-agent';
 import { NativeRouter } from './native-router';
 import { MissingProject, Project } from './project';
 
@@ -48,7 +47,7 @@ type Active = {
   settled?: boolean;
 };
 type Options = {
-  defaultAgent?: () => Promise<StudioAgent>;
+  defaultAgent?: () => Promise<CodexAgentConfig>;
   deepSeekKey?: string;
   runtime?: (cwd: string, deepSeek?: DeepSeekRuntime) => Runtime;
   validate?: (code: string, signal: AbortSignal) => Promise<unknown>;
@@ -73,7 +72,7 @@ export class MusicService {
       try {
         const { state } = await this.project(id);
         if (state.agent || state.threadId || state.entries.length) {
-          const session = parseStudioAgent(state.agent ?? { engine: 'codex' });
+          const session = parseCodexAgentConfig(state.agent ?? { engine: 'codex' });
           return { ...session, router: defaults.router };
         }
       } catch (error) {
@@ -157,7 +156,7 @@ export class MusicService {
       delete project.state.threadId;
       delete project.state.threadStart;
     } else if (threadId) {
-      const agent = parseStudioAgent(project.state.agent ?? { engine: 'codex' });
+      const agent = parseCodexAgentConfig(project.state.agent ?? { engine: 'codex' });
       const rt = this.runtime(project.cwd, agent.provider === 'deepseek'
         ? { model: agent.model, options: agent.options } : undefined);
       try {
@@ -222,7 +221,7 @@ export class MusicService {
       ...(disconnect ? [disconnect] : []),
     ]);
     let project: Project | undefined;
-    let run: StudioRun | undefined;
+    let run: CodexRun | undefined;
     const record = runMetrics();
     // Measure the first published form once per Session turn, including tool work.
     let compositionStarted: number | undefined;
@@ -243,7 +242,7 @@ export class MusicService {
       await this.recover(project);
       const state = project.state;
       // Legacy workspaces belong to Codex even after reverting to zero entries.
-      const agent = parseStudioAgent(state.agent ?? (state.threadId || state.entries.length
+      const agent = parseCodexAgentConfig(state.agent ?? (state.threadId || state.entries.length
         ? { engine: 'codex' } : await this.defaultAgent?.() ?? { engine: 'codex' }));
       const deepSeek = agent.provider === 'deepseek';
       if (deepSeek) {
@@ -344,7 +343,7 @@ export class MusicService {
         if (!next.trim()) throw Error('音乐作品为空');
         metadata = score.check(next);
         if (metadata.suggestions?.length) {
-          const delivery = studioDelivery(answer, metadata.suggestions);
+          const delivery = codexDelivery(answer, metadata.suggestions);
           answer = delivery.answer;
           metadata.suggestions = delivery.suggestions;
         }

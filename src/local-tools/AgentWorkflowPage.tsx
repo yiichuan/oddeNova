@@ -271,7 +271,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
       <header className="agent-workflow__masthead">
         <div>
           <a href="/local-tools">← 本地工具</a>
-          <h1>双 Agent 工作流</h1>
+          <h1>内置 Agent 工作流</h1>
         </div>
         <div className="agent-workflow__actions">
           <span className="agent-workflow__model">{modelName}</span>

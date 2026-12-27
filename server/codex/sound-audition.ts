@@ -1,5 +1,5 @@
-import { readAuditionQuery, type AuditionRequest, type StudioAudition, type StudioSound } from '../../shared/studio-audition';
-import type { RouterSettings } from '../../shared/studio-agent';
+import { readAuditionQuery, type AuditionRequest, type CodexAudition, type CodexSound } from '../../shared/codex-audition';
+import type { RouterSettings } from '../../shared/codex-agent';
 import { READ_SAMPLE_DETAILS_TOOL } from '../../src/lib/sample-model-candidates';
 import { openAudition } from './sound-retrieval';
 
@@ -40,8 +40,8 @@ function valid(value: unknown, max: number): value is string {
   return typeof value === 'string' && !!value.trim() && value.length <= max && !/[{}\r\n]/.test(value);
 }
 
-export function parsePicks(rows: unknown, allowed: Lookup['allowed'], count: number): StudioAudition {
-  const candidates: StudioSound[] = [];
+export function parsePicks(rows: unknown, allowed: Lookup['allowed'], count: number): CodexAudition {
+  const candidates: CodexSound[] = [];
   if (!Array.isArray(rows) || rows.length > count) return { status: 'unavailable', candidates };
   for (const item of rows) {
     const match = allowed.get(item?.variantId);
@@ -53,14 +53,14 @@ export function parsePicks(rows: unknown, allowed: Lookup['allowed'], count: num
 }
 
 export async function audition(raw: AuditionRequest, zh: boolean, signal: AbortSignal,
-  settings: RouterSettings['delivery'], key: string): Promise<StudioAudition> {
+  settings: RouterSettings['delivery'], key: string): Promise<CodexAudition> {
   signal.throwIfAborted();
   if (typeof raw.userRequest !== 'string' || typeof raw.task !== 'string' || typeof raw.persona !== 'string'
     || !Array.isArray(raw.previous) || !raw.previous.every(id => typeof id === 'string') || !raw.query) throw Error('invalid_audition');
   const query = readAuditionQuery(raw.query);
   const count = query.count ?? 5;
   const lookup = await openAudition({ ...raw, query, previous: raw.previous.slice(0, 32) });
-  const search: NonNullable<StudioAudition['search']> = { guideChars: lookup.guide.length, reads: lookup.reads, calls: [] };
+  const search: NonNullable<CodexAudition['search']> = { guideChars: lookup.guide.length, reads: lookup.reads, calls: [] };
   // Keep all per-request data after the guide to share the provider's prefix cache.
   const messages: Message[] = [
     { role: 'system', content: instructions[zh ? 'zh' : 'en'] },

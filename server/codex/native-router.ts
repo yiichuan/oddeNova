@@ -1,10 +1,10 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { defaultRouterSettings, type RouterPhase, type RouterSettings, type StudioAgent } from '../../shared/studio-agent';
-import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/studio-decision';
+import { defaultRouterSettings, type RouterPhase, type RouterSettings, type CodexAgentConfig } from '../../shared/codex-agent';
+import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
 import { alphaRelay } from './alpha-search';
-import type { ResearchEvent } from '../../shared/studio-research';
+import type { ResearchEvent } from '../../shared/codex-research';
 import type { Research } from './research';
 import { Rpc } from './rpc';
 import { audition } from './sound-audition';
@@ -265,9 +265,9 @@ type Run = {
 // Each web turn starts with visible history. No hidden Router context can survive a rewind.
 export class NativeRouter {
   private runs = new Map<string, Run>();
-  private readonly select: (session: string) => Promise<StudioAgent>;
+  private readonly select: (session: string) => Promise<CodexAgentConfig>;
   private readonly driver?: Driver;
-  constructor(select: (session: string) => Promise<StudioAgent>, driver?: Driver) {
+  constructor(select: (session: string) => Promise<CodexAgentConfig>, driver?: Driver) {
     this.select = select;
     this.driver = driver;
   }

@@ -583,8 +583,8 @@ describe('Router and Session integration', () => {
     anthropicStreamMock.mockReset();
   });
 
-  it('shows native Studio sources in ordinary progress, persists refs, and hides the duplicate search schema', async () => {
-    const { StudioResearch } = await import('../studio-research');
+  it('shows native Codex Agent sources in ordinary progress, persists refs, and hides the duplicate search schema', async () => {
+    const { CodexResearch } = await import('../codex-research');
     const visible = vi.fn();
     const save = vi.fn();
     const onFindings = vi.fn();
@@ -598,8 +598,8 @@ describe('Router and Session integration', () => {
           const names = tools.map(tool => tool.function.name);
           expect(names).toEqual(expect.arrayContaining(['readWebPage', 'readImage', 'readResearch']));
           expect(names).not.toContain('webSearch');
-          input.studioResearch!.receive({ type: 'researchStatus', action: 'search', phase: 'started' }, 'router');
-          for (const cached of [false, true]) input.studioResearch!.receive({
+          input.codexResearch!.receive({ type: 'researchStatus', action: 'search', phase: 'started' }, 'router');
+          for (const cached of [false, true]) input.codexResearch!.receive({
             type: 'research', action: 'search', record, cached, id, durationMs: 10,
           }, 'router');
         }
@@ -607,8 +607,8 @@ describe('Router and Session integration', () => {
           ? '[{"index":0,"title":"Search","detail":"Two scores."}]' : 'Found two scores.' };
       } }),
     });
-    input.studioResearch = new StudioResearch(input, [], save);
-    input.studioResearch.scope.web = true;
+    input.codexResearch = new CodexResearch(input, [], save);
+    input.codexResearch.scope.web = true;
     await runConversationTurn(input);
     expect(visible).toHaveBeenCalledWith({ kind: 'router_stage', stage: 'web' });
     expect(visible).toHaveBeenCalledWith({ kind: 'router_progress', entry: expect.objectContaining({ sources }) });
@@ -864,7 +864,7 @@ describe('Router and Session integration', () => {
     expect(result).toMatchObject({ kind: 'reply', text: '1. {Warm@sample:abc123} — Wooden attack\n2. {Bright@sample:abc456}' });
   });
 
-  it('keeps ordinary Studio inspections out of the picker', async () => {
+  it('keeps ordinary Codex Agent inspections out of the picker', async () => {
     const auditionSession = vi.fn();
     anthropicStreamMock.mockReturnValueOnce(respond('', 'inspectSession', { question: 'Compare versions' }))
       .mockReturnValueOnce(respond('Quieter.'));

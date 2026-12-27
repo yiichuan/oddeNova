@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { CodexEnvironment } from '../../shared/codex-environment';
 import CodexFiles from './CodexFiles';
+import { CODEX_AGENT_URL } from '../lib/routes';
 import './local-tools.css';
 
 function Fields({ title, values }: { title: string; values: Record<string, string> }) {
@@ -20,7 +21,7 @@ function Snapshot({ data }: { data: CodexEnvironment }) {
   return <>
     <p>{thread
       ? `最近一次通过校验的线程 · ${date(thread.openedAt)} 打开 · ${thread.closedAt ? date(thread.closedAt) + ' 已关闭' : '尚未关闭'}`
-      : <>默认启动配置 · 本次服务启动后尚无已校验的线程。<a href="/?agent=codex" target="_blank" rel="noreferrer">打开 Codex 创作页 ↗</a> 发送消息后刷新。</>}
+      : <>默认启动配置 · 本次服务启动后尚无已校验的线程。<a href={CODEX_AGENT_URL} target="_blank" rel="noreferrer">进入本机 Codex Agent ↗</a> 发送消息后刷新。</>}
     </p>
     <Fields title="本机服务" values={{
       '系统架构': data.host, 'Node.js': data.node, '启动时登录方式': data.login, '工作区根目录': data.workspaceRoot,
@@ -58,7 +59,7 @@ export default function CodexEnvironmentPage() {
   return <main className="local-tools local-tools--home">
     <header className="local-tools__header">
       <a className="local-tools__eyebrow" href="/local-tools">← 返回本地工具</a>
-      <h1>Codex Agent 运行环境</h1>
+      <h1>本机 Codex Agent 运行环境</h1>
     </header>
     <CodexFiles current={data?.thread ? data.cwd.match(/\/([a-f0-9]{64})\/song$/)?.[1] : undefined} />
     <details className="codex-environment">

@@ -7,7 +7,7 @@ import { AppRuntime } from './runtime';
 import { accountGate } from './cloud-account';
 import { listen } from './http';
 import { Rpc } from './rpc';
-import { defaultAgent, studioSettings } from './studio-settings';
+import { defaultAgent, codexSettings } from './settings';
 import { MusicService } from './service';
 
 process.umask(0o077);
@@ -29,7 +29,7 @@ const service = new MusicService(root, {
 });
 const api = await listen(service, 0, undefined, accountGate(() => new Rpc(root), models), {
   root, latest: () => latest,
-  settings: (selection, configured) => studioSettings(selection, undefined, process.env, configured),
+  settings: (selection, configured) => codexSettings(selection, undefined, process.env, configured),
 });
 const file = join(homedir(), '.nova-endpoint');
 await writeFile(file + '.new', JSON.stringify({ url: api.url, token: api.token }));

@@ -6,5 +6,5 @@ export function isCodexMode(): boolean {
   if (typeof window === 'undefined') return false;
   if (!cloudCodex && !(import.meta.env.DEV && isLoopbackHost(window.location.hostname))) return false;
   const params = new URLSearchParams(window.location.search);
-  return (params.get('agent') === 'codex' || params.get('agent') === 'studio') && params.get('demo') !== 'true';
+  return params.get('agent') === 'codex' && params.get('demo') !== 'true';
 }

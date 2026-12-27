@@ -1,7 +1,7 @@
 import { Rpc } from './codex/rpc';
 import { localCodexCatalog } from './codex/cloud-models';
 import type { VercelRequest } from '@vercel/node';
-import { studioSettings } from './codex/studio-settings';
+import { codexSettings } from './codex/settings';
 import { homedir } from 'node:os';
 import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -74,7 +74,7 @@ export function codexProxy(target: () => Promise<Target>, project?: string, auth
             } finally { await rpc.close(); }
             return;
           }
-          res.end(JSON.stringify(await studioSettings(agent)));
+          res.end(JSON.stringify(await codexSettings(agent)));
         } catch {
           res.writeHead(400).end('{"error":"invalid_agent"}');
         }

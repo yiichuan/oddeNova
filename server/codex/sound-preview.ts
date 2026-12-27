@@ -1,5 +1,5 @@
 import type { SampleLookup } from '../../music/mcp/samples';
-import type { StudioAudition, StudioSound } from '../../shared/studio-audition';
+import type { CodexAudition, CodexSound } from '../../shared/codex-audition';
 
 export const auditionOutputSchema = {
   type: 'object', additionalProperties: false, required: ['different', 'recommendations'],
@@ -16,11 +16,11 @@ type Picks = ReturnType<SampleLookup['preview']>;
 
 // Only a successful Picker submission authorizes playback. A malformed ranking
 // loses the composer's ordering, never the catalog verification.
-export function soundPreview(picks: Picks | undefined, answer: string, previous: string[] = []): StudioAudition {
+export function soundPreview(picks: Picks | undefined, answer: string, previous: string[] = []): CodexAudition {
   if (!picks?.verified) return { status: 'unavailable', candidates: [] };
   const byId = new Map(picks.choices.map(({ id, sound, description }) =>
     [id, { variantId: id, sound, description }] as const));
-  let candidates: StudioSound[] = [...byId.values()];
+  let candidates: CodexSound[] = [...byId.values()];
   try {
     const result = JSON.parse(answer);
     if (result.different === true) {
@@ -28,7 +28,7 @@ export function soundPreview(picks: Picks | undefined, answer: string, previous:
       candidates = [...byId.values()];
     }
     if (typeof result.different === 'boolean' && Array.isArray(result.recommendations)) {
-      const ranked: StudioSound[] = [];
+      const ranked: CodexSound[] = [];
       const seen = new Set<string>();
       for (const row of result.recommendations) {
         const pick = byId.get(row?.id);

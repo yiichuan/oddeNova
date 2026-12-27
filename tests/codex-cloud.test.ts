@@ -10,7 +10,7 @@ import { APIError, Sandbox } from '@vercel/sandbox';
 import { CloudModels } from '../server/codex/cloud-models';
 import { accountGate } from '../server/codex/cloud-account';
 import { listen } from '../server/codex/http';
-import { defaultAgent, studioSettings } from '../server/codex/studio-settings';
+import { defaultAgent, codexSettings } from '../server/codex/settings';
 import { MusicService } from '../server/codex/service';
 import { codexCommand, prepareCloudWorkspace, Rpc } from '../server/codex/rpc';
 import { launchSettings, type Runtime } from '../server/codex/runtime';
@@ -202,7 +202,7 @@ it('runs both Codex DeepSeek models through the admin gateway without ChatGPT an
   vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'alice');
   vi.stubEnv('DEEPSEEK_API_KEY', '');
   vi.mocked(authenticateUser).mockResolvedValue({ user: { id: 'alice' } } as Awaited<ReturnType<typeof authenticateUser>>);
-  const home = await mkdtemp(join(tmpdir(), 'nova-studio-'));
+  const home = await mkdtemp(join(tmpdir(), 'nova-codex-'));
   const root = join(home, 'workspaces');
   const file = join(home, 'settings.json');
   await mkdir(root);
@@ -224,7 +224,7 @@ it('runs both Codex DeepSeek models through the admin gateway without ChatGPT an
   const api = await listen(service, 0, undefined,
     accountGate(() => { throw Error('unexpected ChatGPT'); }, new CloudModels(join(home, 'model'))), {
       root, latest: () => undefined,
-      settings: (agent, configured) => studioSettings(agent, file, { PATH: home }, configured),
+      settings: (agent, configured) => codexSettings(agent, file, { PATH: home }, configured),
     });
   try {
     await writeFile(join(home, '.nova-endpoint'), JSON.stringify(api));

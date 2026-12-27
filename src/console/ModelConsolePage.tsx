@@ -7,18 +7,18 @@ import type { CodexModelSettings } from '../../shared/codex-models';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, AudioLines, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Gauge, Image, LockKeyhole, Mic, Music2, Route, Server, ShieldCheck, SlidersHorizontal, Waves } from 'lucide-react';
 import './console.css';
-import { StudioAgentPanel } from './StudioAgentPanel';
+import { CodexAgentPanel } from './CodexAgentPanel';
 import { cloudCodex } from '../lib/codex-mode';
 import { CodexAccount } from './CodexAccount';
-import { zh } from '../lib/i18n';
+import { t, zh } from '../lib/i18n';
 import { consoleApi, ConsoleError, type ConsoleRole, type ConsoleState, type ProbeResult, type SettingSource } from './console-api';
 
 const text = (zhText: string, en: string) => (zh ? zhText : en);
 
 const ROLE_INFO: Record<ConsoleRole, { name: string; note: string }> = {
-  session: { name: text('Session（作曲）', 'Session (composing)'), note: text('写谱、编曲和修改代码', 'Writes scores, arrangements and code') },
-  router: { name: 'Router', note: text('理解消息、回复和读取资料', 'Reads messages, replies and gathers material') },
-  samples: { name: text('选音色', 'Sample search'), note: text('从采样库里挑音色', 'Picks sounds from the sample library') },
+  session: { name: t('agentSession'), note: text('写谱、编曲和修改代码', 'Writes scores, arrangements and code') },
+  router: { name: t('agentRouter'), note: text('理解消息、回复和读取资料', 'Reads messages, replies and gathers material') },
+  samples: { name: t('agentSoundPicker'), note: text('从采样库里挑音色', 'Picks sounds from the sample library') },
   image: { name: text('图片识别', 'Image analysis'), note: text('读取对话附件和网页图片', 'Reads attached and public web images') },
   humming: { name: text('哼唱转音符', 'Humming transcription'), note: text('根据波形测量估计音高和时值', 'Estimates pitches and durations from waveform measurements') },
 };
@@ -270,8 +270,8 @@ export default function ModelConsolePage() {
 
 type Page = 'agent' | 'models' | 'limits' | 'services';
 const pages = [
-  { id: 'models', icon: SlidersHorizontal, title: text('模型配置', 'Model routing') },
-  { id: 'agent', icon: Music2, title: text('创作 Agent', 'Studio agent') },
+  { id: 'models', icon: SlidersHorizontal, title: t('builtInAgent') },
+  { id: 'agent', icon: Music2, title: 'Codex Agent' },
   { id: 'limits', icon: Gauge, title: text('调用上限', 'Usage limits') },
   { id: 'services', icon: Server, title: text('服务状态', 'Services') },
 ] as const;
@@ -331,7 +331,7 @@ function Dashboard({ state, onSaved }: { state: ConsoleState; onSaved: (next: Co
             </button>}
           <section hidden={page !== 'models'}>
             <div className="mc-table">
-              <table aria-label={text('角色模型', 'Role models')}>
+              <table aria-label={text('官方模型配置', 'Official model settings')}>
                 <thead><tr>
                   <th>{text('角色', 'Role')}</th><th>{text('生效模型', 'Active model')}</th>
                   <th>{text('配置来源', 'Source')}</th><th>{text('操作', 'Action')}</th>
@@ -347,12 +347,12 @@ function Dashboard({ state, onSaved }: { state: ConsoleState; onSaved: (next: Co
               </table>
             </div>
             <footer>
-              <p>{text('新模型须通过服务器测试才能保存。保存后约 30 秒内生效，无需重新部署。', 'New models must pass a server test. Saved changes take effect within about 30 seconds without redeployment.')}</p>
+              <p>{text('这里配置内置 Agent 的官方模型。新模型须通过服务器测试才能保存，约 30 秒内生效，无需重新部署。', 'These settings apply to the official models for the Built-in Agent. New models must pass a server test. Saved changes take effect within about 30 seconds without redeployment.')}</p>
               <p>{text('AI Gateway 仅对已登录用户开放。联网搜索固定使用 DeepSeek。', 'AI Gateway requires sign-in. Web search always uses DeepSeek.')}</p>
             </footer>
           </section>
           {visitedAgent && <div hidden={page !== 'agent'}>
-            <StudioAgentPanel cloudCatalog={catalog} environment={cloudCodex ? 'cloud' : 'local'} />
+            <CodexAgentPanel cloudCatalog={catalog} environment={cloudCodex ? 'cloud' : 'local'} />
             {cloudCodex && <CodexAccount onCatalog={setCatalog} />}
           </div>}
           <div hidden={page !== 'limits'}>

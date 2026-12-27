@@ -3,7 +3,7 @@ const assistantOffer = /^(?:我(?:可以帮你|来帮你)|要不要我|i (?:can|
 
 // Only remove a complete, explicitly labelled list already delivered by the
 // score tool. Never truncate free-form replies, advice or partial failures.
-export function studioDelivery(answer: string, suggestions: string[]) {
+export function codexDelivery(answer: string, suggestions: string[]) {
   const unique = new Map<string, string>();
   for (const item of suggestions) {
     const id = key(item);

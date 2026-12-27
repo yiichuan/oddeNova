@@ -138,7 +138,7 @@ function renderConversationView(
   return { container, root, render };
 }
 
-it.each([true, false])('keeps studio notes readable across completion on mobile=%s', mobile => {
+it.each([true, false])('keeps Codex Agent notes readable across completion on mobile=%s', mobile => {
   setMobileViewport(mobile);
   vi.useFakeTimers();
   const progress = (id: string, entry: NonNullable<ChatMessage['routerProgress']>): ChatMessage => ({

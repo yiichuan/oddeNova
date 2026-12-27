@@ -1,33 +1,33 @@
 import { validCodexOptions, type CodexOptions } from '../../shared/codex-models';
-import { defaultDeepSeekOptions, type DeepSeekOptions } from '../../shared/studio-agent';
+import { defaultDeepSeekOptions, type DeepSeekOptions } from '../../shared/codex-agent';
 import { auditionOutputSchema } from './sound-preview';
-import { auditionWorkflow, picker, codexWorkflow as webWorkflow, codexPicker } from './workflow';
-export { webWorkflow };
+import { auditionWorkflow, picker, codexWorkflow, codexPicker } from './workflow';
+export { codexWorkflow };
 import { musicEndpoint } from './music-tools';
-import { studioReply } from '../../shared/studio-reply';
+import { codexReply } from '../../shared/codex-reply';
 import { agentKnowledge, agentSamples, sampleFiles } from '../../shared/codex-files';
 import { codexCatalog, localCodexCatalog, type CloudModels } from './cloud-models';
 import type { CodexEnvironment } from '../../shared/codex-environment';
 import { materialGuidance, turnInput, type Materials } from './materials';
 import type { ScoreTurn } from './score';
-import type { HummingWaveformEvent, MusicStep, ScoreEvent, StudioActivity } from '../../src/lib/codex-progress';
+import type { HummingWaveformEvent, MusicStep, ScoreEvent, CodexActivity } from '../../src/lib/codex-progress';
 import { toolSteps } from './progress';
 import { dirname, resolve } from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { prepareCloudWorkspace, Rpc, type DeepSeekRuntime } from './rpc';
 
-import type { StudioReader } from '../../shared/studio-research';
+import type { CodexReader } from '../../shared/codex-research';
 export type Progress =
   | HummingWaveformEvent
   | ScoreEvent
   | MusicStep
   | { type: 'commentary'; text: string }
   | { type: 'text'; delta: string }
-  | StudioActivity;
+  | CodexActivity;
 export interface Runtime {
   readonly openedModel?: string;
-  open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean, openai?: CodexOptions, readHumming?: (takes?: number[]) => Promise<string>, readMaterial?: StudioReader): Promise<string>;
+  open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean, openai?: CodexOptions, readHumming?: (takes?: number[]) => Promise<string>, readMaterial?: CodexReader): Promise<string>;
   latest(): Promise<string | undefined>;
   run(
     text: string,
@@ -97,8 +97,8 @@ async function profile(rpc: Rpc, cwd: string, scratch: string, locale: 'zh' | 'e
   const settings = launchSettings(cwd, scratch);
   return {
     ...settings,
-    developerInstructions: webWorkflow[locale] + '\n' +
-      (locale === 'zh' ? '只读资料目录 ' : 'Read-only references ') + JSON.stringify(resolve(root, agentKnowledge)) + '\n\n' + (listening ? listeningInstructions : scoreOnly)[locale] + '\n\n' + materialGuidance(transcribed)[locale] + '\n\n' + studioReply[locale],
+    developerInstructions: codexWorkflow[locale] + '\n' +
+      (locale === 'zh' ? '只读资料目录 ' : 'Read-only references ') + JSON.stringify(resolve(root, agentKnowledge)) + '\n\n' + (listening ? listeningInstructions : scoreOnly)[locale] + '\n\n' + materialGuidance(transcribed)[locale] + '\n\n' + codexReply[locale],
     config: {
       ...settings.config,
       features: { ...settings.config.features, file_backed_tool_audio: listening },
@@ -186,7 +186,7 @@ export class AppRuntime implements Runtime {
   openedModel?: string;
   private rpc: Rpc;
   private alpha: boolean;
-  private report?: (step: MusicStep | StudioActivity) => void;
+  private report?: (step: MusicStep | CodexActivity) => void;
   private id = '';
   private music?: Awaited<ReturnType<typeof musicEndpoint>>;
   private readonly controller = new AbortController();
@@ -207,7 +207,7 @@ export class AppRuntime implements Runtime {
     this.cwd = cwd;
     this.rpc = new Rpc(cwd, deepSeek);
   }
-  async open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean, openai?: CodexOptions, readHumming?: (takes?: number[]) => Promise<string>, readMaterial?: StudioReader) {
+  async open(threadId?: string, score?: ScoreTurn, locale?: 'zh' | 'en', web?: boolean, openai?: CodexOptions, readHumming?: (takes?: number[]) => Promise<string>, readMaterial?: CodexReader) {
     await prepareCloudWorkspace(this.cwd);
     if (this.deepSeekModel) await this.rpc.connect();
     else await this.rpc.initialize();
@@ -236,8 +236,8 @@ export class AppRuntime implements Runtime {
         readHumming, readMaterial, pages: !readMaterial, report: step => this.report?.(step), listening,
       }, step => this.report?.(step));
       settings.developerInstructions += locale === 'en'
-        ? '\nFor the picker, spawn agent_type=picker with fork_context=false.'
-        : '\n委派音色助手时用 agent_type=picker 和 fork_context=false。';
+        ? '\nFor the Sound Picker, spawn agent_type=picker with fork_context=false.'
+        : '\n委派选音助手时用 agent_type=picker 和 fork_context=false。';
       const file = resolve(this.scratch, 'picker.toml');
       await writeFile(file, [
         'name="picker"', 'description=' + JSON.stringify(role.description),

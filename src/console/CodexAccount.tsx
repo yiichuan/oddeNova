@@ -19,7 +19,7 @@ function CloudWorkspace() {
     <button className="px-3" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? text('收起目录', 'Hide files') : text('浏览工作目录', 'Browse files')}
     </button>
-    {open && <CodexFiles studio cloud={loadFiles} />}
+    {open && <CodexFiles inConsole cloud={loadFiles} />}
   </section>;
 }
 
@@ -118,7 +118,7 @@ export function CodexAccount({ onCatalog }: { onCatalog?: (settings: CodexModelS
         <div className="mt-6 border-t border-neutral-200 pt-6 dark:border-neutral-700">
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex flex-wrap items-center gap-2 font-medium">
-              {text('创作模型', 'Composition model')}
+              {text('创作 Agent 模型', 'Session Agent model')}
               {settings && <select className="max-w-full rounded-md border bg-transparent px-2 py-1.5 font-normal"
                 value={choice} disabled={!!action}
                 onChange={event => { setChoice(event.target.value); setSaved(false); setFailure(''); }}>

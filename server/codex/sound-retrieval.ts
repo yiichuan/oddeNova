@@ -1,5 +1,5 @@
 import { data, pickerCatalog } from '../../music/mcp/samples';
-import type { AuditionRequest } from '../../shared/studio-audition';
+import type { AuditionRequest } from '../../shared/codex-audition';
 import { STYLE_CATALOG } from '../../src/agent/styles/catalog';
 import { candidateSoundFromPlayback, formatScoreVoiceSound } from '../../src/lib/conversation-sounds';
 import { midiOf } from '../../src/lib/note-voice';

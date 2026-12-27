@@ -79,7 +79,7 @@ export interface LLMUsage {
 }
 
 export interface LLMCaller {
-  /** Studio starts deadlines after queuing and handles decision validation retries. */
+  /** Codex Agent starts deadlines after queuing and handles decision validation retries. */
   managesRouterRequest?: boolean;
   bindRouterReader?: (read: import('./router').RouterReader) => void;
   chatWithTools(

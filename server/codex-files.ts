@@ -1,4 +1,4 @@
-import { parseStudioAgent, type StudioAgent } from '../shared/studio-agent';
+import { parseCodexAgentConfig, type CodexAgentConfig } from '../shared/codex-agent';
 import { agentTools, agentKnowledge, agentSamples, sampleFiles } from '../shared/codex-files';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
@@ -21,7 +21,7 @@ async function inspect(path: string) {
 }
 
 // Only return allowlisted engine/model labels, never the private ledger itself.
-async function sessionAgent(dir: string): Promise<StudioAgent | undefined> {
+async function sessionAgent(dir: string): Promise<CodexAgentConfig | undefined> {
   const path = join(dir, 'ledger.json');
   try {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -29,7 +29,7 @@ async function sessionAgent(dir: string): Promise<StudioAgent | undefined> {
       const stat = await file.stat();
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4 * 1024 * 1024 || await realpath(path) !== path) return;
       const ledger = JSON.parse(await file.readFile('utf8'));
-      if (ledger.agent !== undefined) return parseStudioAgent(ledger.agent);
+      if (ledger.agent !== undefined) return parseCodexAgentConfig(ledger.agent);
       if (ledger.threadId || (Array.isArray(ledger.entries) && ledger.entries.length)) return { engine: 'codex' };
     } finally {
       await file.close();

@@ -2,6 +2,7 @@ export type RouterProgressKind = 'plan' | 'tool' | 'strategy' | 'operation';
 
 export interface RouterProgress {
   kind: RouterProgressKind;
+  /** Codex Agent progress. Keep the stored field name for existing histories and transfers. */
   studio?: boolean;
   showForm?: boolean;
   formBars?: number;
@@ -21,10 +22,10 @@ export interface RouterProgress {
 export interface SessionProgress {
   kind: RouterProgressKind;
   facts: unknown;
-  /** Local icon and grouping for a narrated studio row. Never sent to the narrator. */
-  studioToolAction?: string;
+  /** Local icon and grouping for a narrated Codex Agent row. Never sent to the narrator. */
+  codexToolAction?: string;
   /** Keep exact draft changes under the narrated title. */
-  studioDetail?: string;
+  codexDetail?: string;
   /** Publish the opening plan separately from the first search result. */
   immediate?: boolean;
   /** Preserve the original form if the narrator omits the strategy. */

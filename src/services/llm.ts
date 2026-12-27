@@ -4,7 +4,7 @@ import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { describeImages } from './image-understanding';
 import { openAIUsage, anthropicUsage, withoutCacheHints } from './llm-usage';
 import { notesIn } from '../lib/note-voice';
-import type { AuditionRequest, StudioAudition } from '../../shared/studio-audition';
+import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition';
 import { createSampleRetriever } from '../agent/sample-retriever';
 import { getAccessToken } from './auth-service';
 import { mergeReasoningDetails, type ReasoningDetail } from './reasoning-details';
@@ -616,7 +616,7 @@ const ROUTER_OPENING_NOTES = 64;
 /** The most of an image reading Router sees; the full reading goes to Session with the brief. */
 const ROUTER_IMAGE_READING_CHARS = 4000;
 
-function previewReply(preview: StudioAudition, zh: boolean) {
+function previewReply(preview: CodexAudition, zh: boolean) {
   if (!preview.candidates.length) return preview.status === 'empty'
     ? (zh ? '这次没有找到符合要求的音色。' : 'No matching sounds were found.')
     : (zh ? '这次没能完成音色检索，请再试一次。' : 'Sound search was unavailable. Please try again.');
@@ -627,14 +627,14 @@ function previewReply(preview: StudioAudition, zh: boolean) {
   }).join('\n');
 }
 
-export interface StudioTask {
+export interface SessionExecutionTask {
   instruction: string;
   selectedId?: string;
   readers?: ReadTools;
   onProgress?: (event: ProgressEvent) => void;
 }
 
-interface MusicRequest extends StudioTask {
+interface MusicRequest extends SessionExecutionTask {
   locale: 'zh' | 'en';
   selectedSound?: CandidateSound;
   demoInstruction?: string;
@@ -651,7 +651,7 @@ interface MusicRequest extends StudioTask {
 }
 
 /** Runs the Session Agent on a Router task: neutral execution prompt and structured progress. */
-async function executeMusic({
+async function executeBuiltInSession({
   instruction, currentCode, preparedUserContent, preparedHistory, enableThinking,
   onProgress, moodContext, signal, conversationHistory, trace, demoInstruction, selectedSound, readers,
   scoreSource, locale,
@@ -684,7 +684,7 @@ async function executeMusic({
   const model = trace ? getActiveModelConfig() : undefined;
   const sampleCaller = isDemoMode() ? undefined : getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' });
   const sampleSearch = sampleCaller && createSampleRetriever(
-    model ? traceModel(sampleCaller, trace, 'session', '采样检索模型', model) : sampleCaller,
+    model ? traceModel(sampleCaller, trace, 'session', '选音助手模型', model) : sampleCaller,
     {
       signal, locale, onUsage: usage => {
         retrievalUsage.inputTokens += usage.inputTokens;
@@ -708,7 +708,7 @@ async function executeMusic({
     systemPrompt: musicPrompt + '\n' + SESSION_EXECUTION_PROMPT[locale],
     planShape: PLAN_SHAPE,
     delegated: true,
-    llm: model ? traceModel(llm, trace, 'session', '音乐模型', model) : llm,
+    llm: model ? traceModel(llm, trace, 'session', '创作 Agent 模型', model) : llm,
     trace,
     onProgress,
     signal,
@@ -723,10 +723,10 @@ async function executeMusic({
 }
 
 export interface ConversationRequest {
-  /** Studio binds all three phases to one native thread per user turn. */
-  studioResearch?: import('./studio-research').StudioResearch;
+  /** Codex Agent binds all three phases to one native thread per user turn. */
+  codexResearch?: import('./codex-research').CodexResearch;
   nativeRouter?: (phase: 'decision' | 'progress' | 'delivery') => LLMCaller;
-  auditionSession?: (request: AuditionRequest) => Promise<StudioAudition>;
+  auditionSession?: (request: AuditionRequest) => Promise<CodexAudition>;
   executeSession?: (request: MusicRequest) => Promise<RunAgentResult>;
   uiLanguage?: 'zh' | 'en';
   trace?: AgentTraceSink;
@@ -800,7 +800,7 @@ function readOnce<T>(cache: Map<string, Promise<T>>, key: string, read: () => Pr
 
 export async function runConversationTurn(request: ConversationRequest): Promise<ConversationResult> {
   const { text, history, images, humming, current, previous, lastReceipt, signal, onProgress, trace } = request;
-  const webSearchEnabled = request.studioResearch?.scope.web ?? isWebSearchEnabled();
+  const webSearchEnabled = request.codexResearch?.scope.web ?? isWebSearchEnabled();
   const allowedWebUrls = webSearchEnabled ? undefined : userWebUrls(text);
   const webAccess = allowedWebUrls && { mode: 'user_links_only' as const, allowedUrls: allowedWebUrls };
   const startedAt = Date.now();
@@ -814,7 +814,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
   let voice: RouterVoice;
   function forPhase(phase: 'decision' | 'progress' | 'delivery'): LLMCaller {
     const activeCaller = request.nativeRouter?.(phase) ?? getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'router' });
-    const caller = trace && !request.nativeRouter ? traceModel(activeCaller, trace, 'router', '路由模型', getActiveModelConfig()) : activeCaller;
+    const caller = trace && !request.nativeRouter ? traceModel(activeCaller, trace, 'router', '对话 Agent 模型', getActiveModelConfig()) : activeCaller;
     return {
       managesRouterRequest: caller.managesRouterRequest,
       bindRouterReader: caller.bindRouterReader,
@@ -926,12 +926,12 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const pageCache = new Map<string, Promise<WebPage>>();
     const webImageCache = new Map<string, Promise<string>>();
     const webReads = new Map<string, { url: string; kind: 'page' | 'image'; outcome: 'read' | 'timeout' | 'failed' }>();
-    const webAccessEvidence = () => webAccess || request.studioResearch
+    const webAccessEvidence = () => webAccess || request.codexResearch
       ? { webAccess: { ...(webAccess ?? { mode: 'online' }), reads: [...webReads.values()] } } : {};
     const canReadWeb = !isDemoMode() && (allowedWebUrls === undefined || allowedWebUrls.length > 0);
 
     function authorizeWebUrl(raw: string): string {
-      if (!allowedWebUrls) return request.studioResearch ? normalizeWebUrl(raw) ?? raw : raw;
+      if (!allowedWebUrls) return request.codexResearch ? normalizeWebUrl(raw) ?? raw : raw;
       const url = normalizeWebUrl(raw);
       if (!url || !allowedWebUrls.includes(url)) throw new Error(locale === 'zh'
         ? '仅能读取本轮用户提供的链接' : 'Only links supplied in the current user message can be read');
@@ -962,7 +962,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       webResearchByQuery.set(item.query, item);
       request.onFindings?.({ webResearch: [...webResearchByQuery.values()].slice(-12) });
     };
-    if (request.studioResearch) request.studioResearch.report = (event, role) => {
+    if (request.codexResearch) request.codexResearch.report = (event, role) => {
       if (event.type === 'researchStatus') {
         if (event.phase === 'started') stage(event.action === 'search' ? 'web' : 'webpage');
         else {
@@ -982,7 +982,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
         query: record.query, page: record.sources[0]?.title, observation: record.answer.slice(0, 1200), sources: record.sources,
       } });
     };
-    const searchWeb = (role: ReaderRole) => request.studioResearch || isDemoMode() || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
+    const searchWeb = (role: ReaderRole) => request.codexResearch || isDemoMode() || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
       stage('web');
       const started = performance.now();
       try {
@@ -1007,7 +1007,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage('webpage');
       const started = performance.now();
       try {
-        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => request.studioResearch?.page(url, allowedWebUrls) ?? fetchWebPage(url, signal, allowedWebUrls)));
+        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => request.codexResearch?.page(url, allowedWebUrls) ?? fetchWebPage(url, signal, allowedWebUrls)));
         signal.throwIfAborted();
         const source = { url: page.url, title: page.title || page.url.slice(0, 500) };
         readSourceUrls.set(page.url, source);
@@ -1028,7 +1028,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       const key = JSON.stringify([url, focus, page]);
       try {
         const observation = await readOnce(webImageCache, key, () => readWithEvidence(url, 'image',
-          () => request.studioResearch?.image(url, focus, page, allowedWebUrls) ?? inspectWebImage({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
+          () => request.codexResearch?.image(url, focus, page, allowedWebUrls) ?? inspectWebImage({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
         signal.throwIfAborted();
         const source = (page && readSourceUrls.get(page)) || { url, title: url.slice(0, 500) };
         readSourceUrls.set(url, source);
@@ -1138,7 +1138,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       return readTakes(chosen, role);
     } : undefined;
     const readCallbacks = (role: ReaderRole) => ({
-      readResearch: request.studioResearch?.read.bind(request.studioResearch),
+      readResearch: request.codexResearch?.read.bind(request.codexResearch),
       readPiece: hasCode ? readCurrentPiece(role) : undefined,
       searchWeb: searchWeb(role),
       readWebPage: readWebPage(role),
@@ -1223,7 +1223,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
       if (decision.includeSoundCandidates && request.nativeRouter && !request.auditionSession)
-        throw Error(locale === 'zh' ? '未连接 Studio 选音服务。' : 'Studio sound selection is unavailable.');
+        throw Error(locale === 'zh' ? '未连接 Codex Agent 的选音服务。' : 'Sound selection is unavailable for Codex Agent.');
       if (decision.includeSoundCandidates && request.auditionSession) {
         await progress?.finish();
         const query = decision.audition ?? {};
@@ -1336,7 +1336,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     });
     trace?.({ from: 'router', to: 'session', label: '传入实施任务与作品基线', data: { ref: request.ref, task, current } });
     progress?.setTask(task.instruction);
-    const { explanation, ...result } = await (request.executeSession ?? executeMusic)({
+    const { explanation, ...result } = await (request.executeSession ?? executeBuiltInSession)({
       locale,
       selectedSound: candidate,
       selectedId: resolvedCandidateId,

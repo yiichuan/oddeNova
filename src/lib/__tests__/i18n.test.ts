@@ -6,6 +6,14 @@ describe('i18n', () => {
     vi.resetModules();
   });
 
+  it('keeps the Studio page name distinct from the agent and its roles', async () => {
+    const { t } = await import('../i18n');
+    const names = (language: string) => ['navHome', 'builtInAgent', 'agentRouter', 'agentSession', 'agentSoundPicker']
+      .map(key => t(key, language));
+    expect(names('zh')).toEqual(['工作室', '内置 Agent', '对话 Agent', '创作 Agent', '选音助手']);
+    expect(names('en')).toEqual(['Studio', 'Built-in Agent', 'Router', 'Session Agent', 'Sound Picker']);
+  });
+
   it('persists explicit choices across loads and restores the browser locale on reset', async () => {
     const data = new Map<string, string>([['vibe_lang', 'unsupported']]);
     vi.stubGlobal('localStorage', {

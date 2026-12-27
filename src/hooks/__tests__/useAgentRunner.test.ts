@@ -803,7 +803,31 @@ describe('routed turns', () => {
   });
 });
 
-describe('local Codex turns', () => {
+describe('local Codex Agent turns', () => {
+  it('reads and saves Codex research under the existing message key', async () => {
+    const previous = { sessionId: 'S1', id: 'a'.repeat(64) };
+    const next = { sessionId: 'S1', id: 'b'.repeat(64) };
+    const saveFindings = vi.fn();
+    const router = makeRouter({
+      snapshot: () => ({
+        id: 'S1', title: 'Song', code: 'CURRENT', createdAt: 0, updatedAt: 0,
+        messages: [{ id: 'earlier', role: 'user', content: 'Find a score', timestamp: 1, studioResearch: [previous] }],
+      }),
+      saveFindings,
+      run: vi.fn(async request => {
+        request.codexResearch!.receive({
+          type: 'research', action: 'search', cached: false, durationMs: 10, id: next.id,
+          record: { query: 'score', sources: [], answer: 'No matches.' },
+        }, 'router');
+        return { kind: 'reply', route: 'reply', text: 'No matches.' } as const;
+      }),
+    });
+    const deps = makeDeps({ codex: true, router });
+    await runAgentTurn(makeInput(), deps);
+    expect(routerRequest(deps).codexResearch?.scope.refs).toEqual([previous, next]);
+    expect(saveFindings).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'message-1' }), { studioResearch: [next] });
+  });
+
   async function simulate(mode: 'music' | 'audition' | 'humming' | 'chat' | 'unchanged' | 'edit' | 'reject' | 'lost') {
     const routes: string[] = [];
     const readHumming = vi.fn(async () => '{"takes":[{"take":2}]}');
@@ -901,7 +925,7 @@ describe('local Codex turns', () => {
     const { routes, router, deps, sessionProgress } = await simulate('music');
     expect(routes).toEqual(['turn', 'accept']);
     // The injected Router receives Session facts and bypasses narration.
-    expect(sessionProgress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'tool', studioToolAction: 'searchSamples' }));
+    expect(sessionProgress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'tool', codexToolAction: 'searchSamples' }));
     expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({
       code: 'NEW', summary: t('agentRevisionSaved'), layerNotes: { KEYS: '电钢' },
       intent: { form: [{ name: 'A', from: 1, to: 4 }] }, suggestions: ['加鼓'],

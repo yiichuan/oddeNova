@@ -1,7 +1,7 @@
-// Tool definitions shared by the studio MCP endpoint and the admin tool directory.
+// Tool definitions shared by the Codex Agent MCP endpoint and the admin tool directory.
 import { defaultSeconds, maxSeconds, maxEnd } from './listen-range';
 import { DEFAULT_SAMPLE_LIMIT } from '../../src/lib/sample-search-batch';
-import { suggestionHelp } from '../../shared/studio-reply';
+import { suggestionHelp } from '../../shared/codex-reply';
 
 type Capabilities = { auditionOnly?: boolean; humming?: boolean; listening?: boolean; links?: ReadonlySet<string> };
 
@@ -132,7 +132,7 @@ function pickerTools(zh: boolean) {
       name: 'readSampleDetails',
       description: zh
         ? '仅选音助手。按导览中的准确名称批量读取文件级听感、实测包络、音高和播放信息。remaining 里的名称可续读，opened 已读完，missing 未找到。'
-        : 'Picker only. Read file descriptions, measured envelopes, pitches and playback by exact guide names. Request names in remaining again to continue. opened lists completed names and missing lists unknown names.',
+        : 'Sound Picker only. Read file descriptions, measured envelopes, pitches and playback by exact guide names. Request names in remaining again to continue. opened lists completed names and missing lists unknown names.',
       inputSchema: { type: 'object', additionalProperties: false, required: ['names'], properties: {
         names: { type: 'array', minItems: 1, maxItems: 24, items: { type: 'string', minLength: 1, maxLength: 100 } },
         style: { type: 'string', minLength: 1, maxLength: 100, description: zh ? '可选曲风，仅补充相关推荐。' : 'Optional genre for advisory matches.' },
@@ -141,8 +141,8 @@ function pickerTools(zh: boolean) {
     {
       name: 'returnCandidates',
       description: zh
-        ? '仅选音助手。一次提交全部声部。roles 按声部名称列已读详情首列的 variantId，首选在前，音色互异，无合适项填空数组。成功后主创可取结果，返回可播放的 sound。'
-        : 'Picker only. Submit all parts together. Map each part in roles to variantIds from the first column of read details, preferred first, distinct sounds. Use [] for no match. Publishes to the composer and returns playable sounds.',
+        ? '仅选音助手。一次提交全部声部。roles 按声部名称列已读详情首列的 variantId，首选在前，音色互异，无合适项填空数组。成功后创作 Agent 可取结果，返回可播放的 sound。'
+        : 'Sound Picker only. Submit all parts together. Map each part in roles to variantIds from the first column of read details, preferred first, distinct sounds. Use [] for no match. Publishes to the Session Agent and returns playable sounds.',
       inputSchema: { type: 'object', additionalProperties: false, required: ['roles'], properties: {
         roles: { type: 'object', description: candidateCount(zh), minProperties: 1, maxProperties: 32,
           additionalProperties: { type: 'array', items: id, uniqueItems: true } },
@@ -151,8 +151,8 @@ function pickerTools(zh: boolean) {
     {
       name: 'getPickedSamples',
       description: zh
-        ? '仅主创。读取本轮选音结果和试听 ID。verified 为真时按 roles 的顺序选用 sound。为假时助手尚未提交。'
-        : 'Composer only. Get this turn’s picks and preview IDs. Use ranked sounds in roles when verified. False means no submission yet.',
+        ? '仅创作 Agent。读取本轮选音结果和试听 ID。verified 为真时按 roles 的顺序选用 sound。为假时选音助手尚未提交。'
+        : 'Session Agent only. Get this turn’s picks and preview IDs. Use ranked sounds in roles when verified. False means no submission yet.',
       inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     },
   ];

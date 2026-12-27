@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import type { ResearchEvent } from '../../shared/studio-research';
+import type { ResearchEvent } from '../../shared/codex-research';
 import { normalizeWebUrl } from '../../shared/web-reader';
 import { digest, Research } from './research';
 

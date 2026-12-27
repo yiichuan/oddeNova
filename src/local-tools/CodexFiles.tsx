@@ -43,8 +43,7 @@ function size(bytes: number) {
   return bytes < 1024 ? bytes + ' B' : (bytes / 1024).toFixed(1) + ' KB';
 }
 
-export default function CodexFiles({ current, cloud, studio = false, workspace }: { workspace?: string; current?: string; cloud?: Load; studio?: boolean }) {
-  const inConsole = studio || !!cloud;
+export default function CodexFiles({ current, cloud, inConsole = !!cloud, workspace }: { workspace?: string; current?: string; cloud?: Load; inConsole?: boolean }) {
   const [path, setPath] = useState(workspace ? ['songs', workspace] : ['songs']);
   const [selected, setSelected] = useState('');
   const [pages, setPages] = useState([0]);
@@ -59,7 +58,7 @@ export default function CodexFiles({ current, cloud, studio = false, workspace }
   const listing = useFiles(path, revision, load);
   const directory = listing && 'entries' in listing ? listing : undefined;
   const recent = directory?.latest?.match(/\/([a-f0-9]{64})\/song$/)?.[1] ?? current;
-  const sessions = studio && path[0] === 'songs' && path.length === 1;
+  const sessions = inConsole && path[0] === 'songs' && path.length === 1;
   const entries = directory?.entries;
   const file = entries?.find(entry => !entry.directory && entry.name === selected);
   const preview = useFiles(file ? [...path, file.name] : null, revision, load, offset);
@@ -105,7 +104,7 @@ export default function CodexFiles({ current, cloud, studio = false, workspace }
           onClick={() => entry.directory ? navigate([...path, entry.name]) : select(entry.name)}>
           {entry.directory ? <Folder size={18} /> : <FileText size={17} />}
           <span>{songs && path.length === 1 ? entry.name.slice(0, 12) + '…' : entry.name}
-            {sessions && <small>{entry.agent ? (entry.agent.provider === 'deepseek' ? 'Codex · ' + entry.agent.model : 'Codex') : text('未识别 Agent', 'Unknown agent')}</small>}
+            {sessions && <small>{entry.agent ? (entry.agent.provider === 'deepseek' ? 'Codex Agent · ' + entry.agent.model : 'Codex Agent') : text('未识别 Agent', 'Unknown agent')}</small>}
             {songs && path.length === 1 && <small>{new Date(entry.modified).toLocaleString(text('zh-CN', 'en'))}{recent === entry.name && text(' · 最近运行', ' · Latest')}</small>}
           </span>
           {entry.directory ? <ChevronRight size={14} /> : <small>{size(entry.size)}</small>}

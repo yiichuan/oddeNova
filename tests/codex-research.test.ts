@@ -8,7 +8,7 @@ import { Research } from '../server/codex/research';
 import { browseCodexFiles } from '../server/codex-files';
 import { Project } from '../server/codex/project';
 import { MusicService } from '../server/codex/service';
-import type { ResearchRef } from '../shared/studio-research';
+import type { ResearchRef } from '../shared/codex-research';
 
 let root: string;
 const sessionId = '["user:a","s"]';

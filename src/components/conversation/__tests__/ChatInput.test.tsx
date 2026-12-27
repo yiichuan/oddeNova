@@ -1237,7 +1237,7 @@ it.each([true, false])('shows web and image controls without a provider label in
   mobileState.value = mobile;
   const { container, root } = renderChatInput();
   try {
-    expect(container.textContent).not.toMatch(/本地 Codex|Local Codex/);
+    expect(container.textContent).not.toMatch(/本机 Codex Agent|本地 Codex|Local Codex/);
     expect(container.querySelector('button[aria-pressed]')).toBeTruthy();
     expect(container.querySelector('input[type="file"]')).toBeTruthy();
     expect(container.querySelector('textarea')).toBeTruthy();

@@ -1,11 +1,11 @@
-import type { ResearchEvent, ResearchRef, ResearchScope } from '../../shared/studio-research';
+import type { ResearchEvent, ResearchRef, ResearchScope } from '../../shared/codex-research';
 import { normalizeWebUrl, type WebPage } from '../../shared/web-reader';
 import { isWebSearchEnabled } from '../lib/web-search-preference';
 import type { ConversationRequest } from './llm';
 import { post } from './codex-client';
 import { readWebImageWithCache, readWebPage } from './web-reader';
 
-export class StudioResearch {
+export class CodexResearch {
   readonly scope: ResearchScope;
   reader?: (name: string, args: Record<string, unknown>) => Promise<string>;
   report?: (event: ResearchEvent, role: 'router' | 'session') => void;

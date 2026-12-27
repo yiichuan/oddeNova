@@ -9,7 +9,7 @@ const turn: TracedTurn = {
   title: '写一首雨夜的歌',
   ended: true,
   events: [
-    { from: 'client', to: 'router', label: '发送给 Router', elapsedMs: 12, data: { text: '写一首雨夜的歌' } },
+    { from: 'client', to: 'router', label: '发送给对话 Agent', elapsedMs: 12, data: { text: '写一首雨夜的歌' } },
     { from: 'session', to: 'tool', label: '调用 writeScore', elapsedMs: 1530.4, durationMs: 41.6, data: { abc: 'K:C\nC8 |]' } },
     { from: 'tool', label: 'validate 失败', elapsedMs: 2100, failed: true },
   ],
@@ -20,7 +20,7 @@ describe('formatTraceTurnMarkdown', () => {
 
   it('opens with the turn, its status, the model and the export time', () => {
     expect(markdown.split('\n').slice(0, 7)).toEqual([
-      '# Agent 工作流 · 回合 3',
+      '# 内置 Agent 工作流 · 回合 3',
       '',
       '- 输入：写一首雨夜的歌',
       '- 状态：已结束',
@@ -31,15 +31,15 @@ describe('formatTraceTurnMarkdown', () => {
   });
 
   it('lists every event in order with its timing, actors and full payload', () => {
-    expect(markdown).toContain('## 1. 发送给 Router\n\n+0.012s · 会话运行器 → Router\n\n```json\n{\n  "text": "写一首雨夜的歌"\n}\n```');
-    expect(markdown).toContain('## 2. 调用 writeScore\n\n+1.530s · 42 ms · Session → 工具\n\n```json\n{\n  "abc": "K:C\\nC8 |]"\n}\n```');
+    expect(markdown).toContain('## 1. 发送给对话 Agent\n\n+0.012s · 会话运行器 → 对话 Agent\n\n```json\n{\n  "text": "写一首雨夜的歌"\n}\n```');
+    expect(markdown).toContain('## 2. 调用 writeScore\n\n+1.530s · 42 ms · 创作 Agent → 工具\n\n```json\n{\n  "abc": "K:C\\nC8 |]"\n}\n```');
     expect(markdown).toContain('## 3. validate 失败 ⚠ 失败\n\n+2.100s · 工具');
     expect(markdown.indexOf('## 1.')).toBeLessThan(markdown.indexOf('## 2.'));
   });
 
   it('exports a reply reasoning as its own text block after the payload', () => {
     const text = formatTraceTurnMarkdown({ ...turn, events: [
-      { from: 'model', to: 'session', label: '音乐模型 · 响应 1', elapsedMs: 1, data: { content: null, reasoning: '先定调：C 大调。\n再写变奏。' } },
+      { from: 'model', to: 'session', label: '创作 Agent 模型 · 响应 1', elapsedMs: 1, data: { content: null, reasoning: '先定调：C 大调。\n再写变奏。' } },
     ] }, { exportedAt });
     expect(text).toContain('```json\n{\n  "content": null\n}\n```\n\n### 推理内容（15 字符）\n\n```text\n先定调：C 大调。\n再写变奏。\n```');
   });

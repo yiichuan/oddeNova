@@ -197,7 +197,7 @@ it('keeps commentary in the trace and reports music events without duplicating t
     expect(operations.every(e => !e.title && !e.fallback)).toBe(true);
     expect(operations).toMatchObject([
       { facts: { layer: 'KEYS', action: 'added to draft' } },
-      { studioToolAction: 'nova-arrange', facts: { layerNotes: ['电钢琴在反拍轻轻回应。'] } },
+      { codexToolAction: 'nova-arrange', facts: { layerNotes: ['电钢琴在反拍轻轻回应。'] } },
     ]);
     const stages = onProgress.mock.calls.map(([e]) => e).filter(e => e.kind === 'router_stage').map(e => e.stage);
     expect(stages.slice(0, 3)).toEqual(['routing', 'structure', 'search']);
@@ -351,13 +351,13 @@ it.each([true, false])('keeps musical feedback, changes and replays separate fro
     expect(entries[0]).toMatchObject({
       kind: 'operation', facts: { layer: 'KEYS', action: 'added to draft', after: expect.stringContaining('c4') },
     });
-    expect(entries.map(e => e.studioToolAction ?? e.toolAction)).toEqual([
+    expect(entries.map(e => e.codexToolAction ?? e.toolAction)).toEqual([
       undefined, 'nova-review-clip', 'nova-review-feedback', 'nova-review-diff', 'nova-review-clip',
     ]);
     expect(entries[1].facts).toMatchObject({ purpose: '检查平衡', startSeconds: 3, durationSeconds: 4 });
     expect(entries[2].facts).toEqual({ auditionId: 1, observation: '偏响', decision: '调低' });
     expect(entries[3].facts).toMatchObject({ auditionId: 1, draftChanges: [expect.stringContaining('0.4 → 0.3')] });
-    expect(entries[3].studioDetail).toContain('0.4 → 0.3');
+    expect(entries[3].codexDetail).toContain('0.4 → 0.3');
     expect(entries[4].facts).toMatchObject({ auditionId: 2, replayOf: 1 });
   } finally { vi.unstubAllGlobals(); }
 });
@@ -404,7 +404,7 @@ it('does not report a successful final check when the service rejects the draft'
   } finally { vi.unstubAllGlobals(); }
 });
 
-it('traces Studio calls and the original rejection independently of chat progress', async () => {
+it('traces Codex Agent calls and the original rejection independently of chat progress', async () => {
   const trace = vi.fn();
   const events = [
     { type: 'started', threadId: 'thread', turnId: 'native', runId: 'run', model: 'deepseek-flash' },

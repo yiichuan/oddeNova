@@ -1,6 +1,19 @@
-# oddeNova Router 与 Session Agent 架构
+# oddeNova 的内置 Agent 与 Codex Agent
 
-Router 是正式对话和本地调试页的唯一对话出口。它处理每条用户消息，负责判断意图、按需查证并组织回复。Session 收到用户原话和 Router 的简报，自行查证创作所需材料并决定音乐实现和代码改法：有音高的声部和鼓先写成谱子，由程序逐音翻译成 Strudel 代码。谱子随版本保存在代码旁边，用户手改代码后由程序同步回谱子（见 `score-code-sync.zh.md`）。
+在[交互版文档（HTML）](router-session-architecture.zh.html)中切换消息示例，或直接查看[内置 Agent 架构图](router-session-architecture.zh.html#builtin-architecture)和 [Codex Agent 架构图](router-session-architecture.zh.html#codex-architecture)。
+
+工作室（Studio）是两种 Agent 共用的创作界面。对话 Agent（Router）负责与用户交流，创作 Agent（Session Agent，下文简称 Session）负责写谱、编曲和修改作品。选音助手（Sound Picker）为创作提供候选音色。
+
+| 执行方式 | 入口 | 创作与选音 |
+| --- | --- | --- |
+| 内置 Agent（Built-in Agent） | 默认首页 `/` | 浏览器内的 `runAgentLoop` 执行创作，通过 `searchSamples` 请求选音模型 |
+| Codex Agent | `/?agent=codex` | Codex App Server 在会话工作区执行创作，可委派只读选音助手并行选音 |
+
+本机 Codex Agent 和云端 Codex Agent 使用同一套角色分工，分别在本机和 Vercel Sandbox 中运行。OpenAI 和 DeepSeek 是创作模型供应商。环境、模型与工作区配置见 [Codex Agent 服务](../../server/codex/README.md)。
+
+## 内置 Agent 工作流
+
+Router 是默认首页和内置 Agent 调试页的唯一对话出口。它处理每条用户消息，负责判断意图、按需查证并组织回复。Session 收到用户原话和 Router 的简报，自行查证创作所需材料并决定音乐实现和代码改法：有音高的声部和鼓先写成谱子，由程序逐音翻译成 Strudel 代码。谱子随版本保存在代码旁边，用户手改代码后由程序同步回谱子（见 `score-code-sync.zh.md`）。
 
 ```mermaid
 flowchart TD
@@ -111,7 +124,7 @@ Session 系统提示词由基础版本和模块组装：`versions/v38.ts` 只写
 
 - Router 的用户回复、四类进度和执行回执进入对话。
 - Session 的流式推理、实施旁白、工具参数及返回错误沿内部通道处理。用户停止后，未提交的候选丢弃，已经保存的回执仍可读。
-- `/local-tools/agent-workflow` 左侧运行与产品一致的对话边界。右侧展示实际的委派、模型与工具调用、提交、播放和回执。模型原生推理字段留在 provider 协议内部。
+- 「内置 Agent 工作流」调试页（`/local-tools/agent-workflow`）左侧使用与首页一致的对话流程。右侧展示实际的委派、模型与工具调用、提交、播放和回执。模型原生推理字段留在 provider 协议内部。
 - 历史会话保留已保存的记录。此边界适用于新回合。会话和代码的存储结构继续支持历史修订、撤销和重放。
 
 ## 思考期间的四类进度
@@ -142,6 +155,7 @@ Session 简报、进度和综合答复共享该标签。中文使用中文模板
 
 ## 代码位置
 
+- `src/lib/codex-mode.ts` 识别 Codex Agent 入口。`src/hooks/useAgentRunner.ts` 按模式为 `src/services/llm.ts` 的 `runConversationTurn` 提供对话与创作实现。默认使用内置 Agent 的 `executeBuiltInSession`，Codex Agent 通过 `src/services/codex-router.ts` 和 `src/services/codex-client.ts` 连接服务。
 - `src/agent/router.ts` 负责路由协议和对话，`src/agent/read-tools.ts` 定义两边共用的读取工具，`src/agent/session-inspection.ts` 提供只读证据，`piece-query.ts`、`piece-form.ts` 提供作品读数。
 - 素材：`src/lib/web-research.ts`（网页调研记录）、`server/web-reader.ts`（网页和公开图片）、`src/lib/humming-context.ts`（哼唱）。
 - `src/agent/loop.ts` 运行 Session 的迭代，`src/agent/executor.ts` 分派工具调用，`src/agent/tools.ts` 定义创作与提交工具。

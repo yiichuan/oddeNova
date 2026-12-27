@@ -455,12 +455,12 @@ it('isolates native child lookup from every owner action, including read-only au
     expect(endpoint.names).not.toContain('samples');
     await expect(call('main', 'music', { mode: 'samples', query: 'flute' })).rejects.toThrow(/index/);
     await expect(call('child', 'getPickedSamples', {})).rejects.toThrow(/main thread/);
-    await expect(call('main', 'readSampleDetails', { names: ['gm_flute'] })).rejects.toThrow(/picker/);
+    await expect(call('main', 'readSampleDetails', { names: ['gm_flute'] })).rejects.toThrow(/Sound Picker/);
     expect(await call('main', 'getPickedSamples', {})).toMatchObject({ verified: false });
     expect(report).not.toHaveBeenCalled();
     const args = { names: ['gm_epiano1', 'gm_pad_halo'] };
     const [page, repeated] = await Promise.all([call('child', 'readSampleDetails', args), call('child', 'readSampleDetails', args)]);
-    await expect(call('second-child', 'readSampleDetails', args)).rejects.toThrow(/original picker/);
+    await expect(call('second-child', 'readSampleDetails', args)).rejects.toThrow(/original Sound Picker/);
     expect(report.mock.calls.flat()).toEqual([
       { type: 'musicStep', action: 'samples', started: true, sampleQueries: args.names },
       { type: 'musicStep', action: 'samples', sampleQueries: args.names, sampleDescriptions: expect.arrayContaining([expect.any(String)]) },
@@ -472,7 +472,7 @@ it('isolates native child lookup from every owner action, including read-only au
     const ids = Array.from((text as string).matchAll(/^([a-f0-9]{12})\|/gm), m => m[1]).slice(0, 6);
     expect(ids).toHaveLength(6);
     const resolve = { roles: { keys: ids } };
-    await expect(call('main', 'returnCandidates', resolve)).rejects.toThrow(/picker/);
+    await expect(call('main', 'returnCandidates', resolve)).rejects.toThrow(/Sound Picker/);
     for (const roles of [{}, { keys: 'invalid' }, { keys: ['unknown'] }, { keys: [...ids, ids[0]] }])
       await expect(call('child', 'returnCandidates', { roles })).rejects.toThrow();
     expect(await call('main', 'getPickedSamples', {})).toMatchObject({ verified: false });

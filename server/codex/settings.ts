@@ -2,18 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { parseStudioAgent, type StudioAgent, type StudioSettings } from '../../shared/studio-agent';
+import { parseCodexAgentConfig, type CodexAgentConfig, type CodexSettings } from '../../shared/codex-agent';
 
+// Keep the original filename so local and cloud Codex Agent settings survive upgrades.
 const defaultsFile = join(homedir(), '.oddenova', 'studio-agent.json');
 
 // Only persisted preferences and ledgers can use this migration. API input stays Codex-only.
-export function storedAgent(saved: unknown): StudioAgent {
+export function storedAgent(saved: unknown): CodexAgentConfig {
   if (saved && typeof saved === 'object' && 'engine' in saved && saved.engine === 'claude-code')
-    return parseStudioAgent({ ...saved, engine: 'codex', provider: 'deepseek' });
-  return parseStudioAgent(saved);
+    return parseCodexAgentConfig({ ...saved, engine: 'codex', provider: 'deepseek' });
+  return parseCodexAgentConfig(saved);
 }
 
-export async function defaultAgent(file = defaultsFile): Promise<StudioAgent> {
+export async function defaultAgent(file = defaultsFile): Promise<CodexAgentConfig> {
   try {
     const saved = JSON.parse(await readFile(file, 'utf8'));
     return storedAgent(saved);
@@ -23,9 +24,9 @@ export async function defaultAgent(file = defaultsFile): Promise<StudioAgent> {
   }
 }
 
-export async function studioSettings(selection?: unknown, file = defaultsFile, env = process.env,
-  keyConfigured = !!env.DEEPSEEK_API_KEY?.trim()): Promise<StudioSettings> {
-  const agent = selection === undefined ? await defaultAgent(file) : parseStudioAgent(selection);
+export async function codexSettings(selection?: unknown, file = defaultsFile, env = process.env,
+  keyConfigured = !!env.DEEPSEEK_API_KEY?.trim()): Promise<CodexSettings> {
+  const agent = selection === undefined ? await defaultAgent(file) : parseCodexAgentConfig(selection);
   if (selection !== undefined) {
     if (!keyConfigured) throw Error('deepseek_unavailable');
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
