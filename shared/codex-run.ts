@@ -1,0 +1,72 @@
+import type { ConversationRequest, ConversationResult, ExecutionReceipt } from '../src/services/conversation';
+import type { ResearchScope } from './codex-research';
+
+export interface RunIds {
+  sessionId: string;
+  messageId: string;
+  webTurnId: string;
+}
+
+export interface RunInput extends RunIds {
+  revisionId: string | null;
+  revisionIds: string[];
+  removed?: string[];
+  removedTurns?: string[];
+  requireClaim?: boolean;
+  previousTurnId?: string;
+  cancelledWriterId?: string;
+  sessionTitle?: string;
+  researchScope: ResearchScope;
+  voices: Record<'zh' | 'en', { name: string; block: string }>;
+  context: Pick<ConversationRequest, 'uiLanguage' | 'text' | 'entryPoint' | 'moodContext' |
+    'current' | 'previous' | 'lastReceipt' | 'images' | 'humming' | 'earlierHumming' | 'history'>;
+}
+
+export type Assistance =
+  | { kind: 'images'; ids: string[]; focus: string }
+  | { kind: 'take'; id: string }
+  | { kind: 'piece' }
+  | { kind: 'page'; url: string }
+  | { kind: 'image'; url: string; page?: string; focus: string }
+  | { kind: 'sound'; id: string }
+  | { kind: 'media'; audio: boolean; audioIds?: string[]; images: boolean };
+
+export type RunReceipt = Pick<ExecutionReceipt, 'revisionId'> & (
+  | { status: 'saved'; playback: ExecutionReceipt['playback'] | 'unknown' }
+  | { status: 'not_applied' | 'save_unknown' | 'no_change'; playback: 'not_attempted' }
+);
+
+export type RunState = {
+  phase: 'running' | 'candidate' | 'accepted' | 'finished' | 'interrupted';
+  confirmed?: boolean;
+  route?: 'reply' | 'inspect' | 'execute';
+  replyLanguage?: string;
+  accepted?: { nativeId: string; revisionId: string | null; changed: boolean };
+  receipt?: RunReceipt;
+  final?: string;
+  finalReceipt?: RunReceipt;
+};
+
+export type RunControl =
+  | { action: 'cancel' }
+  | { action: 'claim'; token: string }
+  | { action: 'assist'; token: string; data?: unknown; failed?: boolean }
+  | { action: 'confirm'; token: string; code: string; revisionId: string | null }
+  | { action: 'receipt'; token: string; receipt: RunReceipt };
+
+export type RunEvent =
+  | { type: 'aligned' }
+  | { type: 'assist'; token: string; request: Assistance }
+  | { type: 'progress'; event: Parameters<NonNullable<ConversationRequest['onProgress']>>[0] }
+  | { type: 'language'; language: string }
+  | { type: 'findings'; data: Parameters<NonNullable<ConversationRequest['onFindings']>>[0] }
+  | { type: 'humming'; messageId: string; data: NonNullable<ConversationRequest['humming']> }
+  | { type: 'researchRef'; id: string }
+  | { type: 'candidate'; token: string; code: string; changed: boolean }
+  | { type: 'apply'; token: string; nativeId: string; revisionId: string | null;
+      execution: Omit<Extract<ConversationResult, { kind: 'execute' }>, 'synthesize'> }
+  | { type: 'finished'; receipt?: RunReceipt; text: string; route: 'reply' | 'inspect' | 'execute'; replyLanguage?: string }
+  | { type: 'duplicate'; state: RunState }
+  | { type: 'error'; error: string };
+
+export type RunFrame = RunIds & { seq: number; event: RunEvent };

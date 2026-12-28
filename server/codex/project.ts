@@ -1,14 +1,17 @@
 import type { CodexAgentConfig } from '../../shared/codex-agent';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir, readFile, rename, writeFile, open, realpath, lstat, mkdtemp, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { refresh } from '../../music/workspace/refresh';
 import { init } from '../../music/workspace/init';
+import { workspaceDir } from './workspace';
 
 export type Entry = {
+  legacyWebTurnId?: string;
+  round?: { id: string; fingerprint: string; receipt?: import('../../shared/codex-run').RunReceipt };
   messageId: string;
   turnId: string;
   before: string;
@@ -33,7 +36,7 @@ export class Project {
   readonly file: string;
   state: Ledger = { entries: [] };
   constructor(root: string, sessionId: string) {
-    this.dir = join(root, createHash('sha256').update(sessionId).digest('hex'));
+    this.dir = workspaceDir(root, sessionId);
     this.cwd = join(this.dir, 'song');
     this.file = join(this.cwd, 'music.strudel');
   }

@@ -15,7 +15,9 @@ function dataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export async function codexMaterials(request: ConversationRequest) {
+export class CodexMaterialError extends Error {}
+
+export async function codexMaterials(request: ConversationRequest, audioIds?: string[]) {
   const { signal, ownerKey, onProgress } = request;
   const web = isWebSearchEnabled();
   const images: string[] = [];
@@ -25,9 +27,9 @@ export async function codexMaterials(request: ConversationRequest) {
     const { imageUrl } = await import('../lib/image-attachments');
     for (const image of request.images) {
       const response = await fetch(await imageUrl(image), { signal, credentials: 'omit' });
-      if (!response.ok) throw Error(zh ? '无法读取图片，请重新上传。' : 'Please attach the image again.');
+      if (!response.ok) throw new CodexMaterialError(zh ? '无法读取图片，请重新上传。' : 'Please attach the image again.');
       const blob = await response.blob();
-      if (blob.size !== image.size) throw Error(zh ? '图片大小不符。' : 'Unexpected image size.');
+      if (blob.size !== image.size) throw new CodexMaterialError(zh ? '图片大小不符。' : 'Unexpected image size.');
       images.push(await dataUrl(blob.slice(0, blob.size, 'image/jpeg')));
     }
   }
@@ -36,9 +38,10 @@ export async function codexMaterials(request: ConversationRequest) {
     const { getHummingAsset } = await import('../lib/humming-storage');
     const { decodeHummingRecording, resampleMono } = await import('./humming-audio');
     for (const take of hummingTakes(request.humming)) {
+      if (audioIds && !audioIds.includes(take.id)) continue;
       const asset = ownerKey && await getHummingAsset(ownerKey, take.id);
       signal.throwIfAborted();
-      if (!asset) throw Error(zh ? '此设备上找不到哼唱录音，请重新录制。' : 'Recording unavailable on this device. Please record again.');
+      if (!asset) throw new CodexMaterialError(zh ? '此设备上找不到哼唱录音，请重新录制。' : 'Recording unavailable on this device. Please record again.');
       const pcm = await decodeHummingRecording(asset.blob);
       signal.throwIfAborted();
       const rate = HUMMING_WAVEFORM_SAMPLE_RATE;

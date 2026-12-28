@@ -41,12 +41,14 @@ async function assemble() {
 }
 const response = await fetch(target.url + '/' + route, {
   method: 'POST', redirect: 'error',
-  signal: AbortSignal.timeout((route === 'turn' || route === 'router') ? 260_000 : 100_000),
+  signal: AbortSignal.timeout((route === 'turn' || route === 'router' || route === 'run' || route === 'run-stream')
+    ? 260_000 : route === 'run-control' ? 150_000 : 100_000),
   headers: {
     authorization: 'Bearer ' + target.token, 'content-type': 'application/json',
+    ...(route === 'run' && { 'x-nova-relay': '1' }),
     ...(route === 'agent' && keyConfigured && { 'x-nova-key-configured': '1' }),
-    ...((route === 'turn' || route === 'router' || route === 'runs') && adminId && { 'x-nova-admin': adminId }),
-    ...((route === 'turn' || route === 'router') && deepSeekKey && { 'x-nova-deepseek': deepSeekKey }),
+    ...((route === 'turn' || route === 'router' || route === 'run' || route === 'run-control' || route === 'run-stream' || route === 'run-status' || route === 'runs' || route === 'delete-workspace') && adminId && { 'x-nova-admin': adminId }),
+    ...((route === 'turn' || route === 'router' || route === 'run') && deepSeekKey && { 'x-nova-deepseek': deepSeekKey }),
   },
   body: parts ? await assemble() : JSON.stringify(body),
 });

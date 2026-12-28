@@ -12,7 +12,7 @@ oddeNova 把模型需要的信息放在不同位置：人格决定面向用户�
 | 某个智能体负责什么、边界在哪 | 系统提示词开头：Session 基础版本 `versions/v{N}.ts`、`router.ts` 各提示词 | 一两句定义身份、职责和与其他组件的分工 |
 | 一次运行或一种模式里多个工具怎样配合 | 系统提示词的具名小节：Session 的“工作方式”“提交前检查”，`session-execution.ts` 的“分步创作”，Router 的“怎样回应” | 何时适用、先做什么、有什么限制、怎样结束 |
 | 某一个工具做什么、怎么传参 | 工具 schema：`src/agent/tools.ts` 的 `TOOL_SCHEMAS_ZH/EN`、`src/agent/router.ts`、`src/lib/sample-model-candidates.ts`、`shared/humming-waveform-tool.ts` | 用途、返回结果、重要副作用、参数的单位、范围、缺省和联动条件 |
-| 当前谱子、会话状态、心情等事实 | 由拥有该状态的代码生成：Router 的会话 JSON（`src/services/llm.ts`）、Session 的用户消息（`src/agent/loop.ts`）、心情上下文（`src/services/airjelly.ts`）、工具返回值 | 写明来源和含义；不在提示词里复述会变化的事实 |
+| 当前谱子、会话状态、心情等事实 | 由拥有该状态的代码生成：Router 的会话 JSON（`src/services/conversation.ts`）、Session 的用户消息（`src/agent/loop.ts`）、心情上下文（`src/services/airjelly.ts`）、工具返回值 | 写明来源和含义；不在提示词里复述会变化的事实 |
 | 作曲、音色、Strudel 的常驻知识 | 知识模块：`src/prompts/modules/` | 技法写成效果和前提；见下文“音乐知识怎样写” |
 | 按需查阅的资料 | `styleGuide` 风格卡（`src/agent/styles/`）、`strudelDocs` 函数说明（`src/agent/knowledge/`） | 目录项负责被找到，正文负责细节 |
 | 交给另一个智能体的工作 | Router 的任务简报（`executeSession.instruction`）；Session 的提交说明（`commit` 的 explanation、deviation） | 一份可独立执行、可核对的交接 |

@@ -3,6 +3,9 @@ import { localCodexCatalog } from './codex/cloud-models';
 import type { VercelRequest } from '@vercel/node';
 import { codexSettings } from './codex/settings';
 import { homedir } from 'node:os';
+import { lstat } from 'node:fs/promises';
+import { codexSessionId } from '../shared/codex-files';
+import { workspaceDir } from './codex/workspace';
 import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
 import { request, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -10,7 +13,8 @@ import { join } from 'node:path';
 import type { Plugin } from 'vite';
 
 type Target = { url: string; token: string };
-const routes = new Set(['/router', '/turn', '/humming', '/accept', '/cancel', '/rewind', '/status', '/environment']);
+const runs = ['/run', '/run-control', '/run-status'];
+const routes = new Set([...runs, '/router', '/turn', '/humming', '/accept', '/cancel', '/rewind', '/status', '/environment']);
 const prefix = '/api/local/codex';
 
 function permitted(req: IncomingMessage) {
@@ -52,7 +56,7 @@ export function codexProxy(target: () => Promise<Target>, project?: string, auth
         .end(JSON.stringify({ error: 'codex_unavailable' }));
     };
     try {
-      const adminId = authorize && (path === '/agent' || path === '/runs' || ((path === '/turn' || path === '/router') && req.headers.authorization))
+      const adminId = authorize && (path === '/agent' || path === '/runs' || ((runs.includes(path) || path === '/turn' || path === '/router') && req.headers.authorization))
         ? await authorize(req) : undefined;
       if (path === '/runs' && !adminId) return void res.writeHead(404).end();
       if (path === '/agent') {
@@ -114,13 +118,38 @@ export function codexProxy(target: () => Promise<Target>, project?: string, auth
 
 // Keep Codex out of Vite's module graph, especially its import.meta.dirname
 // paths and the CLI's browser build. Start only on a local experiment request.
-export function localCodex(): Plugin {
+export function localCodex() {
+  let ready: Promise<Target> | undefined;
+  let target: () => Promise<Target>;
   return {
     name: 'local-codex',
     apply: 'serve',
+    api: {
+      async deleteWorkspace(userId: string, id: string) {
+        // Avoid booting Codex when deleting an ordinary session. If a service
+        // is already running it may still be creating the directory.
+        if (!ready && !process.env.NOVA_TOKEN) {
+          const root = join(homedir(), '.oddenova', 'workspaces');
+          const dir = workspaceDir(root, codexSessionId('user:' + userId, id));
+          try {
+            await lstat(dir);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+            throw error;
+          }
+        }
+        const { url, token } = await target();
+        const response = await fetch(url + '/delete-workspace', {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
+          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-nova-admin': userId },
+          body: JSON.stringify({ id }),
+        });
+        if (!response.ok || (await response.json() as { ok?: boolean }).ok !== true)
+          throw Error('Codex workspace deletion failed');
+      },
+    },
     configureServer(server) {
       let child: ChildProcess | undefined;
-      let ready: Promise<Target> | undefined;
       function start() {
         const { NOVA_PORT: port, NOVA_TOKEN: token } = process.env;
         if (token && port && /^\d+$/.test(port))
@@ -168,6 +197,7 @@ export function localCodex(): Plugin {
           });
         }));
       }
+      target = start;
       server.middlewares.use(codexProxy(start, server.config.root, async req => {
         const { admin } = await import('./model-console');
         const user = await admin(req as VercelRequest);
@@ -175,5 +205,5 @@ export function localCodex(): Plugin {
       }));
       server.httpServer?.once('close', () => child?.kill());
     },
-  };
+  } satisfies Plugin;
 }

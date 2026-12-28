@@ -20,6 +20,7 @@ import {
   type SessionCursor,
 } from '../server/session-pagination.js';
 import { normalizeSessionTitle } from '../shared/session-title.js';
+import { CODEX_WORKSPACE_DELETE_FAILED } from '../shared/session-api.js';
 import { titleSearchPattern } from '../server/session-search.js';
 
 const FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at';
@@ -27,6 +28,7 @@ const SESSION_SUMMARY_COLUMNS = 'id,title,updated_at';
 const FAVORITE_SUMMARY_COLUMNS = 'id,title,updated_at,favorited_at';
 
 type SessionResource = 'sessions' | 'favorites';
+type DeleteWorkspace = (userId: string, id: string) => Promise<void>;
 
 function setPrivateNoStore(res: VercelResponse): void {
   res.setHeader('Cache-Control', 'private, no-store');
@@ -49,7 +51,19 @@ function encodeRowCursor(row: SessionRow, resource: SessionResource): string {
   });
 }
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
+// Vite supplies its own daemon. A deployment uses only its administrator's
+// sandbox, regardless of which Agent is selected when the session is deleted.
+export function createSessionsHandler(deleteWorkspace: DeleteWorkspace) {
+  return (req: VercelRequest, res: VercelResponse) => handleRequest(req, res, deleteWorkspace);
+}
+
+export default createSessionsHandler(async (userId, id) => {
+  if (!process.env.CODEX_SANDBOX_SNAPSHOT) return;
+  const { deleteCloudWorkspace } = await import('../server/codex-gateway.js');
+  await deleteCloudWorkspace(userId, id);
+});
+
+async function handleRequest(req: VercelRequest, res: VercelResponse, deleteWorkspace: DeleteWorkspace) {
   setPrivateNoStore(res);
 
   const id = getStringQuery(req, 'id');
@@ -85,7 +99,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return void res.status(405).json({ error: 'Method not allowed' });
   }
   if (req.method === 'PUT') return upsertSession(req, res, id!);
-  if (req.method === 'DELETE') return deleteSession(req, res, id!);
+  if (req.method === 'DELETE') return deleteSession(req, res, id!, deleteWorkspace);
   return void res.status(405).json({ error: 'Method not allowed' });
 }
 
@@ -315,7 +329,7 @@ async function upsertSession(req: VercelRequest, res: VercelResponse, id: string
   }
 }
 
-async function deleteSession(req: VercelRequest, res: VercelResponse, id: string) {
+async function deleteSession(req: VercelRequest, res: VercelResponse, id: string, deleteWorkspace: DeleteWorkspace) {
   try {
     const auth = await requireUser(req, res);
     if (!auth) return;
@@ -327,6 +341,15 @@ async function deleteSession(req: VercelRequest, res: VercelResponse, id: string
       .eq('user_id', auth.user.id);
 
     if (error) return void res.status(500).json({ error: error.message });
+    // A retry may find no row after a previous attempt removed it. Always
+    // retry the same owner's workspace before acknowledging the deletion.
+    try {
+      if (process.env.CONSOLE_ADMIN_USER_IDS && (await import('../server/model-console.js')).consoleAdmins().has(auth.user.id)) {
+        await deleteWorkspace(auth.user.id, id);
+      }
+    } catch {
+      return void res.status(503).json({ error: CODEX_WORKSPACE_DELETE_FAILED });
+    }
     return void res.status(200).json({ ok: true });
   } catch (error) {
     return void res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });

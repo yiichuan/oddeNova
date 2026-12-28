@@ -1,7 +1,9 @@
+import type { RunInput } from '../../shared/codex-run';
 import { checkScope, digest } from './research';
 import type { ResearchEvent } from '../../shared/codex-research';
 import type { DecisionFailure } from '../../shared/codex-decision';
 import type { CodexSettings } from '../../shared/codex-agent';
+import { codexSessionId } from '../../shared/codex-files';
 import { browseCodexFiles } from '../codex-files';
 import { materials } from './materials';
 import { isPieceIntent } from '../../src/agent/piece-form';
@@ -19,7 +21,7 @@ async function read(req: IncomingMessage) {
   for await (const part of req) {
     size += part.length;
     // Ten 2 MiB JPEGs and eight 31s mono WAVs, base64 encoded, plus the original 6 MB score budget.
-    if (size > (req.url === '/turn' ? 43_000_000 : 6_000_000)) throw Error('消息过长');
+    if (size > (['/turn', '/run', '/run-control'].includes(req.url ?? '') ? 43_000_000 : 6_000_000)) throw Error('消息过长');
     buffers.push(part);
   }
   const body = JSON.parse(Buffer.concat(buffers).toString('utf8'));
@@ -29,7 +31,14 @@ async function read(req: IncomingMessage) {
       throw Error('无效字段 ' + name);
     return v;
   }
+  const ids = (value: unknown): string[] | undefined => {
+    if (value === undefined) return;
+    if (!Array.isArray(value) || value.length > 10000 ||
+      !value.every(id => typeof id === 'string' && id.length > 0 && id.length <= 256)) throw Error('invalid_ids');
+    return value;
+  };
   return {
+    body, ids,
     researchScope: body.researchScope === undefined ? undefined : checkScope(body.researchScope),
     agent: body?.agent,
     path: body?.path,
@@ -45,15 +54,16 @@ async function read(req: IncomingMessage) {
     optional: (name: string, max = 256) => (body[name] === undefined ? undefined : field(name, max)),
     revision: () => (body.revisionId === null ? null : field('revisionId')),
     turnBase: () => {
+      const revisionIds = ids(body.revisionIds);
       if (body.rewind === undefined)
-        return { revisionId: body.revisionId === null ? null : field('revisionId') };
+        return { revisionIds, revisionId: body.revisionId === null ? null : field('revisionId') };
       const { messageIds, latestTurnId, revisionId } = body.rewind ?? {};
       const valid = (v: unknown) => typeof v === 'string' && v.trim() && Buffer.byteLength(v) <= 256 && !v.includes('\0');
       if (body.revisionId !== undefined || !Array.isArray(messageIds) || !messageIds.length
         || messageIds.length > 10000 || !messageIds.every(valid)
         || (latestTurnId !== undefined && !valid(latestTurnId))
         || (revisionId !== null && !valid(revisionId))) throw Error('无效回滚请求');
-      return { revisionId, rewind: { messageIds, latestTurnId } };
+      return { revisionId, revisionIds, rewind: { messageIds, latestTurnId, removedTurns: ids(body.rewind.removedTurns) } };
     },
   };
 }
@@ -67,8 +77,12 @@ export async function listen(
     latest: () => string | undefined;
     settings?: (selection: unknown, keyConfigured: boolean) => Promise<CodexSettings>;
   },
+  streamWindowMs = 210_000,
 ) {
   if (token.length < 32) throw Error('本机服务密钥过短');
+  // Rotate only a live cloud response before the relay's per-request limit.
+  // The old connection remains responsible for cancellation up to the swap.
+  const handoffs = new Map<string, (next: ServerResponse) => void>();
   const pendingReads = new Map<string, {
     owner: string;
     finish: (value: import('./rpc').ToolResponse) => void;
@@ -91,6 +105,15 @@ export async function listen(
         send({ runs: await service.runs.list() });
         return;
       }
+      // Internal only. Neither public proxy exposes this route. The sessions
+      // API has authenticated the owner and validated the raw session UUID.
+      if (req.url === '/delete-workspace') {
+        const admin = req.headers['x-nova-admin'];
+        if (typeof admin !== 'string' || !admin) return void res.writeHead(404).end();
+        const id = (await read(req)).field('id');
+        await service.deleteWorkspace(codexSessionId('user:' + admin, id));
+        return void send({ ok: true });
+      }
       if (req.url === '/agent' && gate && workspace?.settings) {
         const { agent } = await read(req);
         send(await workspace.settings(agent, req.headers['x-nova-key-configured'] === '1'));
@@ -112,8 +135,83 @@ export async function listen(
         }
         return;
       }
-      const { field, revision, optional, score, turnBase, researchScope } = await read(req);
+      const { body, field, revision, optional, score, turnBase, researchScope, ids: checkedIds } = await read(req);
       const sessionId = field('sessionId');
+      if (req.url === '/run' || req.url === '/run-control' || req.url === '/run-status' || req.url === '/run-stream') {
+        const admin = req.headers['x-nova-admin'];
+        const rawId = JSON.parse(sessionId)?.[1];
+        if (typeof admin !== 'string' || !admin || typeof rawId !== 'string' || !rawId.trim()
+          || sessionId !== codexSessionId('user:' + admin, rawId)) return void res.writeHead(403).end();
+        const ids = { sessionId, messageId: field('messageId'), webTurnId: field('webTurnId') };
+        const streamKey = (ticket: string) => JSON.stringify([sessionId, ids.messageId, ids.webTurnId, ticket]);
+        if (req.url === '/run-stream') {
+          const follow = handoffs.get(streamKey(field('ticket')));
+          if (!follow) return void res.writeHead(409).end();
+          return follow(res);
+        }
+        if (req.url === '/run-status') return void send({ state: await service.runStatus(ids) });
+        if (req.url === '/run-control') {
+          const result = await service.control(ids, body.control);
+          return void send({ ok: true, ...result });
+        }
+        const { context, voices, revisionIds, removed, removedTurns, requireClaim } = body as RunInput;
+        checkedIds(removed);
+        checkedIds(removedTurns);
+        if (!researchScope || !checkedIds(revisionIds) || (requireClaim !== undefined && requireClaim !== true)
+          || typeof context?.text !== 'string' || Buffer.byteLength(context.text) > 100000
+          || typeof context.current?.code !== 'string' || Buffer.byteLength(context.current.code) > 2_000_000
+          || (context.current.revisionId !== undefined && context.current.revisionId !== revision())
+          || (context.current.intent !== undefined && !isPieceIntent(context.current.intent))
+          || (context.current.scoreSource !== undefined && !isScoreSource(context.current.scoreSource))
+          || (context.history !== undefined && (!Array.isArray(context.history)
+            || context.history.some(m => !m || !['assistant', 'user'].includes(m.role) || typeof m.content !== 'string')))
+          || (context.images !== undefined && (!Array.isArray(context.images) || context.images.length > 10))
+          || (!context.text.trim() && !context.images?.length && !context.humming)
+          || ![voices?.zh, voices?.en].every(v => typeof v?.block === 'string' && typeof v.name === 'string'))
+          throw Error('invalid_run');
+        const input: RunInput = { ...ids, researchScope, revisionId: revision(), context, voices,
+          previousTurnId: optional('previousTurnId'), cancelledWriterId: optional('cancelledWriterId'),
+          revisionIds, removed, removedTurns, requireClaim, sessionTitle: optional('sessionTitle', 512) };
+        const controller = new AbortController();
+        let stream = res;
+        let expiry: ReturnType<typeof setTimeout> | undefined;
+        let pending: string | undefined;
+        const write = (data: unknown) => { if (!stream.destroyed) stream.write(JSON.stringify(data) + '\n'); };
+        const attach = (next: ServerResponse) => {
+          if (pending) handoffs.delete(pending);
+          if (controller.signal.aborted || stream.destroyed || next.destroyed) return void next.writeHead(409).end();
+          const prior = stream;
+          stream = next;
+          next.on('close', () => { if (stream === next && !next.writableEnded) controller.abort(); });
+          next.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+          next.flushHeaders();
+          if (prior !== next) prior.end();
+          if (requireClaim && req.headers['x-nova-relay'] === '1') expiry = setTimeout(() => {
+            if (controller.signal.aborted) return;
+            const ticket = randomUUID();
+            pending = streamKey(ticket);
+            handoffs.set(pending, attach);
+            write({ ticket });
+          }, streamWindowMs);
+        };
+        attach(res);
+        let seq = 0;
+        try {
+          await service.run(input, admin, frame => {
+            seq = frame.seq;
+            write(frame);
+          }, controller.signal, deepSeekKey);
+        } catch (error) {
+          write({ ...ids, seq: ++seq, event: { type: 'error',
+            error: error instanceof Error && error.name === 'TimeoutError' ? 'run_timeout'
+              : error instanceof Error ? error.message : 'run_failed' } });
+        } finally {
+          clearTimeout(expiry);
+          if (pending) handoffs.delete(pending);
+          stream.end();
+        }
+        return;
+      }
       if (req.url === '/router') {
         const admin = typeof req.headers['x-nova-admin'] === 'string' ? req.headers['x-nova-admin'] : undefined;
         const phase = field('phase', 16);
@@ -217,7 +315,7 @@ export async function listen(
           break;
         case '/rewind':
           send(
-            await service.rewind(sessionId, messageId, field('latestMessageId'), optional('latestTurnId')),
+            await service.rewind(sessionId, messageId, field('latestMessageId'), optional('latestTurnId'), checkedIds(body.removedTurns)),
           );
           break;
         case '/turn': {

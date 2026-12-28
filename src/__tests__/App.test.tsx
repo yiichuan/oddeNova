@@ -2649,14 +2649,14 @@ describe('App session sync boundaries', () => {
       mocks.isMobile = false;
       mocks.session.messages = [
         { id: 'old', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
-        { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
+        { id: 'user-turn', role: 'user', content: 'change it', codexTurnId: 'attempt', timestamp: 2 },
         { id: 'answer', role: 'assistant', content: 'new', code: 's("hh")', timestamp: 3 },
       ];
       await renderApp();
       await act(async () => {
         void (mocks.sidebarProps?.onRetry as (id: string) => Promise<void>)('answer');
       });
-      expect(stage).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn']);
+      expect(stage).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn'], ['attempt']);
       expect(mocks.sessions.truncateAndEdit).not.toHaveBeenCalled();
       expect(mocks.runAgent).toHaveBeenCalledWith(expect.objectContaining({
         messageId: 'user-turn', initialCode: 's("bd")', skipAddMessage: true,
@@ -2686,14 +2686,14 @@ describe('App session sync boundaries', () => {
       mocks.session.messages = [
         { id: 'old', role: 'assistant', content: 'old', code: 's("bd")', timestamp: 1 },
         { id: 'user-turn', role: 'user', content: 'change it', timestamp: 2 },
-        { id: 'new', role: 'assistant', content: 'new', code: 's("hh")', timestamp: 3 },
-        { id: 'later', role: 'user', content: 'again', timestamp: 4 },
+        { id: 'new', role: 'assistant', content: 'new', code: 's("hh")', revisionId: 'rev-older', timestamp: 3 },
+        { id: 'later', role: 'user', content: 'again', codexTurnId: 'newer', timestamp: 4 },
       ];
       await renderApp();
       await act(async () => {
         (mocks.sidebarProps?.onRollback as (id: string) => void)('user-turn');
       });
-      expect(sync).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn', 'later'], undefined);
+      expect(sync).toHaveBeenCalledWith(expect.any(String), 's-1', ['user-turn', 'later'], undefined, ['older', 'newer']);
       expect(mocks.strudel.setCode).toHaveBeenCalledWith('s("bd")');
       expect(mocks.sessions.rollback).toHaveBeenCalledWith(mocks.session, 'user-turn', 's("bd")', expect.any(Function));
       expect(mocks.sidebarProps?.prefill).toBe('change it');

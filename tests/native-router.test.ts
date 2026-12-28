@@ -11,6 +11,18 @@ import { MusicService } from '../server/codex/service';
 const input: Wake = { sessionId: '["user:a","song"]', runId: 'r', webTurnId: 'w', sequence: 1, phase: 'decision',
   locale: 'zh', input: '{}', adminId: 'a' };
 
+it('clears only the deleted session’s temporary Router threads', async () => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }), async thread => JSON.stringify({ reply: thread.cwd }));
+  const signal = new AbortController().signal;
+  try {
+    const first = JSON.parse(await router.wake(input, signal, vi.fn(), 'dummy')).reply;
+    const other = JSON.parse(await router.wake({ ...input, sessionId: '["user:a","other"]' }, signal, vi.fn(), 'dummy')).reply;
+    await router.drain(input.sessionId);
+    await expect(stat(first)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await stat(other)).isDirectory()).toBe(true);
+  } finally { await router.drain(); }
+});
+
 it('pins the engine independently and checks the administrator before invoking the driver', async () => {
   const agent = parseCodexAgentConfig({ engine: 'codex', router: 'claude-code' });
   expect(agent.router).toBeUndefined();

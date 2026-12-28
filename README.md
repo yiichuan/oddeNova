@@ -131,6 +131,8 @@ npm run dev
 | [内置 Agent（Built-in Agent）](docs/design/router-session-architecture.zh.md) | 浏览器 | 默认首页 `/` |
 | [Codex Agent](server/codex/README.md) | 本机或云端的会话工作区 | 配置完成后，管理员从 `/console` 进入本机或云端 Codex Agent |
 
+本机和云端 Codex 都可[按会话启用服务端调度](server/codex/README.md#按会话启用服务端调度)。启用后，会话服务协调对话和创作，浏览器核对版本、保存、尝试播放并处理即时回滚。开关默认关闭。
+
 内置 Agent 通过 Strudel 代码里的 `/* @layer NAME */` 注释识别音轨，方便单独修改指定声部。
 
 **简单上手——你可以不明白编曲，也可以看不懂代码：**

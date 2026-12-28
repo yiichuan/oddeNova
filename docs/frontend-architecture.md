@@ -25,7 +25,7 @@ src/
 
 ## 架构全景
 
-工作室（Studio）默认使用内置 Agent（Built-in Agent）。下图展示它的创作流程。选择 Codex Agent 时，`useAgentRunner` 通过 `services/codex-router.ts` 和 `services/codex-client.ts` 连接本机或云端工作区。两种执行方式的职责对照见[架构说明](design/router-session-architecture.zh.md)。
+工作室（Studio）默认使用内置 Agent（Built-in Agent）。下图展示它的创作流程。本机和云端 Codex 共用按会话启用的服务端调度。启用后，`useAgentRunner` 用 `services/codex-run.ts` 启动一轮，会话服务负责决策、按需创作、进度和答复。浏览器协助读取素材、核对基线、保存修订、尝试播放和即时回滚。开关默认关闭，此时浏览器仍通过 `services/codex-router.ts` 和 `services/codex-client.ts` 分阶段调用。两种执行方式的职责对照见[架构说明](design/router-session-architecture.zh.md)。
 
 ```
 用户输入（ChatInput）
@@ -35,7 +35,7 @@ App.tsx handleInstruction()
     │
     ├── sessions.addUserMessage()   → useSessions（IndexedDB 持久化）
     │
-    ├── hooks/useAgentRunner.ts → services/llm.ts runConversationTurn()（对话 Agent 判断，按需交给创作 Agent）
+    ├── hooks/useAgentRunner.ts → services/llm.ts runConversationTurn() → services/conversation.ts conductConversation()
     │       │
     │       └── agent/loop.ts runAgentLoop()
     │               │
@@ -141,6 +141,8 @@ agent/
 | 文件 | 职责 |
 |---|---|
 | `strudel.ts` | 封装 Strudel 音频引擎为单例 `strudelService` |
+| `conversation.ts` | 共享的 `conductConversation`，由浏览器或 Codex 会话服务注入模型和工具实现 |
+| `codex-run.ts`、`codex-assistance.ts` | 一期事件流、控制与状态核对，按本轮权限协助读取素材 |
 | `llm.ts` | LLM 客户端管理（Anthropic SDK / OpenAI SDK 双 provider），`runConversationTurn()` 入口（Router → Session） |
 | `llm-config.ts` | 模型配置（provider、baseURL、model），用户 API key 存 localStorage |
 | `airjelly.ts` | AirJelly 心情采集接口（可选功能，失败不影响主流程） |
@@ -229,7 +231,11 @@ agent/
                   │
                   ├──► useStrudel（音频，内存状态）
                   │
-                  └──► services/llm runConversationTurn（纯函数，无 React 状态）
+                  └──► useAgentRunner
+                        ├── 内置及兼容路径 → llm.runConversationTurn → conductConversation
+                        └── Codex 一期 → codex-run.runCodexConversation → POST /run
+                              └── 会话服务 conductRun → conductConversation
+                                  → 候选核对 → 浏览器保存与播放 → 回执 → 最终回复
 ```
 
 **关键约定：**

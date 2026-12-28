@@ -4,7 +4,8 @@ import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { admin } from './model-console.js';
 
-const routes = new Set(['access', 'agent', 'runs', 'account', 'login', 'logout', 'model', 'files', 'router', 'turn', 'humming', 'accept', 'cancel', 'status', 'rewind', 'chunk']);
+const streams = new Set(['turn', 'router', 'run', 'run-stream']);
+const routes = new Set(['run', 'run-stream', 'run-control', 'run-status', 'access', 'agent', 'runs', 'account', 'login', 'logout', 'model', 'files', 'router', 'turn', 'humming', 'accept', 'cancel', 'status', 'rewind', 'chunk']);
 const validId = (id: unknown) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
 const index = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 15;
 
@@ -16,7 +17,7 @@ async function workspace(userId: string, snapshotId: string, route: string, crea
   try {
     const vm = await Sandbox.get({ name, resume: true });
     const left = (vm.expiresAt?.getTime() ?? Infinity) - Date.now();
-    const need = route === 'login' ? 17 * 60_000 : (route === 'turn' || route === 'router') ? 6 * 60_000 : 60_000;
+    const need = route === 'login' ? 17 * 60_000 : streams.has(route) ? 6 * 60_000 : route === 'run-control' ? 3 * 60_000 : 60_000;
     if (left < need) await vm.extendTimeout(need - left);
     return vm;
   } catch (error) {
@@ -47,6 +48,35 @@ export async function* frames(logs: AsyncIterable<{ stream: string; data: string
   if (pending) throw Error();
 }
 
+async function relay(vm: Sandbox, payload: object) {
+  // A kernel lock serializes cold starts and disappears when the VM stops.
+  await vm.runCommand({ cmd: 'flock', args: ['-n', '/tmp/nova.lock', 'node', '--import', 'tsx/esm', 'server/codex/cloud-main.ts'], detached: true });
+  const key = randomBytes(32);
+  const command = await vm.runCommand({
+    cmd: 'node', args: ['server/codex/cloud-relay.mjs'], detached: true,
+    stdin: Readable.from([Buffer.from(JSON.stringify({ key: key.toString('base64'), ...payload }))]),
+  });
+  return { command, key };
+}
+
+// Called only by the authenticated session DELETE handler. Never create a
+// sandbox for a missing workspace, or forward a caller-supplied owner/path.
+export async function deleteCloudWorkspace(userId: string, id: string) {
+  const snapshot = process.env.CODEX_SANDBOX_SNAPSHOT;
+  if (!snapshot) return;
+  const vm = await workspace(userId, snapshot, 'delete-workspace', false);
+  if (!vm) return;
+  const { command, key } = await relay(vm, { route: 'delete-workspace', adminId: userId, body: { id } });
+  let status: number | undefined;
+  const body: Buffer[] = [];
+  for await (const frame of frames(command.logs(), key)) {
+    if (status === undefined) status = Number(frame.toString());
+    else body.push(frame);
+  }
+  if ((await command.wait()).exitCode !== 0 || status !== 200 || JSON.parse(Buffer.concat(body).toString()).ok !== true)
+    throw Error('Codex workspace deletion failed');
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Cache-Control', 'private, no-store');
   const route = req.query.codex;
@@ -58,7 +88,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (route === 'access') return res.status(204).end();
   const body = req.body;
   const parts = body?.parts;
-  if (parts && ((route !== 'turn' && route !== 'router') || !validId(parts.id) || typeof parts.count !== 'number' || !index(parts.count - 1)))
+  if (parts && ((!streams.has(route) && route !== 'run-control') || !validId(parts.id) || typeof parts.count !== 'number' || !index(parts.count - 1)))
     return res.status(400).end();
   try {
     const deepSeekKey = process.env.DEEPSEEK_API_KEY?.trim();
@@ -78,18 +108,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await vm.writeFiles([{ path: '/tmp/nova-' + body.id + '-' + body.i, content: Buffer.from(body.data, 'base64') }]);
       return res.status(204).end();
     }
-    // A kernel lock serializes cold starts and disappears when the VM stops.
-    await vm.runCommand({ cmd: 'flock', args: ['-n', '/tmp/nova.lock', 'node', '--import', 'tsx/esm', 'server/codex/cloud-main.ts'], detached: true });
-    const key = randomBytes(32);
     // Request-scoped credentials travel only on the private stdin channel.
     // Never trust identity or configuration supplied in the browser payload.
-    const context = (route === 'turn' || route === 'router') ? { adminId: user.id, deepSeekKey }
-      : route === 'runs' ? { adminId: user.id }
+    const context = streams.has(route) && route !== 'run-stream' ? { adminId: user.id, deepSeekKey }
+      : ['runs', 'run-status', 'run-control', 'run-stream'].includes(route) ? { adminId: user.id }
       : route === 'agent' ? { keyConfigured: !!deepSeekKey } : {};
-    const command = await vm.runCommand({
-      cmd: 'node', args: ['server/codex/cloud-relay.mjs'], detached: true,
-      stdin: Readable.from([Buffer.from(JSON.stringify({ key: key.toString('base64'), route, body, parts, ...context }))]),
-    });
+    const { command, key } = await relay(vm, { route, body, parts, ...context });
     const abort = new AbortController();
     res.once('close', () => {
       if (!res.writableEnded) {
@@ -103,7 +127,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         status = Number(chunk.toString());
         if (!Number.isInteger(status) || status < 200 || status > 599) throw Error();
         res.status(status);
-        res.setHeader('Content-Type', (route === 'turn' || route === 'router') && status === 200 ? 'application/x-ndjson' : 'application/json');
+        res.setHeader('Content-Type', streams.has(route) && status === 200 ? 'application/x-ndjson' : 'application/json');
         res.flushHeaders();
       } else res.write(chunk);
     }

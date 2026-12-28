@@ -93,73 +93,92 @@ h2{margin:0;font-size:21px;font-weight:600}
 .architecture figcaption strong{color:var(--ink);margin-right:1em}
 .atlas.interactive figcaption strong{display:none}
 .blueprint{
-  display:grid;grid-template-columns:136fr 90fr 166fr 90fr 144fr 90fr 166fr 48fr 150fr;
-  grid-template-rows:12.2cqw 5.15cqw 6.3cqw 5.15cqw 14.3cqw;
-  font-size:1.57cqw;line-height:1.25;
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:2cqw;
+  font-size:clamp(13px,1.5cqw,15px);line-height:1.4;text-align:center;
 }
 .blueprint button{
-  display:grid;align-content:center;justify-items:center;gap:.35em;
-  border:none;border-radius:2px;padding:0;background:var(--tile);min-width:0;
+  display:grid;align-content:center;justify-items:center;gap:2px;
+  border:none;border-radius:3px;padding:6px;background:var(--tile);min-width:0;
 }
-.blueprint .primary{background:var(--primary);font-size:1.78cqw;font-weight:600}
-.primary small{font-size:1.32cqw;font-weight:400}
+.blueprint .primary{background:var(--primary);font-size:clamp(15px,1.85cqw,18px);font-weight:600}
+.primary small{font-size:clamp(12px,1.4cqw,14px);font-weight:400;text-wrap:balance}
 .blueprint .blue{background:var(--blue)}
 .blueprint .coral{background:var(--coral)}
-.chat{grid-area:3/1}
-.incoming{grid-area:3/2}
-.router{grid-area:3/3}
-.dispatch{grid-area:3/4}
-.bridge{grid-area:3/5}
-.execution{grid-area:3/6}
-.session{grid-area:3/7}
-.voice{grid-area:1/1}
-.to-chat{grid-area:2/1}
-.humming{grid-area:5/1;flex-direction:column-reverse}
-.from-hum{grid-area:4/1}
-.output{grid-area:1/3}
-.to-output{grid-area:2/3}
-.persona{grid-area:1/5;align-self:center;height:4.5cqw}
-.to-router{grid-area:1/3/3/6;place-self:end center;width:43%;height:51%;margin:0 0 .6cqw 1.5cqw}
-.to-router .narrow{display:none}
-.context{grid-area:1/7;gap:1.1cqw;padding-block:1.05cqw}
-.to-session{grid-area:2/7}
-.reading{grid-area:5/3;grid-template-columns:repeat(2,1fr);margin-inline:-3.1cqw}
-.to-read{grid-area:4/3}
-.results{grid-area:5/5;margin-inline:-1.1cqw}
-.to-results{grid-area:4/5}
-.tools{grid-area:5/7}
-.to-tools{grid-area:4/7}
-.to-process{grid-area:3/8}
-.process{grid-area:1/9/6/10}
-.stacked{display:flex;justify-content:center}
-.voice,.context{flex-direction:column}
-.stacked button{height:4.55cqw}
-.stacked i{flex:1;align-self:center}
-.cluster{
-  display:grid;grid-template-rows:auto 1fr 1fr;gap:.85cqw;padding:1.1cqw;
-  text-align:center;background:var(--tint);font-size:1.48cqw;
+.inputs,.host,.incoming{grid-column:1/-1}
+.inputs{display:grid;grid-template-columns:1fr 5% 32% 5% 1fr;align-items:center}
+.stacked,.results,.process{display:flex;align-items:stretch;gap:6px}
+.stacked button,.results button,.process button{flex:1}
+.humming{flex-direction:row-reverse}
+.humming i,.from-hum{transform:rotate(180deg)}
+.host,.role{
+  display:grid;gap:8px;padding:10px;border:1px solid #9bcabb;background:#f1faf6;border-radius:5px;
 }
-.cluster b{grid-column:1/-1;font-weight:500;font-size:1.5cqw}
-.process{grid-template-rows:auto 1.4fr 1fr 1.4fr 1fr 1.4fr 1fr 1.4fr;gap:0}
-.process b{padding:.65cqw 0 1.75cqw}
+.host{grid-template-columns:1fr 4% 1fr;gap:0;background:var(--primary);border-color:transparent}
+.host .bridge,.host .browser{background:transparent}
+.blueprint .service{grid-column:1/-1;background:var(--blue);padding:9px}
+.blueprint .to-browser{grid-column:1/-1;justify-self:center;width:14px;margin:11px 0;transform:rotate(90deg)}
+#codex-architecture .host:has(.browser.faded){background:#f1faf6}
+.host:has(.bridge.faded){background:#f1faf6}
+.results{background:var(--tint);padding:6px}
+.role{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto auto 1fr}
+.role>.primary,.reading,.process,.runtime{grid-column:1/-1}
+.runtime{font-weight:600;color:var(--active);text-wrap:balance}
+#codex-architecture .role{background:#f4fbfd;border-color:#86baca}
+#codex-architecture .workspace{border:2px dashed #488da0;padding:9px}
+#codex-architecture .runtime{color:var(--teal)}
+.cluster{display:grid;gap:5px;background:var(--tint);padding:6px}
+.cluster b,.process b{grid-column:1/-1;font-size:.94em;font-weight:500}
+.reading{grid-template-columns:repeat(4,minmax(0,1fr))}
+.context{display:grid;gap:6px}
+.process{display:grid;grid-template-columns:1fr 3% .85fr 3% 1.1fr 3% 1fr;gap:3px;background:var(--tint);padding:6px}
+.blueprint .process i{margin-inline:0;min-width:0}
+.process button{padding:4px 1px;font-size:.93em}
 
-/* Links point in the direction of the message. */
+/* Arrows stay in the grid tracks between their endpoints. */
 .blueprint [data-link]{color:var(--arrow);pointer-events:none}
-.blueprint i,.exchange span{display:flex;position:relative;align-items:center;justify-content:center}
-.blueprint i{margin:.65cqw 0;justify-self:center;width:1px;background:currentColor}
+.blueprint i,.exchange span::before{position:relative;background:currentColor;width:1px}
+.blueprint i{align-self:center;height:1px;width:auto;min-width:10px;margin-inline:5px}
 .blueprint i::after,.exchange span::after{
-  content:"";position:absolute;width:.5cqw;height:.5cqw;border:solid currentColor;border-width:0 1px 1px 0;
+  content:"";position:absolute;width:6px;height:6px;border:solid currentColor;border-width:0 1px 1px 0;
 }
-.blueprint i::after{bottom:0;transform:rotate(45deg)}
-.blueprint .to-output,.blueprint .from-hum,.humming i{transform:rotate(180deg)}
-.blueprint .to-process{width:auto;height:1px;margin:0 .6cqw;align-self:center;justify-self:stretch}
-.blueprint .to-process::after{inset:auto 0 auto auto;transform:rotate(-45deg)}
-.exchange{display:flex;flex-direction:column;justify-content:center;gap:.85cqw;font-size:1.28cqw}
-.exchange span{margin-inline:.5cqw;line-height:1.8;white-space:nowrap}
-.exchange span:first-child{border-bottom:1px solid currentColor}
-.exchange span:first-child::after{right:0;bottom:-.3cqw;transform:rotate(-45deg)}
-.exchange span+span{border-top:1px solid currentColor}
-.exchange span+span::after{left:0;top:-.3cqw;transform:rotate(135deg)}
+.blueprint i::after{right:0;top:-3px;transform:rotate(-45deg)}
+.exchange{display:flex;justify-content:center;gap:18px;font-size:clamp(12px,1.4cqw,14px)}
+.exchange span{display:flex;align-items:center;position:relative;min-height:42px;margin:6px 0;flex:1;text-wrap:balance}
+.exchange span:first-child{justify-content:end;text-align:right;padding-right:10px}
+.exchange span+span{text-align:left;padding-left:10px}
+.exchange span::before{content:"";position:absolute;inset:0 0 0 auto}
+.exchange span+span::before{left:0}
+.exchange span:first-child::after{right:-3px;bottom:0;transform:rotate(45deg)}
+.exchange span+span::after{left:-3px;top:0;transform:rotate(225deg)}
+.incoming span{min-height:30px}
+@container (max-width:620px){
+  .inputs{grid-template-columns:1fr 7% 34% 7% 1fr}
+  .stacked,.process{display:flex;flex-direction:column;gap:4px}
+  .blueprint .stacked i,.blueprint .process i{min-width:0;transform:rotate(90deg);height:1px;width:12px;margin:6px}
+  .role,.host{padding:6px;gap:6px}
+  #codex-architecture .workspace{padding:5px}
+  .role>*{grid-column:1/-1}
+  .role{grid-template-rows:auto auto auto 1fr}
+  .blueprint .inputs>i{align-self:end;margin:0 4px 14px}
+  .inputs .chat{align-self:stretch}
+  .reading{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .host{grid-template-columns:1fr 5% 1fr;gap:0}
+  .results{display:grid;gap:4px;padding:4px}
+  .exchange{gap:10px}
+  .exchange span{min-height:48px}
+  .exchange span:first-child{padding-right:5px}
+  .exchange span+span{padding-left:5px}
+  .blueprint button{padding:5px 2px}
+  .blueprint i{margin-inline:2px;min-width:0}
+}
+@container (max-width:360px){
+  .blueprint{font-size:12px}
+  .blueprint .primary{font-size:14px}
+  .reading{grid-template-columns:1fr}
+  .exchange span{overflow-wrap:anywhere;font-size:11px}
+  .exchange span:first-child{padding-right:4px}
+  .exchange span+span{padding-left:4px}
+}
 
 .atlas-guide{border-top:1px solid #e1e8e6;min-height:62px;gap:10px 20px}
 .map-key{justify-content:center;gap:6px 24px;width:100%;font-size:13px;color:#43534e}
@@ -175,7 +194,27 @@ h2{margin:0;font-size:21px;font-weight:600}
 .atlas-guide button{padding:4px 10px}
 .atlas-guide button:disabled{opacity:.42;cursor:default}
 #engine-comparison{scroll-margin-top:110px}
-.input-table p{color:var(--muted);margin:3px 0 0}
+.material{background:white;border:1px solid var(--line);border-radius:5px;margin-bottom:14px;font-size:15px;break-inside:avoid}
+.material h3{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 16px;font-size:17px;margin:0}
+.material q{font-size:15px;font-weight:400;color:var(--teal);quotes:"“" "”"}
+.material p{margin:4px 0 0}
+.material header,.material .pair>div{padding:12px 18px}
+.material .pair{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid #d5e6e2}
+.material .pair>div{background:#f1faf6}
+.material .pair>div+div{background:#f4fbfd}
+.material b{color:#005c51;font-size:.94em}
+.material .pair>div+div b{color:var(--teal)}
+@media screen and (max-width:720px){
+  .material .pair{grid-template-columns:1fr}
+  .material header,.material .pair>div{padding:10px 12px}
+  .material h3{display:grid}
+  .routes{justify-content:center}
+}
+@media print{
+  .material,.material q{font-size:12px}
+  .material h3{font-size:14px}
+  .material header,.material .pair>div{padding:6px 10px}
+}
 @media screen{
   .atlas.interactive .architecture:not(.shown){display:none}
   .blueprint button,.blueprint [data-link],.exchange span{transition:opacity .16s,box-shadow .16s}
@@ -189,6 +228,10 @@ h2{margin:0;font-size:21px;font-weight:600}
     position:sticky;bottom:0;z-index:2;background:white;box-shadow:0 -5px 14px #19382908;
   }
   .blueprint button{scroll-margin-block:120px 175px}
+  .blueprint .role:has(.primary.lit){border-color:var(--active)}
+}
+@media screen and (max-height:520px){
+  .atlas-guide:has(.step-explanation:not([hidden])){position:static}
 }
 
 /* Interactive Overview */
@@ -292,7 +335,64 @@ h2{margin:0;font-size:21px;font-weight:600}
 .router-phases dd{margin:0}
 .router-phases p:last-child{padding-left:12px;border-left:3px solid var(--red)}
 
-/* Section 3: Sequence */
+/* 03 · The project tree and the two threads that use it */
+.workspace-map{border:1px solid var(--line);border-radius:4px;background:white;color:#112723}
+.workspace-access{
+  display:grid;grid-template-columns:1fr .8fr 1.25fr .8fr 1fr;
+  align-items:center;text-align:center;gap:9px;margin:0;padding:22px;
+}
+.workspace-access b{padding:10px 5px;background:#83e5c0;font-weight:600;border-radius:2px}
+.workspace-access b:nth-of-type(2){background:#80d8ec}
+.workspace-access small{display:block;font-size:13px;font-weight:400}
+.workspace-access span{position:relative;line-height:1.55;font-size:13px;padding-bottom:6px;border-bottom:1px solid}
+.workspace-access span::after{
+  content:"";position:absolute;right:0;bottom:-3.5px;width:6px;height:6px;
+  border:solid;border-width:0 1px 1px 0;transform:rotate(-45deg);
+}
+.workspace-access span:last-of-type::after{left:0;transform:rotate(135deg)}
+.workspace-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border-top:1px solid #e1e8e6}
+.workspace-columns>div{padding:18px 22px}
+.workspace-columns>div+div{border-left:1px solid #e1e8e6}
+.workspace-columns h3{font-size:16px;margin:0 0 10px}
+.workspace-columns h3 small{font-size:12px;font-weight:400;color:var(--muted);margin-left:.65em}
+.workspace-root{font:600 14px/1.6 var(--mono);padding:8px 10px;background:#d5f0f7;overflow-wrap:anywhere}
+.workspace-tree,.workspace-tree ul{list-style:none;margin:0;padding-left:18px}
+.workspace-tree li{position:relative;padding:4px 0 0 12px}
+.workspace-tree li::before,.workspace-tree li::after{content:"";position:absolute;left:0}
+.workspace-tree li::before{top:0;bottom:0;border-left:1px solid #90aaa7}
+.workspace-tree li:last-child::before{bottom:auto;height:20px}
+.workspace-tree li::after{top:20px;width:12px;border-top:1px solid #90aaa7}
+#codex-workspace summary{cursor:pointer;font-size:14px}
+.workspace-tree summary{display:flex;align-items:center;gap:8px;padding:5px 8px;line-height:1.5}
+.workspace-tree summary::-webkit-details-marker{display:none}
+.workspace-tree summary::after{content:"+";color:var(--teal);font:16px var(--mono)}
+.workspace-tree details[open]>summary::after{content:"−"}
+.workspace-tree summary code{
+  font-size:13px;min-width:0;border:0;padding:0;background:transparent;color:inherit;
+}
+.workspace-tree summary small{margin-left:auto;font-size:12px;color:#455957;white-space:nowrap}
+.workspace-tree .folder>summary{background:#f0f5f6}
+.workspace-tree .project>summary{background:#d5f0f7}
+.workspace-tree summary:hover,.workspace-tree details[open]>summary{background:#ccf4e5}
+.workspace-tree p,.workspace-notes p{margin:5px 8px 10px;color:#404b49;font-size:14px}
+.workspace-events{list-style:none;counter-reset:step;margin:0;padding:0}
+.workspace-events li{position:relative;padding:0 0 15px 36px;font-size:14px;counter-increment:step}
+.workspace-events li:last-child{padding-bottom:0}
+.workspace-events li::before{
+  content:counter(step);position:absolute;left:0;top:1px;width:24px;text-align:center;
+  background:#d5f0f7;color:#153f47;font:14px/24px var(--mono);
+}
+.workspace-events li:not(:last-child)::after{
+  content:"";position:absolute;left:12px;top:28px;bottom:3px;border-left:1px solid #b8d3d9;
+}
+.workspace-events strong{display:block;font-size:15px;margin-bottom:3px}
+.workspace-notes{padding:0 22px 5px;border-top:1px solid #e1e8e6}
+.workspace-notes details+details{border-top:1px solid #e1e8e6}
+.workspace-notes summary{padding:10px 0;color:var(--teal);font-weight:600}
+.workspace-notes p{margin:0 0 12px 16px}
+.workspace-location{font-size:14px;color:var(--muted);margin:12px 0 0}
+
+/* 04 · Sequence */
 .seq-intro{margin:0 0 18px;max-width:50em}
 .sequence-asides{font-size:14px;fill:#565148}
 .sequence-list .router-call{--route:var(--red)}
@@ -307,12 +407,11 @@ h2{margin:0;font-size:21px;font-weight:600}
 .receipt dd{margin:0;font:13px var(--mono)}
 .note-box.warn{border-left:3px solid var(--red);background:var(--red-soft)}
 
-/* Section 4: Source Map */
+/* 05 · Source map */
 .index-note{margin:0 0 16px;font-size:14px;color:var(--muted)}
 .map-table .mono{overflow-wrap:anywhere;font-size:13px}
 .map-table tbody tr:hover{background:var(--teal-soft)}
 .map-table th:nth-child(2){width:41%}
-.input-table th:nth-child(2){width:73%}
 .map-table{width:100%;table-layout:fixed;border-collapse:collapse;background:#fff;border:1px solid var(--line)}
 .map-table th,.map-table td{
   text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px;vertical-align:top;
@@ -391,7 +490,6 @@ footer{
 }
 @media screen and (max-width:365px){
   .nav{font-size:12px;gap:6px}
-  .nav .nav-num{display:none}
   .prompt-btn{grid-template-columns:1fr;gap:3px}
   .kv li{grid-template-columns:1fr;gap:2px}
   .mode-head h3 span{display:block}
@@ -426,70 +524,19 @@ footer{
   tr,.note-box,.case{break-inside:avoid}
   a{color:#000;border:none}
 }
-/* On narrow screens read the green path from top to bottom. */
 @media screen and (max-width:840px){
+  .nav .nav-num{display:none}
+  .workspace-columns{grid-template-columns:1fr}
+  .workspace-columns>div+div{border:0;border-top:1px solid #e1e8e6}
+  .workspace-columns>div,.workspace-notes{padding-inline:14px}
+  .workspace-access{padding:15px;gap:6px;font-size:14px}
+  .workspace-access small,.workspace-access span{font-size:12px}
+  /* On narrow screens read the green path from top to bottom. */
   .atlas-tip{display:none}
   .atlas-toolbar,.atlas-guide{padding:9px 12px;gap:8px;justify-content:center}
   .atlas-toolbar label{font-size:13px}
-  .architecture{max-width:520px;margin:auto;padding-inline:14px;scroll-margin-top:235px}
+  .architecture{margin:auto;padding-inline:14px;scroll-margin-top:235px}
   .architecture figcaption{padding:12px 0 16px;line-height:1.45;font-size:13px}
-  .blueprint{
-    grid-template-columns:45fr 10fr 45fr;
-    grid-template-rows:86px 24px 48px 68px 48px 72px 58px 66px 58px 22px auto;
-    font-size:14px;
-  }
-  .blueprint .primary{font-size:15px;gap:2px}
-  .primary small{font-size:12px}
-  .stacked button{height:32px}
-  .humming{grid-area:1/3;flex-direction:column}
-  .blueprint .from-hum{grid-area:2/3;transform:none}
-  .humming i{transform:none}
-  .chat{grid-area:3/1/4/4}
-  .incoming{grid-area:4/1}
-  .router{grid-area:5/1}
-  .dispatch{grid-area:6/1}
-  .bridge{grid-area:7/1}
-  .execution{grid-area:8/1}
-  .session{grid-area:9/1}
-  .cluster{gap:4px;padding:5px;font-size:clamp(11px,3.6cqw,14px);margin:0}
-  .cluster:not(.process) b{display:none}
-  .cluster:not(.process){grid-template-rows:1fr 1fr;gap:4px;padding:3px 5px}
-  .output{grid-area:4/3;margin-block:5px}
-  .persona{grid-area:5/3;height:34px}
-  .reading{grid-area:6/3;margin-block:6px}
-  .results{grid-area:7/3}
-  .context{grid-area:8/3;padding-block:6px;gap:4px;font-size:13px}
-  .tools{grid-area:9/3}
-  .process{
-    grid-area:11/1/12/4;grid-template-rows:auto 38px;
-    grid-template-columns:1fr 12px 1fr 12px 1.1fr 12px 1fr;gap:2px;
-  }
-  .process b{font-size:13px;padding:2px 0 4px}
-  .blueprint i{margin:4px 0}
-  .blueprint i::after,.exchange span::after{width:5px;height:5px}
-  .exchange{flex-direction:row;gap:10px;font-size:clamp(11px,3.6cqw,13px)}
-  .exchange span{margin:6px 0;flex:1;line-height:1.35}
-  .exchange span:first-child{justify-content:flex-end;border:0;border-right:1px solid;padding-right:6px}
-  .exchange span+span{justify-content:flex-start;border:0;border-left:1px solid;padding-left:6px}
-  .exchange span:first-child::after{bottom:0;right:-3.5px;transform:rotate(45deg)}
-  .exchange span+span::after{top:0;left:-3.5px;transform:rotate(225deg)}
-  .blueprint .to-process{grid-area:10/1;place-self:stretch center;width:1px;height:auto;margin:4px 0}
-  .blueprint .to-process::after{inset:auto auto 0;transform:rotate(45deg)}
-  .blueprint :is(.to-output,.to-read,.to-results,.to-session,.to-tools,.process i){
-    width:auto;height:1px;place-self:center stretch;margin:0 4px;transform:none;
-  }
-  .blueprint :is(.to-output,.to-read,.to-results,.to-session,.to-tools,.process i)::after{
-    inset:auto 0 auto auto;transform:rotate(-45deg);
-  }
-  .blueprint .process i{margin:0 1px}
-  .blueprint .to-output{grid-area:5/2;transform:translateY(-30px) rotate(-55deg) scaleX(1.6)}
-  .blueprint .to-read{grid-area:5/2;transform:translateY(30px) rotate(55deg) scaleX(1.6)}
-  .to-router{grid-area:5/2;margin:0;width:88%;height:32%}
-  .to-router path{display:none}
-  .to-router .narrow{display:inline}
-  .blueprint .to-results{grid-area:7/2}
-  .blueprint .to-session{grid-area:9/2;transform:translateY(-30px) rotate(125deg) scaleX(1.6)}
-  .blueprint .to-tools{grid-area:9/2}
   .step-explanation{flex:0 0 100%}
   .map-key{font-size:12px;gap:5px 10px}
   .map-key span{gap:4px}
@@ -498,19 +545,41 @@ footer{
   .atlas-links span{width:100%}
 }
 @media screen and (max-width:520px){
+  .workspace-access{grid-template-columns:1fr 1fr;grid-template-rows:auto auto auto;gap:6px 10px}
+  .workspace-access b:nth-of-type(2){grid-area:3/1/4/3}
+  .workspace-access span{grid-row:2;padding:0 0 15px;border:0}
+  .workspace-access span::before{
+    content:"";position:absolute;left:50%;bottom:1px;height:13px;border-left:1px solid;
+  }
+  .workspace-access span::after,.workspace-access span:last-of-type::after{
+    left:calc(50% - 3px);bottom:1px;transform:rotate(45deg);
+  }
+  .workspace-tree,.workspace-tree ul{padding-left:7px}
+  .workspace-tree li{padding-left:8px}
+  .workspace-tree li::after{width:8px}
+  .workspace-tree summary{padding-inline:5px;gap:5px}
+  .workspace-tree summary code{font-size:12px}
+  .workspace-tree p{font-size:13px;margin-inline:5px}
   .wrap{padding-top:16px}
   .atlas-head{gap:8px;margin-bottom:12px}
   .atlas-head h1{font-size:21px}
   .engines{font-size:13px}
   .engines button{padding:4px 7px}
   .atlas-toolbar{padding-inline:4px}
-  .atlas-toolbar button{padding:5px 2.15vw;font-size:13px}
+  .atlas-toolbar button{padding:5px 1.55vw;font-size:13px}
   .architecture{padding:0 10px 10px}
   .map-key{display:grid;grid-template-columns:auto auto;column-gap:24px}
 }
 @media print{
+  #codex-workspace{break-inside:auto}
+  .workspace-access,.workspace-events li,#codex-workspace details{break-inside:avoid}
+  #codex-workspace details::details-content{content-visibility:visible}
+  .workspace-tree summary::after{display:none}
+  .workspace-columns>div{padding:12px}
+  .workspace-columns h3 small{display:none}
   .engines,.atlas-toolbar,.atlas-guide,.atlas-links{display:none}
   .architecture{break-inside:avoid;padding-bottom:14px}
+  .host:has(.bridge.faded){background:var(--primary)}
   .architecture figcaption{padding:8px 0;font-size:12px}
   .atlas.interactive figcaption strong{display:inline}
   #materials{break-inside:auto}
@@ -526,8 +595,9 @@ footer{
     <nav class="nav" aria-label="章节导航">
       <a href="#modes"><span class="nav-num">01 </span>架构图</a>
       <a href="#materials"><span class="nav-num">02 </span>输入与工具</a>
-      <a href="#sequence"><span class="nav-num">03 </span>创作时序</a>
-      <a href="#roadmap"><span class="nav-num">04 </span>源码索引</a>
+      <a href="#codex-workspace"><span class="nav-num">03 </span>工作目录</a>
+      <a href="#sequence"><span class="nav-num">04 </span>创作时序</a>
+      <a href="#roadmap"><span class="nav-num">05 </span>源码索引</a>
     </nav>
     <button class="btn-print" type="button" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6z"/></svg>打印</button>
   </div>
@@ -550,6 +620,7 @@ footer{
           <button type="button" data-path="edit">改曲</button>
           <button type="button" data-path="web">联网</button>
           <button type="button" data-path="hum">哼唱</button>
+          <button type="button" data-path="image">图片</button>
           <button type="button" data-path="voice">语音输入</button>
         </div>
         <span class="atlas-tip">点方块看职责，选场景看步骤</span>
@@ -569,159 +640,160 @@ footer{
       </div>
 
       <figure class="architecture" id="builtin-architecture">
-        <figcaption><strong>内置 Agent</strong>对话 Agent 先判断需求。要写歌或改曲时，浏览器启动创作循环，按需调用模型。</figcaption>
+        <figcaption><strong>内置 Agent</strong>浏览器先请对话 Agent 判断。需要创作时，浏览器才运行创作循环，向远端模型发请求。</figcaption>
         <div class="blueprint" role="group" aria-label="内置 Agent 的模块与数据流">
-          <!-- Conversation and creation. The browser owns the hand-off in both modes. -->
-          <button class="primary chat" data-point="chat">用户对话<small>工作室 · Studio</small></button>
-          <div class="exchange incoming" data-link="chat router"><span>发消息</span><span>回复</span></div>
-          <button class="primary router" data-point="router">对话 Agent<small>Router</small></button>
-          <div class="exchange dispatch" data-link="router bridge"><span>创作简报</span><span>进度与回执</span></div>
-          <button class="primary bridge" data-point="bridge">浏览器调度<small>运行创作循环</small></button>
-          <div class="exchange execution" data-link="bridge session"><span>启动创作</span><span>进度与候选</span></div>
-          <button class="primary session" data-point="session">创作 Agent<small>Session Agent</small></button>
+          <div class="inputs">
+            <div class="stacked voice">
+              <button class="blue" data-point="voice">语音输入</button>
+              <i data-link="voice asr"></i>
+              <button class="blue" data-point="asr">转成文字</button>
+            </div>
+            <i data-link="asr chat"></i>
+            <button class="primary chat" data-point="chat">用户<small>工作室 · Studio</small></button>
+            <i class="from-hum" data-link="take chat"></i>
+            <div class="stacked humming">
+              <button class="blue" data-point="hum">哼唱录音</button>
+              <i data-link="hum take"></i>
+              <button class="blue" data-point="take">旋律附件</button>
+            </div>
+          </div>
+          <div class="exchange incoming" data-link="chat bridge"><span>发送消息</span><span>进度与答复</span></div>
+          <div class="host">
+            <button class="primary bridge" data-point="bridge">浏览器统一调度<small>运行创作循环，核验候选作品</small></button>
+            <i data-link="bridge save play"></i>
+            <div class="results">
+              <button data-point="save">保存版本</button>
+              <button data-point="play">尝试播放</button>
+            </div>
+          </div>
 
-          <!-- Voice is text before sending. Humming stays an attachment. -->
-          <div class="stacked voice">
-            <button class="blue" data-point="voice">语音输入</button>
-            <i data-link="voice asr"></i>
-            <button class="blue" data-point="asr">转成文字</button>
+          <div class="exchange dispatch" data-link="bridge router">
+            <span>消息与回执</span><span>决策或简报<br>进度与答复</span>
           </div>
-          <i class="to-chat" data-link="asr chat"></i>
-          <div class="stacked humming">
-            <button class="blue" data-point="hum">哼唱录音</button>
-            <i data-link="hum take"></i>
-            <button class="blue" data-point="take">旋律附件</button>
+          <div class="exchange execution" data-link="bridge session">
+            <span>创作简报<br>按需启动</span><span>工具事件<br>候选作品</span>
           </div>
-          <i class="from-hum" data-link="take chat"></i>
 
-          <!-- Context and output -->
-          <div class="cluster output">
-            <b>对话输出</b>
-            <button data-point="progress">进度说明</button>
-            <button data-point="reply">最终回复</button>
+          <div class="role">
+            <button class="primary router" data-point="router">① 对话 Agent<small>Router · 判断需求、说明进度、最终答复</small></button>
+            <div class="runtime" data-link="router bridge">浏览器 · 调用对话模型</div>
+            <button class="coral persona" data-point="persona">角色设定</button>
+            <div class="cluster output">
+              <b>对话输出</b>
+              <button data-point="progress">进度说明</button>
+              <button data-point="reply">最终回复</button>
+            </div>
+            <div class="cluster reading">
+              <b>共用读取工具</b>
+              <button data-point="web">联网搜索</button>
+              <button data-point="page">读网页</button>
+              <button data-point="image">图片识别</button>
+              <button data-point="hear">读哼唱</button>
+            </div>
           </div>
-          <i class="to-output" data-link="router progress reply"></i>
-          <button class="coral persona" data-point="persona">角色设定</button>
-          <svg class="to-router" viewBox="0 0 204 102" preserveAspectRatio="none" aria-hidden="true" data-link="persona router">
-            <path d="M201 2 5 99m5-9-5 9 10 1" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-            <path class="narrow" d="M198 50 H8 l35 -26 M8 50 l35 26" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-          </svg>
-          <div class="stacked context">
-            <button class="coral" data-point="knowledge">编曲知识</button>
-            <button class="coral" data-point="syntax">Strudel 语法</button>
-          </div>
-          <i class="to-session" data-link="knowledge syntax session"></i>
-
-          <!-- Tools and hand-off -->
-          <div class="cluster reading">
-            <b>共用读取工具</b>
-            <button data-point="web">联网搜索</button>
-            <button data-point="page">读网页</button>
-            <button data-point="image">图片识别</button>
-            <button data-point="hear">读哼唱</button>
-          </div>
-          <i class="to-read" data-link="router web page image hear"></i>
-          <div class="cluster results">
-            <b>作品交付</b>
-            <button data-point="save">保存版本</button>
-            <button data-point="play">尝试播放</button>
-          </div>
-          <i class="to-results" data-link="bridge save play"></i>
-          <div class="cluster tools">
-            <b>创作工具</b>
-            <button data-point="picker">选音助手</button>
-            <button data-point="edit">写谱与编辑</button>
-          </div>
-          <i class="to-tools" data-link="session picker edit"></i>
-          <i class="to-process" data-link="session form score tracks check"></i>
-          <div class="cluster process">
-            <b>编曲示例</b>
-            <button class="blue" data-point="form">曲式与配器</button>
-            <i data-link="form score"></i>
-            <button class="blue" data-point="score">写乐谱</button>
-            <i data-link="score tracks"></i>
-            <button class="blue" data-point="tracks">Strudel 音轨</button>
-            <i data-link="tracks check"></i>
-            <button class="blue" data-point="check">校验草稿</button>
+          <div class="role workspace">
+            <button class="primary session" data-point="session">② 创作 Agent<small>Session Agent · 按需写歌或改曲</small></button>
+            <div class="runtime" data-link="session bridge">浏览器请求远端模型 → 执行工具 → 回传结果 ↻</div>
+            <div class="context">
+              <button class="coral" data-point="knowledge">编曲知识</button>
+              <button class="coral" data-point="syntax">Strudel 语法</button>
+            </div>
+            <div class="cluster tools">
+              <b>创作工具</b>
+              <button data-point="picker">选音助手</button>
+              <button data-point="edit">写谱与编辑</button>
+            </div>
+            <div class="process">
+              <b>编曲示例</b>
+              <button class="blue" data-point="form">曲式与配器</button>
+              <i data-link="form score"></i>
+              <button class="blue" data-point="score">写乐谱</button>
+              <i data-link="score tracks"></i>
+              <button class="blue" data-point="tracks">Strudel 音轨</button>
+              <i data-link="tracks check"></i>
+              <button class="blue" data-point="check">校验草稿</button>
+            </div>
           </div>
         </div>
       </figure>
 
       <figure class="architecture" id="codex-architecture">
-        <figcaption><strong>Codex Agent</strong>浏览器先请对话 Agent 判断需求。要写歌或改曲时，创作 Agent 在本机或云端工作区执行。</figcaption>
+        <figcaption><strong>Codex Agent</strong>一期按会话启用，默认关闭。浏览器发起一轮，会话服务先请对话 Agent 判断，再按需启动创作。</figcaption>
         <div class="blueprint" role="group" aria-label="Codex Agent 的模块与数据流">
-          <!-- Conversation and creation. The browser owns the hand-off in both modes. -->
-          <button class="primary chat" data-point="chat">用户对话<small>工作室 · Studio</small></button>
-          <div class="exchange incoming" data-link="chat router"><span>/router</span><span>回复</span></div>
-          <button class="primary router" data-point="router">对话 Agent<small>Router</small></button>
-          <div class="exchange dispatch" data-link="router bridge"><span>创作简报</span><span>进度与回执</span></div>
-          <button class="primary bridge" data-point="bridge">浏览器调度<small>调用会话服务</small></button>
-          <div class="exchange execution" data-link="bridge session"><span>/turn</span><span>进度与候选</span></div>
-          <button class="primary session" data-point="session">创作 Agent<small>Session Agent</small></button>
+          <div class="inputs">
+            <div class="stacked voice">
+              <button class="blue" data-point="voice">语音输入</button>
+              <i data-link="voice asr"></i>
+              <button class="blue" data-point="asr">转成文字</button>
+            </div>
+            <i data-link="asr chat"></i>
+            <button class="primary chat" data-point="chat">用户<small>工作室 · Studio</small></button>
+            <i class="from-hum" data-link="take chat"></i>
+            <div class="stacked humming">
+              <button class="blue" data-point="hum">哼唱录音</button>
+              <i data-link="hum take"></i>
+              <button class="blue" data-point="take">旋律附件</button>
+            </div>
+          </div>
+          <i class="to-browser" data-link="chat browser"></i>
+          <div class="host">
+            <button class="primary browser" data-point="browser">浏览器 · 工作室<small>核对版本、协助读取、即时回滚</small></button>
+            <i data-link="browser save play"></i>
+            <div class="results">
+              <button data-point="save">保存版本</button>
+              <button data-point="play">尝试播放</button>
+            </div>
+          </div>
+          <div class="exchange incoming" data-link="browser bridge">
+            <span>/run 启动本轮<br>确认与回执</span><span>进度与候选<br>应用请求与答复</span>
+          </div>
+          <button class="primary service" data-point="bridge">Codex 会话服务 · 单轮调度<small>本机或云端 · 组织判断、创作、进度与交付</small></button>
+          <div class="exchange dispatch" data-link="bridge router">
+            <span>消息与回执</span><span>决策或简报<br>进度与答复</span>
+          </div>
+          <div class="exchange execution" data-link="bridge session">
+            <span>按需派发<br>创作简报</span><span>创作事件<br>候选作品</span>
+          </div>
 
-          <!-- Voice is text before sending. Humming stays an attachment. -->
-          <div class="stacked voice">
-            <button class="blue" data-point="voice">语音输入</button>
-            <i data-link="voice asr"></i>
-            <button class="blue" data-point="asr">转成文字</button>
+          <div class="role">
+            <button class="primary router" data-point="router">① 对话 Agent<small>Router · 判断需求、说明进度、最终答复</small></button>
+            <div class="runtime" data-link="router bridge">会话服务 · 对话线程</div>
+            <button class="coral persona" data-point="persona">角色设定</button>
+            <div class="cluster output">
+              <b>对话输出</b>
+              <button data-point="progress">进度说明</button>
+              <button data-point="reply">最终回复</button>
+            </div>
+            <div class="cluster reading">
+              <b>共用读取工具</b>
+              <button data-point="web">联网搜索</button>
+              <button data-point="page">读网页</button>
+              <button data-point="image">图片识别</button>
+              <button data-point="hear">读哼唱</button>
+            </div>
           </div>
-          <i class="to-chat" data-link="asr chat"></i>
-          <div class="stacked humming">
-            <button class="blue" data-point="hum">哼唱录音</button>
-            <i data-link="hum take"></i>
-            <button class="blue" data-point="take">旋律附件</button>
-          </div>
-          <i class="from-hum" data-link="take chat"></i>
-
-          <!-- Context and output -->
-          <div class="cluster output">
-            <b>对话输出</b>
-            <button data-point="progress">进度说明</button>
-            <button data-point="reply">最终回复</button>
-          </div>
-          <i class="to-output" data-link="router progress reply"></i>
-          <button class="coral persona" data-point="persona">角色设定</button>
-          <svg class="to-router" viewBox="0 0 204 102" preserveAspectRatio="none" aria-hidden="true" data-link="persona router">
-            <path d="M201 2 5 99m5-9-5 9 10 1" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-            <path class="narrow" d="M198 50 H8 l35 -26 M8 50 l35 26" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/>
-          </svg>
-          <div class="stacked context">
-            <button class="coral" data-point="knowledge">工作区资料</button>
-            <button class="coral" data-point="syntax">写谱规范</button>
-          </div>
-          <i class="to-session" data-link="knowledge syntax session"></i>
-
-          <!-- Tools and hand-off -->
-          <div class="cluster reading">
-            <b>共用读取工具</b>
-            <button data-point="web">联网搜索</button>
-            <button data-point="page">读网页</button>
-            <button data-point="image">图片识别</button>
-            <button data-point="hear">读哼唱</button>
-          </div>
-          <i class="to-read" data-link="router web page image hear"></i>
-          <div class="cluster results">
-            <b>作品交付</b>
-            <button data-point="save">保存版本</button>
-            <button data-point="play">尝试播放</button>
-          </div>
-          <i class="to-results" data-link="bridge save play"></i>
-          <div class="cluster tools">
-            <b>创作工具与助手</b>
-            <button data-point="picker">选音助手</button>
-            <button data-point="edit">Nova MCP 写谱</button>
-          </div>
-          <i class="to-tools" data-link="session picker edit"></i>
-          <i class="to-process" data-link="session form score tracks check"></i>
-          <div class="cluster process">
-            <b>编曲示例</b>
-            <button class="blue" data-point="form">曲式与配器</button>
-            <i data-link="form score"></i>
-            <button class="blue" data-point="score">写乐谱</button>
-            <i data-link="score tracks"></i>
-            <button class="blue" data-point="tracks">Strudel 音轨</button>
-            <i data-link="tracks check"></i>
-            <button class="blue" data-point="check">校验草稿</button>
+          <div class="role workspace">
+            <button class="primary session" data-point="session">② 创作 Agent<small>Session Agent · 按需写歌或改曲</small></button>
+            <div class="runtime" data-link="session bridge">本机或云端工作区 · Codex 执行工具并校验</div>
+            <div class="context">
+              <button class="coral" data-point="knowledge">工作区资料</button>
+              <button class="coral" data-point="syntax">写谱规范</button>
+            </div>
+            <div class="cluster tools">
+              <b>创作工具与助手</b>
+              <button data-point="picker">选音助手</button>
+              <button data-point="edit">Nova MCP 写谱</button>
+            </div>
+            <div class="process">
+              <b>编曲示例</b>
+              <button class="blue" data-point="form">曲式与配器</button>
+              <i data-link="form score"></i>
+              <button class="blue" data-point="score">写乐谱</button>
+              <i data-link="score tracks"></i>
+              <button class="blue" data-point="tracks">Strudel 音轨</button>
+              <i data-link="tracks check"></i>
+              <button class="blue" data-point="check">校验草稿</button>
+            </div>
           </div>
         </div>
       </figure>
@@ -745,7 +817,8 @@ footer{
       <span>离线演示，不会录音、联网或修改作品。</span>
       <a href="#trace">消息怎么分流？</a>
       <a href="#engine-comparison">对照执行方式</a>
-      <a href="#router-phases">了解 /router</a>
+      <a href="#codex-workspace">Codex 工作目录</a>
+      <a href="#router-phases">了解服务端调度</a>
     </div>
   </section>
 
@@ -753,55 +826,57 @@ footer{
   <section id="materials">
     <div class="sec-head">
       <span class="sec-num">02</span>
-      <h2>联网、哼唱和语音输入</h2>
+      <h2>输入与工具</h2>
       <span class="sec-tag">INPUTS &amp; TOOLS</span>
     </div>
-    <table class="map-table input-table" aria-label="联网设置和两种录音输入">
-      <thead>
-        <tr>
-          <th scope="col">从哪里开始</th>
-          <th scope="col">接下来发生什么</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td>
-            <strong>联网开启</strong>
-            <p>“帮我查一下 Bossa Nova 的常见节奏，先别改曲子。”</p>
-          </td>
-          <td>打开开关后，对话和创作 Agent 都可以按需搜索。只查资料时，Router 根据来源回答，作品保持原样。<br>内置 Agent 用 <code>webSearch</code> 请求 <code>web-reader</code>，再按需用 <code>readWebPage</code> 读正文、用 <code>readImage</code> 识图。Codex Agent 使用原生 <code>web_search</code>，也能按索引复用已有资料。</td>
-        </tr>
-        <tr>
-          <td>
-            <strong>联网关闭</strong>
-            <p>“只看我贴的网页和附件，帮我整理和弦进行。”</p>
-          </td>
-          <td>关闭后不发起新搜索。仍可尝试读取本条消息中明确提供的公开网页和图片链接（HTTP 或 HTTPS）。服务会检查每次跳转，不会顺着网页里的其他链接继续查找。随消息上传的附件仍可读取。</td>
-        </tr>
-        <tr>
-          <td>
-            <strong>哼唱</strong>
-            <p>“把我刚哼的旋律写进副歌，保留中间的停顿。”</p>
-          </td>
-          <td>工作室先给录音编号。对话 Agent 和内置创作 Agent 都可以用 <code>readHumming</code> 读取或复用转写，了解音高、时值和停顿。只分析哼唱不会改动作品。<br>Codex 使用 DeepSeek 创作时，浏览器通过 <code>/humming</code> 回传文字报告。支持音频的 OpenAI 创作模型可收到本轮单声道 WAV 和从波形估算的音符信息。</td>
-        </tr>
-        <tr>
-          <td>
-            <strong>语音输入</strong>
-            <p>口述“把副歌的鼓点放轻一点”，检查文字后再发送。</p>
-          </td>
-          <td>浏览器把录音交给 <code>DeepSeek ASR</code> 做语音识别，将转好的文字追加到输入框。你可以先编辑，点发送后文字才交给 Router。这段人声不会成为哼唱附件。</td>
-        </tr>
-      </tbody>
-    </table>
+    <p class="seq-intro">以下对照内置 Agent 和已启用一期调度的 Codex Agent。</p>
+    <article class="material">
+      <header>
+        <h3>联网 <q>查一下 Bossa Nova 的常见节奏，再给副歌配鼓。</q></h3>
+        <p>只查节奏时，对话 Agent 看完资料就能回答。要配鼓，创作 Agent 才会收到简报和已有资料。</p>
+        <p>开启联网后，两者都能按需搜索。关闭后仍可读附件，网上只可尝试读取本条消息明确给出的公开网页或图片链接，不能顺着网页继续找。</p>
+      </header>
+      <div class="pair">
+        <div><b>内置 Agent</b><p>浏览器通过网页读取服务搜索、读正文。创作 Agent 拿到资料摘要，需要时可以继续查证。</p></div>
+        <div><b>Codex Agent</b><p>对话和创作线程可用 Codex 原生搜索。工作区还会收到可用的资料索引，创作 Agent 可以按索引调取已有内容。</p></div>
+      </div>
+    </article>
+    <article class="material">
+      <header>
+        <h3>哼唱 <q>把我刚哼的旋律写进副歌，保留中间的停顿。</q></h3>
+        <p>工作室给每段录音编号。只问旋律怎么走，对话 Agent 可以读取转写后回答。要写进作品，简报会带上录音编号和已读的转写。</p>
+      </header>
+      <div class="pair">
+        <div><b>内置 Agent</b><p>创作 Agent 按编号读转写报告，用其中的音高、时值和停顿写谱。已有转写可以复用。</p></div>
+        <div><b>Codex Agent</b><p>DeepSeek 按需向浏览器取文字报告。一期仅为简报中缺少转写的本轮录音请求单声道 WAV，供支持音频的 OpenAI 创作模型结合波形估计使用。</p></div>
+      </div>
+    </article>
+    <article class="material">
+      <header>
+        <h3>语音输入 <q>把副歌的鼓点放轻一点。</q></h3>
+        <p><b>两种模式相同</b>　浏览器用 DeepSeek 语音识别把口述转成可编辑的文字。点发送后，对话 Agent 才看到文字。只有要求改曲时，创作 Agent 才收到修改要求。这段人声不会作为旋律附件发送。</p>
+      </header>
+    </article>
+    <article class="material">
+      <header>
+        <h3>图片 <q>把这张谱图的前两小节写进前奏。</q></h3>
+        <p>上传的图片按编号读取。对话 Agent 可请视觉模型看指定小节，只问谱面内容时就能直接答复。要写进作品，简报会带上图片编号和已有识别结果。</p>
+        <p>网页上的谱图按链接读取，受联网设置限制。识别结果可以写入简报，网页图片不会自动变成本轮上传的附件。</p>
+      </header>
+      <div class="pair">
+        <div><b>内置 Agent</b><p>创作 Agent 根据识别文字写谱。细节不清时，可以按编号再请视觉模型核对，创作简报里没有原图。</p></div>
+        <div><b>Codex Agent</b><p>一期按模型能力取图。OpenAI 或 DeepSeek Flash 路径可请求本轮 JPEG。其他 DeepSeek 型号使用文字识别结果，缺少任一张本轮图片的识别结果就停止带图创作。</p></div>
+      </div>
+    </article>
   </section>
 
   <section id="trace" data-mode="execute">
     <div class="sec-head">
-      <h2>一条消息怎么走？</h2>
+      <h2>一条消息怎么分流？</h2>
       <span class="sec-tag hint" hidden>选一句示例，查看处理路径</span>
     </div>
 
+    <p class="seq-intro">下图展示角色分工。连接两个角色的简报和回执由调度方转交，内置路径由浏览器负责，Codex 一期由会话服务负责。</p>
     <div class="prompt-bar" role="group" aria-label="切换示例消息" hidden>
       <button class="prompt-btn" aria-controls="flow explain" type="button" data-mode="direct" aria-pressed="false">
         <span class="p-tag">A &nbsp; 直接对话</span>
@@ -963,22 +1038,18 @@ footer{
           <span class="badge">本机 / 云端</span>
         </div>
         <div class="flow-strip" aria-label="Codex Agent 的创作路径">
-          <span>/router</span><em>→</em>
-          <span>/turn</span><em>→</em>
-          <span>/accept</span><em>→</em>
-          <span>completed</span>
+          <span>/run</span><em>→</em><span>candidate</span><em>→</em><span>apply</span><em>→</em><span>回执</span><em>→</em><span>finished</span>
         </div>
         <div class="flow-note">
-          <p>Router 是对话 Agent 的角色名，<code>/router</code> 是调用它的接口路径。</p>
-          <p>图中前三项是 HTTP POST 接口，开头的 <code>/</code> 表示从服务根路径算起，本机代理下会发起 <code>POST /api/local/codex/router</code>。</p>
-          <p><code>completed</code> 是 <code>/turn</code> 响应流里的事件，表示服务已保存本轮，因此不带前导 <code>/</code>。</p>
+          <p>图示为一期改曲流程。管理员可<a href="../../server/codex/README.md#按会话启用服务端调度">按会话启用</a>，发送前读取一次开关。</p>
+          <p>默认兼容路径仍由浏览器调用 <code>/router</code>，按需调用 <code>/turn</code> 和 <code>/accept</code>。一轮中途不会切换或自动重投。</p>
         </div>
         <ul class="kv">
           <li><b>入口</b><span>管理员从 <code>/console</code> 进入 <code>/?agent=codex</code>。</span></li>
-          <li><b>对话</b><span>对话 Agent 在本轮临时线程里调用 <code>DeepSeek</code>。浏览器调用 <code>/router</code> 时用 <a href="#router-phases"><code>phase</code> 参数</a> 指定阶段，只有派单创作才调用 <code>/turn</code>。</span></li>
-          <li><b>创作</b><span>Codex App Server 在会话的独立 Git 工作区里续用作品线程，通过 Nova MCP 查询、写谱和校验。</span></li>
+          <li><b>对话</b><span>对话 Agent 在本轮临时线程里调用 <code>DeepSeek</code>。会话服务负责<a href="#router-phases">各阶段调度</a>，仅在需要创作时启动作品线程。</span></li>
+          <li><b>创作</b><span>Codex App Server 在会话的<a href="#codex-workspace">独立 Git 工作区</a>里续用作品线程，通过 Nova MCP 查询、写谱和校验。</span></li>
           <li><b>选音</b><span>创作 Agent 可以在写谱时并行委派只读的选音助手（Sound Picker），再为声部绑定音色。</span></li>
-          <li><b>交付</b><span>浏览器核对候选后调用 <code>/accept</code> 确认接收。音乐版本写入与播放另行确认，详见第 03 节 <a href="#sequence">时序图</a>。</span></li>
+          <li><b>交付</b><span>浏览器先确认候选，再领取本轮应用权，核对版本、保存并尝试播放，详见<a href="#sequence">创作时序图</a>。</span></li>
         </ul>
       </article>
     </div>
@@ -990,27 +1061,136 @@ footer{
     </dl>
 
     <article id="router-phases" class="router-phases">
-      <h3>浏览器怎么决定用哪个 <code>phase</code>？</h3>
-      <p>浏览器向 Codex 会话服务发起 <code>POST /router</code> 时，根据当前流程与收到的事件在 JSON 请求体里指定 <code>phase</code> 字段，例如 <code>"phase": "progress"</code>。下列三个值对应同一接口的不同阶段。</p>
+      <h3>会话服务怎么安排一轮对话？</h3>
+      <p>本机和云端共用一套流程。以下是服务内部的对话阶段，浏览器只需发起一次 <code>POST /run</code>。</p>
       <dl>
-        <div><dt><code>decision</code></dt><dd>用户发来消息时，浏览器请求 Router 判断意图，决定直接回答、只读查询或派单创作。</dd></div>
-        <div><dt><code>progress</code></dt><dd>浏览器把工具或创作事件分批交给 Router 生成进度文案。一轮中可以跳过这个阶段，也可以调用多次。</dd></div>
-        <div><dt><code>delivery</code></dt><dd>浏览器拿到回复草稿、查询结果或创作的保存与播放回执后，请 Router 组织最终回复。</dd></div>
+        <div><dt><code>decision</code></dt><dd>对话 Agent 决定直接回答、只读查询或给出创作简报。前两种路径无需确认候选或播放。</dd></div>
+        <div><dt><code>progress</code></dt><dd>服务汇总创作事件，按需请对话 Agent 撰写进度。浏览器通过事件流展示，可能多次，也可能跳过。</dd></div>
+        <div><dt><code>delivery</code></dt><dd>服务按需请对话 Agent 组织答复。改曲时以浏览器回执为依据，状态不明时明确说明待核对。</dd></div>
       </dl>
-      <p>用户问“你能帮我做什么？”时，浏览器可以从 <code>decision</code> 直接进入 <code>delivery</code>，跳过 <code>/turn</code>。</p>
-      <p>查资料时还可能看到两个辅助请求。浏览器用 <code>readResult</code> 回传工具读取结果，用 <code>research</code> 存取资料记录。它们也通过 <code>/router</code> 的 <code>phase</code> 字段区分。</p>
+      <p>读取上传图片、本地录音、网页、作品发声事件或音色时，服务可发出 <code>assist</code>。浏览器按本轮权限读取并通过 <code>/run-control</code> 回传结果或失败。</p>
     </article>
   </section>
 
-  <!-- Section 3 -->
-  <section id="sequence">
+  <!-- 03 · Code and Git history live under song/. The ledger and research are siblings. -->
+  <section id="codex-workspace" aria-labelledby="workspace-title">
     <div class="sec-head">
       <span class="sec-num">03</span>
+      <h2 id="workspace-title">Codex Agent 的工作目录</h2>
+      <span class="sec-tag">CODEX WORKSPACE</span>
+    </div>
+    <p class="seq-intro">每个会话有自己的作品目录。两个 Agent 通常共用这个会话的 <code>song/</code>，只有创作 Agent 能通过音乐工具修改作品。</p>
+    <div class="workspace-map">
+      <div class="workspace-access" role="group" aria-label="对话 Agent 只读访问作品，创作 Agent 通过 Nova MCP 写入同一工程">
+        <b>对话 Agent<small>本轮对话线程</small></b>
+        <span>只读</span>
+        <b>song/<small>当前会话的 Git 工程</small></b>
+        <span>通过 Nova MCP 写入</span>
+        <b>创作 Agent<small>跨轮作品线程</small></b>
+      </div>
+      <div class="workspace-columns">
+        <div>
+          <h3>文件放在哪儿？<small>点开一行看用途</small></h3>
+          <div class="workspace-root">~/.oddenova/workspaces/</div>
+          <ul class="workspace-tree" aria-label="服务端目录示例，省略部分文件">
+            <li>
+              <details class="folder">
+                <summary><code>&lt;会话 A 的哈希&gt;/</code><small>当前会话</small></summary>
+                <p>浏览器把账户标识和会话 ID 一起编码为服务端的 <code>sessionId</code>。服务对它计算 SHA-256，用 64 位十六进制字符串命名目录。改标题不改变目录名。</p>
+              </details>
+              <ul>
+                <li>
+                  <details class="folder project">
+                    <summary><code>song/</code><small>作品工程</small></summary>
+                    <p>这是创作 Agent 的工作目录。主线程用 Nova MCP 修改作品，选音助手只读查找音色。每个会话都有独立的 Git 历史。</p>
+                  </details>
+                  <ul>
+                    <li><details>
+                      <summary><code>music.strudel</code><small>作品代码</small></summary>
+                      <p>作品的入口文件。每轮创作前，服务先同步浏览器当前的代码，包括你在编辑器里的手动修改。</p>
+                    </details></li>
+                    <li><details>
+                      <summary><code>score/</code><small>只读谱面</small></summary>
+                      <p>服务生成旋律与伴奏谱 <code>voices.abc</code>、鼓谱 <code>drums.grid</code> 和编排信息 <code>arrangement.json</code>。这些文件和作品一起回滚。</p>
+                    </details></li>
+                    <li><details>
+                      <summary><code>AGENTS.md</code><small>创作说明</small></summary>
+                      <p>包含创作原则和共享资料索引。服务同步工程时可更新内置模板，并保留自定义说明。</p>
+                    </details></li>
+                    <li><details>
+                      <summary><code>.git/</code><small>工程快照</small></summary>
+                      <p>服务通过独立的 Git 仓库记录文件状态。前后内容相同时，可以沿用同一个快照。临时 WAV 和 <code>.nova/cache/</code> 不随 Git 回滚。</p>
+                    </details></li>
+                  </ul>
+                </li>
+                <li><details>
+                  <summary><code>ledger.json</code><small>会话账本</small></summary>
+                  <p>记录作品线程 ID、每轮消息和前后快照。服务用 <code>pending</code> 标记未完成的操作。取消或中断时按记录恢复，恢复未完成会在下次处理时重试。</p>
+                </details></li>
+                <li><details class="folder">
+                  <summary><code>research/</code><small>资料缓存</small></summary>
+                  <p><code>index.json</code> 索引各条搜索、网页和识图记录。模型通常只看到当前可见消息引用的资料和本轮读取结果。回滚后，再次明确请求同一资料时仍可能复用缓存。</p>
+                </details></li>
+                <li><details class="folder">
+                  <summary><code>codex-deepseek/</code><small>按需创建</small></summary>
+                  <p>使用 DeepSeek 创作时，作品线程记录保存在这个会话专用的 Codex 主目录。对话 Agent 的临时记录另存。</p>
+                </details></li>
+              </ul>
+            </li>
+            <li><details class="folder">
+              <summary><code>&lt;会话 B 的哈希&gt;/</code><small>另一个会话</small></summary>
+              <p>新会话有独立的工程、账本和资料目录。切回会话 A 时，服务会按原来的会话 ID 找回它的工程。</p>
+            </details></li>
+            <li><details>
+              <summary><code>.studio-runs.json</code><small>跨会话运行记录</small></summary>
+              <p>服务把各次创作的时间、模型、状态和所属工作区记在根目录。回滚某首作品时，这份运行记录会保留。</p>
+            </details></li>
+          </ul>
+        </div>
+        <div>
+          <h3>一首作品怎么保存和回滚？</h3>
+          <ol class="workspace-events">
+            <li><strong>第一次发消息</strong><span>工作室通过 <code>/run</code> 启动一轮时，服务就会为当前会话准备目录。即使只聊天，也可能已有目录。</span></li>
+            <li><strong>继续创作</strong><span>服务把编辑器里的当前版本同步到 <code>song/</code>，保存改动前的快照。首次创作新建作品线程，续写时按账本中的 <code>threadId</code> 恢复。</span></li>
+            <li><strong>提交修改</strong><span>服务先生成改动后的快照，浏览器核对后发送 <code>confirm</code>。服务入账后发出 <code>apply</code>，浏览器仍需领取应用权、复核并保存。</span></li>
+            <li><strong>回滚版本</strong><span>浏览器立即恢复本地内容，随后同步。服务恢复目标轮开始前的 Git 快照，回退作品线程，并从账本移除该轮及后续记录。<code>research/</code> 缓存独立存放，回滚时不会清空。</span></li>
+          </ol>
+        </div>
+      </div>
+      <div class="workspace-notes">
+        <details>
+          <summary>本机和云端的文件分别存在哪里？</summary>
+          <p>两边都用上面的目录结构。符号 <code>~</code> 在本机指运行服务的用户主目录，在云端指管理员专属 Vercel Sandbox 里的主目录。本机和云端分开存放，沙箱停止后依靠持久化快照恢复。</p>
+          <p>默认模型配置保存在各自的 <code>~/.oddenova/studio-agent.json</code>。使用 OpenAI 创作时，本机沿用本机 Codex 的配置与记录，云端使用沙箱里的 <code>~/.nova-codex/</code>。</p>
+        </details>
+        <details>
+          <summary>一轮结束后，哪些临时目录会清理？</summary>
+          <p>工作室在 <code>decision</code> 请求中附带资料范围 <code>researchScope</code>，对话 Agent 因此在 <code>song/</code> 只读工作。只有未传入资料范围时，才改用系统临时目录里的 <code>nova-router-*/work/</code>。</p>
+          <p>对话 Agent 的线程记录单独放在 <code>nova-router-*/codex-deepseek/</code>。同一轮的三个对话阶段共用这份记录。交付结束或空闲 10 分钟后，服务清理 <code>nova-router-*/</code>。创作进程结束后，服务清理 <code>nova-shell-*/</code>，保留会话工程。</p>
+        </details>
+        <details>
+          <summary>在工作室删除会话，会一起删除工作目录吗？</summary>
+          <p>会。会话记录删除成功后，Codex 会话服务会停止该会话还在运行的任务，删除当前账号下对应的整个目录，包括 <code>song/</code> 和它的 Git 历史、<code>ledger.json</code>、<code>research/</code> 以及按需创建的 <code>codex-deepseek/</code>。清理失败时，工作室会重试。</p>
+          <p>本机工作室清理本机目录，云端工作室清理对应沙箱中的目录。其他会话、共享配置和根目录的 <code>.studio-runs.json</code> 会保留。回滚版本、取消收藏都不会删除工作目录。</p>
+        </details>
+        <details>
+          <summary>编曲知识和音色目录也会复制到每首作品里吗？</summary>
+          <p>各会话共用服务所在项目的只读资料。编曲知识和风格卡在 <code>node_modules/.nova-knowledge/</code>，音色目录和标注在 <code>public/sample-annotations/</code>。它们独立于每首作品的 Git 历史。</p>
+        </details>
+      </div>
+    </div>
+    <p class="workspace-location">管理员可在 <code>/console</code> → Codex Agent →「浏览工作目录」只读查看作品。界面把可见的 <code>research/</code> 和作品文件列在一起，实际磁盘上它与 <code>song/</code> 同级。私有账本和线程记录不会在这里展示。</p>
+  </section>
+
+  <!-- 04 · Creation sequence -->
+  <section id="sequence">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
       <h2>从一句改曲要求到最终回复</h2>
       <span class="sec-tag">CODEX AGENT</span>
     </div>
 
-    <p class="seq-intro">以“只给副歌加一条贝斯，鼓和速度不变”为例。浏览器在判断意图、展示进度和生成最终回复时调用同一个 <code>/router</code> 接口。括号里是请求体的 <a href="#router-phases"><code>phase</code> 值</a>，其中 <code>progress</code> 可以跳过，也可以多次调用。</p>
+    <p class="seq-intro">以“只给副歌加贝斯”为例。启用一期后，浏览器发起 <code>POST /run</code>，持续读取 NDJSON 事件。确认、领取应用权和回执都是 <code>POST /run-control</code> 的动作。<a href="#router-phases">对话阶段</a>由服务安排。</p>
     <div class="seq-wrap">
       <svg class="diagram-svg" viewBox="0 0 960 544" role="img" aria-hidden="true">
         <defs>
@@ -1044,69 +1224,57 @@ footer{
 
         <g class="sequence-steps">
           <line x1="130" y1="82" x2="472" y2="82" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
-          <text x="305" y="75" text-anchor="middle" class="edge-lbl active-red">01  POST /router (decision)</text>
-          <text x="505" y="79" class="sequence-asides">Router 判断意图，决定派单创作</text>
-
-          <line x1="130" y1="122" x2="472" y2="122" stroke="#1a1816" stroke-width="1.8" marker-end="url(#s-ink)"/>
-          <text x="305" y="115" text-anchor="middle" class="edge-lbl active-ink">02  POST /turn</text>
-          <text x="505" y="119" class="sequence-asides">启动创作 Agent，打开 NDJSON 事件流</text>
-
+          <text x="305" y="75" text-anchor="middle" class="edge-lbl active-red">01  POST /run</text>
+          <text x="505" y="79" class="sequence-asides">服务锁定会话，恢复工作区并处理待同步回滚</text>
+          <line x1="480" y1="122" x2="138" y2="122" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="115" text-anchor="middle" class="edge-lbl active-teal">02  aligned</text>
+          <text x="505" y="119" class="sequence-asides">完成对齐，服务请 Router 判断是否需要创作</text>
           <line x1="480" y1="162" x2="138" y2="162" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="305" y="155" text-anchor="middle" class="edge-lbl active-teal">03  activity</text>
-          <text x="505" y="159" class="sequence-asides">浏览器持续接收创作事件</text>
-
-          <line x1="130" y1="202" x2="472" y2="202" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
-          <text x="305" y="195" text-anchor="middle" class="edge-lbl active-red">04  POST /router (progress)</text>
-          <text x="505" y="199" class="sequence-asides">按批生成进度文案，可多次调用或跳过</text>
-
-          <line x1="480" y1="242" x2="138" y2="242" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="305" y="235" text-anchor="middle" class="edge-lbl active-teal">05  返回进度文案</text>
-          <text x="505" y="239" class="sequence-asides">工作室显示进度，/turn 流仍在继续</text>
-
+          <text x="305" y="155" text-anchor="middle" class="edge-lbl active-teal">03  progress</text>
+          <text x="505" y="159" class="sequence-asides">按需启动创作，进度可多次返回或跳过</text>
+          <line x1="480" y1="202" x2="138" y2="202" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
+          <text x="305" y="195" text-anchor="middle" class="edge-lbl active-teal">04  candidate</text>
+          <text x="505" y="199" class="sequence-asides">浏览器核对本轮标识、原代码与版本</text>
+          <line x1="130" y1="242" x2="472" y2="242" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="235" text-anchor="middle" class="edge-lbl active-red">05  confirm</text>
+          <text x="505" y="239" class="sequence-asides">提交令牌和原基线，服务核验后写入工作区账本</text>
           <line x1="480" y1="282" x2="138" y2="282" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="305" y="275" text-anchor="middle" class="edge-lbl active-teal">06  candidate</text>
-          <text x="505" y="279" class="sequence-asides">浏览器核对候选的会话、消息与起始版本</text>
-
-          <line x1="130" y1="322" x2="472" y2="322" stroke="#1a1816" stroke-width="1.8" marker-end="url(#s-ink)"/>
-          <text x="305" y="315" text-anchor="middle" class="edge-lbl active-ink">07  POST /accept</text>
-          <text x="505" y="319" class="sequence-asides">确认接收候选，继续等 /turn 返回结果</text>
-
-          <line x1="480" y1="362" x2="138" y2="362" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="305" y="355" text-anchor="middle" class="edge-lbl active-teal">08  completed</text>
-          <text x="505" y="359" class="sequence-asides">服务已保存本轮，/turn 流返回此事件</text>
-
+          <text x="305" y="275" text-anchor="middle" class="edge-lbl active-teal">06  apply</text>
+          <text x="505" y="279" class="sequence-asides">工作区已接受，浏览器尚未保存音乐修订</text>
+          <line x1="130" y1="322" x2="472" y2="322" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="315" text-anchor="middle" class="edge-lbl active-red">07  claim</text>
+          <text x="505" y="319" class="sequence-asides">领取一次应用权，服务返回剩余有效时间</text>
+          <line x1="130" y1="362" x2="472" y2="362" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
+          <text x="305" y="355" text-anchor="middle" class="edge-lbl active-red">08  POST /run-status</text>
+          <text x="505" y="359" class="sequence-asides">核对接受记录，复查本地基线及有效期</text>
           <line x1="130" y1="402" x2="822" y2="402" stroke="#1d5d66" stroke-width="1.8" marker-end="url(#s-teal)"/>
-          <text x="480" y="395" text-anchor="middle" class="edge-lbl active-teal">09  changed 为真且基线复核通过，浏览器保存修订与乐谱，再尝试播放</text>
-
+          <text x="480" y="395" text-anchor="middle" class="edge-lbl active-teal">09  有改动才保存修订，回读 IndexedDB 确认后尝试播放</text>
           <line x1="830" y1="442" x2="138" y2="442" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="480" y="435" text-anchor="middle" class="edge-lbl active-teal">10  按 revisionId 记录实际播放结果</text>
-
+          <text x="480" y="435" text-anchor="middle" class="edge-lbl active-teal">10  按修订 ID 记录播放结果</text>
           <line x1="130" y1="482" x2="472" y2="482" stroke="#c54222" stroke-width="1.8" marker-end="url(#s-red)"/>
-          <text x="305" y="475" text-anchor="middle" class="edge-lbl active-red">11  POST /router (delivery)</text>
-          <text x="505" y="479" class="sequence-asides">Router 根据保存与播放回执组织回复</text>
-
+          <text x="305" y="475" text-anchor="middle" class="edge-lbl active-red">11  receipt</text>
+          <text x="505" y="479" class="sequence-asides">服务根据实际保存和播放结果组织答复</text>
           <line x1="480" y1="522" x2="138" y2="522" stroke="#1d5d66" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#s-teal)"/>
-          <text x="305" y="515" text-anchor="middle" class="edge-lbl active-teal">12  返回最终回复</text>
-          <text x="505" y="519" class="sequence-asides">浏览器在工作室里显示回复</text>
+          <text x="305" y="515" text-anchor="middle" class="edge-lbl active-teal">12  finished</text>
+          <text x="505" y="519" class="sequence-asides">工作室显示最终回复</text>
         </g>
       </svg>
-
       <ol class="sequence-list">
-
-        <li class="router-call">浏览器向服务端发送 <code>POST /router (decision)</code>，Router 判断意图并决定派单创作。</li>
-        <li>浏览器发起 <code>POST /turn</code> 启动创作 Agent，并持续读取服务端返回的 NDJSON 事件流。</li>
-        <li>服务端持续返回 <code>activity</code> 事件，报告创作进展。</li>
-        <li class="router-call">浏览器分批整理事件，调用 <code>POST /router (progress)</code> 生成进度文案。这个请求可以跳过，也可以重复。</li>
-        <li>工作室显示 Router 返回的进度文案。此时 <code>/turn</code> 仍在传回创作事件。</li>
-        <li>收到 <code>candidate</code> 候选结果后，浏览器核对会话、消息和起始版本。</li>
-        <li>核对通过后，浏览器单独发送 <code>POST /accept</code> 确认接收候选，继续等待原请求的结果。</li>
-        <li>服务端保存本轮记录后，通过原 <code>/turn</code> 响应流返回 <code>completed</code>。只有 <code>changed</code> 为真才继续写入修订。</li>
-        <li>浏览器复核版本基线，保存音乐修订与乐谱，随后在当前会话尝试播放。</li>
-        <li>浏览器按 <code>revisionId</code> 记录实际播放结果。</li>
-        <li class="router-call">浏览器调用 <code>POST /router (delivery)</code>，请 Router 根据保存与播放回执组织最终回复。</li>
-        <li>Router 返回最终回复，浏览器在工作室里显示给用户。</li>
+        <li><code>POST /run</code>　服务锁定会话，恢复工作区并处理待同步回滚。</li>
+        <li><code>aligned</code>　完成对齐，服务请 Router 判断是否需要创作。</li>
+        <li><code>progress</code>　按需启动创作，进度可多次返回或跳过。</li>
+        <li><code>candidate</code>　浏览器核对本轮标识、原代码与版本。</li>
+        <li><code>confirm</code>　提交令牌和原基线，服务核验后写入工作区账本。</li>
+        <li><code>apply</code>　工作区已接受，浏览器尚未保存音乐修订。</li>
+        <li><code>claim</code>　领取一次应用权，服务返回剩余有效时间。</li>
+        <li><code>POST /run-status</code>　核对接受记录，复查本地基线及有效期。</li>
+        <li>有改动才保存修订，回读 IndexedDB 确认后尝试播放。</li>
+        <li>按修订 ID 记录播放结果。</li>
+        <li><code>receipt</code>　服务根据实际保存和播放结果组织答复。</li>
+        <li><code>finished</code>　工作室显示最终回复。</li>
       </ol>
 
+      <p class="seq-intro">同一会话一次只允许一轮写入。停止针对指定轮次，已领取应用权的请求仍可在原期限内补回执。未采用、保存不明或没有改动时不会推断已播放。</p>
       <div class="seq-notes">
         <div class="note-box">
           <h3>等待期间改了作品</h3>
@@ -1114,7 +1282,7 @@ footer{
         </div>
         <div class="note-box">
           <h3>中途断开连接</h3>
-          接收结果不明时，用 <code>/status</code> 核对消息和轮次标识。确认是同一轮后，才能用 <code>/rewind</code> 回退。
+          用 <code>/run-status</code> 核对原轮，不重写或重播。云端收到换流票据才用 <code>/run-stream</code> 接续同一轮。
         </div>
         <div class="note-box warn">
           <h3>保存成功也可能播放失败</h3>
@@ -1122,6 +1290,7 @@ footer{
           <dl class="receipt">
             <div><dt>已播放</dt><dd>played</dd></div>
             <div><dt>播放失败</dt><dd>failed</dd></div>
+            <div><dt>待核对</dt><dd>unknown</dd></div>
             <div><dt>未尝试</dt><dd>not_attempted</dd></div>
           </dl>
         </div>
@@ -1129,15 +1298,16 @@ footer{
     </div>
   </section>
 
-  <!-- Section 4 -->
+  <!-- 05 · Source index -->
   <section id="roadmap">
     <div class="sec-head">
-      <span class="sec-num">04</span>
+      <span class="sec-num">05</span>
       <h2>按问题查源码</h2>
       <span class="sec-tag">SOURCE INDEX</span>
     </div>
 
     <p class="index-note">路径从仓库根目录算起。在仓库内打开本文档，可以直接跳到对应文件。</p>
+    <p class="seq-intro">服务端的脱敏诊断频道仅在有订阅者时记录随机追踪标识、来源、阶段、结果、原因分类和耗时，不含消息、工具参数或原始异常。业务事件与运行历史另行处理。</p>
     <table class="map-table" aria-label="架构问题与源码位置">
       <thead>
         <tr>
@@ -1155,8 +1325,8 @@ footer{
           <td><a class="mono" href="../../src/hooks/useAgentRunner.ts">src/hooks/useAgentRunner.ts</a></td>
         </tr>
         <tr>
-          <td>两种执行方式在哪里共用 <code>runConversationTurn</code>？</td>
-          <td><a class="mono" href="../../src/services/llm.ts">src/services/llm.ts</a></td>
+          <td>两种调度方式在哪里共用 <code>conductConversation</code>？</td>
+          <td><a class="mono" href="../../src/services/conversation.ts">src/services/conversation.ts</a></td>
         </tr>
         <tr>
           <td>内置 Agent 的 Router 如何判断意图与派单？</td>
@@ -1167,8 +1337,8 @@ footer{
           <td><a class="mono" href="../../src/agent/loop.ts">src/agent/loop.ts</a></td>
         </tr>
         <tr>
-          <td>Codex Agent 在哪里发送 <code>/router</code> 请求、解析决策？</td>
-          <td><a class="mono" href="../../src/services/codex-router.ts">src/services/codex-router.ts</a></td>
+          <td>一期在哪里调度 Router、创作和回执？</td>
+          <td><a class="mono" href="../../server/codex/run.ts">server/codex/run.ts</a></td>
         </tr>
         <tr>
           <td>Codex Agent 如何在本轮复用对话线程？</td>
@@ -1176,11 +1346,43 @@ footer{
         </tr>
         <tr>
           <td>谁读取候选、确认接收并处理断流？</td>
-          <td><a class="mono" href="../../src/services/codex-client.ts">src/services/codex-client.ts</a></td>
+          <td><a class="mono" href="../../src/services/codex-run.ts">src/services/codex-run.ts</a></td>
+        </tr>
+        <tr>
+          <td>默认兼容路径如何分阶段请求？</td>
+          <td><a class="mono" href="../../src/services/codex-router.ts">src/services/codex-router.ts</a><br><a class="mono" href="../../src/services/codex-client.ts">src/services/codex-client.ts</a></td>
+        </tr>
+        <tr>
+          <td>脱敏诊断字段在哪里定义？</td>
+          <td><a class="mono" href="../../server/codex/diagnostics.ts">server/codex/diagnostics.ts</a></td>
+        </tr>
+        <tr>
+          <td>哪里核对本地修订和同步回滚？</td>
+          <td><a class="mono" href="../../src/hooks/useSessions.ts">src/hooks/useSessions.ts</a><br><a class="mono" href="../../src/lib/session-storage.ts">src/lib/session-storage.ts</a><br><a class="mono" href="../../src/services/codex-rollback.ts">src/services/codex-rollback.ts</a></td>
+        </tr>
+        <tr>
+          <td>一期的事件、控制和授权读取如何定义？</td>
+          <td><a class="mono" href="../../shared/codex-run.ts">shared/codex-run.ts</a><br><a class="mono" href="../../server/codex/run-channel.ts">server/codex/run-channel.ts</a><br><a class="mono" href="../../src/services/codex-assistance.ts">src/services/codex-assistance.ts</a></td>
         </tr>
         <tr>
           <td>服务端如何管理会话、接受候选或回退？</td>
           <td><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a></td>
+        </tr>
+        <tr>
+          <td>怎样按会话建目录，保存 Git 快照、谱面和账本？</td>
+          <td><a class="mono" href="../../server/codex/project.ts">server/codex/project.ts</a><br><a class="mono" href="../../music/workspace/init.ts">music/workspace/init.ts</a></td>
+        </tr>
+        <tr>
+          <td>本机和云端的工作区根目录在哪里设置？</td>
+          <td><a class="mono" href="../../server/codex/main.ts">server/codex/main.ts</a><br><a class="mono" href="../../server/codex/cloud-main.ts">server/codex/cloud-main.ts</a><br><a class="mono" href="../../server/codex-gateway.ts">server/codex-gateway.ts</a></td>
+        </tr>
+        <tr>
+          <td>资料缓存与作品如何分开？后台能看到哪些文件？</td>
+          <td><a class="mono" href="../../server/codex/research.ts">server/codex/research.ts</a><br><a class="mono" href="../../server/codex-files.ts">server/codex-files.ts</a></td>
+        </tr>
+        <tr>
+          <td>删除会话时，如何找到并清理对应的工作目录？</td>
+          <td><a class="mono" href="../../api/sessions.ts">api/sessions.ts</a><br><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a><br><a class="mono" href="../../server/codex/workspace.ts">server/codex/workspace.ts</a></td>
         </tr>
         <tr>
           <td>如何启动 Codex App Server 并恢复作品线程？</td>
@@ -1201,6 +1403,10 @@ footer{
         <tr>
           <td>哼唱如何转写？Codex 如何接收录音或报告？</td>
           <td><a class="mono" href="../../src/services/humming-reader.ts">src/services/humming-reader.ts</a><br><a class="mono" href="../../src/services/codex-materials.ts">src/services/codex-materials.ts</a><br><a class="mono" href="../../server/codex/materials.ts">server/codex/materials.ts</a><br><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a></td>
+        </tr>
+        <tr>
+          <td>上传的谱图和网页图片怎样交给创作 Agent？</td>
+          <td><a class="mono" href="../../src/services/conversation.ts">src/services/conversation.ts</a><br><a class="mono" href="../../src/services/image-understanding.ts">src/services/image-understanding.ts</a><br><a class="mono" href="../../server/codex/materials.ts">server/codex/materials.ts</a><br><a class="mono" href="../../server/codex/service.ts">server/codex/service.ts</a></td>
         </tr>
         <tr>
           <td>浏览器如何通过 Strudel 播放代码？</td>
@@ -1243,24 +1449,25 @@ footer{
   function explain(){
     return {
       chat: '工作室是两种 Agent 共用的界面。输入文字或带上素材，点发送才开始一轮对话。',
+      browser: '工作室按本轮权限协助读取，核验候选并领取一次应用权。修订以 IndexedDB 回读为准，云端另行同步。回滚先在本地生效。',
       router: codex
-        ? '浏览器调用 /router。DeepSeek 在本轮对话线程里判断该直接回答、查作品，还是请创作 Agent 动手。'
+        ? '服务在本轮临时线程中调用 DeepSeek，判断该直接回答、查作品还是生成创作简报。'
         : '浏览器运行 Router。它能直接回答，也能用 inspectSession 只读查询。只有 executeSession 会启动创作。',
       bridge: codex
-        ? '浏览器把简报交给 /turn，接收创作事件，核对候选后发 /accept，再把保存和播放结果交给 /router。'
-        : '浏览器把原话、简报、起始版本和素材交给创作循环。收到候选后，它先确认作品没有被改动。',
+        ? '会话服务收到 /run 后安排对话、按需创作和进度，交付时依据浏览器的保存与播放回执答复。'
+        : '浏览器先请 Router 判断需求，有简报才带着原话、起始版本和素材运行创作循环。收到候选后，它先确认作品没有被改动。',
       session: codex
         ? 'Codex App Server 在会话的 Git 工作区续用作品线程，通过 Nova MCP 读谱、编曲和校验。'
-        : '浏览器里的 runAgentLoop 按配置调用创作模型，反复使用工具修改草稿，直到 commit 交回候选。',
+        : '浏览器里的 runAgentLoop 请求远端创作模型，反复使用工具修改草稿，直到 commit 交回候选。',
       voice: '用语音说出要求，例如“把副歌的鼓点放轻一点”。浏览器用 MediaRecorder 录下人声。',
       asr: '选择 DeepSeek 且有自己的密钥时，浏览器直连语音识别服务。其他情况走 /api/official/v1/tools/asr 代理。识别出的文字先留在输入框。',
       hum: '浏览器将录音保存在本机，供这次或以后的消息引用。分析时可将录音交给音频模型补充风格信息。',
       take: '录音带着编号和时长作为音乐附件随消息提交。可以指明用哪一段，以及要分析还是写进作品。',
       progress: codex
-        ? '浏览器把创作事件分批交给 /router，设置 phase 为 progress。一轮可以有多条进度，也可以没有。'
+        ? '会话服务汇总事件，按需请 Router 撰写进度，再通过 progress 事件传给浏览器。'
         : '浏览器收到工具和创作事件后，可以请 Router 把正在做的事写成进度说明。',
       reply: codex
-        ? '浏览器用 /router 的 delivery 阶段生成回复。如果改了作品，就分别说明版本是否保存、播放是否成功。'
+        ? '服务根据回执组织答复，工作室收到 finished 后展示。确认工作区候选并不代表浏览器已经保存或播放。'
         : 'Router 根据回答草稿、查询结果或作品的保存与播放回执，组织给用户的最终回复。',
       persona: '角色设定影响对话 Agent 怎样跟用户说话。是否启动创作，由它根据本轮请求决定。',
       knowledge: codex
@@ -1273,12 +1480,14 @@ footer{
         ? '打开联网后，Codex 可按需调用原生 web_search。已有资料足够时可复用来源，不必重复搜索。'
         : '打开联网后，Router 和创作 Agent 可以按需调用 webSearch，经 /api/official/v1/tools/web-reader 取得搜索结果。',
       page: '读网页会取回正文和图片引用。关闭搜索时，仍可尝试读取本条消息里明确给出的公开网址。',
-      image: '按需识别附件或获准读取的网页图片，例如图里的乐谱。能否直接接收图片还取决于创作模型。',
+      image: codex
+        ? '服务按需请求浏览器识图。支持图片的创作路径还可请求本轮 JPEG，其他路径要求本轮每张图已有识别结果。'
+        : '对话和创作 Agent 可按附件编号或获准的网页图片链接请求识图。视觉模型按指定问题返回文字结果。',
       hear: codex
-        ? 'DeepSeek 创作时按需取得转写报告。支持音频的 OpenAI 模型可收到本轮原音和波形估计。选“哼唱”可切换模型。'
+        ? 'DeepSeek 按需取得转写。OpenAI 路径只请求本轮简报中尚无转写的录音。'
         : 'readHumming 按编号取录音。浏览器测量波形，转写模型估算音高、时值和停顿。已有报告可复用。',
       save: codex
-        ? '服务端返回 completed 后，浏览器再次确认起始版本仍匹配。作品确有变化才写入新的音乐版本。'
+        ? '浏览器收到 apply 后领取一次应用权，核对服务状态及本地基线。有改动才保存，回读 IndexedDB 后确认。'
         : 'commit 交回候选。浏览器核对编辑器里的起始版本，确认没有冲突且作品有变化后再保存。',
       play: '工作室用 Strudel 和 Web Audio 尝试播放，记录本次结果。即使播放失败，已保存的版本仍会保留。',
       picker: codex
@@ -1296,31 +1505,32 @@ footer{
 
   // Each step names the highlighted nodes, the action and what crosses the boundary.
   function steps(){
-    const deliver = ['bridge router reply chat', '回复用户', codex
-      ? '浏览器把保存和播放回执交给 /router（delivery），对话 Agent 据此说明结果。'
+    const deliver = [codex ? 'browser bridge router reply bridge browser chat' : 'bridge router reply bridge chat', '回复用户', codex
+      ? '浏览器通过 receipt 回传结果，服务据此组织答复，通过 finished 交给工作室。'
       : '对话 Agent 根据回执说明副歌改了什么、是否已保存、有没有成功播放。'];
     if (path === 'edit') return [
-      ['chat router', '提出修改', codex
-        ? '“只给副歌加贝斯，鼓和速度不变。”浏览器调用 /router（decision）判断意图。'
+      ['chat bridge router', '提出修改', codex
+        ? '“只给副歌加贝斯，鼓和速度不变。”浏览器发起 /run，会话服务先请对话 Agent 判断。'
         : '“只给副歌加贝斯，鼓和速度不变。”对话 Agent 判断这次要修改作品。'],
       ['router bridge session', '交给创作 Agent', codex
-        ? '对话 Agent 给出创作简报，浏览器才调用 /turn，在本机或云端的工作区启动创作。'
+        ? '对话 Agent 给出简报后，会话服务才在本机或云端工作区启动创作。'
         : '对话 Agent 用 executeSession 给出简报。浏览器把要求和当前作品交给 runAgentLoop。'],
       ['session picker edit', '写谱、选音', '创作 Agent 编辑副歌贝斯，可以请选音助手找合适的音色。鼓和速度保持原样。'],
-      ['session bridge router progress', '报告进度', codex
-        ? '/turn 持续返回事件。浏览器按需调用 /router（progress）生成进度说明，这一步可重复或跳过。'
+      ['session bridge router progress bridge chat', '报告进度', codex
+        ? '会话服务按需生成进度说明，通过 progress 返回。此步骤可重复或跳过。'
         : '浏览器根据工具事件展示进度。写谱和选音可以继续进行。'],
-      ['session check bridge', '接收候选', codex
-        ? '收到 candidate 后，浏览器确认起始版本没变，发 /accept。原来的 /turn 流随后返回 completed。'
+      [codex ? 'session check bridge browser' : 'session check bridge', '接收候选', codex
+        ? '浏览器收到 candidate 后核对版本，以 confirm 提交原基线。服务入账后发出 apply。'
         : '创作 Agent 校验草稿后用 commit 交回候选，浏览器检查用户有没有同时修改作品。'],
-      ['bridge save play', '保存并尝试播放', '浏览器确认作品确有变化且没有冲突，保存音乐版本，再用 Strudel 尝试播放。两项结果分别记录。'],
+      codex ? ['browser bridge browser save play', '领取应用权并保存', '浏览器通过 claim 领取一次应用权，用 /run-status 和本地基线复核。有效期内写入修订，回读确认后再尝试播放。']
+        : ['bridge save play', '保存并尝试播放', '浏览器确认作品确有变化且没有冲突，保存音乐版本，再用 Strudel 尝试播放。两项结果分别记录。'],
       deliver
     ];
     if (path === 'web'){
       const search = net.value === 'on';
       const link = net.value === 'link';
       return [
-        ['chat router', '看本轮权限', link
+        ['chat bridge router', '看本轮权限', link
           ? '“帮我读一下这篇文章里的节奏说明。”这条消息附了一个公开网址，联网搜索已关闭。'
           : '“帮我查一下 Bossa Nova 的常见节奏，先别改曲子。”浏览器在发送时读取联网开关。'],
         ...(search ? [
@@ -1333,40 +1543,56 @@ footer{
         ] : [
           ['router', '不发起搜索', '搜索已关闭，本条消息也没有链接。对话 Agent 仍能读已有资料和附件，资料不足时可以请用户提供来源。']
         ]),
-        ['router reply chat', '只回答问题', search || link
+        ['router reply bridge chat', '只回答问题', search || link
           ? '对话 Agent 根据实际读到的来源回答。只查资料不会启动创作，也不会新增音乐版本。'
           : '回复会说明没有做新搜索。创作 Agent 没有收到修改任务，作品保持原样。']
       ];
     }
     if (path === 'hum') return [
       ['hum take', '录下旋律', '用哼唱入口录一段旋律。工作室保留这段录音，把编号和时长放在音乐附件里。'],
-      ['take chat router', '带着附件发送', '“把刚哼的旋律写进副歌，保留中间的停顿。”如果只问哼了什么，对话 Agent 可以读取后直接回答。'],
+      ['take chat bridge router', '带着附件发送', '“把刚哼的旋律写进副歌，保留中间的停顿。”如果只问哼了什么，对话 Agent 可以读取后直接回答。'],
       ['router bridge session', '转交创作任务', codex
-        ? '用户明确要求写入，浏览器把创作简报交给 /turn。下一步收到什么，取决于创作模型。'
-        : '对话 Agent 将简报和素材引用交给创作 Agent。它可以按录音编号取需要的那一段。'],
+        ? '会话服务按简报启动创作。接下来是否需要录音，取决于模型和已有转写。'
+        : '浏览器按简报启动创作 Agent，并附上素材引用。它可以按录音编号取需要的那一段。'],
       codex && model.value === 'openai'
-        ? ['take bridge session', '录音 → 创作模型', '浏览器把本轮录音转为单声道 WAV，随 /turn 提交。会话服务附上从波形估算的音高、时值与停顿，供音频模型参考。']
+        ? ['take browser bridge session', '录音 → 创作模型', '服务只向浏览器请求本轮尚未写入转写报告的录音。浏览器提供单声道 WAV，服务附上波形估计。']
         : ['hear session', '转写报告 → 创作模型', codex
-          ? 'DeepSeek 创作线程用 readHumming 请求浏览器读取或复用转写。浏览器通过 /humming 回传文字报告，原音不进入这个创作线程。'
+          ? '服务复用已有转写，缺少时通过 assist 请浏览器读取。DeepSeek 创作线程只拿到文字报告。'
           : 'readHumming 先找已有的转写。需要新转写时，浏览器测量波形，转写模型据此估计音高、时值和停顿。'],
       ['session score tracks', '写进副歌', '创作 Agent 参考旋律写谱，生成 Strudel 音轨。只有校验并确认有实际改动后，才会保存新版本。']
+    ];
+    if (path === 'image') return [
+      ['chat bridge router', '上传谱图', '“把这张谱图的前两小节写进前奏。”工作室给附件编号，对话 Agent 先看到文字和图片清单。'],
+      ['router image', '看指定小节', '对话 Agent 可按编号请视觉模型识别音符和时值。只问谱面内容时，到这里就可以回答。网页图片要按获准的链接读取。'],
+      ['router bridge session', '交给创作 Agent', codex
+        ? '服务传递简报与识别结果。OpenAI 或 DeepSeek Flash 路径可另取 JPEG，其他 DeepSeek 型号要求每张本轮图片都已有识别结果。'
+        : '浏览器把简报、图片编号和已有识别结果交给创作循环。创作 Agent 需要时还能按编号请求识图。'],
+      ['session score tracks check', '写入前奏', codex
+        ? '支持图片的创作模型可以对照上传的谱图，在工作区写谱、生成音轨并校验候选作品。'
+        : '创作模型根据识别文字写谱，浏览器执行工具生成音轨并校验候选作品。']
     ];
     if (path === 'voice') return [
       ['voice asr', '说出要求', '在语音输入里说“把副歌的鼓点放轻一点”。浏览器录下人声，交给 DeepSeek ASR 转为文字。'],
       ['asr chat', '核对文字', '识别结果追加到输入框。现在可以改字或删除，对话 Agent 还没有收到消息。'],
-      ['chat router', '确认发送', codex
-        ? '点击发送后，浏览器用 /router（decision）提交文字。这段人声不会作为哼唱附件传给创作 Agent。'
+      ['chat bridge router', '确认发送', codex
+        ? '点击发送后，浏览器通过 /run 提交文字，会话服务安排判断。这段人声不会当作哼唱附件。'
         : '点击发送后，文字和键盘输入走同一条路径。对话 Agent 收到修改要求，不会把人声当作旋律。'],
-      ['router bridge session', '按文字改曲', '用户要求调整鼓点，对话 Agent 才交给创作 Agent 处理。后面的保存与播放过程可在“改曲”里查看。']
+      ['router bridge session', '按文字改曲', '用户要求调整鼓点，创作 Agent 才会收到简报。后面的保存与播放过程可在“改曲”里查看。']
     ];
     return [];
   }
 
   function render(){
+    if (!codex && point === 'browser') point = '';
     const frames = steps();
     step = Math.min(step, Math.max(0, frames.length - 1));
     const frame = point ? null : frames[step];
     const route = frame ? frame[0].split(' ') : point ? [point] : [];
+    if (codex && frame) {
+      const chat = route.indexOf('chat');
+      if (chat >= 0 && route[chat + 1] === 'bridge') route.splice(chat + 1, 0, 'browser');
+      if (chat > 0 && route[chat - 1] === 'bridge') route.splice(chat, 0, 'browser');
+    }
     const active = new Set(route);
     const engine = codex ? 'codex' : 'builtin';
     const figure = find('#' + engine + '-architecture');
@@ -1387,9 +1613,10 @@ footer{
       el.classList.toggle('lit', lit);
       el.classList.toggle('faded', active.size > 0 && !lit);
       if (el.classList.contains('exchange')){
-        const forward = route.indexOf(keys[0]) < route.indexOf(keys[1]);
+        const forward = route.indexOf(keys[0]) < route.lastIndexOf(keys[1]);
+        const backward = route.indexOf(keys[1]) < route.lastIndexOf(keys[0]);
         el.firstElementChild.classList.toggle('faded', Boolean(frame && lit && !forward));
-        el.lastElementChild.classList.toggle('faded', Boolean(frame && lit && forward));
+        el.lastElementChild.classList.toggle('faded', Boolean(frame && lit && !backward));
       }
     });
 

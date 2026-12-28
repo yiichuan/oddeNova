@@ -14,7 +14,8 @@ import { defaultAgent, codexSettings } from '../server/codex/settings';
 import { MusicService } from '../server/codex/service';
 import { codexCommand, prepareCloudWorkspace, Rpc } from '../server/codex/rpc';
 import { launchSettings, type Runtime } from '../server/codex/runtime';
-import { frames } from '../server/codex-gateway';
+import { deleteCloudWorkspace, frames } from '../server/codex-gateway';
+import { Project } from '../server/codex/project';
 import handler from '../api/official/v1/chat/completions';
 import { authenticateUser } from '../server/session-utils';
 import { cloudPost } from '../src/services/cloud-codex';
@@ -55,6 +56,24 @@ it('denies non-admins before provisioning and derives sandbox identity only from
   expect(names[0]).toEqual(names[2]);
   expect(names[0]).not.toEqual(names[1]);
   expect(names[0]).toMatch(/^nova-[a-f0-9]{32}$/);
+});
+
+it('does not provision a sandbox for cleanup or expose workspace deletion through the public gateway', async () => {
+  vi.stubEnv('CODEX_SANDBOX_SNAPSHOT', 'template');
+  vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'alice');
+  const missing = Object.assign(Object.create(APIError.prototype), { response: { status: 404 } });
+  const get = vi.spyOn(Sandbox, 'get').mockRejectedValueOnce(missing).mockRejectedValue(Error('offline'));
+  const create = vi.spyOn(Sandbox, 'create').mockRejectedValue(Error('unexpected create'));
+  vi.mocked(authenticateUser).mockResolvedValue({ user: { id: 'alice' } } as Awaited<ReturnType<typeof authenticateUser>>);
+  const req = { headers: { 'content-type': 'application/json' }, method: 'POST',
+    query: { resource: 'console', codex: 'delete-workspace' }, body: { id: 'song' } } as unknown as VercelRequest;
+  const res = { setHeader: vi.fn(), status: vi.fn().mockReturnThis(), end: vi.fn() } as unknown as VercelResponse;
+  await handler(req, res);
+  expect(res.status).toHaveBeenCalledWith(404);
+  expect(get).not.toHaveBeenCalled();
+  await expect(deleteCloudWorkspace('alice', 'song')).resolves.toBeUndefined();
+  await expect(deleteCloudWorkspace('alice', 'song')).rejects.toThrow('offline');
+  expect(create).not.toHaveBeenCalled();
 });
 
 it('survives split encrypted command logs, keeps login alive and disconnects only after music requests finish', async () => {
@@ -308,6 +327,12 @@ it('runs both Codex DeepSeek models through the admin gateway without ChatGPT an
     expect(await call('files', { path: ['songs'] })).toMatchObject({
       entries: expect.arrayContaining([expect.objectContaining({ agent }), expect.objectContaining({ agent: codex })]),
     });
+    // Exercise the actual relay and private HTTP server with only Sandbox mocked.
+    vi.stubEnv('DEEPSEEK_API_KEY', '');
+    await deleteCloudWorkspace('alice', 'song');
+    await expect(lstat(new Project(root, sessionId).dir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await service.status(song.sessionId)).messageIds).toEqual(['one']);
+    expect(create).toHaveBeenCalledTimes(1);
   } finally {
     await service.drain();
     await api.close();

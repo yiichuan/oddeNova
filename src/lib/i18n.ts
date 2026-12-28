@@ -271,6 +271,7 @@ const S: Record<string, readonly [string, string]> = {
   themeSongTitle:   ['oddeNova beta 1.0 默认印象', 'oddeNova beta 1.0 Default Impression'],
   themeSongIntro:   [THEME_SONG_INTRO_ZH,
                      'Hear “Reverie of oddeNova” — and take up the invitation to write.'],
+  manualCopySuffix: ['（另页已更新，手改副本）', ' (newer version in another tab, manual copy)'],
   branchSuffix:     ['（分支）', ' (branch)'],
   sessionSyncOffline: ['未同步到云端 · 联网后自动上传', 'Not synced to cloud · uploads when online'],
   sessionSyncRetrying:['同步失败，正在重试', 'Sync failed; retrying'],

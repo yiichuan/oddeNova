@@ -25,8 +25,12 @@ import {
 import type { Session } from '../useSessions';
 import { THEME_SONG_SEEDED_KEY, themeSongCode } from '../../lib/theme-song';
 
+const queryRun = vi.hoisted(() => vi.fn());
+vi.mock('../../services/codex-run', () => ({ queryCodexRun: queryRun }));
+
 const storageMocks = vi.hoisted(() => ({
   openDB: vi.fn(async () => undefined),
+  getSession: vi.fn<() => Promise<Session | null>>(),
   getAllSessions: vi.fn(async () => [] as Session[]),
   getCurrentSessionId: vi.fn(async () => null as string | null),
   putSession: vi.fn(async (_session: Session, _ownerKey?: string) => undefined),
@@ -53,6 +57,7 @@ const syncStorageMocks = vi.hoisted(() => ({
 
 vi.mock('../../lib/session-storage', () => ({
   openDB: storageMocks.openDB,
+  getSession: storageMocks.getSession,
   getAllSessions: storageMocks.getAllSessions,
   getCurrentSessionId: storageMocks.getCurrentSessionId,
   putSession: storageMocks.putSession,
@@ -215,6 +220,71 @@ describe('useSessions', () => {
     expect(getHook().currentId).toBe(sessionId);
     expect(storageMocks.getAllSessions).toHaveBeenCalledTimes(reads);
     expect(storageMocks.putSession).toHaveBeenCalledTimes(writes);
+  });
+
+  it.each(['played', 'unknown', 'candidate', 'reply'] as const)('only queries the interrupted Codex round when reopening (%s)', async status => {
+    const user = { id: 'm', role: 'user' as const, content: 'edit', timestamp: 1, codexTurnId: 'one', replyLanguage: 'en' };
+    const adopted = status === 'played' || status === 'unknown';
+    const prior = makeSession({ localTurnId: 'one', messages: [user], pendingAgentMessageId: 'm' });
+    const session = adopted ? { ...prior, pendingAgentMessageId: undefined, pendingCodexPlayback: 'rev-one', code: 'B',
+      messages: [user, { id: 'reply-one', role: 'assistant' as const, content: 'pending', code: 'B', revisionId: 'rev-one', timestamp: 2 }],
+      revisions: [{ id: 'rev-one', beforeCode: 'A', afterCode: 'B', playbackStatus: 'not_attempted' as const, createdAt: 1 }] } : prior;
+    storageMocks.getAllSessions.mockResolvedValueOnce([session]);
+    queryRun.mockResolvedValueOnce(status === 'reply' ? { phase: 'finished', final: 'verified reply', route: 'inspect' }
+      : { phase: 'interrupted', accepted: { revisionId: 'rev-one', changed: true },
+        ...(adopted && { receipt: { revisionId: 'rev-one', status: 'saved', playback: status } }) });
+    const { root, getHook } = await renderUseSessions({ ownerKey: 'user:test', codex: true });
+    roots.push(root);
+    storageMocks.putSession.mockClear();
+    await act(async () => { getHook().switchTo(session.id); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(queryRun).toHaveBeenCalledOnce();
+    expect(queryRun).toHaveBeenCalledWith({
+      sessionId: JSON.stringify(['user:test', session.id]), messageId: 'm', webTurnId: 'one',
+    });
+    const restored = getHook().currentSession!;
+    expect(restored.code).toBe(session.code);
+    expect(restored.revisions?.length ?? 0).toBe(Number(adopted));
+    const answer = restored.messages.at(-1)!.content;
+    if (status === 'played') {
+      expect(restored.revisions?.at(-1)?.playbackStatus).toBe('played');
+      expect(restored.pendingCodexPlayback).toBeUndefined();
+    } else if (status === 'reply') expect(answer).toBe('verified reply');
+    else expect(answer).toMatch(status === 'candidate' ? /accepted/i : /playback.*unconfirmed/i);
+    expect(storageMocks.putSession).not.toHaveBeenCalled();
+  });
+
+  it('verifies a Codex revision from local storage and only retries the same pending generation', async () => {
+    const ref = { sessionId: 's-1', turnId: 'one', messageId: 'user' };
+    const previous = makeSession({ localTurnId: ref.turnId, messages: [{ id: 'user', role: 'user', content: 'edit', timestamp: 1 }] });
+    const session = { ...previous, code: 'new', revisions: [
+      { id: 'rev-one', beforeCode: '', afterCode: 'new', playbackStatus: 'not_attempted' as const, createdAt: 1 },
+    ] };
+    storageMocks.getAllSessions.mockResolvedValue([session]);
+    storageMocks.getCurrentSessionId.mockResolvedValue(session.id);
+    const { root, getHook } = await renderUseSessions();
+    roots.push(root);
+    storageMocks.putSession.mockClear();
+    const verify = () => getHook().verifyCodexRevision(ref, 'rev-one', 'new');
+    storageMocks.getSession.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...session, localTurnId: 'other' });
+    expect(await verify()).toBe(false);
+    expect(await verify()).toBe(false);
+    expect(storageMocks.putSession).not.toHaveBeenCalled();
+    for (const changed of [
+      { ...previous, code: 'manual from another tab' },
+      { ...session, code: 'manual after adoption' },
+      { ...previous, messages: [{ ...previous.messages[0], id: 'different' }] },
+    ]) {
+      storageMocks.getSession.mockResolvedValueOnce(changed);
+      expect(await verify()).toBe(false);
+      expect(storageMocks.putSession).not.toHaveBeenCalled();
+    }
+    storageMocks.getSession.mockResolvedValueOnce(previous).mockResolvedValueOnce(session);
+    expect(await verify()).toBe(true);
+    expect(storageMocks.putSession).toHaveBeenCalledOnce();
+    storageMocks.getSession.mockResolvedValueOnce(session);
+    expect(await verify()).toBe(true);
+    expect(storageMocks.putSession).toHaveBeenCalledOnce();
   });
 
   it('commits one revision, receipt and code together and ignores duplicate or stale writes', async () => {

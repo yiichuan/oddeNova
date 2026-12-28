@@ -74,7 +74,7 @@ const MESSAGE_KEYS = new Set([
   'humming',
   'images',
   'selectedChoice',
-  'replyLanguage',
+  'replyLanguage', 'codexTurnId', 'legacyCodexTurnId',
   'layerNotes',
   'intent',
   'scoreSource',
@@ -273,6 +273,11 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
     if (!Array.isArray(value.images) || !value.images.every(image => isRecord(image)
       && (image.publicUrl === undefined || typeof image.publicUrl === 'string'))) return false;
     if (!isImageAttachments(value.images.map(({ publicUrl: _publicUrl, ...image }) => image))) return false;
+  }
+  if (value.codexTurnId !== undefined && value.legacyCodexTurnId !== undefined) return false;
+  for (const turn of [value.codexTurnId, value.legacyCodexTurnId]) {
+    if (turn !== undefined && (value.role !== 'user' || typeof turn !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,256}$/.test(turn))) return false;
   }
   if (value.replyLanguage !== undefined
     && (value.role !== 'user' || parseReplyLanguage(value.replyLanguage) !== value.replyLanguage)) return false;

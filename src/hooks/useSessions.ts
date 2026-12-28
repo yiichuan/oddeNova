@@ -9,6 +9,7 @@ import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings, Pr
 import {
   openDB,
   getAllSessions,
+  getSession as dbGetSession,
   getCurrentSessionId,
   putSession as dbPutSession,
   putCurrentSessionId as dbPutCurrentSessionId,
@@ -22,6 +23,10 @@ import {
 } from '../lib/session-storage';
 import { isNewSessionTitle, t } from '../lib/i18n';
 import { turnStatus } from '../lib/turn-status';
+import { turnMessage } from '../agent/router-presentation';
+import { forgetServiceRun } from '../lib/codex-mode';
+import { codexSessionId } from '../../shared/codex-files';
+import type { RunState } from '../../shared/codex-run';
 import { deriveSessionTitle, normalizeSessionTitle, titleWithSuffix } from '../lib/session-title';
 import { pickGreeting } from '../lib/greetings';
 import {
@@ -173,6 +178,8 @@ export interface Session {
   revisions?: CodeRevision[];
   /** Local recovery marker for a routed turn whose reply has not been saved. */
   pendingAgentMessageId?: string;
+  /** Local revision awaiting the browser's playback observation. */
+  pendingCodexPlayback?: string;
   /** Local write generation. Retries reuse the message ID but never the turn ID. */
   localTurnId?: string;
   /**
@@ -194,6 +201,7 @@ export interface CloudSessionRepository {
 }
 
 export interface UseSessionsOptions {
+  codex?: boolean;
   inMemory?: boolean;
   ownerKey?: string;
   syncEnabled?: boolean;
@@ -354,6 +362,10 @@ export function makeGreetingMessage(): ChatMessage {
   };
 }
 
+function hasCodexTurn(session?: Session | null) {
+  return !!session?.localTurnId && session.messages.some(m => m.role === 'user' && m.codexTurnId);
+}
+
 export function recoverInterruptedAgentTurn(session: Session): Session {
   const pendingId = session.pendingAgentMessageId;
   if (!pendingId) return session;
@@ -366,9 +378,44 @@ export function recoverInterruptedAgentTurn(session: Session): Session {
     pendingAgentMessageId: undefined,
     messages: [...session.messages, {
       id: `interrupted-${pendingId}`, role: 'assistant',
-      content: turnStatus('agentTurnRecovered', lastConversation.replyLanguage), timestamp: lastConversation.timestamp,
+      content: lastConversation.codexTurnId && lastConversation.codexTurnId === session.localTurnId
+        ? unconfirmedTurn(lastConversation.replyLanguage)
+        : turnStatus('agentTurnRecovered', lastConversation.replyLanguage), timestamp: lastConversation.timestamp,
     }],
   };
+}
+
+function unconfirmedTurn(language?: string) {
+  return language?.startsWith('zh') ? '本轮已中断，结果待核对。' : 'The turn was interrupted. Its result is unconfirmed.';
+}
+
+// Recovery only reconciles facts about a local turn. Neither a candidate
+// nor a remote save is authority to install code, play, or start another run.
+function recoverCodexResult(session: Session, user: ChatMessage, state?: RunState): Session {
+  const rev = session.pendingCodexPlayback;
+  const language = user.replyLanguage;
+  const chinese = language?.startsWith('zh');
+  if (rev) {
+    if (session.revisions?.at(-1)?.id !== rev || session.revisions.at(-1)?.afterCode !== session.code) return session;
+    const receipt = state?.receipt;
+    const playback = state?.accepted?.revisionId === rev && receipt?.revisionId === rev && receipt.status === 'saved'
+      ? receipt.playback : 'unknown';
+    const content = playback === 'unknown'
+      ? (chinese ? '修订已保存，播放状态待核对。' : 'Revision saved. Playback is unconfirmed.')
+      : turnMessage(playback === 'failed' ? 'agentRevisionPlaybackFailed' : 'agentRevisionSaved', language);
+    return {
+      ...session, messages: session.messages.map(m => m.revisionId === rev ? { ...m, content } : m),
+      ...(playback !== 'unknown' && {
+        pendingCodexPlayback: undefined,
+        revisions: session.revisions.map(r => r.id === rev ? { ...r, playbackStatus: playback } : r),
+      }),
+    };
+  }
+  const content = state?.phase === 'finished' && !state.accepted && state.final ? state.final
+    : state?.receipt?.status === 'not_applied' ? turnMessage('agentRevisionStale', language)
+    : state?.accepted ? (chinese ? '候选已确认，未核实本机保存和播放结果。' : 'Candidate accepted. Local save and playback are unconfirmed.')
+    : unconfirmedTurn(language);
+  return { ...session, messages: session.messages.map(m => m.id === 'interrupted-' + user.id ? { ...m, content } : m) };
 }
 
 function isEffectivelyEmpty(s: Session): boolean {
@@ -511,6 +558,7 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     messages,
     revisions: revisionsReferencedBy(messages, s.revisions),
     pendingAgentMessageId: undefined,
+    pendingCodexPlayback: undefined,
     inputMode: inputModeReferencedBy(messages),
     title,
   };
@@ -528,6 +576,7 @@ export function applyTruncate(s: Session, targetMessageId: string): Session {
     messages,
     revisions: revisionsReferencedBy(messages, s.revisions),
     pendingAgentMessageId: undefined,
+    pendingCodexPlayback: undefined,
     inputMode: inputModeReferencedBy(messages),
   };
 }
@@ -683,6 +732,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const manuallyNamed = useRef(new Set<string>());
   const [currentId, setCurrentId] = useState<string | null>(null);
   const currentIdRef = useRef<string | null>(currentId);
+  const [manualForkId, setManualForkId] = useState<string | null>(null);
+  if (manualForkId && manualForkId !== currentId) setManualForkId(null);
   const ownerKeyRef = useRef(ownerKey);
   const [isLoading, setIsLoading] = useState(true);
   const [isPersistent, setIsPersistent] = useState(false);
@@ -766,6 +817,12 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ? createSessionCloudSync({
           ownerKey,
           repository: cloud,
+          canSave: options.codex ? async session => {
+            if (!isSessionStoragePersistent()) return true;
+            const stored = await dbGetSession(session.id, ownerKey);
+            return ownerKeyRef.current === ownerKey && ((!hasCodexTurn(session) && !hasCodexTurn(stored))
+              || !!stored && sameTurnBase(stored, session));
+          } : undefined,
           onStatus: (sessionId, status) => {
             setSyncState((previousState) => {
               const previous = previousState.ownerKey === ownerKey
@@ -791,7 +848,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           },
         })
       : null,
-    [syncEnabled, cloud, cloudOwnerId, ownerKey, manualSyncPresentation],
+    [syncEnabled, cloud, cloudOwnerId, ownerKey, manualSyncPresentation, options.codex],
   );
 
   useEffect(() => () => sessionCloudSync?.dispose(), [sessionCloudSync]);
@@ -806,6 +863,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
     window.addEventListener('online', notifyOnline);
     return () => window.removeEventListener('online', notifyOnline);
   }, [sessionCloudSync]);
+
+  const { codexBases, recoveries } = useMemo(() => ({
+    ownerKey, codexBases: new Map<string, Session>(), recoveries: new Map<string, Session>(),
+  }), [ownerKey]);
 
   // Initialize the local working copy. Guest history is still entirely
   // IndexedDB-backed. An account may read local rows for pending-write
@@ -905,6 +966,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
       }
 
       if (cancelled) return;
+      if (isAccountOwner && options.codex) for (const session of loaded) {
+        const user = session.messages.findLast(m => m.role === 'user');
+        if (hasCodexTurn(session)) codexBases.set(session.id, session);
+        if (!user?.codexTurnId || user.codexTurnId !== session.localTurnId) continue;
+        if (session.pendingCodexPlayback === 'rev-' + session.localTurnId
+          || session.messages.at(-1)?.id === 'interrupted-' + user.id) recoveries.set(session.id, session);
+      }
       const tracked = createdDuringLoadRef.current;
       persistedSessionIdsRef.current = new Set([
         ...loaded.map((session) => session.id),
@@ -1003,6 +1071,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     cloudOwnerId,
     startNewSessionToken,
     sessionCloudSync,
+    options.codex, codexBases, recoveries,
   ]);
 
   // False between an owner key change (sign-in / sign-out) and the new owner's
@@ -1026,27 +1095,139 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const replacing = useMemo(() => ({
     ownerKey, ids: new Set<string>(), rollbacks: new Map<string, Promise<boolean>>(),
     conflictedTurns: new Map<string, string>(),
+    manualTargets: new WeakMap<Session, Session>(),
+    editorCopies: new WeakMap<object, string>(),
+    manualBatches: new Map<string, { base: Session; latest: Session; forking?: boolean; typed?: string }>(),
   }), [ownerKey]);
+  // An input effect or Play callback from the outgoing render may run after
+  // the copy commits. Only that editor binding follows the fork. Reopening
+  // the original creates a new binding, even within the same account.
+  const editorBinding = useMemo(() => ({ ownerKey, currentId }), [ownerKey, currentId]);
+  const liveEditor = useRef(editorBinding);
+  useLayoutEffect(() => { liveEditor.current = editorBinding; }, [editorBinding]);
   const activeBarriers = useRef(writeBarriers);
   useLayoutEffect(() => {
     activeBarriers.current = writeBarriers;
     return () => { activeBarriers.current = new Map(); };
   }, [writeBarriers]);
+  // Only reopened interrupted turns query the original IDs. In-flight
+  // sessions in this page and the built-in runner never enter this map.
+  useEffect(() => {
+    const base = currentIdForOwner && recoveries.get(currentIdForOwner);
+    if (!base || !base.localTurnId || !options.codex) return;
+    const user = base.messages.findLast(m => m.role === 'user');
+    if (!user || user.codexTurnId !== base.localTurnId) return;
+    const ids = { sessionId: codexSessionId(ownerKey, base.id), messageId: user.id, webTurnId: base.localTurnId };
+    let active = true;
+    void import('../services/codex-run').then(api => api.queryCodexRun(ids)).catch(() => undefined).then(state => {
+      if (!active || ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers) return;
+      recoveries.delete(base.id);
+      setSessions(previous => previous.map(session =>
+        sameTurnBase(session, base) && session.messages.at(-1)?.id === base.messages.at(-1)?.id
+          ? recoverCodexResult(session, user, state) : session));
+    });
+    return () => { active = false; };
+  }, [currentIdForOwner, ownerKey, recoveries, options.codex, writeBarriers]);
+
   const localWrites = useMemo(
     () => createSessionWriteThrottle<{
       id: string;
       session: Session;
       telemetry: NonNullable<Parameters<typeof dbPutSession>[2]>;
+      manualBase?: Session;
     }>(
-      async ({ session, telemetry }) => {
+      async ({ session, telemetry, manualBase }) => {
         const barrier = writeBarriers.get(session.id);
         if (barrier) await barrier;
         if (superseded.has(session.id) && superseded.get(session.id) === session.localTurnId) return;
-        await dbPutSession(session, ownerKey, telemetry);
+        const { id, localTurnId } = session;
+        if (!localTurnId || codexBases.get(id)?.localTurnId !== localTurnId) {
+          if (!options.codex || !isAccountOwner) return dbPutSession(session, ownerKey, telemetry);
+          // Both tabs may have opened before the first service turn existed.
+          // Inspect the stored generation even when this page has no marker.
+          const batch = manualBase && replacing.manualBatches.get(id);
+          let followup: Promise<void> | undefined;
+          let original: Session | undefined;
+          let edited: Session | undefined;
+          await dbPutSession(session, ownerKey, telemetry, stored => {
+            if (batch && (batch.forking || batch.latest !== session)) return false;
+            if (!stored || !hasCodexTurn(stored)) return true;
+            if (!manualBase || ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers) return false;
+            original = stored;
+            const before = batch?.base ?? manualBase;
+            const target = replacing.manualTargets.get(before);
+            if (target && target.id === id && sameTurnBase(target, stored)) {
+              edited = { ...stored, code: session.code, updatedAt: session.updatedAt };
+              return edited;
+            }
+            const user = stored.messages.findLast(m => m.role === 'user')!;
+            const index = stored.messages.indexOf(user);
+            // Only carry the edit onto a pending first request whose entire
+            // pre-send base is still ours. Keep that request in the history.
+            if (!before.localTurnId && stored.pendingAgentMessageId === user.id
+              && sameTurnBase(before, { ...stored, localTurnId: undefined, messages: stored.messages.slice(0, index) })) {
+              edited = { ...recoverInterruptedAgentTurn(stored), code: session.code, updatedAt: session.updatedAt };
+            } else {
+              // The newer revision stays intact. Retain the actual keystrokes
+              // independently, without copying another turn's receipts.
+              if (batch) batch.forking = true;
+              edited = { id: newSessionId(), title: titleWithSuffix(session.title, t('manualCopySuffix'), t('newSessionTitle')),
+                messages: [], code: session.code, createdAt: session.updatedAt, updatedAt: session.updatedAt };
+            }
+            return edited;
+          }, () => {
+            if (ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers) return;
+            if (batch && replacing.manualBatches.get(id) === batch && (batch.forking || batch.latest === session))
+              replacing.manualBatches.delete(id);
+            if (!original || !edited) {
+              if (manualBase) sessionCloudSync?.debounce(session);
+              return;
+            }
+            // Keys typed while add() committed still belong to this one copy.
+            // Publish the latest text before the editor switches session IDs.
+            const next = batch?.forking && (batch.typed ?? batch.latest.code) !== edited.code
+              ? { ...edited, code: batch.typed ?? batch.latest.code, updatedAt: Date.now() } : edited;
+            if (next !== edited) {
+              const initial = edited;
+              followup = dbPutSession(next, ownerKey, telemetry, saved => !!saved && sameTurnBase(saved, initial));
+            }
+            const latest = original;
+            replacing.manualTargets.set(session, next);
+            codexBases.set(id, next.id === id ? next : latest);
+            persistedSessionIdsRef.current.add(next.id);
+            setSessions(previous => {
+              const updated = previous.map(item => item.id === id && item.localTurnId === localTurnId
+                ? next.id === id ? next : latest : item);
+              return next.id === id ? updated : [next, ...updated];
+            });
+            if (next.id !== id && currentIdRef.current === id) {
+              replacing.editorCopies.set(liveEditor.current, next.id);
+              setCurrentId(next.id);
+              setManualForkId(next.id);
+              void dbPutCurrentSessionId(next.id, ownerKey);
+            }
+            sessionCloudSync?.debounce(next);
+          });
+          // A failed add has no committed callback. Allow the next edit to
+          // retry instead of treating the failed transaction as a live fork.
+          if (edited && edited.id !== id && batch && replacing.manualBatches.get(id) === batch)
+            replacing.manualBatches.delete(id);
+          await followup;
+          return;
+        }
+        await dbPutSession(session, ownerKey, telemetry, stored => {
+          // Look up the last committed snapshot *inside* the transaction so
+          // this tab's own queued progress/receipt writes can follow it.
+          const expected = codexBases.get(id);
+          if (expected?.localTurnId !== localTurnId || replacing.conflictedTurns.get(id) === localTurnId) return false;
+          if (stored && sameTurnBase(stored, expected)) return true;
+          replacing.conflictedTurns.set(id, localTurnId);
+          return false;
+        }, () => { codexBases.set(id, session); });
       },
       LOCAL_WRITE_THROTTLE_MS,
     ),
-    [ownerKey, writeBarriers, superseded],
+    [ownerKey, writeBarriers, superseded, codexBases, replacing, options.codex, isAccountOwner, sessionCloudSync],
   );
 
   const flushLocalWrites = useCallback(async (sessionId?: string): Promise<void> => {
@@ -1115,7 +1296,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [localWrites]);
 
   const persistLocalSession = useCallback(
-    (session: Session, options: { force?: boolean; streaming?: boolean } = {}) => {
+    (session: Session, options: { force?: boolean; streaming?: boolean; manualBase?: Session } = {}) => {
       // A late writer (suggestion chips, a finishing agent turn) can fire during
       // that window. Persisting then would file the previous owner's session
       // under the new owner — leaking account history into the guest list.
@@ -1130,7 +1311,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       }
       persistedSessionIdsRef.current.add(session.id);
       const write = {
-        id: session.id, session,
+        id: session.id, session, manualBase: options.manualBase,
         telemetry: { context: analyticsContext(session.id, ownerKey, session.code), streaming: options.streaming },
       };
       if (options.streaming) localWrites.schedule(write);
@@ -1140,31 +1321,41 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const persistSession = useCallback(
-    (session: Session, intent: CloudIntent = 'deferred') => {
-      if (!ownerLoaded) return;
+    (session: Session, intent: CloudIntent = 'deferred', manualBase?: Session) => {
+      if (!ownerLoaded || (session.localTurnId && replacing.conflictedTurns.get(session.id) === session.localTurnId)) return;
       const isNewEmptyAccountSession =
         isAccountOwner
         && !persistedSessionIdsRef.current.has(session.id)
         && isEffectivelyEmpty(session);
       if (isNewEmptyAccountSession && intent !== 'checkpoint') return;
+      const inspectManual = manualBase && options.codex && isAccountOwner && isPersistent && !inMemory
+        && (!session.localTurnId || codexBases.get(session.id)?.localTurnId !== session.localTurnId);
+      if (inspectManual) {
+        // A single editor change can emit several partial values before
+        // IndexedDB gets a turn. Compare the first base and save only the last.
+        const batch = replacing.manualBatches.get(session.id);
+        if (batch && batch.latest === manualBase) batch.latest = session;
+        else replacing.manualBatches.set(session.id, { base: manualBase, latest: session });
+      }
       persistLocalSession(session, {
         force: intent === 'checkpoint',
-        streaming: intent === 'streaming',
+        streaming: intent === 'streaming', manualBase,
       });
       if (!sessionCloudSync) return;
       if (intent === 'checkpoint') {
         manualSyncPresentation.clear(session.id);
         void sessionCloudSync.checkpoint(session).catch(() => undefined);
       } else if (intent === 'debounced') {
-        sessionCloudSync.debounce(session);
+        if (!inspectManual) sessionCloudSync.debounce(session);
       } else {
         manualSyncPresentation.clear(session.id);
         sessionCloudSync.noteLocal(session);
       }
     },
     [
-      isAccountOwner,
+      isAccountOwner, isPersistent, inMemory, options.codex, codexBases,
       ownerLoaded,
+      replacing,
       persistLocalSession,
       sessionCloudSync,
       manualSyncPresentation,
@@ -1172,8 +1363,9 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const flushCloudSaves = useCallback(async (sessionId?: string): Promise<void> => {
+    if (options.codex) await localWrites.flush(sessionId);
     await sessionCloudSync?.flush(sessionId);
-  }, [sessionCloudSync]);
+  }, [sessionCloudSync, options.codex, localWrites]);
 
   const holdsSnapshot = useCallback((base: Session) =>
     activeBarriers.current === writeBarriers && sessionsRef.current.includes(base), [writeBarriers]);
@@ -1254,8 +1446,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
     // The cloud format omits the local generation. An authoritative refresh
     // must not put a working copy back into a superseded generation.
     const adoptedSession = workingCopy?.localTurnId ? { ...restored, localTurnId: workingCopy.localTurnId } : restored;
-    const workingCopyIsAhead = workingCopy !== undefined
-      && workingCopy.updatedAt > session.updatedAt;
+    const workingCopyIsAhead = workingCopy !== undefined && (workingCopy.updatedAt > session.updatedAt
+      || (recoveries.has(session.id) && workingCopy.updatedAt === session.updatedAt && sameTurnBase(workingCopy, adoptedSession)));
     const adopted = !workingCopyIsAhead
       && (sessionCloudSync?.acceptCloudSession(session) ?? true);
     if (adopted) {
@@ -1287,7 +1479,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         || lookup(sessionsRef.current) !== accepted) return;
     }
     return accepted;
-  }, [localWrites, ownerKey, ownerLoaded, replacing, sessionCloudSync, superseded, writeBarriers]);
+  }, [localWrites, ownerKey, ownerLoaded, recoveries, replacing, sessionCloudSync, superseded, writeBarriers]);
 
   // Opening and renaming the same mobile row can share an in-flight adoption.
   // Each caller still decides whether its navigation is current afterwards.
@@ -1421,11 +1613,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [getApply]
   );
 
+  const optionsCodex = options.codex;
   const acceptTurn = useCallback(async (text: string, options: AddUserMessageOptions, request: {
     base: Session;
     snapshot: Session;
     turnId: string;
     retryId?: string;
+    serviceRun?: boolean;
     draft?: Acceptance['draft'];
     signal: AbortSignal;
     replacements?: Map<string, ImageAttachment>;
@@ -1452,6 +1646,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
     const messages = replacements?.size ? prepared.messages.map(message => message.images
       ? { ...message, images: message.images.map(image => replacements.get(image.id) ?? image) } : message)
       : prepared.messages;
+    if (optionsCodex || request.serviceRun || retryId) {
+      const last = messages.length - 1;
+      messages[last] = {
+        ...messages[last], codexTurnId: request.serviceRun ? turnId : undefined,
+        legacyCodexTurnId: optionsCodex && !request.serviceRun ? turnId : undefined,
+      };
+    }
     const next: Session = {
       ...prepared, messages, updatedAt: now, localTurnId: turnId, pendingAgentMessageId: messageId,
       title: first ? deriveTitle(messages) : prepared.title,
@@ -1467,8 +1668,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
       await storeTurn({ ownerKey, base, next, mode, draft, retry: Boolean(retryId), signal, current,
         requireExisting: persistedSessionIdsRef.current.has(id) });
       superseded.set(id, base.localTurnId);
+      if (optionsCodex && hasCodexTurn(next) && mode === 'persistent') codexBases.set(id, next);
+      else codexBases.delete(id);
       if (ownerKeyRef.current === ownerKey) {
         replacing.conflictedTurns.delete(id);
+        replacing.manualBatches.delete(id);
         if (mode === 'persistent') persistedSessionIdsRef.current.add(id);
         const publish = (session: Session) => {
           if (session.id !== id || session.localTurnId !== base.localTurnId || ownerKeyRef.current !== ownerKey) return session;
@@ -1501,7 +1705,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       writeBarriers.delete(id);
       release();
     }
-  }, [inMemory, isLoading, isPersistent, localWrites, ownerKey, ownerLoaded, persistLocalSession, replacing, sessionCloudSync, superseded, writeBarriers]);
+  }, [optionsCodex, codexBases, inMemory, isLoading, isPersistent, localWrites, ownerKey, ownerLoaded, persistLocalSession, replacing, sessionCloudSync, superseded, writeBarriers]);
 
   const truncateAndEdit = useCallback(
     (targetMessageId: string, newContent: string): void => {
@@ -1589,56 +1793,126 @@ export function useSessions(options: UseSessionsOptions = {}) {
     return { revisionId, messageId };
   }, [ownerKey, updateSession]);
 
+  const checkCodexBase = useCallback(async (ref: TurnRef) => {
+    await localWrites.flush(ref.sessionId);
+    const stored = await dbGetSession(ref.sessionId, ownerKey);
+    const base = codexBases.get(ref.sessionId);
+    return ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers
+      && !!stored && !!base && base.localTurnId === ref.turnId && sameTurnBase(stored, base)
+      && stored.pendingAgentMessageId === ref.messageId
+      && stored.messages.findLast(m => m.role === 'user')?.id === ref.messageId;
+  }, [localWrites, ownerKey, codexBases, writeBarriers]);
+
   const commitAgentRevision = useCallback(async (commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
     const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
     const rollback = replacing.rollbacks.get(ref.sessionId);
     if (rollback && await rollback) return null;
+    const guarded = codexBases.get(ref.sessionId)?.localTurnId === ref.turnId;
     const revisionId = `rev-${ref.turnId}`;
     const messageId = `reply-${ref.turnId}`;
     const now = Date.now();
+    const prepare = (session?: Session) => {
+      if (!session || ownerKeyRef.current !== ownerKey || !canCommit()
+        || session.revisions?.some(revision => revision.id === revisionId)) return null;
+      const latestUser = session.messages.findLast(message => message.role === 'user');
+      if ((session.localTurnId && session.localTurnId !== ref.turnId)
+        || latestUser?.id !== ref.messageId || session.code !== expectedCode
+        || session.revisions?.at(-1)?.id !== expectedRevisionId) return null;
+      const revision: CodeRevision = {
+        id: revisionId, beforeCode, afterCode: code, playbackStatus: 'not_attempted', createdAt: now,
+      };
+      const updated: Session = {
+        ...session,
+        code,
+        inputMode,
+        pendingAgentMessageId: undefined,
+        pendingCodexPlayback: latestUser.codexTurnId === ref.turnId ? revisionId : undefined,
+        updatedAt: now,
+        suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
+        revisions: [...(session.revisions ?? []), revision],
+        messages: [...session.messages, {
+          id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
+          ...(scoreSource && { scoreSource }), timestamp: now,
+        }],
+      };
+      return updated;
+    };
+    if (guarded) {
+      // The claim can expire, or a different tab can win, after the last
+      // read. Do not publish an adoption until the guarded write commits.
+      await localWrites.flush(ref.sessionId);
+      const base = sessionsRef.current.find(s => s.id === ref.sessionId);
+      const updated = prepare(base);
+      if (!base || !updated) return null;
+      let committed = false;
+      await dbPutSession(updated, ownerKey, undefined, stored => {
+        if (ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers
+          || replacing.ids.has(base.id) || writeBarriers.has(base.id) || !canCommit()
+          || replacing.conflictedTurns.get(base.id) === ref.turnId) return false;
+        if (stored && sameTurnBase(stored, base) && stored.pendingAgentMessageId === ref.messageId) return true;
+        replacing.conflictedTurns.set(base.id, ref.turnId);
+        return false;
+      }, () => {
+        committed = true;
+        codexBases.set(base.id, updated);
+      });
+      if (!committed) return null;
+      if (ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers) {
+        const publish = (items: Session[]) => items.map(item => sameTurnBase(item, base) ? updated : item);
+        sessionsRef.current = publish(sessionsRef.current);
+        setSessions(publish);
+        rememberAnalyticsMessage(base.id, messageId, ref.turnId);
+        sessionCloudSync?.noteLocal(updated);
+      }
+      return revisionId;
+    }
     return new Promise<string | null>(resolve => {
       setSessions(previous => {
         const session = previous.find(candidate => candidate.id === ref.sessionId);
-        if (!session || ownerKeyRef.current !== ownerKey || !canCommit()) {
+        const updated = prepare(session);
+        if (!updated) {
           resolve(null);
           return previous;
         }
-        // Re-running an accepted commit (including a repeated state updater)
-        // cannot append the same receipt or revision again.
-        if (session.revisions?.some(revision => revision.id === revisionId)) {
-          resolve(null);
-          return previous;
-        }
-        const latestUser = session.messages.findLast(message => message.role === 'user');
-        if ((session.localTurnId && session.localTurnId !== ref.turnId)
-          || latestUser?.id !== ref.messageId || session.code !== expectedCode
-          || session.revisions?.at(-1)?.id !== expectedRevisionId) {
-          resolve(null);
-          return previous;
-        }
-        const revision: CodeRevision = {
-          id: revisionId, beforeCode, afterCode: code, playbackStatus: 'not_attempted', createdAt: now,
-        };
-        const updated: Session = {
-          ...session,
-          code,
-          inputMode,
-          pendingAgentMessageId: undefined,
-          updatedAt: now,
-          suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
-          revisions: [...(session.revisions ?? []), revision],
-          messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
-            ...(scoreSource && { scoreSource }), timestamp: now,
-          }],
-        };
-        rememberAnalyticsMessage(session.id, messageId, ref.turnId);
+        rememberAnalyticsMessage(updated.id, messageId, ref.turnId);
         persistSession(updated);
         resolve(revisionId);
         return previous.map(candidate => candidate === session ? updated : candidate);
       });
     });
-  }, [ownerKey, persistSession, replacing]);
+  }, [ownerKey, persistSession, replacing, codexBases, localWrites, writeBarriers, sessionCloudSync]);
+
+  // Throttled writes are best effort. Only an owner-scoped read-back can
+  // establish that a service-run revision is durable on this device.
+  const verifyCodexRevision = useCallback(async (ref: TurnRef, revisionId: string, code: string, expectedCode?: string) => {
+    if (!isPersistent || inMemory || revisionId !== 'rev-' + ref.turnId) return false;
+    const current = () => ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers
+      && !replacing.ids.has(ref.sessionId) && !writeBarriers.has(ref.sessionId)
+      && replacing.conflictedTurns.get(ref.sessionId) !== ref.turnId;
+    const sameTurn = (session: Session) => session.localTurnId === ref.turnId
+      && session.messages.findLast(m => m.role === 'user')?.id === ref.messageId;
+    const matches = (session?: Session | null) => !!session && current() && sameTurn(session) && session.code === code
+      && session.revisions?.at(-1)?.id === revisionId && session.revisions.at(-1)?.afterCode === code;
+    const stored = await dbGetSession(ref.sessionId, ownerKey);
+    if (matches(stored)) return true;
+    const durable = codexBases.get(ref.sessionId);
+    if (stored && durable?.localTurnId === ref.turnId && !sameTurnBase(stored, durable)) {
+      replacing.conflictedTurns.set(ref.sessionId, ref.turnId);
+      return false;
+    }
+    const live = sessionsRef.current.find(s => s.id === ref.sessionId);
+    // Retry the same snapshot once only if the stored generation is still
+    // ours. Deletion, rollback, manual edits and replacement have priority.
+    if (!stored || !sameTurn(stored) || !live || !matches(live)
+      || stored.messages.findLast(m => m.role !== 'progress' && !m.id.startsWith('interrupted-'))?.id !== ref.messageId
+      || stored.code !== (expectedCode ?? live.revisions?.at(-1)?.beforeCode)
+      || stored.revisions?.at(-1)?.id !== live.revisions?.at(-2)?.id) return false;
+    if (durable && durable.localTurnId !== ref.turnId) return false;
+    if (!durable) codexBases.set(ref.sessionId, stored);
+    persistLocalSession(live);
+    await localWrites.flush(ref.sessionId);
+    return matches(await dbGetSession(ref.sessionId, ownerKey));
+  }, [codexBases, isPersistent, inMemory, ownerKey, replacing, writeBarriers, persistLocalSession, localWrites]);
 
   const updateAgentReceipt = useCallback((
     sessionId: string, revisionId: string, playbackStatus: PlaybackStatus, content: string,
@@ -1652,6 +1926,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         && session.revisions.at(-1)?.afterCode === session.code;
       return {
         ...session,
+        ...(session.pendingCodexPlayback === revisionId && { pendingCodexPlayback: undefined }),
         ...(metadata && isCurrent && {
           inputMode: metadata.inputMode,
           suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
@@ -1809,9 +2084,15 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const setManualCode = useCallback(
     (code: string, sessionId?: string): Promise<void> =>
       new Promise((resolve) => {
+        // React can defer the updater past transaction completion. Capture
+        // input synchronously while this editor still owns the pending copy.
+        const pending = replacing.manualBatches.get(sessionId ?? currentId ?? '');
+        if (pending) pending.typed = code;
         setSessions((previous) => {
-          const id = sessionId ?? currentId ?? previous[0]?.id;
-          if (!id) {
+          const source = sessionId ?? currentId ?? previous[0]?.id;
+          const copy = source === editorBinding.currentId && replacing.editorCopies.get(editorBinding);
+          const id = copy || source;
+          if (!id || (copy && !previous.some(item => item.id === copy))) {
             resolve();
             return previous;
           }
@@ -1823,13 +2104,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
             }
             const updated = { ...session, code, updatedAt: Date.now() };
             if (sessionCloudSync) manualSyncPresentation.markPending(id);
-            persistSession(updated, 'debounced');
+            if (!pending?.forking) persistSession(updated, 'debounced', session);
             resolve();
             return updated;
           });
         });
       }),
-    [currentId, sessionCloudSync, manualSyncPresentation, persistSession],
+    [currentId, sessionCloudSync, manualSyncPresentation, persistSession, replacing, editorBinding],
   );
 
   const checkpointSession = useCallback(
@@ -1843,7 +2124,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         }
         setSessions((previous) => {
           const snapshot = previous.find((session) => session.id === sessionId);
-          if (!snapshot) {
+          if (!snapshot || (snapshot.localTurnId && replacing.conflictedTurns.get(sessionId) === snapshot.localTurnId)) {
             resolve();
             return previous;
           }
@@ -1990,6 +2271,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
         const next = prev.filter((s) => s.id !== id);
         const wasPersisted = persistedSessionIdsRef.current.has(id);
         persistedSessionIdsRef.current.delete(id);
+        if (options.codex) forgetServiceRun(ownerKey, id);
+        const base = codexBases.get(id);
+        if (base) {
+          superseded.set(id, base.localTurnId);
+          codexBases.delete(id);
+          recoveries.delete(id);
+        }
         // Drop anything still scheduled for this id: a trailing streamed write
         // landing after the delete would put the row back.
         localWrites.discard(id);
@@ -2041,6 +2329,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [
       activateSession,
       currentId,
+      codexBases, recoveries, superseded, options.codex,
       isAccountOwner,
       localWrites,
       noteCreatedSession,
@@ -2621,6 +2910,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ? manualSyncState.statuses[currentSession.id]
       : undefined,
     currentId: currentIdForOwner,
+    continuingManualEdit: !!manualForkId && currentIdForOwner === manualForkId,
     isLoading,
     // True only once the sessions in memory belong to the current owner. Right
     // after an owner change, `isLoading` is still the previous owner's `false`
@@ -2635,6 +2925,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
     truncate,
     addAssistantMessage,
     commitAgentRevision,
+    verifyCodexRevision,
+    checkCodexBase,
     recordManualEdit,
     updateAgentReceipt,
     publishRevisionSuggestions,
@@ -2661,6 +2953,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
     renameSessionForFirstMessage,
     setSessionFavorite,
     deleteSession,
+    retryCloudDelete: sessionCloudSync && ((id: string, done: () => void) =>
+      sessionCloudSync.deleteSession(id, undefined, done)),
     importSession,
     importOddeNovaSession,
     importOddeNovaBridgeSnapshot,

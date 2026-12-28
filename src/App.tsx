@@ -75,7 +75,7 @@ import { conversationTitle, type FavoriteConversation } from './lib/favorite-con
 import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
 import { deriveSessionTitle } from './lib/session-title';
-import { stageCodexRollback, queueCodexRollback } from './services/codex-rollback';
+import { stageCodexRollback, queueCodexRollback, removedCodexTurns } from './services/codex-rollback';
 import { imageOwner } from './lib/image-owner';
 import type { Submission } from './lib/turn-storage';
 import { withSessionTurnLock } from './lib/session-turn-lock';
@@ -237,7 +237,7 @@ export default function App() {
     (code) => { strudel.play(code, 'history'); }
   );
   const sessions = useSessions({
-    ownerKey,
+    ownerKey, codex: codexMode,
     syncEnabled: !!auth.user,
     cloud: cloudRepository,
     startNewSessionToken: accountStartToken,
@@ -1141,7 +1141,9 @@ export default function App() {
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
-    if (!current) return;
+    // An automatic copy is the same live editor. Restoring the transaction
+    // snapshot here would overwrite keys typed after it and reset selection.
+    if (!current || sessions.continuingManualEdit) return;
     if (isMobile) mobileCodeRestoreRef.current = { id: current.id, code: current.code };
     skipNextManualSyncSessionRef.current = current.id;
     // Both belong to the reading they were opened from; the outgoing session
@@ -1672,7 +1674,7 @@ export default function App() {
           if (codexMode && session) {
             const index = session.messages.findIndex(m => m.id === messageId);
             if (index >= 0) stageCodexRollback(ownerKey, session.id,
-              session.messages.slice(index).filter(m => m.role === 'user').map(m => m.id));
+              session.messages.slice(index).filter(m => m.role === 'user').map(m => m.id), removedCodexTurns(session.messages.slice(index)));
           }
           strudelRef.current.stop();
           setPreview(null);
@@ -1732,7 +1734,7 @@ export default function App() {
         codexRuns.current.delete(session.id);
         run.release();
       }
-      void queueCodexRollback(ownerKey, session.id, removed, run?.done).catch(() => {
+      void queueCodexRollback(ownerKey, session.id, removed, run?.done, removedCodexTurns(session.messages.slice(index))).catch(() => {
         if (scope === imageScopeRef.current) strudelRef.current.setError(t('rollbackSyncFailed'));
       });
     };
@@ -2986,6 +2988,7 @@ export default function App() {
               prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
               prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               focusTrigger={inputFocusTrigger}
+              preserveEditorFocus={sessions.continuingManualEdit}
               inputMode={composerInputMode}
               suggestions={isVideoMode ? [] : visibleSuggestions}
               starterSuggestions={suggestionsAreStarters}
@@ -3364,6 +3367,7 @@ export default function App() {
               prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
               prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               prefillTrigger={inputFocusTrigger}
+              preserveEditorFocus={sessions.continuingManualEdit}
               onRollback={handleRollback}
               onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}

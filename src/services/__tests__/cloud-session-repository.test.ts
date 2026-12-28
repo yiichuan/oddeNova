@@ -98,6 +98,23 @@ describe('cloud-session-repository', () => {
     await expect(listCloudSessionSummaries({ expectedUserId: 'user-1' })).rejects.toBe(networkError);
   });
 
+  it('retains Codex rollback identity in private checkpoints only', async () => {
+    authMocks.getAccessToken.mockResolvedValue('fixture');
+    global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse({ ok: true }));
+    const { saveCloudSession } = await import('../cloud-session-repository');
+    const { projectChatMessageForTransfer } = await import('../../lib/humming-transfer');
+    const user = { id: 'm', role: 'user', content: 'test', timestamp: 1, codexTurnId: 'round-1' } as const;
+    await saveCloudSession(makeSession({
+      messages: [user], localTurnId: 'round-1', pendingCodexPlayback: 'rev-round-1',
+    }), 'user-1');
+    const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(body.messages[0].codexTurnId).toBe('round-1');
+    expect(body).not.toHaveProperty('localTurnId');
+    expect(body).not.toHaveProperty('pendingCodexPlayback');
+    expect(projectChatMessageForTransfer(user)).not.toHaveProperty('codexTurnId');
+    expect(() => projectChatMessageForTransfer({ ...user, codexTurnId: 'bad/id' })).toThrow();
+  });
+
   it('sends safe melody metadata in a cloud checkpoint', async () => {
     authMocks.getAccessToken.mockResolvedValue('token-123');
     global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse({ ok: true }));

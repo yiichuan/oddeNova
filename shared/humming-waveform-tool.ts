@@ -73,7 +73,7 @@ export function parseHummingToolResult(value: unknown, durationSeconds: number) 
     )) return null;
     notes.push({
       pitchMidi, startSeconds, endSeconds,
-      ...(pitchBendsCents && { pitchBendsCents }),
+      ...(Array.isArray(pitchBendsCents) && { pitchBendsCents }),
       ...(uncertain === true && { uncertain: true }),
     });
     previousEnd = endSeconds;

@@ -129,6 +129,8 @@ In the Studio, the **Router** handles each message. It can reply, inspect the pi
 | [Built-in Agent](docs/design/router-session-architecture.zh.md) | Browser | Default home page `/` |
 | [Codex Agent](server/codex/README.md) | Local or cloud workspace | After setup, administrators open the local or cloud Codex Agent from `/console` |
 
+Local and cloud Codex support [per-session service orchestration](server/codex/README.md#按会话启用服务端调度), off by default. The service coordinates conversation and composition for one turn. The browser checks revisions, persists edits, attempts playback and handles immediate rollback.
+
 The Built-in Agent uses `/* @layer NAME */` comments in Strudel code to identify and edit individual tracks.
 
 **Anyone can get started — no music theory or coding knowledge required:**

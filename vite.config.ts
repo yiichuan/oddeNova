@@ -9,7 +9,7 @@ import { homedir } from 'os'
 import type { IncomingMessage, ServerResponse } from 'http'
 import type { Plugin } from 'vite'
 import officialChatHandler from './api/official/v1/chat/completions'
-import sessionsHandler from './api/sessions'
+import sessionsHandler, { createSessionsHandler } from './api/sessions'
 import onboardingHandler from './api/onboarding'
 import asrHandler from './api/official/v1/tools/asr'
 import musicUnderstandingHandler from './api/official/v1/tools/music-understanding'
@@ -423,7 +423,7 @@ export function parseSessionApiRequest(
   return { resource, query }
 }
 
-function sessionsDevMiddleware(): Plugin {
+function sessionsDevMiddleware(localSessions: typeof sessionsHandler): Plugin {
   return {
     name: 'sessions-api-dev-middleware',
     configureServer(server) {
@@ -434,7 +434,7 @@ function sessionsDevMiddleware(): Plugin {
             const body = req.method === 'PUT' || req.method === 'POST'
               ? await readJsonBody(req)
               : undefined
-            await runVercelHandler(sessionsHandler, req, res, query, body)
+            await runVercelHandler(localSessions, req, res, query, body)
           } catch (error) {
             res.statusCode = 400
             res.setHeader('Content-Type', 'application/json')
@@ -630,13 +630,15 @@ export default defineConfig(({ command, isPreview, mode }) => {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 
+  const codex = localCodex()
+  const localSessions = createSessionsHandler(codex.api.deleteWorkspace)
   return {
     define: {
       'import.meta.env.VITE_APP_BUILD_VERSION': JSON.stringify(process.env.VERCEL_GIT_COMMIT_SHA || env.VITE_APP_BUILD_VERSION || 'unknown'),
       'import.meta.env.VITE_APP_ENVIRONMENT': JSON.stringify(process.env.VERCEL_ENV || (command === 'serve' ? 'development' : 'production')),
     },
     cacheDir: `node_modules/.vite/${mode}-${patchHash.digest('hex').slice(0, 12)}`,
-    plugins: [localCodex(), localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware(), exploreEntry()],
+    plugins: [codex, localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(localSessions), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware(), exploreEntry()],
     build: {
       // Manifest powers scripts/report-bundle-size.mjs (analyze:bundle) so the
       // entry-asset closure can be measured reproducibly. No runtime cost.

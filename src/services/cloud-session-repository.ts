@@ -130,7 +130,11 @@ export async function saveCloudSession(session: Session, expectedUserId?: string
   const transferSession = {
     id: session.id,
     title: session.title,
-    messages: session.messages.map(projectChatMessageForTransfer),
+    messages: session.messages.map(message => ({
+      ...projectChatMessageForTransfer(message),
+      ...(message.codexTurnId && { codexTurnId: message.codexTurnId }),
+      ...(message.legacyCodexTurnId && { legacyCodexTurnId: message.legacyCodexTurnId }),
+    })),
     code: session.code,
     ...(session.inputMode !== undefined ? { inputMode: session.inputMode } : {}),
     ...(session.externalSource !== undefined ? { externalSource: session.externalSource } : {}),

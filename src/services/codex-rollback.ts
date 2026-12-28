@@ -1,22 +1,33 @@
-// Keep only removed message IDs. The editor and session already hold the
-// restored version, even if the sandbox is asleep or the page is reloaded.
+import type { ChatMessage } from '../hooks/useChat';
+
+// Keep only IDs. Older versions recorded just the message ID, which a retry
+// reuses. A receipt from before round IDs were stored still names its revision.
+type Batch = { messageIds: string[]; removedTurns?: string[] };
+export function removedCodexTurns(messages: ChatMessage[]) {
+  return messages.flatMap(m => {
+    const turn = m.codexTurnId ?? m.legacyCodexTurnId;
+    if (m.role === 'user' && turn) return [turn];
+    return m.role === 'assistant' && !m.manualEdit && m.revisionId?.startsWith('rev-') ? [m.revisionId.slice(4)] : [];
+  });
+}
 const storageKey = (owner: string, id: string) => 'oddenova:codex-rewind:' + JSON.stringify([owner, id]);
-const fallback = new Map<string, string[][]>();
+const fallback = new Map<string, Batch[]>();
 const syncing = new Map<string, Promise<void>>();
 
-function read(key: string): string[][] {
+function read(key: string): Batch[] {
   const memory = fallback.get(key);
   if (memory) return memory;
   try {
     const queue: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
-    return Array.isArray(queue) && queue.every(batch =>
-      Array.isArray(batch) && batch.every(id => typeof id === 'string'),
-    ) ? queue : [];
+    if (!Array.isArray(queue)) return [];
+    const ids = (values: unknown) => Array.isArray(values) && values.every(v => typeof v === 'string');
+    const batches = queue.map(batch => Array.isArray(batch) ? { messageIds: batch } : batch);
+    return batches.every(b => ids(b?.messageIds) && (!b.removedTurns || ids(b.removedTurns))) ? batches : [];
   }
   catch { return []; }
 }
 
-function write(key: string, queue: string[][]) {
+function write(key: string, queue: Batch[]) {
   try {
     if (queue.length) localStorage.setItem(key, JSON.stringify(queue));
     else localStorage.removeItem(key);
@@ -29,14 +40,14 @@ function write(key: string, queue: string[][]) {
 // A quick follow-up can carry the rewind in its own /turn request.
 const scheduled = new Map<string, { cancel: () => void; running?: Promise<void> }>();
 
-export function stageCodexRollback(owner: string, id: string, removed: string[]) {
+export function stageCodexRollback(owner: string, id: string, removed: string[], removedTurns?: string[]) {
   const key = storageKey(owner, id);
-  write(key, [...read(key), removed]);
+  write(key, [...read(key), { messageIds: removed, removedTurns }]);
 }
 
-export function queueCodexRollback(owner: string, id: string, removed: string[], running?: Promise<void>) {
+export function queueCodexRollback(owner: string, id: string, removed: string[], running?: Promise<void>, removedTurns?: string[]) {
   const key = storageKey(owner, id);
-  stageCodexRollback(owner, id, removed);
+  stageCodexRollback(owner, id, removed, removedTurns);
   const previous = scheduled.get(key);
   previous?.cancel();
   const barrier = running ?? previous?.running;
@@ -65,8 +76,10 @@ export async function pendingCodexRollback(owner: string, id: string, signal: Ab
   signal.throwIfAborted();
   const batches = read(key);
   if (!batches.length) return;
+  const removedTurns = [...new Set(batches.flatMap(b => b.removedTurns ?? []))];
   return {
-    messageIds: [...new Set(batches.flat())],
+    messageIds: [...new Set(batches.flatMap(b => b.messageIds))],
+    removedTurns: removedTurns.length ? removedTurns : undefined,
     acknowledge() {
       const current = read(key);
       if (JSON.stringify(current.slice(0, batches.length)) === JSON.stringify(batches))
@@ -90,7 +103,7 @@ export function flushCodexRollbacks(owner: string, id: string, running?: Promise
     for (let i = 0; i < count; i++) {
       const removed = read(key)[0];
       if (!removed) return;
-      await rewindRemovedTurns(owner, id, removed);
+      await rewindRemovedTurns(owner, id, removed.messageIds, undefined, removed.removedTurns);
       // Further clicks may have queued another rollback during the request.
       write(key, read(key).slice(1));
     }

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ResearchScope } from '../../shared/codex-research';
+import { codexSessionId } from '../../shared/codex-files';
 import { Project } from './project';
 
 export function digest(input: string) {
@@ -56,7 +57,7 @@ export class Research {
     for (const ref of scope.refs) {
       let item = local.get(ref.id);
       if (!item) {
-        const source = new Project(root, JSON.stringify([owner, ref.sessionId]));
+        const source = new Project(root, codexSessionId(owner, ref.sessionId));
         if (source.dir === project.dir) continue;
         const original = await store.load(join(source.dir, 'research'), ref.id);
         if (!original) continue;

@@ -788,6 +788,21 @@ describe('ChatInput footer focus', () => {
     expect(mouseDown.defaultPrevented).toBe(false);
   });
 
+  it('preserves editor focus and selection when an automatic copy remounts the composer', () => {
+    const editor = document.createElement('textarea');
+    document.body.append(editor);
+    editor.value = 'setcpm(2';
+    editor.focus();
+    editor.setSelectionRange(7, 8);
+    try {
+      const { container, root } = renderChatInput({ focusTrigger: 1, preserveEditorFocus: true });
+      roots.push(root);
+      expect(document.activeElement).toBe(editor);
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([7, 8]);
+      expect(container.querySelector('textarea')?.value).toBe('');
+    } finally { editor.remove(); }
+  });
+
   it('still focuses through focusTrigger after the decoupling changes', () => {
     const { container, root } = renderChatInput({ focusTrigger: 1 });
     roots.push(root);

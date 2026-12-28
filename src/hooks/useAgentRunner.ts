@@ -1,3 +1,7 @@
+import { isWebSearchEnabled } from '../lib/web-search-preference';
+import { serviceRunEnabled } from '../lib/codex-mode';
+import { imageOwner } from '../lib/image-owner';
+import type { ServiceRun } from '../services/codex-run';
 import { draftBaseCode } from '../lib/draft-diff';
 import type { ImageAttachment } from '../lib/image-attachments';
 import { useCallback, useLayoutEffect, useRef } from 'react';
@@ -86,6 +90,8 @@ export interface AgentTurnDeps {
     setTurnLanguage?: (ref: TurnRef, language: string | null) => void;
     /** Saves what the turn found (web research, image readings, a humming reading) on a user message. */
     saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
+    checkCodexBase?: (ref: TurnRef) => Promise<boolean>;
+    verifyCodexRevision?: (ref: TurnRef, revisionId: string, code: string, expectedCode: string) => Promise<boolean>;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
     updateReceipt: (sessionId: string, revisionId: string, status: PlaybackStatus, text: string,
       metadata?: { inputMode: InputMode; suggestions: string[] }) => void;
@@ -187,7 +193,8 @@ function conversationContext(
     current: { code, revisionId: latest.id, ...planned },
     previous: { code: latest.beforeCode, revisionId: previous?.afterCode === latest.beforeCode ? previous.id : undefined },
     lastReceipt: capturedSummary && JSON.stringify({
-      revisionId: latest.id, summary: capturedSummary, playback: latest.playbackStatus, sessionId: ref.sessionId,
+      revisionId: latest.id, summary: capturedSummary, sessionId: ref.sessionId,
+      playback: session?.pendingCodexPlayback === latest.id ? 'unknown' : latest.playbackStatus,
       // Written in the editor, not by a turn: whatever was offered before it
       // (options included) was offered against `previous`, not this code.
       ...(captured?.manualEdit && { manualEdit: true }),
@@ -218,6 +225,7 @@ async function applyRoutedExecution(
   onPreparingPlayback: () => void,
   onPlayed: () => void,
   trace?: AgentTraceSink,
+  serviceRun?: ServiceRun,
 ): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string }> {
   const { result, synthesize, created, status, replyLanguage } = routed;
   if (status !== 'candidate') {
@@ -242,17 +250,20 @@ async function applyRoutedExecution(
   // Session's next steps become the input field's suggestions for this version, without the recommended mark.
   const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
+    && (!serviceRun || (serviceRun.canApply() && deps.isCurrentSession(ref.sessionId)))
     && (!deps.isCurrentSession(ref.sessionId) || router.getLiveEditorCode() === baseline.editorCode);
   trace?.({ from: 'client', label: '检查回合归属与版本基线', data: {
     ref, expectedCode: baseline.expectedCode, expectedRevisionId: baseline.expectedRevisionId,
   } });
+  const pendingSave = replyLanguage?.startsWith('zh') ? '已采用修订，保存状态待核对。'
+    : 'Revision applied. Save status is unconfirmed.';
   const revisionId = await router.commit({
     ref,
     expectedCode: baseline.expectedCode,
     expectedRevisionId: baseline.expectedRevisionId,
     beforeCode: baseline.beforeCode,
     code: result.code,
-    summary,
+    summary: serviceRun ? pendingSave : summary,
     layerNotes: result.layerNotes,
     intent: result.intent,
     scoreSource: result.scoreSource,
@@ -272,14 +283,26 @@ async function applyRoutedExecution(
 
   rememberAnalyticsTurn(ref.sessionId, result.code, ref.turnId, deps.analyticsOwnerKey);
   onSaved();
+  const editorIsDraft = () => deps.isCurrentSession(ref.sessionId) && !router.isPreviewing?.()
+    && router.getLiveEditorCode() === baseline.editorCode;
   await router.flushLocalWrites(ref.sessionId);
+  if (serviceRun) {
+    const verified = await router.verifyCodexRevision?.(ref, revisionId, result.code, baseline.expectedCode).catch(() => false);
+    if (!verified) {
+      // Adoption succeeded. Leaving the pre-turn editor behind would mirror
+      // that old draft over the revision as a fabricated hand edit.
+      if (ownsTurn() && editorIsDraft()) router.setEditorCode(result.code);
+      trace?.({ from: 'client', label: '未能核实修订保存', data: { revisionId }, failed: true });
+      return { outcome: 'generated', terminationReason: 'save_unknown' };
+    }
+    serviceRun.saved(revisionId);
+    if (!ownsTurn()) return { outcome: 'generated' };
+  }
   trace?.({ from: 'client', label: '会话已接受修订', data: { ref, revisionId, summary, created } });
   let playback: PlaybackStatus = 'not_attempted';
   // Someone listening to an older version keeps listening; the new one waits behind its own key.
-  const editorIsDraft = () => deps.isCurrentSession(ref.sessionId) && !router.isPreviewing?.()
-    && router.getLiveEditorCode() === baseline.editorCode;
   if (ownsTurn() && editorIsDraft()) {
-    if (!signal.aborted) {
+    if (!signal.aborted && (!serviceRun || serviceRun.canApply())) {
       onPreparingPlayback();
       trace?.({ from: 'client', label: '尝试播放修订', data: { revisionId } });
       const played = await deps.play(result.code, context, signal).catch(error => {
@@ -302,6 +325,7 @@ async function applyRoutedExecution(
   // This write is keyed by revision and becomes a no-op after rollback/deletion.
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
   trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
+  if (serviceRun && !ownsTurn()) return { outcome: 'generated' };
   router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(summary));
   if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
 
@@ -337,9 +361,13 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   // The revision baseline is the editor state at turn start. Capture it once:
   // reading live code after the async agent call would include later user edits.
   const router = deps.router;
+  const useService = deps.codex && serviceRunEnabled(deps.analyticsOwnerKey, sessionId);
+  const login = useService ? imageOwner() : undefined;
+  const web = useService ? isWebSearchEnabled() : undefined;
   let snapshot = base;
   const editorCode = input.initialCode ?? router.getLiveEditorCode();
   const beforeCode = editorCode;
+  const previousTurnId = base.localTurnId;
 
   // A hand edit since the last take becomes a version of its own before this
   // turn builds on it: it keeps its widget in the reading, and the turn — its
@@ -373,8 +401,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   const { provider, model } = deps.getModelConfig();
   const turnId = analyticsId() ?? crypto.randomUUID();
   const controller = deps.beginLoading(sessionId, turnId);
-  const signal = controller.signal;
-  const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId);
+  const signal = login ? AbortSignal.any([controller.signal, login.signal]) : controller.signal;
+  const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId)
+    && (!login || (!login.signal.aborted && (login.uid === undefined || 'user:' + login.uid === deps.analyticsOwnerKey)));
   const startedAt = Date.now();
   const context = { ...analyticsContext(sessionId, deps.analyticsOwnerKey), turn_id: turnId };
   const submission = input.submission;
@@ -391,7 +420,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       ...(input.selectedChoice ? { selectedChoice: true } : {}),
       ...(!input.selectedChoice && input.images?.length ? { images: input.images } : {}),
       ...(!input.selectedChoice && input.humming ? { humming: input.humming } : {}),
-    }, { base, snapshot, turnId, retryId: input.skipAddMessage ? input.messageId : undefined,
+    }, { base, snapshot, turnId, serviceRun: useService, retryId: input.skipAddMessage ? input.messageId : undefined,
       signal, draft, replacements: input.replacements });
   } catch (error) {
     deps.endLoading(sessionId, controller);
@@ -434,6 +463,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     has_history: Boolean(history?.length),
   } as const;
   let codexResult: CodexResult | undefined;
+  let serviceRun: ServiceRun | undefined;
   let acceptedLocally = false;
   let replyLanguage: string | undefined;
   const resolveLanguage = (value?: string) => {
@@ -445,7 +475,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     router.saveFindings?.(ref, { replyLanguage: language });
     // The first turn can still be running in the background. Its title
     // belongs to that session even if the visible composer has changed.
-    if (insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
+    if (!useService && insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
   };
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
@@ -523,42 +553,62 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     };
     const expectedRevisionId = input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id;
     if (deps.codex) {
-      const { createCodexRouter } = await import('../services/codex-router');
       const { CodexResearch } = await import('../services/codex-research');
       const prior = snapshot?.messages ?? [];
       const cut = prior.findIndex(m => m.id === ref.messageId);
-      request.codexResearch = new CodexResearch(request,
+      const research = new CodexResearch(request,
         (cut < 0 ? prior : prior.slice(0, cut)).flatMap(m => m.studioResearch ?? []),
-        refs => router.saveFindings?.(ref, { studioResearch: refs }));
-      let deepSeekSession = false;
-      const codexRouter = createCodexRouter(request, value => { deepSeekSession = value; });
-      request.nativeRouter = codexRouter;
-      request.auditionSession = codexRouter.audition;
-      const runCodexSession = async ({ instruction, onProgress, readers, selectedId }: SessionExecutionTask) => {
-        const readHumming = deepSeekSession && readers?.schemas.some(s => s.function.name === 'readHumming')
-          ? (takes?: number[]) => readers.read('readHumming', { takes }) : undefined;
-        if (request.codexResearch && readers) request.codexResearch.reader = readers.read;
-        const { runCodexTurn } = await import('../services/codex-client');
-        codexResult = await runCodexTurn({ ...request, onProgress }, {
-          sessionTitle: snapshot?.title, code: beforeCode, revisionId: expectedRevisionId ?? null,
-        }, () => {
-          if (!ownsTurn() || signal.aborted) return false;
-          if (deps.isCurrentSession(sessionId) && router.getLiveEditorCode() !== editorCode) return false;
+        refs => { if (ownsTurn() && !signal.aborted) router.saveFindings?.(ref, { studioResearch: refs }); }, web);
+      request.codexResearch = research;
+      const revisionIds = snapshot.revisions?.map(revision => revision.id) ?? [];
+      if (input.skipAddMessage) revisionIds.splice(expectedRevisionId ? revisionIds.indexOf(expectedRevisionId) + 1 : 0);
+      if (useService) {
+        const { runCodexConversation } = await import('../services/codex-run');
+        const matches = () => {
+          if (!ownsTurn() || signal.aborted || !deps.isCurrentSession(sessionId)
+            || router.getLiveEditorCode() !== editorCode) return false;
           const live = deps.liveSession?.(sessionId);
-          return !deps.liveSession || (live?.messages.findLast(m => m.role === 'user')?.id === ref.messageId
-            && (live?.revisions?.at(-1)?.id === expectedRevisionId));
-        }, instruction, readHumming, 'compose', selectedId);
-        return codexResult;
-      };
-      request.executeSession = async task => {
-        const { routed, summary } = await runCodexSession(task);
-        if (routed.kind === 'reply') {
-          return { code: beforeCode, explanation: routed.text, committed: false, iterations: 1, terminationReason: 'text_reply' };
-        }
-        return { ...routed.result, explanation: summary ?? '' };
-      };
+          return !deps.liveSession || !!live && live.id === sessionId && live.localTurnId === ref.turnId
+            && live.messages.findLast(m => m.role === 'user')?.id === ref.messageId
+            && live.code === (input.initialCode ?? snapshot.code)
+            && live.revisions?.at(-1)?.id === expectedRevisionId;
+        };
+        serviceRun = await runCodexConversation(request, research, {
+          previousTurnId, sessionTitle: snapshot.title, revisionId: expectedRevisionId ?? null,
+          revisionIds,
+        }, ownsTurn, async () => matches() && (!router.checkCodexBase || await router.checkCodexBase(ref)) && matches());
+      } else {
+        const { createCodexRouter } = await import('../services/codex-router');
+        let deepSeekSession = false;
+        const codexRouter = createCodexRouter(request, value => { deepSeekSession = value; });
+        request.nativeRouter = codexRouter;
+        request.auditionSession = codexRouter.audition;
+        const runCodexSession = async ({ instruction, onProgress, readers, selectedId }: SessionExecutionTask) => {
+          const readHumming = deepSeekSession && readers?.schemas.some(s => s.function.name === 'readHumming')
+            ? (takes?: number[]) => readers.read('readHumming', { takes }) : undefined;
+          if (request.codexResearch && readers) request.codexResearch.reader = readers.read;
+          const { runCodexTurn } = await import('../services/codex-client');
+          codexResult = await runCodexTurn({ ...request, onProgress }, {
+            sessionTitle: snapshot?.title, code: beforeCode, revisionId: expectedRevisionId ?? null, revisionIds,
+          }, () => {
+            if (!ownsTurn() || signal.aborted) return false;
+            if (deps.isCurrentSession(sessionId) && router.getLiveEditorCode() !== editorCode) return false;
+            const live = deps.liveSession?.(sessionId);
+            return !deps.liveSession || (live?.messages.findLast(m => m.role === 'user')?.id === ref.messageId
+              && (live?.revisions?.at(-1)?.id === expectedRevisionId));
+          }, instruction, readHumming, 'compose', selectedId);
+          return codexResult;
+        };
+        request.executeSession = async task => {
+          const { routed, summary } = await runCodexSession(task);
+          if (routed.kind === 'reply') {
+            return { code: beforeCode, explanation: routed.text, committed: false, iterations: 1, terminationReason: 'text_reply' };
+          }
+          return { ...routed.result, explanation: summary ?? '' };
+        };
+      }
     }
-    const routed = await router.run(request);
+    const routed = serviceRun?.routed ?? await router.run(request);
     resolveLanguage(routed.replyLanguage);
     if (routed.kind === 'reply') {
       if (signal.aborted || !ownsTurn()) {
@@ -598,7 +648,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     }, ownsTurn, signal, context,
     () => { acceptedLocally = true; routerMetrics.first_answer_ms = Date.now() - startedAt; },
     () => reportProgress({ kind: 'router_stage', stage: 'playback' }),
-    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace);
+    () => { routerMetrics.time_to_play_ms = Date.now() - startedAt; }, trace, serviceRun);
     // A no-change Session is still a confirmed native turn when Router delivered it.
     if (completion.outcome === 'not_committed' && routed.status === 'no_change') acceptedLocally = true;
     outcome = completion.outcome;
@@ -641,6 +691,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       });
     }
   } finally {
+    await serviceRun?.close(acceptedLocally);
     if (codexResult && !acceptedLocally) {
       try {
         await codexResult.undo();
@@ -732,6 +783,8 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
       },
       saveFindings: sessions.setMessageFindings,
       commit: sessions.commitAgentRevision,
+      checkCodexBase: sessions.checkCodexBase,
+      verifyCodexRevision: sessions.verifyCodexRevision,
       updateReceipt: sessions.updateAgentReceipt,
       flushLocalWrites: sessions.flushLocalWrites,
       getLiveEditorCode: cfg.getLiveEditorCode ?? (() => strudel.code),
@@ -795,8 +848,19 @@ export function useAgentRunner(cfg: UseAgentRunnerConfig): (input: AgentTurnInpu
   const { analyticsOwnerKey } = cfg;
   const ownerScope = useRef(analyticsOwnerKey);
   const latest = useRef(cfg.sessions.sessions);
-  useLayoutEffect(() => { latest.current = cfg.sessions.sessions; });
   const { abortControllersRef, setLoadingSessions } = cfg;
+  useLayoutEffect(() => {
+    // A deleted session can go silent during decision. Cancel without
+    // waiting for the next network frame or the remote deletion queue.
+    if (cfg.codex && latest.current !== cfg.sessions.sessions) {
+      for (const [id, controller] of abortControllersRef.current) {
+        const prior = latest.current.find(s => s.id === id);
+        if (prior?.localTurnId && prior.messages.findLast(m => m.role === 'user')?.codexTurnId === prior.localTurnId
+          && !cfg.sessions.sessions.some(s => s.id === id)) controller.abort();
+      }
+    }
+    latest.current = cfg.sessions.sessions;
+  });
   const { updateLiveRouterProgress } = cfg.sessions;
   useLayoutEffect(() => {
     ownerScope.current = analyticsOwnerKey;

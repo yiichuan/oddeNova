@@ -134,6 +134,50 @@ describe('Session actions with real Session, sync and library modules', () => {
     expect(errors).toEqual([error]);
   });
 
+  it.each([
+    new Error('codex_workspace_delete_failed'),
+    Object.assign(new Error('Cloud session request timed out'), { status: 408 }),
+  ])('keeps an unloaded delete pending when the row may be gone but cleanup failed: %s', async (error) => {
+    await mount();
+    await search();
+    const retryError = new Error('temporarily unavailable');
+    remote.deleteCloudSession.mockImplementationOnce(async () => {
+      serverRows = [];
+      throw error;
+    }).mockRejectedValueOnce(retryError);
+    act(() => { current.actions.deleteSession(row.id); });
+    await until(() => expect(errors).toEqual([retryError]));
+    expect(current.library.history.items).toHaveLength(1);
+    expect((await readPendingSessionOperations('user:owner-a')).deleteIds.has(row.id)).toBe(true);
+
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await until(() => expect(current.library.historySearch.collection.items).toHaveLength(0));
+    expect(current.library.history.items).toHaveLength(0);
+    expect(remote.deleteCloudSession).toHaveBeenCalledTimes(3);
+    expect(remote.deleteCloudSession).toHaveBeenLastCalledWith(row.id, 'owner-a');
+    expect((await readPendingSessionOperations('user:owner-a')).deleteIds.size).toBe(0);
+  });
+
+  it('resumes unfinished Codex cleanup after a reload even without a local copy or a cloud summary', async () => {
+    await mount();
+    const error = new Error('codex_workspace_delete_failed');
+    remote.deleteCloudSession.mockImplementationOnce(async () => {
+      serverRows = [];
+      throw error;
+    }).mockRejectedValueOnce(error);
+    act(() => { current.actions.deleteSession(row.id); });
+    await until(() => expect(errors).toEqual([error]));
+    await act(async () => { root.unmount(); });
+
+    await mount('owner-b');
+    expect(remote.deleteCloudSession).toHaveBeenCalledTimes(2);
+    await act(async () => { root.unmount(); });
+    await mount('owner-a');
+    expect(remote.deleteCloudSession).toHaveBeenCalledTimes(3);
+    expect(remote.deleteCloudSession).toHaveBeenLastCalledWith(row.id, 'owner-a');
+    expect((await readPendingSessionOperations('user:owner-a')).deleteIds.size).toBe(0);
+  });
+
   it('keeps the durable loaded-delete retry and refreshes search when online retry succeeds', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     await putSession(row, 'user:owner-a');

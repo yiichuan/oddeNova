@@ -1,4 +1,5 @@
 import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition';
+import { codexSessionId } from '../../shared/codex-files';
 import { findCandidateSound, formatScoreVoiceSound } from '../lib/conversation-sounds';
 import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
 import { InvalidRouterResponse } from '../agent/router';
@@ -26,7 +27,7 @@ export function parseCodexDecision(text: string, functions: RouterFunction[]) {
 
 export function createCodexRouter(request: ConversationRequest, onSession?: (deepSeek: boolean) => void) {
   const runId = crypto.randomUUID();
-  const sessionId = JSON.stringify([request.ownerKey ?? 'guest', request.ref.sessionId]);
+  const sessionId = codexSessionId(request.ownerKey, request.ref.sessionId);
   let sequence = 0;
   let tail = Promise.resolve();
   let read: import('../agent/router').RouterReader | undefined;

@@ -11,6 +11,50 @@
 
 本机 Codex Agent 和云端 Codex Agent 使用同一套角色分工，分别在本机和 Vercel Sandbox 中运行。OpenAI 和 DeepSeek 是创作模型供应商。环境、模型与工作区配置见 [Codex Agent 服务](../../server/codex/README.md)。
 
+## Codex 一期 · 会话服务调度一轮
+
+本机和云端共用此流程。[按账号与会话启用](../../server/codex/README.md#按会话启用服务端调度)后，工作室只发起一次 `POST /run`。开关默认关闭，未启用时浏览器仍分阶段调用 `/router`、按需调用 `/turn` 和 `/accept`。发送前选定路径，途中不切换，结果不明时也不向另一条路径重投。
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器工作室
+    participant S as 本机或云端会话服务
+    participant R as 对话 Agent
+    participant C as 工作区创作 Agent
+    B->>S: POST /run 消息、历史、版本基线和素材引用
+    S-->>B: aligned 回滚对齐完成
+    S->>R: 判断意图，按需查证
+    opt 需要浏览器协助读取
+        S-->>B: assist
+        B->>S: run-control assist 返回结果或失败
+    end
+    R-->>S: 回复、只读查询或创作简报
+    alt 直答或只读
+        S-->>B: finished
+    else 需要创作
+        S->>C: 简报和作品基线
+        C-->>S: 创作事件和候选
+        S-->>B: progress 可多次或跳过
+        S-->>B: candidate
+        B->>S: confirm 核对原代码与修订
+        S-->>B: apply 工作区已接受
+        B->>S: claim 申请一次应用权
+        S-->>B: 剩余有效时间
+        B->>S: run-status 核对接受记录
+        opt 有变化且基线仍一致
+            B->>B: 保存并回读 IndexedDB，尝试 Strudel 播放
+        end
+        B->>S: receipt 保存与播放结果
+        S-->>B: finished 据回执答复
+    end
+```
+
+图中展示正常交付。服务可以在判断或创作时请求浏览器协助，也可以请 Router 撰写进度。控制动作统一发往 `POST /run-control`。服务端工作区入账、本地修订保存、云端同步和播放分别核实。没有改动时回传 `no_change`，不新增修订或重播。
+
+- **版本和并发**。服务按会话互斥。浏览器核对三项标识、连续序号、候选令牌、编辑器和 IndexedDB 基线。`apply` 到达后仍须成功领取一次应用权，在期限内复核本轮归属和工作区记录。手改、删除或会话替换可使旧轮失效。
+- **停止与回滚**。浏览器取消指定轮次，服务在清理完成前保留写入锁。即时回滚先恢复本地，再排队同步工作区。紧随其后的新请求可携带待移除消息和轮次，收到 `aligned` 才确认对应批次。
+- **断流和诊断**。`/run-status` 只供核对，不能重新授权写入或播放。缺失回执保留未知状态。服务的脱敏诊断与包含内容的业务事件流分开，详见[协议和诊断边界](../../server/codex/README.md#一期协议与故障处理)。
+
 ## 内置 Agent 工作流
 
 Router 是默认首页和内置 Agent 调试页的唯一对话出口。它处理每条用户消息，负责判断意图、按需查证并组织回复。Session 收到用户原话和 Router 的简报，自行查证创作所需材料并决定音乐实现和代码改法：有音高的声部和鼓先写成谱子，由程序逐音翻译成 Strudel 代码。谱子随版本保存在代码旁边，用户手改代码后由程序同步回谱子（见 `score-code-sync.zh.md`）。
@@ -38,6 +82,8 @@ flowchart TD
 
     Output --> Chat["对话界面 · 流式回复、进度与最终回执"]
 ```
+
+以下工具、提示词、模型路由与进度说明以默认首页的内置 Agent 为例。
 
 ## 一轮如何运行
 
@@ -155,7 +201,7 @@ Session 简报、进度和综合答复共享该标签。中文使用中文模板
 
 ## 代码位置
 
-- `src/lib/codex-mode.ts` 识别 Codex Agent 入口。`src/hooks/useAgentRunner.ts` 按模式为 `src/services/llm.ts` 的 `runConversationTurn` 提供对话与创作实现。默认使用内置 Agent 的 `executeBuiltInSession`，Codex Agent 通过 `src/services/codex-router.ts` 和 `src/services/codex-client.ts` 连接服务。
+- `src/lib/codex-mode.ts` 识别 Codex Agent 入口。`src/hooks/useAgentRunner.ts` 选择执行路径。内置及兼容路径从 `src/services/llm.ts` 进入共享的 `src/services/conversation.ts`。Codex 一期从 `src/services/codex-run.ts` 经 `server/codex/http.ts`、`service.ts` 进入 `server/codex/run.ts`，在服务内调用同一份 `conductConversation`。
 - `src/agent/router.ts` 负责路由协议和对话，`src/agent/read-tools.ts` 定义两边共用的读取工具，`src/agent/session-inspection.ts` 提供只读证据，`piece-query.ts`、`piece-form.ts` 提供作品读数。
 - 素材：`src/lib/web-research.ts`（网页调研记录）、`server/web-reader.ts`（网页和公开图片）、`src/lib/humming-context.ts`（哼唱）。
 - `src/agent/loop.ts` 运行 Session 的迭代，`src/agent/executor.ts` 分派工具调用，`src/agent/tools.ts` 定义创作与提交工具。
@@ -164,7 +210,7 @@ Session 简报、进度和综合答复共享该标签。中文使用中文模板
 - 改代码：`score-model.ts`、`score-layout.ts` 解析并定位声部、段落和速度，`score-edits.ts` 把 `editCode` 的修改拼进当前草稿。
 - 知识：`src/agent/styles/`（风格卡与范例谱子）、`src/agent/knowledge/`（Strudel 函数文档）、`src/agent/sample-retriever.ts`、`search-samples.ts`（选样）。
 - 模型路由：`src/services/llm-config.ts`（provider）、`server/official-model-route.ts` 与 `server/model-console.ts`（官方体验按角色选模型）。
-- `src/services/llm.ts` 组装 Session 的系统提示词，构造实施任务和回执所需证据。
+- `src/services/llm.ts` 组装内置 Session 的系统提示词。`src/services/conversation.ts` 组织任务简报和答复证据。
 - `src/hooks/useAgentRunner.ts` 管理对话发布、取消、提交和播放，`src/agent/router-presentation.ts` 生成标准回执。
 - `src/agent/router-progress.ts` 根据内部事实组织用户进度，`RouterProgressView.tsx` 渲染四类进度。
 - 提示词：`src/prompts/`（见上文“提示词组成”）。

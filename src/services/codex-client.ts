@@ -1,16 +1,14 @@
+import { createProgress } from './codex-progress';
 import type { CodexAudition } from '../../shared/codex-audition';
+import { codexSessionId } from '../../shared/codex-files';
 import { findCandidateSound, formatScoreVoiceSound } from '../lib/conversation-sounds';
-import { toolProgressFacts } from '../agent/router-progress';
-import { parseScore } from '../agent/parser';
-import { draftOperations } from '../agent/draft-operations';
-import { flushCodexRollbacks, pendingCodexRollback } from './codex-rollback';
+import { flushCodexRollbacks, pendingCodexRollback, removedCodexTurns } from './codex-rollback';
 import { cloudCodex } from '../lib/codex-mode';
 import { codexMaterials, playableAnswer } from './codex-materials';
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
-import { changedPartNotes, draftChanges, type HummingWaveformEvent, type CodexActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
+import { type HummingWaveformEvent, type CodexActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
 import type { ConversationRequest, ConversationResult } from './llm';
 import { t, zh } from '../lib/i18n';
-import { sampleSearchPlan, type RouterStage, type RouterProgress } from '../agent/progress';
 import type { ChatMessage } from '../hooks/useChat';
 
 type Progress =
@@ -40,9 +38,8 @@ type Event =
   | Candidate
   | { type: 'error'; error: string }
   | { type: 'completed'; messageId: string; changed: boolean; turnId: string; revisionId: string | null };
-type Base = { code: string; revisionId: string | null };
+type Base = { code: string; revisionId: string | null; revisionIds?: string[] };
 export type CodexResult = { audition?: CodexAudition; routed: ConversationResult; summary?: string; undo: () => Promise<void> };
-const key = (owner: string | undefined, id: string) => JSON.stringify([owner ?? 'guest', id]);
 const unavailable = () => cloudCodex
   ? (zh ? '无法连接云端 Codex Agent，请在 /console 检查配置。' : 'Cloud Codex Agent is unavailable. Check its settings at /console.')
   : zh
@@ -50,7 +47,7 @@ const unavailable = () => cloudCodex
     : 'Local Codex Agent is unavailable. Check codex login and the dev server terminal.';
 
 const busy = '当前作品正在处理另一项操作';
-function localError(reason: unknown) {
+export function localError(reason: unknown) {
   if (
     typeof reason === 'string' &&
     /usage_limit_exceeded|usageLimitExceeded|hit your usage limit/i.test(reason)
@@ -64,6 +61,7 @@ function localError(reason: unknown) {
   if (reason === 'deepseek_unavailable') return Error(zh ? '请检查服务端 DEEPSEEK_API_KEY。' : 'Check the server DEEPSEEK_API_KEY.');
   if (reason === 'humming_agent_changed') return Error(zh ? '哼唱接收方式已变更，请刷新后重试。' : 'Humming input has changed. Refresh and retry.');
   if (reason === 'deepseek_material') return Error(zh ? 'DeepSeek 仅 Flash 支持图片。' : 'DeepSeek images require Flash.');
+  if (reason === 'conflicting_run' || reason === 'stale_candidate') return Error(t('agentRevisionStale'));
   if (reason === busy) return Error(t('agentTurnChangedInAnotherTab'));
   if (typeof reason === 'string' && /编辑器版本已变化|确认标识已失效|消息已处理|回滚目标不存在或版本已变化/.test(reason))
     return Error(t('agentRevisionStale'));
@@ -80,6 +78,17 @@ function localError(reason: unknown) {
 }
 
 class LegacyTurn extends Error {}
+
+export class CodexHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, reason: unknown) {
+    super(status === 413 ? (zh ? '本次提交过大，请减少附件后重试。' : 'Request too large. Remove an attachment and retry.')
+      : (status === 401 || status === 403) && !reason
+        ? (zh ? '请登录有权限的账号后重试。' : 'Sign in with an authorized account and retry.')
+        : localError(reason).message);
+    this.status = status;
+  }
+}
 
 // The developer timeline is independent of the condensed music progress UI.
 // Never include candidate tokens, binary payloads, or shell scripts.
@@ -116,7 +125,7 @@ function recordCodexEvent(trace: NonNullable<ConversationRequest['trace']>, even
 }
 
 export async function post(route: string, body: object, signal = AbortSignal.timeout(120000), trace?: ConversationRequest['trace']) {
-  const owner = !cloudCodex && (route === 'turn' || route === 'router') && 'sessionId' in body && typeof body.sessionId === 'string'
+  const owner = !cloudCodex && ['turn', 'router', 'run', 'run-control', 'run-status'].includes(route) && 'sessionId' in body && typeof body.sessionId === 'string'
     ? JSON.parse(body.sessionId)[0] : undefined;
   const token = typeof owner === 'string' && owner.startsWith('user:')
     ? await (await import('./auth-service')).getAccessToken(owner.slice(5)) : null;
@@ -134,6 +143,7 @@ export async function post(route: string, body: object, signal = AbortSignal.tim
       throw new LegacyTurn();
     trace?.({ from: 'client', label: 'Codex Agent HTTP · ' + route, failed: true,
       data: { status: response.status, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
+    if (route === 'run') throw new CodexHttpError(response.status, error?.error);
     throw localError(error?.error);
   }
   return response;
@@ -160,235 +170,17 @@ export async function* readEvents<T = Event>(response: Response) {
   }
 }
 
-function createProgress(request: ConversationRequest, base: Base, delegated: boolean, auditionOnly: boolean) {
-  let previous = base.code;
-  const arrangementStage = () => previous.trim() ? 'adjusting' : 'composition';
-  let repairing = false;
-  let validatedCode: string | undefined;
-  let finalValidation = false;
-  const reportValidation = (action: 'validate' | 'validate final draft', ok: boolean) => {
-    const facts = toolProgressFacts(action, {}, { ok });
-    if (facts) request.onProgress?.({ kind: 'session_progress', entry: { kind: 'tool', facts } });
-  };
-  let phase: RouterStage = auditionOnly ? 'search' : base.code.trim() ? 'analysis' : 'structure';
-  let searches = 0;
-  let mixing = false;
-  let plannedSampleSearch = false;
-  let scoreReadReported = false;
-  let audition = 0;
-  const send: NonNullable<ConversationRequest['onProgress']> = event => request.onProgress?.(event);
-  // Catalog lookups can finish while the main thread is still rendering.
-  let foreground: RouterStage = phase;
-  let visible: RouterStage | undefined;
-  const stage = (value: RouterStage) => {
-    foreground = value;
-    const next = value !== phase ? value : mixing ? 'mixing' : searches ? 'search' : phase;
-    if (next !== visible) send({ kind: 'router_stage', stage: next });
-    visible = next;
-  };
-  return (event: Progress | Candidate) => {
-    if (event.type === 'candidate') {
-      // The host emits a changed candidate only after checking the final draft.
-      // Reusing an explicit validation of the same code is not another check.
-      if (finalValidation && event.changed && event.code !== validatedCode) reportValidation('validate final draft', true);
-      if (delegated || !event.changed || !event.layerNotes || audition) return;
-      const notes = changedPartNotes(base.code, event.code, event.layerNotes);
-      if (notes.length) send({ kind: 'session_progress', entry: {
-        kind: 'operation', codexToolAction: 'nova-arrange', facts: { layerNotes: notes },
-      } });
-      return;
-    }
-
-    // Deltas have no phase and may be commentary. Publish the classified
-    // message only, keeping delivery text out of the draft and repair stages.
-    if (event.type === 'text') return;
-    if (event.type === 'hummingWaveform') {
-      send({ kind: 'humming_waveform', takes: event.takes });
-      return;
-    }
-    if (event.type === 'form') {
-      phase = 'scoring';
-      const { durationMs } = event;
-      const formBars = event.form.at(-1)?.to;
-      const summary = event.summary || event.form.map(s => s.name).join(' → ');
-      const sentences = [event.rationale, ...event.form.map(section => section.about)]
-        .map(text => text?.trim()).filter((text): text is string => !!text && text !== summary);
-      const detail = [...new Set(sentences)].map(text => /[.!?。！？]$/.test(text) ? text : text + (zh ? '。' : '.'))
-        .join(zh ? '' : ' ');
-      const entry: RouterProgress = {
-        kind: 'strategy', title: t('reasoningTitle'), studio: true, showForm: event.form.length > 1,
-        formBars, bpm: event.bpm, durationMs, detail: detail || summary, summary,
-      };
-      if (delegated) {
-        const musicalDecisions = { rationale: event.rationale, form: event.form, chords: event.chords };
-        request.onProgress?.({ kind: 'session_progress', entry: {
-          kind: 'strategy', durationMs, facts: { summary, musicalDecisions, bpm: event.bpm, bars: formBars }, fallback: entry,
-        } });
-      } else send({ kind: 'router_progress', entry });
-      stage(phase);
-      return;
-    }
-    if (event.type === 'scoreRead' || event.type === 'scoreWritten') {
-      const read = event.type === 'scoreRead';
-      if (read && (!previous.trim() || scoreReadReported)) return;
-      scoreReadReported = read;
-      if (!read) {
-        phase = arrangementStage();
-        repairing = false;
-      }
-      stage(phase);
-      if (read) {
-        const { bpm, layers } = parseScore(previous);
-        send({ kind: 'session_progress', entry: { kind: 'tool', facts: {
-          action: 'inspect score versions', currentScore: { bpm, layers: layers.map(layer => layer.name) },
-        } } });
-      }
-      return;
-    }
-    if (event.type === 'draft') {
-      if (event.code !== previous) scoreReadReported = false;
-      phase = arrangementStage();
-      stage(repairing ? 'repair' : phase);
-      send({ kind: 'code_draft', draft: { code: event.code, baseline: previous || undefined, phase: repairing ? 'repair' : 'writing' } });
-      if (!audition) {
-        const operations = event.operations ?? draftOperations(previous, event.code);
-        for (const facts of operations) send({ kind: 'session_progress', entry: { kind: 'operation', facts } });
-      } else {
-        const changes = draftChanges(previous, event.code, zh);
-        if (changes.length) send({ kind: 'session_progress', entry: {
-          kind: 'operation', codexToolAction: 'nova-review-diff', codexDetail: changes.join('\n'),
-          facts: { auditionId: audition, draftChanges: changes },
-        } });
-      }
-      previous = event.code;
-      if (!previous.trim()) repairing = false;
-      return;
-    }
-    if (event.type === 'feedback') {
-      if (audition && event.auditionId === audition) send({ kind: 'session_progress', entry: {
-        kind: 'operation', codexToolAction: 'nova-review-feedback',
-        facts: { auditionId: audition, observation: event.observation, decision: event.decision },
-      } });
-      return;
-    }
-    if (event.type === 'validating') {
-      finalValidation = true;
-      stage('validation');
-      return;
-    }
-    if (event.type === 'started') {
-      stage(phase);
-      return;
-    }
-    if (event.type === 'commentary') return;
-    if (event.type === 'activity') {
-      // A command can contain a whole shell script. The score and audio
-      // services report actual writes and renders independently.
-      // Activity metrics count all catalog calls, including guide and picker polling.
-      const delta = event.stage === 'started' ? 1 : -1;
-      if (event.kind === 'music mix') mixing = delta > 0;
-      else if (event.kind === 'samples resolve' || event.kind === 'samples details' || event.kind === 'samples search'
-        || (event.sampleSearch && !event.kind?.startsWith('samples '))) searches = Math.max(0, searches + delta);
-      else return;
-      stage(foreground);
-      return;
-    }
-    const { action } = event;
-    // Writes and edits are described from the draft's musical differences.
-    if (action === 'score' || action === 'edit') {
-      if (event.started) {
-        phase = arrangementStage();
-        stage(repairing ? 'repair' : phase);
-      }
-      return;
-    }
-    if (action === 'validate') {
-      if (event.started) stage('validation');
-      else {
-        repairing = false;
-        validatedCode = previous;
-        stage(phase);
-        reportValidation('validate', true);
-      }
-      return;
-    }
-    if (action === 'piece' || action === 'inspect') {
-      stage(event.started ? 'analysis' : phase);
-      if (!event.started && (event.observation?.trim() || event.ranges?.length || event.tracks !== undefined || event.view)) {
-        send({ kind: 'session_progress', entry: { kind: 'tool', facts: {
-          action: 'read the piece', view: event.view, ranges: event.ranges, observation: event.observation,
-          tracks: event.tracks, loopSeconds: event.seconds,
-        } } });
-      }
-      return;
-    }
-    if (action === 'web' || action === 'webpage') {
-      stage(event.started ? action : phase);
-      if (!event.started) {
-        const url = action === 'webpage' && event.purpose && /^https?:\/\//i.test(event.purpose) ? event.purpose : undefined;
-        send({ kind: 'session_progress', entry: { kind: 'tool', facts: {
-          action: action === 'web' ? 'search the web' : 'read a web page', phase: 'finished', observation: event.observation,
-          query: action === 'web' ? event.purpose : undefined, sources: url ? [{ url }] : undefined,
-        } } });
-      }
-      return;
-    }
-    // Ignore retired events from older services.
-    if (!['samples', 'style', 'listen', 'failed'].includes(action)) return;
-    if (action === 'samples' && event.started) {
-      if (delegated && !plannedSampleSearch) {
-        plannedSampleSearch = true;
-        send({ kind: 'session_progress', entry: {
-          ...sampleSearchPlan(event.sampleQueries), immediate: true,
-        } });
-      }
-      return;
-    }
-    if (action === 'failed' && event.failedAction === 'validate') {
-      validatedCode = undefined;
-      reportValidation('validate', false);
-    }
-    if (action === 'failed' && event.repair) {
-      repairing = !!previous.trim();
-      if (!repairing) phase = 'composition';
-    }
-    if (event.started) {
-      stage(action === 'listen' ? 'preview' : 'analysis');
-      return;
-    }
-    if (action === 'listen' && event.auditionId) phase = 'analysis';
-    if (action === 'samples') {
-      send({ kind: 'session_progress', entry: {
-        kind: 'tool', codexToolAction: 'searchSamples',
-        facts: { action: 'searchSamples', phase: 'finished', queries: event.sampleQueries, searchEvidence: event.sampleDescriptions ?? [] },
-      } });
-      return;
-    }
-    if (action === 'style') {
-      send({ kind: 'session_progress', entry: { kind: 'tool', facts: {
-        action: 'styleGuide', phase: 'finished', observation: event.purpose,
-      } } });
-      return;
-    }
-    stage(repairing ? 'repair' : phase);
-    if (action === 'listen') {
-      if (event.auditionId) audition = event.auditionId;
-      send({ kind: 'session_progress', entry: {
-        kind: 'tool', codexToolAction: event.auditionId ? 'nova-review-clip' : 'nova-listen',
-        facts: { action: 'prepare listening excerpt', phase: 'finished', startSeconds: event.start,
-          durationSeconds: event.seconds, purpose: event.purpose, auditionId: event.auditionId, replayOf: event.replayOf },
-      } });
-    }
-  };
-}
-
 // Only a confirmed turn can skip status. The service still compares both IDs
 // under its session lock, including when a resend reused the message ID.
 const confirmedHeads = new Map<string, { messageId: string; turnId: string }>();
 
-async function rewind(sessionId: string, messageId: string, latestMessageId: string, latestTurnId: string) {
+export function forgetConfirmedHead(sessionId: string) {
   confirmedHeads.delete(sessionId);
-  const response = await post('rewind', { sessionId, messageId, latestMessageId, latestTurnId });
+}
+
+async function rewind(sessionId: string, messageId: string, latestMessageId: string, latestTurnId: string, removedTurns?: string[]) {
+  confirmedHeads.delete(sessionId);
+  const response = await post('rewind', { sessionId, messageId, latestMessageId, latestTurnId, removedTurns });
   return (await response.json()) as { code: string };
 }
 
@@ -403,17 +195,17 @@ export async function rewindCodex(
   if (index < 0) return;
   await flushCodexRollbacks(owner, id);
   const removed = messages.slice(index).filter(m => m.role === 'user').map(m => m.id);
-  return rewindRemovedTurns(owner, id, removed, stillCurrent);
+  return rewindRemovedTurns(owner, id, removed, stillCurrent, removedCodexTurns(messages.slice(index)));
 }
 
-export async function rewindRemovedTurns(owner: string, id: string, messageIds: string[], stillCurrent = () => true) {
+export async function rewindRemovedTurns(owner: string, id: string, messageIds: string[], stillCurrent = () => true, removedTurns?: string[]) {
   const target = messageIds[0];
   if (!target) return;
-  const sessionId = key(owner, id);
+  const sessionId = codexSessionId(owner, id);
   const head = confirmedHeads.get(sessionId);
   if (!stillCurrent()) throw Error(t('agentRevisionStale'));
   if (head?.messageId === target) {
-    return (await rewind(sessionId, target, target, head.turnId)).code;
+    return (await rewind(sessionId, target, target, head.turnId, removedTurns)).code;
   }
   const status = (await (await post('status', { sessionId })).json()) as {
     messageIds: string[];
@@ -425,7 +217,7 @@ export async function rewindRemovedTurns(owner: string, id: string, messageIds: 
   if (!first) return;
   if (!removed.has(status.latest.messageId)) throw Error(t('agentTurnChangedInAnotherTab'));
   if (!stillCurrent()) throw Error(t('agentRevisionStale'));
-  const result = await rewind(sessionId, first, status.latest.messageId, status.latest.turnId);
+  const result = await rewind(sessionId, first, status.latest.messageId, status.latest.turnId, removedTurns);
   // An earlier non-Codex or cancelled message may be the actual rollback target.
   return first === target ? result.code : undefined;
 }
@@ -440,7 +232,7 @@ export async function runCodexTurn(
   selectedId?: string,
 ): Promise<CodexResult> {
   const { ref, signal } = request;
-  const ids = { sessionId: key(request.ownerKey, ref.sessionId), messageId: ref.messageId };
+  const ids = { sessionId: codexSessionId(request.ownerKey, ref.sessionId), messageId: ref.messageId };
   signal.throwIfAborted();
   const owner = request.ownerKey ?? 'guest';
   const [pending, media] = await Promise.all([
@@ -482,13 +274,13 @@ export async function runCodexTurn(
     if (streamReady) cancel();
   };
   signal.addEventListener('abort', stop, { once: true });
-  const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition');
+  const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition', zh);
   if (!sessionBrief) request.onProgress?.({ kind: 'router_stage', stage: media.recordings.length ? 'humming' : media.images.length ? 'image' : 'routing' });
   try {
     const streamSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(17 * 60_000)]);
     const head = confirmedHeads.get(ids.sessionId);
     const rollback = pending && {
-      messageIds: pending.messageIds,
+      messageIds: pending.messageIds, removedTurns: pending.removedTurns,
       latestTurnId: head && pending.messageIds.includes(head.messageId) ? head.turnId : undefined,
       revisionId: base.revisionId,
     };
@@ -582,7 +374,7 @@ export async function runCodexTurn(
           throw Error(unavailable());
         completed = true;
         const undo = async () => {
-          await rewind(ids.sessionId, ids.messageId, ids.messageId, event.turnId);
+          await rewind(ids.sessionId, ids.messageId, ids.messageId, event.turnId, [ref.turnId]);
         };
         const { answer, code, changed } = candidate;
         if (!canAccept() || signal.aborted) {
@@ -628,7 +420,7 @@ export async function runCodexTurn(
         try {
           const { latest } = await (await post('status', { sessionId: ids.sessionId })).json();
           if (latest?.turnId === nativeId && latest.messageId === ids.messageId)
-            await rewind(ids.sessionId, ids.messageId, ids.messageId, nativeId);
+            await rewind(ids.sessionId, ids.messageId, ids.messageId, nativeId, [ref.turnId]);
           break;
         } catch (recovery) {
           if (

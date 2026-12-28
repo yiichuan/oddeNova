@@ -1,3 +1,4 @@
+import type { RunDiagnostics } from './diagnostics';
 import { validCodexOptions, type CodexOptions } from '../../shared/codex-models';
 import { defaultDeepSeekOptions, type DeepSeekOptions } from '../../shared/codex-agent';
 import { auditionOutputSchema } from './sound-preview';
@@ -35,6 +36,7 @@ export interface Runtime {
     started: (id: string) => Promise<void>,
     emit: (event: Progress) => void,
     media?: Materials,
+    diagnostics?: RunDiagnostics,
   ): Promise<string>;
   revert(turnId: string): Promise<void>;
   close(): Promise<void>;
@@ -321,6 +323,7 @@ export class AppRuntime implements Runtime {
     started: (id: string) => Promise<void>,
     emit: (event: Progress) => void,
     media?: Materials,
+    diagnostics?: RunDiagnostics,
   ) {
     signal.throwIfAborted();
     this.report = emit;
@@ -331,10 +334,15 @@ export class AppRuntime implements Runtime {
     let id = '',
       answer = '',
       fallback = '';
-    const disconnected = (e: Error) => done.reject(e);
+    const disconnected = (e: Error) => {
+      diagnostics?.cli(false, undefined, undefined, true);
+      done.reject(e);
+    };
     const event = (method: string, p: Event) => {
-      if (method === 'turn/completed' && p?.threadId && p.threadId !== this.id)
+      if (method === 'turn/completed' && p?.threadId && p.threadId !== this.id) {
+        diagnostics?.cli(true, p.turn?.status, p.turn?.error?.codexErrorInfo);
         emit({ type: 'activity', kind: 'agent picker', stage: 'completed' });
+      }
       if (method === 'thread/tokenUsage/updated' && p?.tokenUsage?.last?.totalTokens) {
         emit({ type: 'activity', kind: 'tokens', stage: 'completed',
           picker: p.threadId !== this.id, tokens: p.tokenUsage.last.totalTokens });
@@ -342,7 +350,10 @@ export class AppRuntime implements Runtime {
       if (p?.threadId !== this.id) return;
       if (method === 'turn/started' && p.turn && !id) id = p.turn.id;
       if (!id || id !== (p.turnId ?? p.turn?.id)) return;
-      if (method === 'turn/completed' && p.turn) done.resolve(p.turn);
+      if (method === 'turn/completed' && p.turn) {
+        diagnostics?.cli(false, p.turn.status, p.turn.error?.codexErrorInfo);
+        done.resolve(p.turn);
+      }
       if (method === 'item/agentMessage/delta' && p.delta) emit({ type: 'text', delta: p.delta });
       const item = p.item;
       if (!item || !['item/started', 'item/completed'].includes(method)) return;
@@ -385,7 +396,7 @@ export class AppRuntime implements Runtime {
     const stop = () => {
       this.controller.abort();
       timer = setTimeout(() => done.reject(Error('Codex 未确认中断')), 10000);
-      void this.rpc.request('turn/interrupt', { threadId: this.id, turnId: id }).catch(disconnected);
+      void this.rpc.request('turn/interrupt', { threadId: this.id, turnId: id }).catch(error => done.reject(error));
     };
     this.rpc.on('event', event).on('disconnected', disconnected);
     try {

@@ -1,5 +1,6 @@
 export const DEFAULT_PAGE_LIMIT = 20;
 export const MAX_PAGE_LIMIT = 50;
+export const CODEX_WORKSPACE_DELETE_FAILED = 'codex_workspace_delete_failed';
 
 export interface SessionSummary {
   id: string;

@@ -36,6 +36,9 @@ export interface ChatMessage {
   content: string;
   /** User message sent directly from a stepwise choice button. */
   selectedChoice?: true;
+  /** A retry keeps its bubble id but owns a different Codex round. */
+  codexTurnId?: string;
+  legacyCodexTurnId?: string;
   /** Router's resolved language for the turn beginning at this user message. */
   replyLanguage?: string;
   /** Editor code at send time, when it differs from the last recorded version. */

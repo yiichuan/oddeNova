@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultAgent, codexSettings } from '../server/codex/settings';
 import { musicOperation } from '../server/codex/music-tools';
 import { MusicService } from '../server/codex/service';
+import { Project } from '../server/codex/project';
 import { defaultRouterSettings } from '../shared/codex-agent';
 
 const dirs: string[] = [];
@@ -22,6 +23,39 @@ const input = {
   sessionId: JSON.stringify(['user:admin', 'a']), adminId: 'admin', messageId: 'm1',
   text: 'music', code: '', revisionId: null,
 };
+
+it('uses the local daemon to delete only the signed-in owner’s workspace, including chat-only sessions', async () => {
+  const { localCodex } = await import('../server/codex-proxy');
+  const { listen } = await import('../server/codex/http');
+  const dir = await temp();
+  const service = new MusicService(dir);
+  const api = await listen(service);
+  try {
+    const scope = { refs: [], refresh: false, web: false };
+    const id = 'db1df692-00df-4329-9bb3-a100e19e6494';
+    const a = JSON.stringify(['user:admin', id]);
+    const b = JSON.stringify(['user:other', id]);
+    await service.research(a, 'admin', 'one', scope);
+    await service.research(b, 'other', 'two', scope);
+    const denied = await fetch(api.url + '/delete-workspace', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', authorization: 'Bearer ' + api.token },
+      body: JSON.stringify({ id, adminId: 'admin' }),
+    });
+    expect(denied.status).toBe(404);
+    expect((await lstat(new Project(dir, a).dir)).isDirectory()).toBe(true);
+    vi.stubEnv('NOVA_TOKEN', api.token);
+    vi.stubEnv('NOVA_PORT', new URL(api.url).port);
+    const plugin = localCodex();
+    plugin.configureServer.call({} as never, { config: { root: dir }, middlewares: { use: vi.fn() } } as never);
+    await plugin.api.deleteWorkspace('admin', id);
+    await expect(lstat(new Project(dir, a).dir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await lstat(new Project(dir, b).dir)).isDirectory()).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+    await api.close();
+    await service.drain();
+  }
+});
 
 it('reads retired preferences as Codex DeepSeek but only accepts Codex on save', async () => {
   const dir = await temp();
@@ -120,6 +154,7 @@ it('requires trusted admin identity from the loopback proxy and ignores body and
       });
     }
     expect((await post('agent', { agent: flash })).status).toBe(404);
+    expect((await post('delete-workspace', { id: 'a' }, true)).status).toBe(403);
     expect((await post('runs', { adminId: 'admin' })).status).toBe(404);
     expect(await (await post('turn', input)).text()).toContain('deepseek_admin_required');
     expect(runtime).not.toHaveBeenCalled();

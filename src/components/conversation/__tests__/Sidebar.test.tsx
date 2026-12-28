@@ -52,7 +52,7 @@ function renderSidebar(props: Partial<React.ComponentProps<typeof Sidebar>> = {}
   const root = createRoot(container);
   const session = makeSession();
 
-  act(() => {
+  const render = (next: typeof props = {}) => act(() => {
     root.render(
       <Sidebar
         title={session.title}
@@ -72,11 +72,13 @@ function renderSidebar(props: Partial<React.ComponentProps<typeof Sidebar>> = {}
         onBranch={vi.fn()}
         onRetry={vi.fn()}
         {...props}
+        {...next}
       />,
     );
   });
 
-  return { container, root };
+  render();
+  return { container, root, render };
 }
 
 describe('Sidebar code revisions', () => {
@@ -88,6 +90,20 @@ describe('Sidebar code revisions', () => {
     }
     document.body.innerHTML = '';
     vi.restoreAllMocks();
+  });
+
+  it('keeps the desktop editor focused across an automatic fork but focuses normal switches', () => {
+    const { root, render, container } = renderSidebar({ prefillTrigger: 1 });
+    roots.push(root);
+    const editor = document.createElement('div');
+    editor.tabIndex = 0;
+    document.body.append(editor);
+    editor.focus();
+    render({ currentId: 'copy', preserveEditorFocus: true });
+    expect(document.activeElement).toBe(editor);
+    expect(container.querySelector('textarea')?.value).toBe('');
+    render({ currentId: 'another' });
+    expect(document.activeElement).toBe(container.querySelector('textarea'));
   });
 
   it('forwards revisions so assistant messages render the diff toggle', () => {

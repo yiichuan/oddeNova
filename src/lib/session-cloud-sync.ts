@@ -88,9 +88,12 @@ function isEffectivelyEmpty(session: Session): boolean {
   return !session.code && session.messages.every((message) => message.isGreeting === true);
 }
 
+class SupersededCheckpoint extends Error {}
+
 export function createSessionCloudSync(options: {
   ownerKey: string;
   repository: CloudSessionRepository;
+  canSave?: (session: Session) => Promise<boolean>;
   onStatus: (sessionId: string, status: SessionSyncStatus | undefined) => void;
   isOnline?: () => boolean;
   setTimer?: typeof setTimeout;
@@ -234,6 +237,16 @@ export function createSessionCloudSync(options: {
       emitStatus(envelope.id, beforeSave, 'saving');
     }
 
+    // A tab losing a local compare-and-write may still have a dirty mark
+    // or a manual debounce. Never upload it or clear the winner's marker.
+    if (options.canSave && !await options.canSave(envelope.session)) {
+      if (beforeSave?.version === envelope.version) {
+        beforeSave.saveRequested = false;
+        emitStatus(envelope.id, beforeSave, 'dirty');
+      }
+      throw new SupersededCheckpoint('Session changed in another tab');
+    }
+
     const context = envelope.telemetryContext ?? analyticsContext(envelope.id, ownerKey, envelope.session.code);
     const started = performance.now();
     const retries = beforeSave?.retryIndex ?? 0;
@@ -272,7 +285,8 @@ export function createSessionCloudSync(options: {
     emitStatus(envelope.id, record, isOnline() ? 'dirty' : 'offline');
   };
 
-  const queue = createLatestSaveQueue(saveEnvelope, (_error, envelope) => {
+  const queue = createLatestSaveQueue(saveEnvelope, (error, envelope) => {
+    if (error instanceof SupersededCheckpoint) return;
     const record = records.get(envelope.id);
     if (!record) return;
     emitStatus(envelope.id, record, isOnline() ? 'retrying' : 'offline');
@@ -374,6 +388,7 @@ export function createSessionCloudSync(options: {
       await run;
       await queue.flush(id);
     } catch (error) {
+      if (error instanceof SupersededCheckpoint) throw error;
       emitStatus(id, record, isOnline() ? 'retrying' : 'offline');
       scheduleSaveRetry(id);
       throw error;

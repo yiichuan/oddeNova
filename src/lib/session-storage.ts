@@ -1154,6 +1154,8 @@ export async function putSession(
   session: Session,
   ownerKey = GUEST_OWNER_KEY,
   telemetry?: { context: AnalyticsContext; streaming?: boolean },
+  matches?: (stored?: Session) => boolean | Session,
+  committed?: () => void,
 ): Promise<void> {
   const context = telemetry?.context ?? analyticsContext(session.id, ownerKey, session.code);
   const started = performance.now();
@@ -1163,7 +1165,21 @@ export async function putSession(
     return;
   }
   try {
-    await db.put(SESSION_STORE_NAME, withOwner(session, ownerKey));
+    if (matches) {
+      // Read and replace in one transaction. A second tab may edit or delete
+      // the same generation between the caller's read-back and this write.
+      const tx = db.transaction(SESSION_STORE_NAME, 'readwrite');
+      const stored = await tx.store.get([ownerKey, session.id]) as StoredSession | undefined;
+      const allowed = matches(stored && normalizeSession(stored));
+      if (allowed) {
+        const target = allowed === true ? session : allowed;
+        if (target.id === session.id) await tx.store.put(withOwner(target, ownerKey));
+        else await tx.store.add(withOwner(target, ownerKey));
+      }
+      await tx.done;
+      if (!allowed) return;
+      committed?.();
+    } else await db.put(SESSION_STORE_NAME, withOwner(session, ownerKey));
     recordSave('local', context, started, 'success', {
       streamingKey: telemetry?.streaming ? JSON.stringify([ownerKey, session.id]) : undefined,
     });

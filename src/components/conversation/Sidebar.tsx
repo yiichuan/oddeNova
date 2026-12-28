@@ -68,6 +68,7 @@ interface SidebarProps {
   prefill?: string;
   prefillImages?: ImageAttachment[];
   prefillTrigger?: number;
+  preserveEditorFocus?: boolean;
   onRollback: (messageId: string) => void;
   onBranch: (messageId: string) => void;
   onRetry: (messageId: string) => void;
@@ -142,6 +143,7 @@ export default function Sidebar({
   prefill,
   prefillImages,
   prefillTrigger,
+  preserveEditorFocus,
   onRollback,
   onBranch,
   onRetry,
@@ -316,7 +318,7 @@ export default function Sidebar({
       </div>
 
       <div data-sidebar-composer className="-mt-px w-full shrink-0">
-        <ChatInput sendBusy={sendBusy} pendingDrafts={pendingDrafts} recordingScope={`${ownerKey ?? ""}:${currentId ?? ""}`} key={`${ownerKey ?? ""}:${currentId ?? ""}`} isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} humming={humming} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} starterSuggestions={starterSuggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} guided={guided} signedIn={signedIn} onRequestSignIn={onRequestSignIn} />
+        <ChatInput sendBusy={sendBusy} pendingDrafts={pendingDrafts} recordingScope={`${ownerKey ?? ""}:${currentId ?? ""}`} key={`${ownerKey ?? ""}:${currentId ?? ""}`} isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} humming={humming} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} preserveEditorFocus={preserveEditorFocus} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} starterSuggestions={starterSuggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} guided={guided} signedIn={signedIn} onRequestSignIn={onRequestSignIn} />
       </div>
     </aside>
   );

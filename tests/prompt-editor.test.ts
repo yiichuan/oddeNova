@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -19,6 +20,16 @@ describe('prompt editor source', () => {
       const source = await readFile(join(root, file.path), 'utf8');
       expect(parsePromptSource(file, source).sections.length, file.path).toBeGreaterThan(0);
     }
+  });
+
+  it('keeps the Chinese lookup for the shared selected-sound instruction', async () => {
+    const path = 'src/services/conversation.ts';
+    const active = Number((await readFile('src/prompts/active.ts', 'utf8')).match(/\.\/versions\/v(\d+)/)?.[1]);
+    const file = (await promptCatalog(process.cwd(), active)).find(item => item.path === path)!;
+    const { sections } = parsePromptSource(file, await readFile(path, 'utf8'));
+    const instruction = sections.find(s => s.id.includes('selectedSound / instruction'))!;
+    const translations = JSON.parse(await readFile('server/prompt-editor-translations.zh.json', 'utf8'));
+    expect(translations[path][instruction.id]?.hash).toBe(createHash('sha256').update(instruction.en!).digest('hex'));
   });
 
   it('pairs the two source languages and preserves interpolations and surrounding code', () => {
@@ -122,43 +133,54 @@ describe('local prompt editor API', () => {
       'import { join } from "node:path";',
       'writeFileSync(join(process.argv[2], "composition-guide.en.md"), "Generated reference");',
     ].join('\n'));
-    execFileSync('git', ['init', '-q'], { cwd: root });
-    execFileSync('git', ['add', version], { cwd: root });
-    execFileSync('git', ['-c', 'user.name=Prompt Editor Test', '-c', 'user.email=test@example.test',
-      '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Archive the active version'], { cwd: root });
-
-    const opened = (await call(version)).data as PromptEditorDocument;
-    expect(opened.forksOnSave).toBe(true);
-    const save = (document: PromptEditorDocument, text: string) => call(document.file.path, {
-      revision: document.revision,
-      changes: [{ id: document.sections[0].id, language: 'en', text }],
-    });
-    const first = await save(opened, 'Draft instruction.');
-    expect(first.status).toBe(200);
-    const draft = first.data as PromptEditorDocument;
-    expect(draft.file.path).toBe('src/prompts/versions/v36.ts');
-    const listed = (await call('')).data as Array<{ path: string }>;
-    expect(listed.filter(item => item.path.startsWith('src/prompts/versions/')).map(item => item.path))
-      .toEqual([draft.file.path]);
-    expect(draft.forksOnSave).toBe(false);
-    expect(await readFile(join(root, active), 'utf8')).toContain('./versions/v36');
-    expect(await readFile(join(root, version), 'utf8')).toBe(base);
-    expect(await readFile(join(root, reference), 'utf8')).toBe('Generated reference');
-
-    const second = await save(draft, 'Revised instruction.');
-    expect(second.status).toBe(200);
-    expect((second.data as PromptEditorDocument).file.path).toBe(draft.file.path);
-    const draftSource = await readFile(join(root, draft.file.path), 'utf8');
-    expect(draftSource).toContain('Revised instruction.');
-
-    await writeFile(join(root, generator), 'throw new Error("generation failed");');
-    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // Isolate from outer git hook variables (e.g. GIT_INDEX_FILE during pre-commit).
+    const gitEnvKeys = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'] as const;
+    const savedGitEnv = gitEnvKeys.map(key => [key, process.env[key]] as const);
+    for (const key of gitEnvKeys) delete process.env[key];
     try {
-      expect((await save(second.data as PromptEditorDocument, 'Invalid change.')).status).toBe(500);
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['add', version], { cwd: root });
+      execFileSync('git', ['-c', 'user.name=Prompt Editor Test', '-c', 'user.email=test@example.test',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Archive the active version'], { cwd: root });
+
+      const opened = (await call(version)).data as PromptEditorDocument;
+      expect(opened.forksOnSave).toBe(true);
+      const save = (document: PromptEditorDocument, text: string) => call(document.file.path, {
+        revision: document.revision,
+        changes: [{ id: document.sections[0].id, language: 'en', text }],
+      });
+      const first = await save(opened, 'Draft instruction.');
+      expect(first.status).toBe(200);
+      const draft = first.data as PromptEditorDocument;
+      expect(draft.file.path).toBe('src/prompts/versions/v36.ts');
+      const listed = (await call('')).data as Array<{ path: string }>;
+      expect(listed.filter(item => item.path.startsWith('src/prompts/versions/')).map(item => item.path))
+        .toEqual([draft.file.path]);
+      expect(draft.forksOnSave).toBe(false);
+      expect(await readFile(join(root, active), 'utf8')).toContain('./versions/v36');
+      expect(await readFile(join(root, version), 'utf8')).toBe(base);
+      expect(await readFile(join(root, reference), 'utf8')).toBe('Generated reference');
+
+      const second = await save(draft, 'Revised instruction.');
+      expect(second.status).toBe(200);
+      expect((second.data as PromptEditorDocument).file.path).toBe(draft.file.path);
+      const draftSource = await readFile(join(root, draft.file.path), 'utf8');
+      expect(draftSource).toContain('Revised instruction.');
+
+      await writeFile(join(root, generator), 'throw new Error("generation failed");');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        expect((await save(second.data as PromptEditorDocument, 'Invalid change.')).status).toBe(500);
+      } finally {
+        log.mockRestore();
+      }
+      expect(await readFile(join(root, draft.file.path), 'utf8')).toBe(draftSource);
     } finally {
-      log.mockRestore();
+      for (const [key, value] of savedGitEnv) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
-    expect(await readFile(join(root, draft.file.path), 'utf8')).toBe(draftSource);
   });
 
   it('refuses catalog entries that resolve to symlinks', async () => {

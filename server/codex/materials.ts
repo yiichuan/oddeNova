@@ -12,6 +12,7 @@ export interface Materials {
   hummingReader?: boolean;
   images?: string[];
   recordings?: string[];
+  recordingNumbers?: number[];
   web?: boolean;
   choices?: string[];
 }
@@ -56,7 +57,7 @@ function recording(url: string) {
   return pcm;
 }
 
-export function turnInput(text: string, { sessionBrief, researchIndex, images = [], recordings = [], choices = [] }: Materials,
+export function turnInput(text: string, { sessionBrief, researchIndex, images = [], recordings = [], recordingNumbers, choices = [] }: Materials,
   report?: (event: HummingWaveformEvent) => void) {
   const takes: HummingWaveformEvent['takes'] = [];
   const hints = recordings.map((url, i) => {
@@ -67,7 +68,7 @@ export function turnInput(text: string, { sessionBrief, researchIndex, images = 
     try { reading = analyzeHummingWaveform(samples); }
     catch {
       takes.push({ recordingSeconds, estimate: null });
-      return { take: i + 1, notes: null };
+      return { take: recordingNumbers?.[i] ?? i + 1, notes: null };
     }
     const { notes, trimStartSeconds, warnings } = reading;
     const pitches = notes.map(note => note.pitchMidi);
@@ -76,7 +77,7 @@ export function turnInput(text: string, { sessionBrief, researchIndex, images = 
       lowestMidi: Math.min(...pitches), highestMidi: Math.max(...pitches),
       uncertain: warnings.includes('ambiguous_melody'),
     } });
-    return { take: i + 1, trimStartSeconds, warnings, notes: notes.map(n =>
+    return { take: recordingNumbers?.[i] ?? i + 1, trimStartSeconds, warnings, notes: notes.map(n =>
       [n.pitchMidi, n.startSeconds, n.durationSeconds, !!n.uncertain]) };
   });
   if (takes.length) report?.({ type: 'hummingWaveform', takes });

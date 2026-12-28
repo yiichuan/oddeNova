@@ -25,7 +25,7 @@ export function accountGate(create: () => Connection, models: CloudModels) {
     };
     const control = ['/account', '/login', '/logout', '/model'].includes(path);
     if (!control) {
-      if (pending && path === '/turn' && !deepSeekAvailable) return reply({ error: 'chatgpt_required' }, 401);
+      if (pending && (path === '/turn' || path === '/run') && !deepSeekAvailable) return reply({ error: 'chatgpt_required' }, 401);
       // The runtime checks account/read before opening every music thread.
       active++;
       res.once('close', () => active--);

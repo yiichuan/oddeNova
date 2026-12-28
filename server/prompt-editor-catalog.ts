@@ -54,7 +54,7 @@ export async function promptCatalog(root: string, active: number): Promise<Promp
       ['src/agent/router.ts', { names: ['SELECTED_OPTION_CHECK'], properties: ['description'] }],
       ['src/agent/tools.ts', { properties: ['description'] }],
       ['src/agent/loop.ts', { names: ['TOOL_NUDGE_ZH', 'TOOL_NUDGE_EN'] }],
-      ['src/services/llm.ts', { properties: ['instruction'] }],
+      ['src/services/conversation.ts', { properties: ['instruction'] }],
       ['src/services/web-search.ts', { names: ['SEARCH_PROMPT'] }],
       ['src/agent/read-tools.ts', { names: ['READ_DESCRIPTIONS_ZH'], properties: ['description'] }],
       ['server/official-vision.ts', { names: ['VISION_SYSTEM_PROMPT'] }],

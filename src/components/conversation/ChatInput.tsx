@@ -145,6 +145,7 @@ interface ChatInputProps {
   prefill?: string;
   prefillImages?: ImageAttachment[];
   focusTrigger?: number;
+  preserveEditorFocus?: boolean;
   replayValue?: string;
   isVideoMode?: boolean;
   onFocusChange?: (focused: boolean) => void;
@@ -205,6 +206,7 @@ export default function ChatInput({
   prefill,
   prefillImages,
   focusTrigger,
+  preserveEditorFocus,
   replayValue,
   isVideoMode = false,
   onFocusChange,
@@ -591,9 +593,9 @@ export default function ChatInput({
     // On mobile, remounting the composer for another session carries the last
     // trigger value; do not auto-focus on mount and pop the soft keyboard over
     // the conversation. Only focus when focusTrigger increments in place.
-    if (isMobile && !changed) return;
+    if ((isMobile || preserveEditorFocus) && !changed) return;
     focusComposer(textareaRef.current, preventKeyboardPan);
-  }, [focusTrigger, isMobile, preventKeyboardPan]);
+  }, [focusTrigger, isMobile, preserveEditorFocus, preventKeyboardPan]);
 
   const prevReplayRef = useRef<string | undefined>(undefined);
   useEffect(() => {

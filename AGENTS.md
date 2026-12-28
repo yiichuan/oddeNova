@@ -77,16 +77,18 @@ for conversation and a Session Agent (创作 Agent) for music. The Sound Picker
   See `docs/design/router-session-architecture.zh.md`.
 - **Codex Agent** runs in a workspace on the local machine (本机 Codex Agent)
   or in a Vercel Sandbox (云端 Codex Agent). The entry is `/?agent=codex`.
-  `src/lib/codex-mode.ts` checks availability and accepts older links.
-  `useAgentRunner` supplies the Router and Session implementations via
-  `src/services/codex-router.ts` and `src/services/codex-client.ts`.
+  `useAgentRunner` samples `serviceRunEnabled` in `src/lib/codex-mode.ts` per turn.
+  Opted-in sessions use `src/services/codex-run.ts` and `server/codex/run.ts`.
+  The service runs `conductConversation` from `src/services/conversation.ts`.
+  The browser checks revisions, persists edits, attempts playback and handles rollback.
+  The default compatibility path uses `codex-router.ts` and `codex-client.ts`.
   See `server/codex/README.md` for the service and model settings.
 
 The Built-in Agent follows this path.
 
 ```
 ChatInput → App.tsx handleInstruction() → hooks/useAgentRunner.ts
-  → services/llm.ts runConversationTurn() → agent/router.ts   // reply, inspect, or executeSession
+  → services/llm.ts runConversationTurn() → services/conversation.ts conductConversation() → agent/router.ts   // reply, inspect, or executeSession
   → services/llm.ts executeBuiltInSession()   // the Session run for an executeSession brief
     → agent/loop.ts runAgentLoop()        // up to 30 iterations
         → LLMCaller.chatWithTools()       // Anthropic or OpenAI-protocol call

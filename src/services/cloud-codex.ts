@@ -15,7 +15,7 @@ export async function cloudPost(route: string, body: object, signal: AbortSignal
     body: payload,
   });
   const json = JSON.stringify(body);
-  if (route === 'turn' || route === 'router') {
+  if (['turn', 'router', 'run', 'run-control'].includes(route)) {
     const bytes = new TextEncoder().encode(json);
     if (bytes.length > 4_000_000) {
       if (bytes.length > 43_000_000) return new Response(null, { status: 413 });

@@ -103,7 +103,7 @@ export async function authenticateUser(req: Pick<VercelRequest, 'headers'>) {
   const { data, error } = await supabase.auth.getUser(token);
   // Supabase reports a failed network request as status 0. A transient
   // upstream failure gives us no evidence that the user's token is invalid.
-  if (error && (isAuthRetryableFetchError(error) || error.status === 429 || (error.status ?? 0) >= 500)) {
+  if (error && (error.status === 429 || (error.status ?? 0) >= 500 || isAuthRetryableFetchError(error))) {
     throw new AuthServiceUnavailableError(error);
   }
   return error || !data.user ? null : { user: data.user, supabase };

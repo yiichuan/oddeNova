@@ -77,8 +77,8 @@ it('isolates the proxy, streams a candidate and rewinds the correct native turn'
     expect(result.routed).toMatchObject({ kind: 'execute', result: { code: 'after' } });
     const key = JSON.stringify(['alice', 's']);
     expect(service.accept).toHaveBeenCalledWith(key, 'm', { ...base, token: 'ticket' });
-    expect(await rewindCodex('alice', 's', [{ id: 'm', role: 'user' } as ChatMessage], 'm')).toBe('before');
-    expect(service.rewind).toHaveBeenCalledWith(key, 'm', 'm', 'native');
+    expect(await rewindCodex('alice', 's', [{ id: 'm', role: 'user', codexTurnId: 'w' } as ChatMessage], 'm')).toBe('before');
+    expect(service.rewind).toHaveBeenCalledWith(key, 'm', 'm', 'native', ['w']);
     expect(service.status).not.toHaveBeenCalled();
     // Once consumed, the receipt cannot authorize a second direct rewind.
     expect(await rewindCodex('alice', 's', [{ id: 'm', role: 'user' } as ChatMessage], 'm')).toBeUndefined();

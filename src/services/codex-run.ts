@@ -1,0 +1,279 @@
+import { codexSessionId } from '../../shared/codex-files';
+import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunState } from '../../shared/codex-run';
+import type { ConversationRequest, ConversationResult } from './conversation';
+import { getActivePersonaSync } from '../lib/persona-storage';
+import { resolvePersonaBlock } from '../prompts/build-system-prompt';
+import { t, zh } from '../lib/i18n';
+import { pendingCodexRollback } from './codex-rollback';
+import { CodexMaterialError } from './codex-materials';
+import { assistRun } from './codex-assistance';
+import { CodexHttpError, forgetConfirmedHead, localError, post, readEvents } from './codex-client';
+import type { CodexResearch } from './codex-research';
+
+export type ServiceRun = {
+  routed: ConversationResult;
+  saved: (revisionId: string) => void;
+  canApply: () => boolean;
+  close: (adopted: boolean) => Promise<void>;
+};
+
+export async function queryCodexRun(ids: RunIds): Promise<RunState | undefined> {
+  const response = await post('run-status', ids, AbortSignal.timeout(8000));
+  return (await response.json()).state;
+}
+
+// The gateway limits each HTTP stream. Connect its successor while the old
+// one is still live, drain the old frames in order, and keep the same seq.
+async function* runFrames(first: Response, ids: RunIds, signal: AbortSignal) {
+  let response: Response | undefined = first;
+  while (response) {
+    let follow: Promise<Response | undefined> | undefined;
+    for await (const frame of readEvents<RunFrame | { ticket: string }>(response)) {
+      if ('ticket' in frame) {
+        if (follow || typeof frame.ticket !== 'string') throw Error('invalid_stream');
+        follow = post('run-stream', { ...ids, ticket: frame.ticket }, signal).catch(() => undefined);
+      } else yield frame;
+    }
+    response = await follow;
+  }
+}
+
+function uncertain(state?: RunState) {
+  if (state?.receipt?.status === 'saved') return Error(zh ? '修订已保存，请核对播放状态。' : 'Revision saved. Check playback status.');
+  if (state?.accepted) return Error(zh ? '候选已确认，保存和播放状态待核对。' : 'Candidate accepted. Save and playback are unconfirmed.');
+  return Error(zh ? '本轮已中断，结果待核对。' : 'The turn was interrupted. Its result is unconfirmed.');
+}
+
+// A stopped successor may never have reached the server. Remember the last
+// cancelled writer only in this tab, keyed by the owner-scoped workspace.
+const stopped = new Map<string, { turn: string; writer: string }>();
+
+export async function runCodexConversation(request: ConversationRequest, research: CodexResearch, base: {
+  previousTurnId?: string; sessionTitle?: string; revisionId: string | null; revisionIds: string[];
+}, owns: () => boolean, matches: () => boolean | Promise<boolean>): Promise<ServiceRun> {
+  const { ref, ownerKey, signal, trace, text, uiLanguage, current, previous, lastReceipt,
+    entryPoint, moodContext, earlierHumming, humming, images, history } = request;
+  if (!ownerKey?.startsWith('user:')) throw Error('Sign in required');
+  const ids = { sessionId: codexSessionId(ownerKey, ref.sessionId), messageId: ref.messageId, webTurnId: ref.turnId };
+  const prior = stopped.get(ids.sessionId);
+  // No frame can mean either an unregistered request or a buffered response.
+  // Preserve the immediate predecessor and let the server match the actual lock.
+  const cancelledWriterId = prior && prior.turn === base.previousTurnId && prior.writer !== prior.turn
+    ? prior.writer : undefined;
+  const pending = await pendingCodexRollback(ownerKey, ref.sessionId, signal);
+  const persona = getActivePersonaSync();
+  // Only metadata for numbered images goes on the wire. The device resolves
+  // their actual paths on demand within this request.
+  const meta = (values: typeof images) => values?.map(({ id, name, width, height, mimeType, size }) =>
+    ({ id, name, width, height, mimeType, size, path: '' }));
+  const input: RunInput = {
+    ...ids, ...base, cancelledWriterId, sessionTitle: base.sessionTitle?.trim().slice(0, 100) || undefined,
+    researchScope: research.scope, requireClaim: true, removed: pending?.messageIds, removedTurns: pending?.removedTurns,
+    voices: { zh: resolvePersonaBlock(persona, 'zh'), en: resolvePersonaBlock(persona, 'en') },
+    context: { text, uiLanguage, current, previous, lastReceipt, entryPoint, moodContext, earlierHumming,
+      humming, images: meta(images), history: history?.map(turn => ({ ...turn, images: meta(turn.images) })) },
+  };
+  const active = () => !signal.aborted && owns();
+  const closed = new AbortController();
+  const lifetime = AbortSignal.any([closed.signal, AbortSignal.timeout(17 * 60_000)]);
+  const control = (control: RunControl, timeout = 12_000) =>
+    post('run-control', { ...ids, control }, AbortSignal.timeout(timeout), trace);
+  const status = async () => {
+    const state = await queryCodexRun(ids).catch(() => undefined);
+    trace?.({ from: 'client', label: '核对本轮记录', data: { turnId: ref.turnId, phase: state?.phase,
+      accepted: state?.accepted, receipt: state?.receipt } });
+    return state;
+  };
+  let cancelled: Promise<unknown> | undefined;
+  const cancel = () => {
+    if (signal.aborted && !cancelled) {
+      const writer = !seq && prior && prior.turn === base.previousTurnId ? prior.writer : ref.turnId;
+      stopped.set(ids.sessionId, { turn: ref.turnId, writer });
+      if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
+    }
+    cancelled ??= control({ action: 'cancel' }, 5000).catch(() => {});
+    closed.abort();
+  };
+  let candidate: Extract<RunEvent, { type: 'candidate' }> | undefined;
+  let applied = false;
+  let applyUntil = 0;
+  const canApply = () => active() && !lifetime.aborted && performance.now() < applyUntil;
+  let savedId: string | undefined;
+  const saved = (id: string) => { savedId = id; };
+  let reported = false;
+  let finished = false;
+  let receivedError = false;
+  let seq = 0;
+  const assists = new Set<string>();
+  let materialFailure: CodexMaterialError | undefined;
+  let events: AsyncGenerator<RunFrame> | undefined;
+  const sendReceipt = async (receipt: RunReceipt) => {
+    if (reported || !candidate) throw Error('duplicate_receipt');
+    reported = true;
+    trace?.({ from: 'client', label: '回传修订与播放结果', data: receipt });
+    const payload = { action: 'receipt', token: candidate.token, receipt } as const;
+    try { await control(payload); }
+    catch {
+      const state = await status();
+      if (!state?.receipt && state?.accepted) await control(payload);
+      else if (!state?.receipt) throw uncertain(state);
+    }
+  };
+  const close = async (adopted: boolean) => {
+    signal.removeEventListener('abort', cancel);
+    if (!finished && applied && !reported && candidate) {
+      const receipt: RunReceipt = savedId ? { status: 'saved', revisionId: savedId, playback: 'unknown' }
+        : adopted && candidate.changed
+        ? { status: 'save_unknown', revisionId: 'rev-' + ref.turnId, playback: 'not_attempted' }
+        : { status: candidate.changed ? 'not_applied' : 'no_change', playback: 'not_attempted' };
+      await sendReceipt(receipt).catch(() => {});
+    } else if (!finished && !applied && !receivedError) cancel();
+    closed.abort();
+    await events?.return(undefined).catch(() => {});
+    await cancelled;
+  };
+
+  const next = async () => {
+    while (events) {
+      const { done, value } = await events.next();
+      if (done) break;
+      if (!active()) throw new DOMException('Superseded', 'AbortError');
+      if (value.webTurnId !== ids.webTurnId || value.messageId !== ids.messageId ||
+        value.sessionId !== ids.sessionId || value.seq !== ++seq) throw Error('invalid_frame');
+      const { event } = value;
+      switch (event.type) {
+        case 'aligned':
+          if (stopped.get(ids.sessionId) === prior) stopped.delete(ids.sessionId);
+          pending?.acknowledge();
+          forgetConfirmedHead(ids.sessionId);
+          break;
+        case 'language': request.onReplyLanguage?.(event.language); break;
+        case 'progress': request.onProgress?.(event.event); break;
+        case 'findings': request.onFindings?.(event.data); break;
+        case 'humming': request.onHummingRead?.(event.messageId, event.data); break;
+        case 'researchRef': research.remember(event.id); break;
+        case 'assist': {
+          if (candidate || assists.has(event.token) || !event.token) throw Error('stale_assistance');
+          assists.add(event.token);
+          // Independent reads can overlap. Keep consuming progress while the
+          // browser resolves the account's local media and signed web requests.
+          void assistRun({ ...request, signal: AbortSignal.any([signal, lifetime]) }, event.request, input.researchScope.web)
+            .then(data => ({ data }), error => {
+              if (error instanceof CodexMaterialError) materialFailure = error;
+              return { failed: true };
+            })
+            .then(reply => {
+              if (!active() || lifetime.aborted) return;
+              return control({ action: 'assist', token: event.token, ...reply }, 120_000);
+            }).catch(() => closed.abort());
+          break;
+        }
+        case 'candidate':
+          if (candidate || !event.token || event.changed !== (event.code !== current.code)) throw Error('invalid_candidate');
+          candidate = event;
+          if (!await matches()) throw Error(t('agentRevisionStale'));
+          trace?.({ from: 'session', label: '确认候选', data: { changed: event.changed, turnId: ref.turnId } });
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await control({ action: 'confirm', token: event.token, code: current.code, revisionId: base.revisionId });
+              break;
+            } catch {
+              // Journal commit may still be pending after a lost HTTP reply.
+              // Retry the identical upload once only if it never arrived.
+              const state = await status();
+              if (state?.accepted || state?.confirmed) break;
+              if (attempt || state?.phase !== 'candidate') throw uncertain(state);
+              if (!active() || !await matches()) throw Error(t('agentRevisionStale'));
+            }
+          }
+          break;
+        case 'apply': {
+          if (applied || !candidate || !event.nativeId || event.token !== candidate.token ||
+            event.revisionId !== (candidate.changed ? 'rev-' + ref.turnId : base.revisionId) ||
+            event.execution.result.code !== candidate.code ||
+            event.execution.status !== (candidate.changed ? 'candidate' : 'no_change')) throw Error('invalid_application');
+          // A buffered apply frame can arrive long after the writer was
+          // released. Claim it once while that same round still owns the lock.
+          // From here a lost claim reply must still report non-adoption.
+          // The browser cannot commit until the live owner is verified.
+          applied = true;
+          const sent = performance.now();
+          const response = await control({ action: 'claim', token: event.token });
+          const { remainingMs } = await response.json();
+          if (!Number.isFinite(remainingMs)) throw Error('invalid_claim');
+          applyUntil = sent + remainingMs;
+          const currentRun = await status();
+          if (currentRun?.phase !== 'accepted' || currentRun.receipt || currentRun.accepted?.nativeId !== event.nativeId
+            || !await matches() || !canApply()) throw Error(t('agentRevisionStale'));
+          return event;
+        }
+        case 'finished':
+          if (applied !== (event.route === 'execute') || (applied && !reported)) throw Error('invalid_final');
+          finished = true;
+          return event;
+        case 'duplicate':
+          // A retransmission is an observation, never a second application lease.
+          finished = true;
+          throw Error(t('agentTurnChangedInAnotherTab'));
+        case 'error':
+          receivedError = event.error !== 'run_timeout';
+          if (event.error === 'material_unavailable' && materialFailure) throw materialFailure;
+          throw localError(event.error);
+        default: throw Error('invalid_event');
+      }
+    }
+    throw Error('incomplete_run');
+  };
+
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    if (!active()) throw new DOMException('Superseded', 'AbortError');
+    const response = await post('run', input, lifetime, trace);
+    events = runFrames(response, ids, lifetime);
+    const result = await next();
+    if (result.type === 'finished') {
+      return { saved, close, canApply, routed: { kind: 'reply', route: result.route === 'inspect' ? 'inspect' : 'reply',
+        text: result.text, replyLanguage: result.replyLanguage } };
+    }
+    return {
+      saved, close, canApply,
+      routed: { ...result.execution, synthesize: async receipt => {
+        if (!active() || receipt.ref.turnId !== ref.turnId || receipt.status === 'failed')
+          throw Error('stale_receipt');
+        try {
+          await sendReceipt(receipt.status === 'no_change' ? { status: 'no_change', playback: 'not_attempted' }
+            : { status: 'saved', revisionId: receipt.revisionId, playback: receipt.playback });
+          const event = await next();
+          if (event.type !== 'finished' || event.receipt?.status !== receipt.status ||
+            event.receipt.revisionId !== receipt.revisionId || event.receipt.playback !== receipt.playback)
+            throw Error('missing_final');
+          return event.text;
+        } catch (error) {
+          if (active()) {
+            const state = await status();
+            if (state?.phase === 'finished' && state.finalReceipt?.status === receipt.status &&
+              state.finalReceipt.revisionId === receipt.revisionId && state.finalReceipt.playback === receipt.playback && state.final)
+              return state.final;
+          }
+          throw error;
+        }
+      } },
+    };
+  } catch (error) {
+    let failure = error;
+    if (!events && error instanceof CodexHttpError && error.status >= 400 && error.status < 500) receivedError = true;
+    if (!receivedError && !finished && active() && !(error instanceof Error && error.message === t('agentRevisionStale'))) {
+      const state = await status();
+      if (state?.phase === 'finished' && state.final && !state.accepted) {
+        finished = true;
+        return { saved, close, canApply, routed: { kind: 'reply', route: state.route === 'inspect' ? 'inspect' : 'reply',
+          replyLanguage: state.replyLanguage, text: state.final } };
+      }
+      if (!state && error instanceof CodexHttpError) receivedError = true;
+      else failure = uncertain(state);
+    }
+    await close(false);
+    throw failure;
+  }
+}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { deleteCloudSession } from '../services/cloud-session-repository';
-import type { SessionSummary } from '../../shared/session-api';
+import { CODEX_WORKSPACE_DELETE_FAILED, type SessionSummary } from '../../shared/session-api';
 import type { useCloudSessionLibrary } from './useCloudSessionLibrary';
 import type { useSessions } from './useSessions';
 
@@ -9,7 +9,7 @@ type ActionErrorHandler = (error: unknown) => void;
 interface SessionActionsOptions {
   ownerId?: string;
   sessions: Pick<ReturnType<typeof useSessions>,
-    'sessions' | 'deleteSession' | 'renameSession' | 'flushCloudSaves'>;
+    'sessions' | 'deleteSession' | 'retryCloudDelete' | 'renameSession' | 'flushCloudSaves'>;
   library: Pick<ReturnType<typeof useCloudSessionLibrary>,
     'history' | 'historySearch' | 'openSession' | 'removeSummary'
     | 'upsertHistorySummary' | 'refreshSearches'>;
@@ -59,10 +59,20 @@ export function useSessionActions({
       });
       return;
     }
-    void deleteCloudSession(id, ownerId).then(() => {
+    const complete = () => {
       if (activeScope.current !== scope) return;
       library.removeSummary(id);
       library.refreshSearches();
+    };
+    void deleteCloudSession(id, ownerId).then(complete, (error: unknown) => {
+      if (activeScope.current !== scope) return;
+      // The row may already be gone when workspace cleanup fails or times out.
+      // Keep its ID across reloads, even if it disappears from the next list.
+      if (sessions.retryCloudDelete && error instanceof Error &&
+          (error.message === CODEX_WORKSPACE_DELETE_FAILED || ('status' in error && error.status === 408))) {
+        return sessions.retryCloudDelete(id, complete);
+      }
+      reportError(error);
     }).catch((error: unknown) => {
       if (activeScope.current === scope) reportError(error);
     });

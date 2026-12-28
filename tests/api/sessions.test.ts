@@ -105,6 +105,7 @@ describe('sessions API auth and collection reads', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   it('rejects requests without a Bearer token', async () => {
@@ -669,6 +670,47 @@ describe('sessions API auth and collection reads', () => {
     expect(sessionEq).toHaveBeenCalledWith('id', rowId(1));
     expect(userEq).toHaveBeenCalledWith('user_id', 'u-1');
     expect(res.statusCode).toBe(200);
+  });
+
+  it('deletes only the verified owner’s Codex workspace after the row, and retries even when the row is gone', async () => {
+    vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'alice,bob');
+    supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: 'alice' } }, error: null });
+    const query = queryBuilder({ data: [] });
+    supabaseMocks.from.mockReturnValueOnce(queryBuilder({ error: { message: 'write failed' } })).mockReturnValue(query);
+    const cleanup = vi.fn().mockRejectedValueOnce(Error('daemon offline')).mockResolvedValue(undefined);
+    const { createSessionsHandler } = await import('../../api/sessions.js');
+    const handler = createSessionsHandler(cleanup);
+    const run = async () => {
+      const res = makeResponse();
+      await handler({
+        method: 'DELETE', query: { id: rowId(1), userId: 'bob' }, headers: { authorization: 'Bearer test' },
+        body: { id: rowId(2), owner: 'user:bob', path: '/tmp' },
+      } as never, res as never);
+      return res;
+    };
+    expect((await run()).statusCode).toBe(500);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(await run()).toMatchObject({ statusCode: 503, body: { error: 'codex_workspace_delete_failed' } });
+    expect((await run()).statusCode).toBe(200);
+    expect(cleanup.mock.calls).toEqual([['alice', rowId(1)], ['alice', rowId(1)]]);
+    expect(query.eq).toHaveBeenCalledWith('user_id', 'alice');
+  });
+
+  it('never requests a workspace deletion for non-admin users, invalid IDs, or removing a favorite', async () => {
+    vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'admin');
+    supabaseMocks.from.mockReturnValue(queryBuilder({ data: { ...fullRow(), user_id: 'admin' } }));
+    const cleanup = vi.fn();
+    const { createSessionsHandler } = await import('../../api/sessions.js');
+    const handler = createSessionsHandler(cleanup);
+    for (const [user, resource, id] of [
+      ['other', 'sessions', rowId(1)], ['admin', 'sessions', '../other'], ['admin', 'favorites', rowId(1)],
+    ]) {
+      supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: user } }, error: null });
+      const res = makeResponse();
+      await handler({ method: 'DELETE', headers: { authorization: 'Bearer test' }, query: { resource, id } } as never, res as never);
+      expect(res.statusCode).toBe(id === '../other' ? 400 : 200);
+    }
+    expect(cleanup).not.toHaveBeenCalled();
   });
 
   it.each(['PUT', 'DELETE'])('rejects a legacy session id for %s before querying Supabase', async (method) => {

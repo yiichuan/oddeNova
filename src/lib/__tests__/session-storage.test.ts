@@ -303,6 +303,26 @@ describe('session-storage owner namespaces', () => {
     });
   }
 
+  it('compares the stored draft inside the write transaction, including retries and deletion', async () => {
+    const { putSession, getSession, deleteSession } = await import('../session-storage');
+    const owner = 'user:test';
+    const previous = { ...fakeSession, localTurnId: 'w', code: 'A' };
+    await putSession(previous, owner);
+    const guard = (stored?: { code: string }) => stored?.code === previous.code;
+    const updated = { ...previous, code: 'B' };
+    await Promise.all([
+      putSession({ ...previous, code: 'other tab' }, owner),
+      putSession(updated, owner, undefined, guard),
+    ]);
+    expect((await getSession(previous.id, owner))?.code).toBe('other tab');
+    await deleteSession(previous.id, owner);
+    await putSession(updated, owner, undefined, guard);
+    expect(await getSession(previous.id, owner)).toBeNull();
+    await putSession(previous, owner);
+    await putSession(updated, owner, undefined, guard);
+    expect((await getSession(previous.id, owner))?.code).toBe('B');
+  });
+
   it('loads only sessions for the requested owner key', async () => {
     const { openDB, getAllSessions, putSession } = await import('../session-storage');
     await openDB();

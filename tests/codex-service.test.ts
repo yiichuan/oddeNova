@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile, readFile, unlink, symlink, mkdir, realpath, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { once, EventEmitter } from 'node:events';
 import { MusicService, type RequestTurn, type Update } from '../server/codex/service';
 import type { Runtime } from '../server/codex/runtime';
@@ -20,7 +20,7 @@ const base: RequestTurn = {
   text: 'new',
 };
 async function setup(acceptTimeout = 5000) {
-  const root = await mkdtemp(join(tmpdir(), 'odde-music-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'odde-music-')));
   roots.push(root);
   const project = new Project(root, base.sessionId);
   const history: string[] = [];
@@ -110,6 +110,63 @@ async function setup(acceptTimeout = 5000) {
 }
 
 describe('Codex music service with actual Git workspaces', () => {
+  it('removes the whole session folder and never follows a link into a different project', async () => {
+    const { service, accept, project } = await setup();
+    const root = dirname(project.dir);
+    const other = new Project(root, 'other/session');
+    await service.turn(base, accept(base));
+    await other.load(true);
+    await other.replaceCode('keep');
+    await mkdir(join(project.dir, 'research'));
+    await mkdir(join(project.dir, 'codex-deepseek'));
+    await symlink(other.dir, join(project.dir, 'unrelated'));
+    await writeFile(join(project.dir, 'ledger.json'), 'corrupt');
+    await Promise.all([service.deleteWorkspace(base.sessionId), service.deleteWorkspace(base.sessionId)]);
+    await expect(readdir(project.dir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await other.code()).toBe('keep');
+    expect(await service.runs.list()).toHaveLength(1);
+    // Retrying on a fresh service must not initialize a missing workspace.
+    await new MusicService(root).deleteWorkspace(base.sessionId);
+    await expect(readdir(project.dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('cancels an active turn, waits for recovery and prevents late writes from recreating its directory', async () => {
+    const { service, project } = await setup();
+    const started = Promise.withResolvers<void>();
+    const turn = service.turn({ ...base, text: 'pause' }, event => {
+      if (event.type === 'started') started.resolve();
+    });
+    const cancelled = expect(turn).rejects.toThrow('已取消');
+    await started.promise;
+    await service.deleteWorkspace(base.sessionId);
+    await cancelled;
+    await expect(service.turn(base, vi.fn())).rejects.toThrow('会话已删除');
+    await expect(readdir(project.dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('also removes a workspace being initialized by the Router without ever starting a music turn', async () => {
+    const { service, project } = await setup();
+    const sessionId = '["user:a","chat"]';
+    const scope = { web: false, refresh: false, refs: [] };
+    const opening = service.research(sessionId, 'a', 'first', scope);
+    await Promise.all([opening, service.deleteWorkspace(sessionId)]);
+    await expect(service.research(sessionId, 'a', 'late', scope)).rejects.toThrow('会话已删除');
+    await expect(readdir(new Project(dirname(project.dir), sessionId).dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses a symlink instead of deleting an unexpected workspace root and permits a retry after repair', async () => {
+    const { service, project } = await setup();
+    const other = new Project(dirname(project.dir), 'other');
+    await other.load(true);
+    await symlink(other.dir, project.dir);
+    await expect(service.deleteWorkspace(base.sessionId)).rejects.toThrow('工程根目录异常');
+    expect(await other.code()).toBe('');
+    await unlink(project.dir);
+    await project.load(true);
+    await service.deleteWorkspace(base.sessionId);
+    await expect(readdir(project.dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('times only the first form from Session start across main and picker tools', async () => {
     const { service, accept } = await setup();
     const input = { ...base, text: 'revise form' };

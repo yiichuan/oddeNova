@@ -26,6 +26,7 @@ export type Wake = {
   onResearch?: (event: ResearchEvent) => void;
   onDecisionFailure?: (failure: DecisionFailure) => void;
   onSession?: (deepSeek: boolean) => void;
+  onImageSupport?: (supported: boolean) => void;
   sequence: number; phase: string; locale: 'zh' | 'en'; input: string;
 };
 type Thread = { cwd: string; temp: string; id?: string; settings: RouterSettings };
@@ -258,6 +259,7 @@ async function generate(drive: Driver, thread: Thread, wake: Wake, deadline: Abo
 }
 
 type Run = {
+  sessionId: string;
   sequence: number; thread?: Thread; tail: Promise<void>; stop: AbortController;
   timer?: NodeJS.Timeout; ending: boolean;
 };
@@ -278,7 +280,7 @@ export class NativeRouter {
     if (!adminId || !sessionId.startsWith('[' + JSON.stringify('user:' + adminId) + ',')) throw Error('router_admin_required');
     if (!key?.trim()) throw Error('deepseek_unavailable');
     const id = JSON.stringify([adminId, sessionId, webTurnId, runId]);
-    const run: Run = this.runs.get(id) ?? { sequence: 0, tail: Promise.resolve(), stop: new AbortController(), ending: false };
+    const run: Run = this.runs.get(id) ?? { sessionId, sequence: 0, tail: Promise.resolve(), stop: new AbortController(), ending: false };
     if (!Number.isSafeInteger(sequence) || sequence <= run.sequence || run.ending ||
       !['decision', 'progress', 'delivery'].includes(phase) || (!run.sequence && phase !== 'decision')) throw Error('invalid_wake');
     this.runs.set(id, run);
@@ -291,6 +293,7 @@ export class NativeRouter {
       if (!run.thread) {
         const session = await this.select(sessionId);
         wake.onSession?.(session.provider === 'deepseek');
+        wake.onImageSupport?.(session.provider !== 'deepseek' || session.model === 'deepseek-flash');
         const root = await mkdtemp(join(tmpdir(), 'nova-router-'));
         run.thread = { temp: root, cwd: wake.research?.cwd ?? join(root, 'work'), settings: session.router ?? defaultRouterSettings };
         if (!wake.research) await mkdir(run.thread.cwd, { mode: 0o700 });
@@ -324,7 +327,8 @@ export class NativeRouter {
     if (run.thread) await rm(run.thread.temp, { recursive: true, force: true }).catch(() => {});
   }
 
-  async drain() {
-    await Promise.all(Array.from(this.runs, ([id, run]) => this.dispose(id, run)));
+  async drain(sessionId?: string) {
+    await Promise.all(Array.from(this.runs, ([id, run]) =>
+      sessionId === undefined || run.sessionId === sessionId ? this.dispose(id, run) : undefined));
   }
 }

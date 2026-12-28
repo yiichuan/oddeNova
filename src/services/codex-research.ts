@@ -1,4 +1,5 @@
 import type { ResearchEvent, ResearchRef, ResearchScope } from '../../shared/codex-research';
+import { codexSessionId } from '../../shared/codex-files';
 import { normalizeWebUrl, type WebPage } from '../../shared/web-reader';
 import { isWebSearchEnabled } from '../lib/web-search-preference';
 import type { ConversationRequest } from './llm';
@@ -14,14 +15,14 @@ export class CodexResearch {
   private readonly request: ConversationRequest;
   private readonly save: (refs: ResearchRef[]) => void;
 
-  constructor(request: ConversationRequest, refs: ResearchRef[], save: (refs: ResearchRef[]) => void) {
+  constructor(request: ConversationRequest, refs: ResearchRef[], save: (refs: ResearchRef[]) => void, web = isWebSearchEnabled()) {
     this.request = request;
     this.save = save;
-    this.scope = { web: isWebSearchEnabled(), refs: [...new Map(refs.map(ref => [ref.id, ref])).values()],
+    this.scope = { web, refs: [...new Map(refs.map(ref => [ref.id, ref])).values()],
       refresh: /(?:重新|再|重|最新|刷新).{0,6}(?:搜|查|读|看|获取)|(?:搜|查).{0,6}最新|\b(?:refresh|latest|search again|recheck|re-read)\b/i.test(request.text) };
   }
 
-  private remember(id: string) {
+  remember(id: string) {
     if (this.current.some(r => r.id === id)) return;
     const ref = { id, sessionId: this.request.ref.sessionId };
     this.current.push(ref);
@@ -36,7 +37,7 @@ export class CodexResearch {
 
   private async call(body: object) {
     const { ref, ownerKey, signal } = this.request;
-    const response = await post('router', { phase: 'research', sessionId: JSON.stringify([ownerKey ?? 'guest', ref.sessionId]),
+    const response = await post('router', { phase: 'research', sessionId: codexSessionId(ownerKey, ref.sessionId),
       webTurnId: ref.turnId, researchScope: this.scope, ...body }, signal, this.request.trace);
     const result: { value?: string; id?: string } = await response.json();
     signal.throwIfAborted();
