@@ -256,3 +256,213 @@ it('keeps a legacy no-change generation through reopening and replaces it on sam
   expect(removedCodexTurns(retry.messages)).toEqual(['service-two']);
   expect(retry.messages[0].legacyCodexTurnId).toBeUndefined();
 });
+
+it('applies a mid-turn AI title during a Codex service run without breaking commit, verification, or cloud sync', async () => {
+  const id = crypto.randomUUID();
+  await putSession({ id, title: '新会话', code: 'A', messages: [], createdAt: 1, updatedAt: 1 }, ownerKey);
+  const remote = new Map<string, Session>();
+  const cloud = { saveSession: vi.fn(async (s: Session) => { remote.set(s.id, s); }), deleteSession: vi.fn() };
+  const page = await tab(id, undefined, cloud);
+  const base = page().currentSession!;
+  const turnId = 'first-service-turn';
+  const prompt = 'write a dreamy lo-fi beat';
+  let messageId = '';
+  await act(async () => {
+    const accepted = await page().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base, snapshot: base, turnId, serviceRun: true, signal: new AbortController().signal,
+    });
+    expect(accepted.isFirstUserMessage).toBe(true);
+    messageId = accepted.id;
+  });
+  const ref = { sessionId: id, messageId, turnId };
+  await act(async () => { page().setMessageFindings(ref, { replyLanguage: 'en' }); });
+  expect(page().currentSession?.title).toBe(prompt);
+
+  // AI title arrives and syncs while the Codex service turn is still composing.
+  let renamePromise!: Promise<Session | undefined>;
+  await act(async () => {
+    renamePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Dreamy Lo-Fi', 'en');
+  });
+  const renamed = await renamePromise;
+  await act(async () => { await page().flushCloudSaves(id); });
+  expect(renamed?.title).toBe('Dreamy Lo-Fi');
+  expect(remote.get(id)?.title).toBe('Dreamy Lo-Fi');
+
+  // The active turn's candidate check, commit, verification, receipt, and final checkpoint all succeed.
+  expect(await page().checkCodexBase(ref)).toBe(true);
+  let commitPromise!: Promise<string | null>;
+  await act(async () => {
+    commitPromise = page().commitAgentRevision({
+      ref, beforeCode: 'A', expectedCode: 'A', code: 'B', inputMode: 'normal', suggestions: [], summary: 'pending',
+    }, () => true);
+  });
+  expect(await commitPromise).toBe('rev-' + turnId);
+  await page().flushLocalWrites(id);
+  expect(await page().verifyCodexRevision(ref, 'rev-' + turnId, 'B', 'A')).toBe(true);
+  await act(async () => {
+    page().updateAgentReceipt(id, 'rev-' + turnId, 'played', 'done');
+  });
+  let checkpoint!: Promise<void>;
+  await act(async () => { checkpoint = page().checkpointSession(id); });
+  await act(async () => { await checkpoint; await page().flushCloudSaves(id); });
+
+  const stored = await getSession(id, ownerKey);
+  expect(page().hasSession(id, turnId)).toBe(true);
+  expect(page().currentSession).toMatchObject({ title: 'Dreamy Lo-Fi', code: 'B' });
+  expect(stored).toMatchObject({ title: 'Dreamy Lo-Fi', code: 'B' });
+  expect(stored?.revisions).toHaveLength(1);
+  expect(remote.get(id)).toMatchObject({ title: 'Dreamy Lo-Fi', code: 'B' });
+  expect(remote.get(id)?.revisions).toHaveLength(1);
+});
+
+it('preserves both the AI title and committed revision when title write races with guarded commitAgentRevision', async () => {
+  const id = crypto.randomUUID();
+  await putSession({ id, title: '新会话', code: 'A', messages: [], createdAt: 1, updatedAt: 1 }, ownerKey);
+  const remote = new Map<string, Session>();
+  const cloud = { saveSession: vi.fn(async (s: Session) => { remote.set(s.id, s); }), deleteSession: vi.fn() };
+  const page = await tab(id, undefined, cloud);
+  const base = page().currentSession!;
+  const turnId = 'race-turn';
+  const prompt = 'write a jazz waltz';
+  let messageId = '';
+  await act(async () => {
+    messageId = (await page().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base, snapshot: base, turnId, serviceRun: true, signal: new AbortController().signal,
+    })).id;
+  });
+  const ref = { sessionId: id, messageId, turnId };
+  await act(async () => { page().setMessageFindings(ref, { replyLanguage: 'en' }); });
+  await page().flushLocalWrites(id);
+
+  // Trigger renameSessionForFirstMessage right while commitAgentRevision is writing to IDB.
+  let titlePromise!: Promise<Session | undefined>;
+  const put = IDBObjectStore.prototype.put;
+  const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (this: IDBObjectStore, value, key) {
+    titlePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Jazz Waltz', 'en');
+    return put.call(this, value, key);
+  });
+  let commitPromise!: Promise<string | null>;
+  try {
+    await act(async () => {
+      commitPromise = page().commitAgentRevision({
+        ref, beforeCode: 'A', expectedCode: 'A', code: 'B', inputMode: 'normal', suggestions: [], summary: 'pending',
+      }, () => true);
+    });
+    expect(await commitPromise).toBe('rev-' + turnId);
+    await act(async () => {});
+    await titlePromise;
+    await act(async () => {
+      await page().flushLocalWrites(id);
+      await page().flushCloudSaves(id);
+    });
+    expect(spy).toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+  }
+
+  expect(await page().verifyCodexRevision(ref, 'rev-' + turnId, 'B', 'A')).toBe(true);
+  expect(page().hasSession(id, turnId)).toBe(true);
+  const stored = await getSession(id, ownerKey);
+  expect(page().currentSession).toMatchObject({ title: 'Jazz Waltz', code: 'B' });
+  expect(stored).toMatchObject({ title: 'Jazz Waltz', code: 'B' });
+  expect(stored?.revisions).toHaveLength(1);
+  expect(remote.get(id)).toMatchObject({ title: 'Jazz Waltz', code: 'B' });
+  expect(remote.get(id)?.revisions).toHaveLength(1);
+});
+
+it('guards manual renames, session switches, deletions, and cross-tab conflicts during Codex AI naming', async () => {
+  const firstId = crypto.randomUUID();
+  const secondId = crypto.randomUUID();
+  await putSession({ id: firstId, title: '新会话', code: 'A', messages: [], createdAt: 1, updatedAt: 1 }, ownerKey);
+  await putSession({ id: secondId, title: 'Other Song', code: 'X', messages: [], createdAt: 2, updatedAt: 2 }, ownerKey);
+  const cloudA = { saveSession: vi.fn(async (_s: Session) => {}), deleteSession: vi.fn() };
+  const cloudB = { saveSession: vi.fn(async (_s: Session) => {}), deleteSession: vi.fn() };
+  const pageA = await tab(firstId, undefined, cloudA);
+  const prompt = 'ambient synth pad';
+  let messageId = '';
+  await act(async () => {
+    messageId = (await pageA().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base: pageA().currentSession!, snapshot: pageA().currentSession!, turnId: 't1', serviceRun: true,
+      signal: new AbortController().signal,
+    })).id;
+  });
+  const ref = { sessionId: firstId, messageId, turnId: 't1' };
+  await act(async () => { pageA().setMessageFindings(ref, { replyLanguage: 'en' }); });
+  await pageA().flushLocalWrites(firstId);
+
+  // 1) Switch to secondId: AI title still targets firstId only, never secondId.
+  await act(async () => { pageA().switchTo(secondId); });
+  expect(pageA().currentId).toBe(secondId);
+  let switchRename!: Promise<Session | undefined>;
+  await act(async () => {
+    switchRename = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, prompt, 'Ambient Pad', 'en');
+  });
+  await switchRename;
+  await pageA().flushLocalWrites(firstId);
+  expect(pageA().sessions.find(s => s.id === firstId)?.title).toBe('Ambient Pad');
+  expect(pageA().sessions.find(s => s.id === secondId)?.title).toBe('Other Song');
+
+  // 2) Manual rename (even back to exact fallback) blocks subsequent AI rename.
+  const thirdId = crypto.randomUUID();
+  await putSession({ id: thirdId, title: '新会话', code: 'A', messages: [], createdAt: 3, updatedAt: 3 }, ownerKey);
+  const pageManual = await tab(thirdId, undefined, cloudA);
+  let thirdMsgId = '';
+  await act(async () => {
+    thirdMsgId = (await pageManual().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base: pageManual().currentSession!, snapshot: pageManual().currentSession!, turnId: 't3', serviceRun: true,
+      signal: new AbortController().signal,
+    })).id;
+  });
+  await act(async () => { pageManual().setMessageFindings({ sessionId: thirdId, messageId: thirdMsgId, turnId: 't3' }, { replyLanguage: 'en' }); });
+  let manual1!: Promise<void>;
+  let manual2!: Promise<void>;
+  let ignored!: Promise<Session | undefined>;
+  await act(async () => {
+    manual1 = pageManual().renameSession(thirdId, 'My Hand Title');
+    manual2 = pageManual().renameSession(thirdId, prompt);
+    ignored = pageManual().renameSessionForFirstMessage(thirdId, thirdMsgId, prompt, prompt, 'AI Title', 'en');
+  });
+  await manual1;
+  await manual2;
+  expect(await ignored).toBeUndefined();
+  expect(pageManual().currentSession?.title).toBe(prompt);
+
+  // 3) Cross-tab conflict: Tab B edits conflictId; Tab A's late AI rename on a stale generation must not overwrite Tab B in IDB or Cloud.
+  const conflictId = crypto.randomUUID();
+  await putSession({ id: conflictId, title: '新会话', code: 'A', messages: [], createdAt: 4, updatedAt: 4 }, ownerKey);
+  const tab1 = await tab(conflictId, undefined, cloudA);
+  let conflictMsgId = '';
+  await act(async () => {
+    conflictMsgId = (await tab1().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base: tab1().currentSession!, snapshot: tab1().currentSession!, turnId: 't4', serviceRun: true,
+      signal: new AbortController().signal,
+    })).id;
+  });
+  await act(async () => { tab1().setMessageFindings({ sessionId: conflictId, messageId: conflictMsgId, turnId: 't4' }, { replyLanguage: 'en' }); });
+  await tab1().flushLocalWrites(conflictId);
+
+  const tab2 = await tab(conflictId, undefined, cloudB);
+  await act(async () => { void tab2().setManualCode('TAB2_CODE', conflictId); });
+  await tab2().flushLocalWrites(conflictId);
+
+  cloudA.saveSession.mockClear();
+  let staleRename!: Promise<Session | undefined>;
+  await act(async () => {
+    staleRename = tab1().renameSessionForFirstMessage(conflictId, conflictMsgId, prompt, prompt, 'Stale Title', 'en');
+  });
+  await staleRename;
+  await act(async () => {
+    await expect(tab1().flushCloudSaves(conflictId)).rejects.toThrow();
+  });
+  expect((await getSession(conflictId, ownerKey))?.code).toBe('TAB2_CODE');
+  expect((await getSession(conflictId, ownerKey))?.title).toBe(prompt);
+  expect(cloudA.saveSession.mock.calls.filter(([s]) => s.id === conflictId)).toEqual([]);
+
+  // 4) Deleting a session makes late renameSessionForFirstMessage a clean no-op.
+  await act(async () => { pageA().deleteSession(firstId); });
+  let missing!: Promise<Session | undefined>;
+  await act(async () => {
+    missing = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, 'Ambient Pad', 'Late', 'en');
+  });
+  expect(await missing).toBeUndefined();
+});

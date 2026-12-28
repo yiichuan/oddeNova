@@ -1220,6 +1220,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
           // this tab's own queued progress/receipt writes can follow it.
           const expected = codexBases.get(id);
           if (expected?.localTurnId !== localTurnId || replacing.conflictedTurns.get(id) === localTurnId) return false;
+          // Never let a pre-commit snapshot (such as an async title or progress
+          // write queued before commitAgentRevision committed) regress this turn.
+          if ((session.revisions?.length ?? 0) < (expected.revisions?.length ?? 0)
+            || (session.pendingAgentMessageId && !expected.pendingAgentMessageId)) return false;
           if (stored && sameTurnBase(stored, expected)) return true;
           replacing.conflictedTurns.set(id, localTurnId);
           return false;
@@ -1363,9 +1367,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const flushCloudSaves = useCallback(async (sessionId?: string): Promise<void> => {
-    if (options.codex) await localWrites.flush(sessionId);
+    if (options.codex) {
+      const barrier = sessionId ? writeBarriers.get(sessionId) : undefined;
+      if (barrier) await barrier;
+      await localWrites.flush(sessionId);
+    }
     await sessionCloudSync?.flush(sessionId);
-  }, [sessionCloudSync, options.codex, localWrites]);
+  }, [sessionCloudSync, options.codex, localWrites, writeBarriers]);
 
   const holdsSnapshot = useCallback((base: Session) =>
     activeBarriers.current === writeBarriers && sessionsRef.current.includes(base), [writeBarriers]);
@@ -1840,31 +1848,65 @@ export function useSessions(options: UseSessionsOptions = {}) {
     if (guarded) {
       // The claim can expire, or a different tab can win, after the last
       // read. Do not publish an adoption until the guarded write commits.
-      await localWrites.flush(ref.sessionId);
-      const base = sessionsRef.current.find(s => s.id === ref.sessionId);
-      const updated = prepare(base);
-      if (!base || !updated) return null;
-      let committed = false;
-      await dbPutSession(updated, ownerKey, undefined, stored => {
-        if (ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers
-          || replacing.ids.has(base.id) || writeBarriers.has(base.id) || !canCommit()
-          || replacing.conflictedTurns.get(base.id) === ref.turnId) return false;
-        if (stored && sameTurnBase(stored, base) && stored.pendingAgentMessageId === ref.messageId) return true;
-        replacing.conflictedTurns.set(base.id, ref.turnId);
-        return false;
-      }, () => {
-        committed = true;
-        codexBases.set(base.id, updated);
-      });
-      if (!committed) return null;
-      if (ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers) {
-        const publish = (items: Session[]) => items.map(item => sameTurnBase(item, base) ? updated : item);
-        sessionsRef.current = publish(sessionsRef.current);
-        setSessions(publish);
-        rememberAnalyticsMessage(base.id, messageId, ref.turnId);
-        sessionCloudSync?.noteLocal(updated);
+      if (writeBarriers.has(ref.sessionId)) return null;
+      const earlier = localWrites.flush(ref.sessionId);
+      let release!: () => void;
+      const barrier = new Promise<void>(resolve => { release = resolve; });
+      writeBarriers.set(ref.sessionId, barrier);
+      try {
+        await earlier;
+        const base = sessionsRef.current.find(s => s.id === ref.sessionId);
+        const updated = prepare(base);
+        if (!base || !updated) return null;
+        let committedSession = updated;
+        let committed = false;
+        await dbPutSession(updated, ownerKey, undefined, stored => {
+          if (ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers
+            || replacing.ids.has(base.id) || writeBarriers.get(base.id) !== barrier || !canCommit()
+            || replacing.conflictedTurns.get(base.id) === ref.turnId) return false;
+          if (stored && sameTurnBase(stored, base) && stored.pendingAgentMessageId === ref.messageId) {
+            committedSession = {
+              ...updated,
+              ...(stored.title !== base.title && { title: stored.title }),
+              ...(stored.favoritedAt !== base.favoritedAt && { favoritedAt: stored.favoritedAt }),
+            };
+            return committedSession;
+          }
+          replacing.conflictedTurns.set(base.id, ref.turnId);
+          return false;
+        }, () => {
+          committed = true;
+          codexBases.set(base.id, committedSession);
+        });
+        if (!committed) return null;
+        if (ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers) {
+          const merge = (item: Session): Session => {
+            if (!sameTurnBase(item, base)) return item;
+            return {
+              ...committedSession,
+              ...((item.title !== base.title || manuallyNamed.current.has(base.id)) && item.title !== committedSession.title
+                ? { title: item.title } : {}),
+              ...(item.favoritedAt !== base.favoritedAt && item.favoritedAt !== committedSession.favoritedAt
+                ? { favoritedAt: item.favoritedAt } : {}),
+            };
+          };
+          sessionsRef.current = sessionsRef.current.map(merge);
+          setSessions(previous => previous.map(item => {
+            const merged = merge(item);
+            if (sameTurnBase(item, base) && (merged.title !== committedSession.title || merged.favoritedAt !== committedSession.favoritedAt)) {
+              persistLocalSession(merged);
+              sessionCloudSync?.noteLocal(merged);
+            }
+            return merged;
+          }));
+          rememberAnalyticsMessage(base.id, messageId, ref.turnId);
+          sessionCloudSync?.noteLocal(committedSession);
+        }
+        return revisionId;
+      } finally {
+        if (writeBarriers.get(ref.sessionId) === barrier) writeBarriers.delete(ref.sessionId);
+        release();
       }
-      return revisionId;
     }
     return new Promise<string | null>(resolve => {
       setSessions(previous => {
@@ -1880,7 +1922,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         return previous.map(candidate => candidate === session ? updated : candidate);
       });
     });
-  }, [ownerKey, persistSession, replacing, codexBases, localWrites, writeBarriers, sessionCloudSync]);
+  }, [ownerKey, persistLocalSession, persistSession, replacing, codexBases, localWrites, writeBarriers, sessionCloudSync]);
 
   // Throttled writes are best effort. Only an owner-scoped read-back can
   // establish that a service-run revision is durable on this device.
@@ -2213,8 +2255,19 @@ export function useSessions(options: UseSessionsOptions = {}) {
       nextTitle: string,
       expectedLanguage: string,
     ): Promise<Session | undefined> => {
-      const rollback = replacing.rollbacks.get(sessionId);
-      if (rollback && await rollback) return;
+      while (true) {
+        const rollback = replacing.rollbacks.get(sessionId);
+        if (rollback) {
+          if (await rollback) return;
+          continue;
+        }
+        const barrier = writeBarriers.get(sessionId);
+        if (barrier) {
+          await barrier;
+          continue;
+        }
+        break;
+      }
       return new Promise<Session | undefined>((resolve) => {
         setSessions((previous) => {
           let updatedSession: Session | undefined;

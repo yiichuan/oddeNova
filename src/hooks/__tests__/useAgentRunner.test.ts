@@ -952,6 +952,39 @@ describe('local Codex Agent turns', () => {
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('音乐', 'S1', expect.anything());
   });
 
+  it('triggers first-message naming once in the resolved language on the Codex compatible path', async () => {
+    const title = vi.fn();
+    const saveFindings = vi.fn();
+    let firstTurn = true;
+    const router = makeRouter({
+      saveFindings,
+      run: vi.fn(async request => {
+        request.onReplyLanguage?.('en');
+        request.onReplyLanguage?.('zh');
+        return { kind: 'reply', route: 'reply', text: 'Sure thing.', replyLanguage: 'en' } as const;
+      }),
+    });
+    const deps = makeDeps({
+      codex: true,
+      router,
+      acceptTurn: vi.fn(async (_text, _options, request) => {
+        const isFirstUserMessage = firstTurn && !request.retryId;
+        firstTurn = false;
+        return { id: request.retryId ?? 'first-codex', isFirstUserMessage };
+      }),
+    });
+
+    await runAgentTurn(makeInput({ text: 'warm lo-fi chords', onFirstUserMessage: title }), deps);
+    expect(title).toHaveBeenCalledOnce();
+    expect(title).toHaveBeenCalledWith('first-codex', 'en');
+    expect(saveFindings).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'first-codex' }), { replyLanguage: 'en' });
+
+    // Retry and subsequent turns must not re-trigger first-message naming.
+    await runAgentTurn(makeInput({ text: 'warm lo-fi chords', skipAddMessage: true, messageId: 'first-codex', entryPoint: 'retry', onFirstUserMessage: title }), deps);
+    await runAgentTurn(makeInput({ text: 'add drums', onFirstUserMessage: title }), deps);
+    expect(title).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['edit', ['turn', 'cancel']],
     ['reject', ['turn', 'accept', 'rewind']],

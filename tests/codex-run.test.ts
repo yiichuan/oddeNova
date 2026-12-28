@@ -61,7 +61,7 @@ type Settings = {
   cloud?: boolean; deepSeek?: boolean; legacy?: boolean; failPlayback?: boolean; saveUnknown?: boolean; drop?: string;
   afterClaim?: () => Promise<void>;
   relayMs?: number; reject?: number; accepted?: boolean; afterExpiry?: () => Promise<void>; deliveryFailure?: boolean; timeout?: number; pauseProgress?: boolean; read?: 'piece' | 'image' | 'web' | 'take' | 'report';
-  edit?: () => string; beforeCandidate?: () => void; onConfirm?: () => void; beforeWrite?: () => void; onDelivery?: () => void;
+  edit?: () => string; beforeCandidate?: () => void; onConfirm?: () => void; beforeWrite?: () => void; onDecision?: () => void; onDelivery?: () => void; decisionLanguage?: string;
 };
 
 // The external models and the Sandbox allocation are the only remote dependencies.
@@ -141,7 +141,12 @@ async function harness(settings: Settings = {}) {
           if (tool === 'readHumming') expect((await wake.read!(tool, args, signal)).text).toBe(read.text);
         }
       }
-      return JSON.stringify(scenarios.find(s => query.message.startsWith(s.text))!.decision);
+      settings.onDecision?.();
+      const base = scenarios.find(s => query.message.startsWith(s.text))!.decision;
+      if (settings.decisionLanguage && 'arguments' in base) {
+        return JSON.stringify({ ...base, arguments: { ...base.arguments, replyLanguage: settings.decisionLanguage } });
+      }
+      return JSON.stringify(base);
     }
     if (wake.phase === 'progress') {
       if (settings.pauseProgress) { await once(signal, 'abort'); signal.throwIfAborted(); }
@@ -406,16 +411,45 @@ describe('Codex service-owned rounds', () => {
     expect(h.native).toHaveLength(1);
   });
 
-  it('does not publish a late answer, title or suggestions after the turn is replaced', async () => {
+  it('does not publish a late answer or suggestions after the turn is replaced during delivery', async () => {
     const settings: Settings = {};
     const h = await studio(settings);
     settings.onDelivery = h.changes.account;
     await h.execute();
-    expect(h.title).not.toHaveBeenCalled();
+    // Language resolved during decision while the turn was still owned.
+    expect(h.title).toHaveBeenCalledOnce();
+    expect(h.title).toHaveBeenCalledWith('m', 'zh');
     expect(h.deps.setCommitSuggestions).not.toHaveBeenCalled();
     expect(h.deps.router.updateReceipt).toHaveBeenCalledOnce();
     expect(JSON.stringify(vi.mocked(h.deps.router.updateReceipt).mock.calls)).not.toContain('late answer');
     expect(h.deps.play).toHaveBeenCalledOnce();
+  });
+
+  it('names the first Codex service turn in its resolved replyLanguage, skips later turns, and suppresses naming when replaced before language arrives', async () => {
+    const h = await studio({ decisionLanguage: 'en' });
+    let seenBeforeCandidate = false;
+    await h.execute();
+    expect(h.title).toHaveBeenCalledOnce();
+    expect(h.title).toHaveBeenCalledWith('m', 'en');
+    // A second turn in the same session must not re-trigger first-message naming.
+    await h.execute(scenarios[0]);
+    expect(h.title).toHaveBeenCalledOnce();
+
+    // Verify language triggers title generation as soon as the language frame arrives (before candidate).
+    const earlySettings: Settings = {
+      beforeCandidate: () => { seenBeforeCandidate = early.title.mock.calls.length === 1; },
+    };
+    const early = await studio(earlySettings);
+    await early.execute();
+    expect(seenBeforeCandidate).toBe(true);
+    expect(early.title).toHaveBeenCalledWith('m', 'zh');
+
+    // If the turn is replaced before language resolves, title naming must not fire.
+    const replacedSettings: Settings = {};
+    const replaced = await studio(replacedSettings);
+    replacedSettings.onDecision = replaced.changes.account;
+    await replaced.execute();
+    expect(replaced.title).not.toHaveBeenCalled();
   });
 
   it.each([scenarios[0], scenarios[2], scenarios[4]])('keeps the cloud $text branch free of writes and playback', async scenario => {

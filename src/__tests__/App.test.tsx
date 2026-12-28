@@ -865,6 +865,82 @@ describe('App session sync boundaries', () => {
       .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'en');
   });
 
+  it('generates and syncs the first-message title in Codex mode without retargeting on a session switch', async () => {
+    const mode = vi.spyOn(codexMode, 'isCodexMode').mockReturnValue(true);
+    try {
+      mocks.auth.user = { id: 'admin-1', email: 'admin@example.com' };
+      mocks.isMobile = false;
+      const first = { ...mocks.session, id: 's-1', title: t('newSessionTitle') };
+      mocks.sessions.currentId = first.id;
+      mocks.sessions.currentSession = first;
+      mocks.sessions.sessions = [first];
+      mocks.generateConversationTitle.mockResolvedValueOnce('Midnight Lo-Fi');
+      mocks.sessions.renameSessionForFirstMessage.mockResolvedValueOnce({
+        ...first,
+        title: 'Midnight Lo-Fi',
+        updatedAt: 42,
+      });
+      await renderApp();
+      await act(async () => {
+        await (mocks.sidebarProps!.onSendText as (text: string, entry: string) => Promise<unknown>)('make a midnight lo-fi beat', 'text');
+      });
+      const turn = mocks.runAgent.mock.calls[0][0];
+      expect(turn.onFirstUserMessage).toBeTypeOf('function');
+      expect(mocks.generateConversationTitle).not.toHaveBeenCalled();
+      const second = { ...mocks.session, id: 's-2', title: 'Other' };
+      mocks.sessions.currentId = second.id;
+      mocks.sessions.currentSession = second;
+      mocks.sessions.sessions = [first, second];
+      await renderApp();
+      await act(async () => {
+        turn.onFirstUserMessage!('first', 'en');
+        turn.onFirstUserMessage!('first', 'zh');
+      });
+      await vi.waitFor(() => {
+        expect(mocks.cloudLibrary.refreshSearches).toHaveBeenCalledOnce();
+      });
+      expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
+      expect(mocks.generateConversationTitle).toHaveBeenCalledWith('make a midnight lo-fi beat', 'en');
+      expect(mocks.sessions.renameSessionForFirstMessage).toHaveBeenCalledWith(
+        's-1', 'first', 'make a midnight lo-fi beat', 'make a midnight lo-fi beat', 'Midnight Lo-Fi', 'en',
+      );
+      expect(mocks.cloudLibrary.upsertHistorySummary).toHaveBeenCalledWith(
+        { id: 's-1', title: 'Midnight Lo-Fi', updatedAt: 42 }, 0,
+      );
+      expect(mocks.sessions.flushCloudSaves).toHaveBeenCalledWith('s-1');
+    } finally {
+      mode.mockRestore();
+    }
+  });
+
+  it('silently keeps the fallback title when Codex title generation fails', async () => {
+    const mode = vi.spyOn(codexMode, 'isCodexMode').mockReturnValue(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mocks.isMobile = false;
+      const first = { ...mocks.session, id: 's-1', title: t('newSessionTitle') };
+      mocks.sessions.currentId = first.id;
+      mocks.sessions.currentSession = first;
+      mocks.sessions.sessions = [first];
+      mocks.generateConversationTitle.mockRejectedValueOnce(new Error('timeout'));
+      await renderApp();
+      await act(async () => {
+        await (mocks.sidebarProps!.onSendText as (text: string, entry: string) => Promise<unknown>)('rainy piano sketch', 'text');
+      });
+      const turn = mocks.runAgent.mock.calls[0][0];
+      await act(async () => {
+        turn.onFirstUserMessage!('first', 'en');
+      });
+      expect(mocks.generateConversationTitle).toHaveBeenCalledWith('rainy piano sketch', 'en');
+      expect(mocks.sessions.renameSessionForFirstMessage).not.toHaveBeenCalled();
+      expect(mocks.sessions.flushCloudSaves).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith('[sessions] failed to generate conversation title', expect.any(Error));
+    } finally {
+      warn.mockRestore();
+      mode.mockRestore();
+    }
+  });
+
   it.each([
     ['development', false, true],
     ['development', true, true],

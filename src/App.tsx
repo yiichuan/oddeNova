@@ -1344,7 +1344,6 @@ export default function App() {
       const sessionBeforeMessage = sessions.sessions.find((session) => session.id === sessionId);
       const shouldGenerateTitle = Boolean(
         sessionId
-        && !codexMode
         && !options?.skipAddMessage
         && !isDemoMode()
         && text.trim()

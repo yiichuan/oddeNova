@@ -475,7 +475,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     router.saveFindings?.(ref, { replyLanguage: language });
     // The first turn can still be running in the background. Its title
     // belongs to that session even if the visible composer has changed.
-    if (!useService && insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
+    if (insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
   };
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
