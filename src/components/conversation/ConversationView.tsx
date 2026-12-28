@@ -686,13 +686,17 @@ export default function ConversationView({
   const turnId = sessionMessages.findLast(message => message.role === 'user')?.id;
   const incomingReplyComplete = liveRouterProgress?.replyComplete;
   const attemptId = liveRouterProgress?.turnId;
+  const attemptSeq = liveRouterProgress?.attemptSeq;
+  const uiLanguage = liveRouterProgress?.uiLanguage;
+  const systemPhase = liveRouterProgress?.systemPhase;
   const replyLanguage = liveRouterProgress?.replyLanguage;
   const incomingStage = liveRouterProgress?.stage;
   const incomingOperation = liveRouterProgress?.operation;
   const stream = useMemo(() => ({
     messages: sessionMessages, reply: incomingReply, replyComplete: incomingReplyComplete,
-    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId, replyLanguage,
-  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId, replyLanguage]);
+    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId, attemptSeq,
+    uiLanguage, systemPhase, replyLanguage,
+  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId, attemptSeq, uiLanguage, systemPhase, replyLanguage]);
   const routedStream = Boolean(liveRouterProgress || sessionMessages.at(-1)?.routerProgress);
   const batch = useStreamBatch(stream, agentLoading && routedStream && !isVideoMode, turnId, revealUntil);
   const { isLoading, reply: liveReply } = batch;
@@ -1592,7 +1596,10 @@ export default function ConversationView({
   const isSearchingSamples = liveStatus?.toolName === 'searchSamples';
   const language = progress.replyLanguage;
   const statusText = (
-    <SoftBlurText key={JSON.stringify([batch.attemptId ?? turnId, language])} text={liveStatusLabel(progress, liveStatus)} />
+    <SoftBlurText
+      key={JSON.stringify([batch.attemptId ?? turnId, progress.attemptSeq ?? 1, language])}
+      text={liveStatusLabel(progress, liveStatus)}
+    />
   );
   const routerProcess = useMemo(
     () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),

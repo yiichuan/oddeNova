@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createAgentTurnDeps, runAgentTurn } from '../useAgentRunner';
 import type { AgentTurnDeps, AgentTurnInput, UseAgentRunnerConfig } from '../useAgentRunner';
+import type { LiveRouterProgress } from '../../agent/progress';
 import type { RunAgentResult, ConversationTurn } from '../../services/llm';
+import { liveStatusLabel } from '../../components/conversation/router-progress-display';
 import { setLanguagePreference } from '../../lib/language-preferences';
 import { t } from '../../lib/i18n';
 import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
@@ -858,5 +860,180 @@ describe('local acceptance and completion', () => {
     expect(deps.router.commit).toHaveBeenCalledOnce();
     expect(deps.play).not.toHaveBeenCalled();
     expect(deps.router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'not_attempted', expect.any(String));
+  });
+});
+
+describe('temporary system status lifecycle and turn isolation', () => {
+  function harness(uiLanguage: 'zh' | 'en' = 'zh') {
+    const liveBySession = new Map<string, LiveRouterProgress>();
+    const controllers = new Map<string, AbortController>();
+    let loading = new Set<string>();
+    const sessions = {
+      currentId: 'S1',
+      currentSession: { id: 'S1', title: 'Song', messages: [], code: '', createdAt: 0, updatedAt: 0 },
+      updateLiveRouterProgress: (id: string, update?: (current: LiveRouterProgress) => LiveRouterProgress) => {
+        if (!update) {
+          liveBySession.delete(id);
+          return;
+        }
+        const had = liveBySession.has(id);
+        const current = liveBySession.get(id) ?? {};
+        const next = update(current);
+        if (!had && next === current) return;
+        liveBySession.set(id, next);
+      },
+      setMessageFindings: vi.fn(),
+      commitAgentRevision: vi.fn(async () => 'rev-1'),
+      updateAgentReceipt: vi.fn(),
+      flushLocalWrites: vi.fn(async () => undefined),
+      acceptTurn: vi.fn(async (_text, _options, req) => ({ id: req.retryId ?? 'msg-1', isFirstUserMessage: true })),
+      finalizeLastAssistantMessage: vi.fn(),
+      checkpointSession: vi.fn(async () => undefined),
+      publishRevisionSuggestions: vi.fn(),
+      hasSession: () => true,
+    } as unknown as UseAgentRunnerConfig['sessions'];
+    const strudel = {
+      code: '',
+      engineStatus: 'ready' as const,
+      play: vi.fn(async () => true),
+      setCode: vi.fn(),
+    } as unknown as UseAgentRunnerConfig['strudel'];
+    const cancelSpy = vi.fn();
+    const deps = createAgentTurnDeps({
+      strudel,
+      sessions,
+      abortControllersRef: { current: controllers },
+      currentIdRef: { current: 'S1' },
+      setLoadingSessions: updater => {
+        loading = typeof updater === 'function' ? updater(loading) : updater;
+      },
+      setCommitSuggestions: vi.fn(),
+      makeProgressHandler: (sessionId, canPublish, turnId) => {
+        const fn = ((event) => {
+          if (canPublish && !canPublish()) return;
+          if (event.kind === 'router_stage') {
+            sessions.updateLiveRouterProgress(sessionId, current =>
+              turnId && current.turnId !== turnId ? current : {
+                ...current,
+                ...(event.stage === 'routing' ? { systemPhase: 'processing' as const } : {}),
+                stage: event.stage,
+                operation: undefined,
+              });
+          }
+        }) as ReturnType<UseAgentRunnerConfig['makeProgressHandler']>;
+        fn.cancel = cancelSpy;
+        return fn;
+      },
+    });
+    deps.getModelConfig = () => ({ provider: 'p', model: 'm' });
+    return { deps, sessions, liveBySession, controllers, cancelSpy, uiLanguage };
+  }
+
+  it('transitions submitting -> processing -> preview -> final and cleans up timers on finish', async () => {
+    setLanguagePreference('en');
+    try {
+      const { deps, liveBySession, cancelSpy } = harness('en');
+      let releaseAccept!: () => void;
+      const acceptGate = new Promise<void>(resolve => { releaseAccept = resolve; });
+      deps.acceptTurn = vi.fn(async () => {
+        await acceptGate;
+        return { id: 'first', isFirstUserMessage: true };
+      });
+      const labels: string[] = [];
+      const title = vi.fn();
+      deps.router.run = vi.fn(async request => {
+        // Accepted locally before routing stage even emits: already in processing phase.
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        // Invalid preview tag is ignored, keeping UI temporary status.
+        request.onLanguagePreview?.('xx');
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        // Valid preview immediately switches live indicator to turn language without naming session.
+        request.onLanguagePreview?.('zh');
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        expect(title).not.toHaveBeenCalled();
+        // Internal retry withdraws preview and bumps attemptSeq, falling back to submission uiLanguage.
+        request.onLanguagePreview?.(null);
+        request.onProgress?.({ kind: 'request_retry' });
+        expect(liveBySession.get('S1')?.attemptSeq).toBe(2);
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        // Final decision overrides and authorizes title + findings.
+        request.onReplyLanguage?.('ja');
+        labels.push(liveStatusLabel(liveBySession.get('S1')!));
+        // Session retry after final language does not clear locked replyLanguage.
+        request.onProgress?.({ kind: 'request_retry' });
+        expect(liveBySession.get('S1')?.replyLanguage).toBe('ja');
+        return { kind: 'reply', route: 'reply', text: '了解です', replyLanguage: 'ja' } as const;
+      });
+
+      const pending = runAgentTurn(makeInput({ onFirstUserMessage: title }), deps);
+      // Immediately upon click, before acceptTurn resolves: shows Sending…
+      expect(liveBySession.get('S1')).toMatchObject({
+        attemptSeq: 1, uiLanguage: 'en', systemPhase: 'submitting', replyLanguage: null,
+      });
+      expect(liveStatusLabel(liveBySession.get('S1')!)).toBe('Sending…');
+      // Changing UI preference mid-turn must not alter the frozen submission uiLanguage.
+      setLanguagePreference('zh');
+      releaseAccept();
+      await pending;
+
+      expect(labels).toEqual([
+        'Processing your request…',
+        'Processing your request…',
+        'Processing your request…',
+        '正在理解…',
+        'Processing your request…',
+        '内容を確認中…',
+      ]);
+      expect(title).toHaveBeenCalledWith('first', 'ja');
+      expect(cancelSpy).toHaveBeenCalledOnce();
+      expect(liveBySession.has('S1')).toBe(false);
+    } finally {
+      setLanguagePreference('system');
+    }
+  });
+
+  it('clears temporary state on abort and rejects late callbacks from a superseded turn', async () => {
+    setLanguagePreference('zh');
+    try {
+      const { deps, liveBySession, controllers, cancelSpy } = harness('zh');
+      let staleRequest!: Parameters<AgentTurnDeps['router']['run']>[0];
+      let resolveFirst!: (value: Awaited<ReturnType<AgentTurnDeps['router']['run']>>) => void;
+      deps.router.run = vi.fn()
+        .mockImplementationOnce((request) => {
+          staleRequest = request;
+          request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
+          return new Promise(resolve => { resolveFirst = resolve; });
+        })
+        .mockImplementationOnce(async (request) => {
+          request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
+          // Late events from turn 1 must never contaminate turn 2.
+          staleRequest.onLanguagePreview?.('fr');
+          staleRequest.onReplyLanguage?.('fr');
+          staleRequest.onProgress?.({ kind: 'router_stage', stage: 'search' });
+          expect(liveBySession.get('S1')).toMatchObject({
+            uiLanguage: 'zh', systemPhase: 'processing', stage: 'routing', replyLanguage: null,
+          });
+          expect(liveStatusLabel(liveBySession.get('S1')!)).toBe('正在处理请求…');
+          return { kind: 'reply', route: 'reply', text: '好了', replyLanguage: 'zh' } as const;
+        });
+
+      const first = runAgentTurn(makeInput({ text: '第一轮' }), deps);
+      await vi.waitFor(() => expect(staleRequest).toBeDefined());
+      // Start turn 2 on same session (supersedes turn 1).
+      const second = runAgentTurn(makeInput({ text: '第二轮' }), deps);
+      await second;
+      expect(liveBySession.has('S1')).toBe(false);
+      // Late resolution + callbacks after turn 2 ended must not resurrect live state.
+      staleRequest.onLanguagePreview?.('en');
+      resolveFirst({ kind: 'reply', route: 'reply', text: 'late', replyLanguage: 'en' });
+      await first;
+      expect(liveBySession.has('S1')).toBe(false);
+      expect(controllers.size).toBe(0);
+      expect(cancelSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      setLanguagePreference('system');
+    }
   });
 });

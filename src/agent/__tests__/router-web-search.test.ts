@@ -102,6 +102,65 @@ describe('Router prompt language', () => {
     }
   });
 
+  it('ignores headers outside the 96-char window, unclosed headers, and invalid language tags until final decision', async () => {
+    const preview = vi.fn();
+    const cases: Array<() => LLMCaller> = [
+      // Beyond 96-character window before newline closes the header.
+      () => ({ async chatWithTools(_m, _t, text) {
+        text?.(' '.repeat(92) + 'replyLanguage: zh\nHello');
+        return { content: 'replyLanguage: zh\nHello', toolCalls: [] };
+      } }),
+      // Unclosed header (no trailing newline) and unclosed tool argument.
+      () => ({ async chatWithTools(_m, _t, text, _r, _s, _e, _l, tool) {
+        text?.('replyLanguage: zh');
+        tool?.('executeSession', '{"replyLanguage":"zh');
+        return { content: null, toolCalls: [{ id: 't1', name: 'executeSession',
+          arguments: '{"instruction":"Add bass","needsSynthesis":false,"replyLanguage":"en"}' }] };
+      } }),
+      // Invalid language tags in header and tool arguments.
+      () => ({ async chatWithTools(_m, _t, text, _r, _s, _e, _l, tool) {
+        text?.('replyLanguage: xx\n');
+        tool?.('executeSession', '{"replyLanguage":"und",');
+        return { content: 'replyLanguage: ja\nはい', toolCalls: [] };
+      } }),
+    ];
+    const expected = ['zh', 'en', 'ja'];
+    for (const [index, makeLlm] of cases.entries()) {
+      preview.mockClear();
+      const decision = await routeConversation(makeLlm(), [], 'test', { hasCode: true, hasHumming: false }, {
+        onLanguagePreview: preview,
+      });
+      expect(preview).not.toHaveBeenCalled();
+      expect(decision.replyLanguage).toBe(expected[index]);
+    }
+  });
+
+  it('uses parsed fallback preview for readImage when focus precedes replyLanguage before invoking the reader', async () => {
+    const preview = vi.fn();
+    const readImage = vi.fn(async () => {
+      expect(preview.mock.calls).toEqual([['zh']]);
+      return 'Score in C major';
+    });
+    const images = [{ number: 1, from: 'this message' as const, name: 'score.jpg' }];
+    let step = 0;
+    const llm: LLMCaller = { async chatWithTools(...args) {
+      if (++step === 1) {
+        const input = JSON.stringify({ focus: 'A'.repeat(120), replyLanguage: 'zh' });
+        args[7]?.('readImage', input);
+        expect(preview).not.toHaveBeenCalled();
+        return { content: null, toolCalls: [{ id: 'img', name: 'readImage', arguments: input }] };
+      }
+      return { content: null, toolCalls: [{ id: 'exec', name: 'executeSession',
+        arguments: JSON.stringify({ replyLanguage: 'zh', instruction: 'Arrange', needsSynthesis: false }) }] };
+    } };
+    const result = await routeConversation(llm, [], '按谱子编曲', { hasCode: false, hasHumming: false, images }, {
+      readImage, onLanguagePreview: preview,
+    });
+    expect(readImage).toHaveBeenCalledOnce();
+    expect(preview.mock.calls).toEqual([['zh']]);
+    expect(result.replyLanguage).toBe('zh');
+  });
+
   it('strips an invalid draft header while preserving the reply', async () => {
     const { llm } = scriptedLLM([{ content: 'replyLanguage: not a tag\nAnswer', toolCalls: [] }]);
     expect(await routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false }))

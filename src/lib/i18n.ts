@@ -546,6 +546,8 @@ const S: Record<string, readonly [string, string]> = {
   lines:         ['行', 'lines'],
   branchFrom:    ['创建分支对话', 'Create branch conversation'],
   thinking:      ['思考中…', 'Thinking…'],
+  routerSystemSending: ['正在提交…', 'Sending…'],
+  routerSystemProcessing: ['正在处理请求…', 'Processing your request…'],
   routerStageRouting: ['正在理解…', 'Figuring out what you need…'],
   routerStageImage: ['查看图片中…', 'Looking at the image…'],
   routerStageHumming: ['收听哼唱中…', 'Listening to the humming…'],

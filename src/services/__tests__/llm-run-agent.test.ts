@@ -1360,7 +1360,7 @@ describe('Router and Session integration', () => {
           onReplyLanguage: decided,
           onProgress: event => {
             if (event.kind === 'router_stage' && (event.stage === 'image' || event.stage === 'humming')) {
-              stages.push([Date.now() - started, liveStatusLabel({ stage: event.stage, replyLanguage: language })]);
+              stages.push([Date.now() - started, liveStatusLabel({ stage: event.stage, replyLanguage: language, uiLanguage: 'en' })]);
             }
           },
         }));
@@ -1375,6 +1375,66 @@ describe('Router and Session integration', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('transitions cross-language mixed image+humming from UI system status to accurate turn-language tool labels without extra requests', async () => {
+      const observed: string[] = [];
+      let language: string | null = null;
+      vi.stubGlobal('fetch', async () => vision('Warm synth chords')());
+      readHummingTakeMock.mockResolvedValueOnce(humming);
+      anthropicStreamMock
+        .mockReturnValueOnce(respond('', 'readImage', { focus: 'Mood', replyLanguage: 'zh' }))
+        .mockReturnValueOnce(respond('', 'readHumming', { replyLanguage: 'zh' }))
+        .mockReturnValueOnce(respond('', 'executeSession', { ...editTask(), replyLanguage: 'zh' }));
+      let routerCallsBeforeExecute = 0;
+      runAgentLoopMock.mockImplementationOnce(async () => {
+        routerCallsBeforeExecute = anthropicStreamMock.mock.calls.length;
+        return { code: 's("bd").gain(0.4)', explanation: 'Arranged', iterations: 1, committed: true };
+      });
+      const turn = await runConversationTurn(request('请根据图片和哼唱写一段编曲', {
+        uiLanguage: 'en', images: [image], humming: hummingRecording(), ownerKey: 'user:me',
+        onLanguagePreview: value => { language = value; },
+        onReplyLanguage: value => { language = value; },
+        onProgress: event => {
+          if (event.kind === 'router_stage') {
+            observed.push(liveStatusLabel({ uiLanguage: 'en', systemPhase: 'processing', stage: event.stage, replyLanguage: language }));
+          }
+        },
+      }));
+      expect(observed).not.toContain('…');
+      expect(observed[0]).toBe('Processing your request…');
+      expect(observed).toContain('查看图片中…');
+      expect(observed).toContain('收听哼唱中…');
+      expect(observed.at(-1)).toBe('正在构思…');
+      expect(turn).toMatchObject({ kind: 'execute', replyLanguage: 'zh' });
+      // Exactly 3 Router calls (readImage, readHumming, executeSession) — no extra language-detection request.
+      expect(routerCallsBeforeExecute).toBe(3);
+    });
+
+    it('keeps submission UI system status when early header is missed until the final Router decision lands', async () => {
+      const observed: string[] = [];
+      let language: string | null = null;
+      const route = respond('replyLanguage: xx\nDraft', 'executeSession', { ...editTask(), replyLanguage: 'zh' });
+      route.on.mockImplementation((event, callback) => {
+        if (event === 'text') {
+          callback('replyLanguage: xx\n');
+          observed.push(liveStatusLabel({ uiLanguage: 'en', systemPhase: 'processing', stage: 'routing', replyLanguage: language }));
+        }
+      });
+      anthropicStreamMock.mockReturnValueOnce(route);
+      const turn = await runConversationTurn(request('加点鼓组', {
+        uiLanguage: 'en',
+        onLanguagePreview: value => { language = value; },
+        onReplyLanguage: value => { language = value; },
+        onProgress: event => {
+          if (event.kind === 'router_stage') {
+            observed.push(liveStatusLabel({ uiLanguage: 'en', systemPhase: 'processing', stage: event.stage, replyLanguage: language }));
+          }
+        },
+      }));
+      expect(observed).toEqual(['Processing your request…', 'Processing your request…', '正在构思…']);
+      expect(turn).toMatchObject({ kind: 'execute', replyLanguage: 'zh' });
+      expect(anthropicStreamMock).toHaveBeenCalledOnce();
     });
 
     it('lets Router read the images for a focus and passes the reading to the user message and the brief', async () => {

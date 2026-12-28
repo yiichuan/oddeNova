@@ -6,6 +6,8 @@ import type { useStrudel } from './useStrudel';
 import type { useSessions, AgentRevisionCommit, PlaybackStatus, Session } from './useSessions';
 import { runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
+import type { SystemProgressPhase } from '../agent/progress';
+import type { AgentProgressHandler } from '../lib/agent-progress-handler';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
@@ -23,7 +25,7 @@ import {
   type AgentTurnOutcome,
 } from '../lib/analytics';
 import { t } from '../lib/i18n';
-import { getLanguageSnapshot } from '../lib/language-preferences';
+import { getLanguageSnapshot, type InterfaceLanguage } from '../lib/language-preferences';
 import { parseReplyLanguage } from '../lib/reply-language';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
@@ -81,6 +83,10 @@ export interface AgentTurnDeps {
     snapshot: () => Session | null;
     /** Only the live indicator. The final decision enters history via saveFindings. */
     setTurnLanguage?: (ref: TurnRef, language: string | null) => void;
+    /** Temporary system phase shown in submission-time UI language before replyLanguage resolves. */
+    setSystemPhase?: (ref: Pick<TurnRef, 'sessionId' | 'turnId'>, phase: SystemProgressPhase) => void;
+    /** Withdraws an unfinalized language preview and bumps attempt sequence on internal retry. */
+    resetTurnAttempt?: (ref: Pick<TurnRef, 'sessionId' | 'turnId'>, attemptSeq: number) => void;
     /** Saves what the turn found (web research, image readings, a humming reading) on a user message. */
     saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
@@ -94,7 +100,7 @@ export interface AgentTurnDeps {
     isPreviewing?: () => boolean;
     setEditorCode: (code: string) => void;
   };
-  makeProgressHandler: (sessionId: string, canPublish?: () => boolean) => (e: ProgressEvent) => void;
+  makeProgressHandler: (sessionId: string, canPublish?: () => boolean, turnId?: string) => AgentProgressHandler;
 
   // strudel (live audio)
   play: (code: string, context?: AnalyticsContext, signal?: AbortSignal) => Promise<boolean>;
@@ -113,7 +119,7 @@ export interface AgentTurnDeps {
   checkpointSession: (sessionId: string) => Promise<void>;
 
   // loading / abort lifecycle (owned by App's controller map + loading set)
-  beginLoading: (sessionId: string, turnId: string) => AbortController;
+  beginLoading: (sessionId: string, turnId: string, uiLanguage?: InterfaceLanguage) => AbortController;
   endLoading: (sessionId: string, controller: AbortController) => void;
   isCurrentController: (sessionId: string, controller: AbortController, turnId: string) => boolean;
 
@@ -369,7 +375,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
 
   const { provider, model } = deps.getModelConfig();
   const turnId = analyticsId() ?? crypto.randomUUID();
-  const controller = deps.beginLoading(sessionId, turnId);
+  const controller = deps.beginLoading(sessionId, turnId, uiLanguage);
   const signal = controller.signal;
   const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId);
   const startedAt = Date.now();
@@ -401,6 +407,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   }
   const messageId = insertion.id;
   const ref = { sessionId, messageId, turnId };
+  if (ownsTurn() && !signal.aborted) {
+    router.setSystemPhase?.({ sessionId, turnId }, 'processing');
+  }
   try {
     submission?.onAccepted?.();
   } catch (error) {
@@ -445,9 +454,11 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
   let requestRetryCount = 0;
+  let routerAttemptSeq = 1;
   let toolFailureCount = 0;
   let terminationReason = 'exception';
   let stage = 'request';
+  let onProgress: AgentProgressHandler | undefined;
   const routerMetrics: Pick<AgentTurnFinishedProperties,
     'route' | 'preparation_ms' | 'router_request_count' | 'router_duration_ms'
     | 'router_input_tokens' | 'router_output_tokens' | 'first_answer_ms' | 'time_to_play_ms'
@@ -459,7 +470,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   try {
     signal.throwIfAborted();
     if (!ownsTurn()) return 'cancelled';
-    const onProgress = deps.makeProgressHandler(sessionId, () => ownsTurn() && !signal.aborted);
+    onProgress = deps.makeProgressHandler(sessionId, () => ownsTurn() && !signal.aborted, turnId);
     const humming = projectHummingAttachment(input.humming) ?? undefined;
     const reportProgress = (event: ProgressEvent) => {
       if (event.kind === 'router_request') {
@@ -478,7 +489,13 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       }
       if (!ownsTurn() || signal.aborted) return;
       if (event.kind === 'iteration') iterations = event.index;
-      if (event.kind === 'request_retry') requestRetryCount++;
+      if (event.kind === 'request_retry') {
+        requestRetryCount++;
+        if (!replyLanguage) {
+          routerAttemptSeq++;
+          router.resetTurnAttempt?.({ sessionId, turnId }, routerAttemptSeq);
+        }
+      }
       if (event.kind === 'tool_result' && !event.ok) toolFailureCount++;
       if (event.kind === 'request_retry' || event.kind === 'warn' || event.kind === 'iteration'
         || event.kind === 'request_attempt_discarded') {
@@ -487,12 +504,18 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         }[event.kind], data: event });
       }
       if (event.kind === 'router_progress' || event.kind === 'router_stage' || event.kind === 'code_draft'
-        || event.kind === 'router_reply_delta' || event.kind === 'router_reply_complete' || event.kind === 'router_reply_reset') onProgress(event);
+        || event.kind === 'router_reply_delta' || event.kind === 'router_reply_complete' || event.kind === 'router_reply_reset') onProgress?.(event);
     };
     const routed = await router.run({
       uiLanguage,
       onLanguagePreview: language => {
-        if (!replyLanguage && !signal.aborted && ownsTurn()) router.setTurnLanguage?.(ref, language);
+        if (replyLanguage || signal.aborted || !ownsTurn()) return;
+        if (language === null) {
+          router.setTurnLanguage?.(ref, null);
+          return;
+        }
+        const parsed = parseReplyLanguage(language);
+        if (parsed) router.setTurnLanguage?.(ref, parsed);
       },
       onReplyLanguage: resolveLanguage,
       ref,
@@ -617,6 +640,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     // above a spinner that then hung there until the network answered.
     // Ordering is unaffected: the checkpoint reads its snapshot inside a state
     // updater queued after every message this turn wrote, whenever it runs.
+    onProgress?.cancel?.();
     const shouldCheckpoint = ownsTurn();
     deps.endLoading(sessionId, controller);
     if (shouldCheckpoint) {
@@ -644,7 +668,7 @@ export interface UseAgentRunnerConfig {
   currentIdRef: MutableRefObject<string | null>;
   setLoadingSessions: Dispatch<SetStateAction<Set<string>>>;
   setCommitSuggestions: Dispatch<SetStateAction<string[] | null>>;
-  makeProgressHandler: (sessionId: string, canPublish?: () => boolean) => (e: ProgressEvent) => void;
+  makeProgressHandler: (sessionId: string, canPublish?: () => boolean, turnId?: string) => AgentProgressHandler;
 }
 
 export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
@@ -668,6 +692,16 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
         sessions.updateLiveRouterProgress(ref.sessionId, current =>
           current.turnId === ref.turnId ? { ...current, replyLanguage } : current);
       },
+      setSystemPhase: (ref, systemPhase) => {
+        sessions.updateLiveRouterProgress(ref.sessionId, current =>
+          current.turnId === ref.turnId ? { ...current, systemPhase } : current);
+      },
+      resetTurnAttempt: (ref, attemptSeq) => {
+        sessions.updateLiveRouterProgress(ref.sessionId, current =>
+          current.turnId === ref.turnId && (current.attemptSeq ?? 1) <= attemptSeq
+            ? { ...current, attemptSeq, replyLanguage: null, operation: undefined }
+            : current);
+      },
       saveFindings: sessions.setMessageFindings,
       commit: sessions.commitAgentRevision,
       updateReceipt: sessions.updateAgentReceipt,
@@ -690,8 +724,14 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
         ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
         : sessions.finalizeLastAssistantMessage(text, id, turnId),
     checkpointSession: (id) => sessions.checkpointSession(id),
-    beginLoading: (id, turnId) => {
-      sessions.updateLiveRouterProgress?.(id, () => ({ turnId, replyLanguage: null }));
+    beginLoading: (id, turnId, uiLanguage) => {
+      sessions.updateLiveRouterProgress?.(id, () => ({
+        turnId,
+        attemptSeq: 1,
+        ...(uiLanguage ? { uiLanguage } : {}),
+        systemPhase: 'submitting',
+        replyLanguage: null,
+      }));
       setLoadingSessions((prev) => new Set(prev).add(id));
       const controller = new AbortController();
       abortControllersRef.current.get(id)?.abort();

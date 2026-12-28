@@ -217,6 +217,46 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).toHaveBeenCalledTimes(writes);
   });
 
+  it('isolates liveRouterProgress per session, prevents phantom resurrection, and clears on delete/owner switch', async () => {
+    const { root, getHook, rerender } = await renderUseSessions({ ownerKey: 'guest', inMemory: true });
+    roots.push(root);
+    const firstId = getHook().currentId!;
+    act(() => {
+      getHook().addUserMessage('first');
+      getHook().updateLiveRouterProgress(firstId, () => ({
+        turnId: 'turn-1', attemptSeq: 1, uiLanguage: 'zh', systemPhase: 'submitting', replyLanguage: null,
+      }));
+    });
+    expect(getHook().liveRouterProgress).toMatchObject({ turnId: 'turn-1', systemPhase: 'submitting', replyLanguage: null });
+    // Switching to another session does not leak session 1's live state.
+    act(() => { getHook().newSession(); });
+    const secondId = getHook().currentId!;
+    expect(secondId).not.toBe(firstId);
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Clearing then receiving a mismatched turn update must not resurrect an empty object.
+    act(() => {
+      getHook().updateLiveRouterProgress(secondId);
+      getHook().updateLiveRouterProgress(secondId, current =>
+        current.turnId === 'stale' ? { ...current, replyLanguage: 'en' } : current);
+    });
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Switching back shows session 1's state; deleting session 1 clears it.
+    act(() => { getHook().switchTo(firstId); });
+    expect(getHook().liveRouterProgress?.turnId).toBe('turn-1');
+    act(() => { getHook().deleteSession(firstId); });
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Owner switch clears any active live progress map.
+    const activeId = getHook().currentId!;
+    act(() => {
+      getHook().updateLiveRouterProgress(activeId, () => ({
+        turnId: 'turn-2', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', replyLanguage: null,
+      }));
+    });
+    expect(getHook().liveRouterProgress?.turnId).toBe('turn-2');
+    await rerender({ ownerKey: 'user:alice', inMemory: true });
+    expect(getHook().liveRouterProgress).toBeUndefined();
+  });
+
   it('commits one revision, receipt and code together and ignores duplicate or stale writes', async () => {
     const session = makeSession({
       code: 's("bd")',

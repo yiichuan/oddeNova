@@ -664,7 +664,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const updateLiveRouterProgress = useCallback(
     (id: string, update?: (current: LiveRouterProgress) => LiveRouterProgress) => {
       setLiveRouterBySession(previous => {
-        if (update) return { ...previous, [id]: update(previous[id] ?? {}) };
+        if (update) {
+          const had = Object.prototype.hasOwnProperty.call(previous, id);
+          const current = previous[id] ?? {};
+          const updated = update(current);
+          if (!had && updated === current) return previous;
+          if (had && updated === previous[id]) return previous;
+          return { ...previous, [id]: updated };
+        }
         if (!previous[id]) return previous;
         const next = { ...previous };
         delete next[id];
@@ -812,6 +819,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   // recovery, but it never treats them as the online collection authority.
   useEffect(() => {
     let cancelled = false;
+    setLiveRouterBySession({});
     createdDuringLoadRef.current = { ownerKey, ids: new Set() };
     persistedSessionIdsRef.current = new Set();
     // Apply a loaded list without dropping what was created since the load
@@ -1215,6 +1223,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       const publish = (list: Session[]) => list.map(item => item === base ? next : item);
       sessionsRef.current = publish(sessionsRef.current);
       setSessions(publish);
+      updateLiveRouterProgress(base.id);
       manualSyncPresentation.clear(base.id);
       void sessionCloudSync?.checkpoint(next).catch(() => undefined);
       return true;
@@ -1226,7 +1235,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       settle(historyChanged || activeBarriers.current !== writeBarriers
         || !sessionsRef.current.some(item => item.id === base.id && item.localTurnId === base.localTurnId));
     }
-  }, [replacing, writeBarriers, beginRollback, holdsSnapshot, inMemory, isPersistent, localWrites, manualSyncPresentation, sessionCloudSync, superseded]);
+  }, [replacing, writeBarriers, beginRollback, holdsSnapshot, inMemory, isPersistent, localWrites, manualSyncPresentation, sessionCloudSync, superseded, updateLiveRouterProgress]);
 
   /**
    * Open a session on a cloud read. The read is authoritative only where the
@@ -1986,6 +1995,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const deleteSession = useCallback(
     (id: string, onCloudDeleted?: () => void) => {
+      updateLiveRouterProgress(id);
       setSessions((prev) => {
         const next = prev.filter((s) => s.id !== id);
         const wasPersisted = persistedSessionIdsRef.current.has(id);
@@ -2047,6 +2057,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ownerKey,
       persistLocalSession,
       sessionCloudSync,
+      updateLiveRouterProgress,
     ],
   );
 

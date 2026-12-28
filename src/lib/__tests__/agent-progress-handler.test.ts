@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAgentProgressHandler } from '../agent-progress-handler';
+import { createAgentProgressHandler, createBatchedAgentProgressHandler } from '../agent-progress-handler';
 import { t, zh } from '../i18n';
 import type { LiveRouterProgress } from '../../agent/progress';
 
@@ -128,5 +128,30 @@ describe('createAgentProgressHandler', () => {
 
     expect(sessions.discardAgentAttempt).toHaveBeenCalledWith('attempt-1', 'S1');
     expect(sessions.finalizeAgentAttempt).toHaveBeenCalledWith('attempt-2', 'S1');
+  });
+
+  it('ignores stale turnId live updates and clears pending delta timers on cancel', () => {
+    vi.useFakeTimers();
+    try {
+      let live: LiveRouterProgress = { turnId: 'turn-2', uiLanguage: 'zh', systemPhase: 'processing', replyLanguage: null };
+      const sessions = {
+        ...makeSessions(),
+        updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress) => {
+          live = update?.(live) ?? {};
+        },
+      };
+      const stale = createAgentProgressHandler(sessions, 'S1', 'turn-1');
+      stale({ kind: 'router_stage', stage: 'search' });
+      stale({ kind: 'router_reply_delta', delta: 'old reply' });
+      expect(live).toEqual({ turnId: 'turn-2', uiLanguage: 'zh', systemPhase: 'processing', replyLanguage: null });
+
+      const batched = createBatchedAgentProgressHandler(sessions, 'S1', () => true, 'turn-2');
+      batched({ kind: 'router_reply_delta', delta: 'buffered' });
+      batched.cancel?.();
+      vi.advanceTimersByTime(500);
+      expect(live.reply).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

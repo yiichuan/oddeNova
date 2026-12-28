@@ -7,7 +7,8 @@ import type { LiveRouterProgress, RouterStage } from '../../../agent/progress';
 import { isSafeChatMessageTransfer, projectChatMessageForTransfer } from '../../../lib/humming-transfer';
 import { t } from '../../../lib/i18n';
 import { hummingAttachment } from '../../../lib/__tests__/fixtures/humming';
-import { routerStageLabels } from '../router-progress-display';
+import { routerStageLabels, liveStatusLabel } from '../router-progress-display';
+import { turnStatus } from '../../../lib/turn-status';
 import ConversationView from '../ConversationView';
 import ArchivedConversationView from '../ArchivedConversationView';
 
@@ -57,17 +58,18 @@ it.each([false, true])('uses the current turn for every stage in both UI directi
 
 it('never flashes the previous language or operation during a retry with the same message ID', () => {
   vi.useFakeTimers();
+  env.ui = 'en';
   render({ turnId: 'old', replyLanguage: 'zh', stage: 'composition', operation: '编写和弦' });
   expect(status()).toBe('编写和弦');
-  render({ turnId: 'retry', replyLanguage: null, stage: 'image' }, [{ ...user, replyLanguage: 'zh' }]);
-  expect(status()).toBe('…');
+  render({ turnId: 'retry', uiLanguage: 'en', systemPhase: 'processing', replyLanguage: null, stage: 'image' }, [{ ...user, replyLanguage: 'zh' }]);
+  expect(status()).toBe('Looking at the image…');
   expect(node.querySelector('[data-agent-stage-animation="image"]')).not.toBeNull();
-  render({ turnId: 'retry', replyLanguage: 'en', stage: 'search' });
+  render({ turnId: 'retry', uiLanguage: 'en', systemPhase: 'processing', replyLanguage: 'en', stage: 'search' });
   expect(status()).toBe('Searching for sounds…');
   act(() => { vi.advanceTimersByTime(500); });
   expect(status()).toBe('Searching for sounds…');
-  render({ turnId: 'next', replyLanguage: null, stage: 'routing' }, [{ ...user, id: 'next' }]);
-  expect(status()).toBe('…');
+  render({ turnId: 'next', uiLanguage: 'en', systemPhase: 'processing', replyLanguage: null, stage: 'routing' }, [{ ...user, id: 'next' }]);
+  expect(status()).toBe('Processing your request…');
 });
 
 it.each([
@@ -147,14 +149,91 @@ it.each([false, true])('shows a resolved stage immediately while the first progr
   vi.useFakeTimers();
   env.mobile = mobile;
   env.ui = 'en';
-  render({ turnId: 'next', replyLanguage: null, stage: 'routing' });
-  expect(status()).toBe('…');
+  render({ turnId: 'next', uiLanguage: 'en', systemPhase: 'processing', replyLanguage: null, stage: 'routing' });
+  expect(status()).toBe('Processing your request…');
   act(() => vi.advanceTimersByTime(1738));
-  render({ turnId: 'next', replyLanguage: 'zh', stage: 'structure', reply: '第一段\n\n' }, [{ ...user, replyLanguage: 'zh' }]);
+  render({ turnId: 'next', uiLanguage: 'en', systemPhase: 'processing', replyLanguage: 'zh', stage: 'structure', reply: '第一段\n\n' }, [{ ...user, replyLanguage: 'zh' }]);
   expect(status()).toBe('正在构思…');
   expect(node.querySelector('[data-live-router-reply]')).toBeNull();
   act(() => vi.advanceTimersByTime(400));
   expect(node.querySelector('[data-live-router-reply]')?.textContent).toContain('第一段');
+});
+
+it.each([false, true])('shows immediate submission and routing system status in both UI languages before switching on preview (mobile: %s)', mobile => {
+  env.mobile = mobile;
+  const active = () => node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent;
+  for (const [ui, sending, processing, routingLabel, structureLabel] of [
+    ['zh', '正在提交…', '正在处理请求…', '正在理解…', '正在构思…'],
+    ['en', 'Sending…', 'Processing your request…', 'Figuring out what you need…', 'Thinking…'],
+  ] as const) {
+    env.ui = ui;
+    render({ turnId: `same-${ui}`, attemptSeq: 1, uiLanguage: ui, systemPhase: 'submitting', replyLanguage: null });
+    expect(status()).toBe(sending);
+    expect(status()).not.toBe('…');
+    render({ turnId: `same-${ui}`, attemptSeq: 1, uiLanguage: ui, systemPhase: 'processing', stage: 'routing', replyLanguage: null });
+    expect(active()).toBe(processing);
+    expect(active()).not.toBe('…');
+    render({ turnId: `same-${ui}`, attemptSeq: 1, uiLanguage: ui, systemPhase: 'processing', stage: 'routing', replyLanguage: ui });
+    expect(status()).toBe(routingLabel);
+    render({ turnId: `same-${ui}`, attemptSeq: 1, uiLanguage: ui, systemPhase: 'processing', stage: 'structure', replyLanguage: ui });
+    expect(active()).toBe(structureLabel);
+  }
+});
+
+it('freezes submission uiLanguage during temporary system status and switches immediately on cross-language preview and final override', () => {
+  env.ui = 'en';
+  render({ turnId: 'cross-1', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'submitting', replyLanguage: null });
+  expect(status()).toBe('Sending…');
+  // Switching UI language mid-turn must not flip the frozen submission system status.
+  env.ui = 'zh';
+  render({ turnId: 'cross-1', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', stage: 'routing', replyLanguage: null });
+  expect(node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent).toBe('Processing your request…');
+  // Valid early preview switches immediately to the turn language.
+  render({ turnId: 'cross-1', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', stage: 'routing', replyLanguage: 'zh' });
+  expect(status()).toBe('正在理解…');
+  // Final decision overrides preview cleanly.
+  render({ turnId: 'cross-1', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', stage: 'reply', replyLanguage: 'ja' });
+  expect(status()).toBe('返信を書いています…');
+});
+
+it('shows matching icon and non-ellipsis copy for mixed image and humming tools and withdraws preview cleanly on retry', () => {
+  env.ui = 'en';
+  render({ turnId: 'mix', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'submitting', replyLanguage: null });
+  expect(status()).toBe('Sending…');
+  // Even if a tool starts while replyLanguage is still null, never show an ellipsis beside the tool icon.
+  render({ turnId: 'mix', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', stage: 'image', replyLanguage: null });
+  expect(node.querySelector('[data-agent-stage-animation="image"]')).not.toBeNull();
+  expect(node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent).toBe('Looking at the image…');
+  // Once preview language arrives, tool stages immediately render in the turn language.
+  render({ turnId: 'mix', attemptSeq: 1, uiLanguage: 'en', systemPhase: 'processing', stage: 'humming', replyLanguage: 'zh' });
+  expect(node.querySelector('[data-agent-stage-animation="humming"]')).not.toBeNull();
+  expect(status()).toBe('收听哼唱中…');
+  // On internal retry, attemptSeq increments and preview withdraws back to submission uiLanguage system status (not '…').
+  render({ turnId: 'mix', attemptSeq: 2, uiLanguage: 'en', systemPhase: 'processing', stage: 'routing', replyLanguage: null });
+  expect(status()).toBe('Processing your request…');
+  render({ turnId: 'mix', attemptSeq: 2, uiLanguage: 'en', systemPhase: 'processing', stage: 'routing', replyLanguage: 'fr' });
+  expect(status()).toBe('Analyse de la demande…');
+});
+
+it('supplies non-ellipsis system status labels for all supported i18n languages and never claims disk persistence', () => {
+  for (const [lang, expectedSending, expectedProcessing] of [
+    ['zh', '正在提交…', '正在处理请求…'],
+    ['en', 'Sending…', 'Processing your request…'],
+    ['ja', '送信中…', 'リクエストを処理中…'],
+    ['fr', 'Envoi…', 'Traitement de la demande…'],
+    ['es', 'Enviando…', 'Procesando tu solicitud…'],
+  ] as const) {
+    const sending = turnStatus('routerSystemSending', lang);
+    const processing = turnStatus('routerSystemProcessing', lang);
+    expect(sending).toBe(expectedSending);
+    expect(processing).toBe(expectedProcessing);
+    expect(sending).not.toBe('…');
+    expect(processing).not.toBe('…');
+    expect(sending).not.toMatch(/saved|落盘|已保存/i);
+    expect(processing).not.toMatch(/saved|落盘|已保存/i);
+  }
+  expect(liveStatusLabel({ uiLanguage: 'zh', systemPhase: 'submitting', replyLanguage: null })).toBe('正在提交…');
+  expect(liveStatusLabel({ uiLanguage: 'en', systemPhase: 'processing', replyLanguage: null })).toBe('Processing your request…');
 });
 
 it.each([false, true])('shows the current routing language before decision, never the old turn or a guessed phase (mobile: %s)', mobile => {

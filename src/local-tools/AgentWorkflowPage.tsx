@@ -93,7 +93,8 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
   const loading = sessionId !== null && loadingSessions.has(sessionId);
   const busy = pending || loading;
   const makeProgressHandler = useCallback(
-    (id: string, canPublish?: () => boolean) => createBatchedAgentProgressHandler(sessions, id, canPublish),
+    (id: string, canPublish?: () => boolean, turnId?: string) =>
+      createBatchedAgentProgressHandler(sessions, id, canPublish, turnId),
     [sessions],
   );
   const draftCode = useRef(code);
@@ -232,6 +233,7 @@ function AgentWorkflowWorkspace({ signedIn, openAccount, reset, strudel }: {
     const beforeCode = codeBeforeMessage(messages, session?.revisions, messageId, code);
     if (!session || !target || beforeCode === null || !sessionId) return;
     if (activeSend.current || !await sessions.rollback(session, messageId, beforeCode, humming.restoreAttachment)) return;
+    sessions.updateLiveRouterProgress(sessionId);
     strudel.stop();
     strudel.setCode(beforeCode);
     setPrefillSession(sessionId);

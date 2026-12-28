@@ -18,13 +18,23 @@ export const routerStageLabels: Record<RouterStage, StatusKey> = {
   reply: 'routerStageReply',
 };
 
-/** A pending Router decision must not inherit any earlier operation or
- * translated tool text. Older previews and onboarding omit the language. */
+/** Before Router supplies a valid turn language (`replyLanguage === null`),
+ * show temporary system status in the submission-time `uiLanguage` without
+ * inheriting any earlier turn's operation or translated tool text. Older
+ * previews and onboarding omit `replyLanguage` (`undefined`). */
 export function liveStatusLabel(
-  { replyLanguage, stage, operation }: LiveRouterProgress,
+  { replyLanguage, uiLanguage, systemPhase, stage, operation }: LiveRouterProgress,
   status?: ChatMessage,
 ): string {
-  if (replyLanguage === null) return '…';
+  if (replyLanguage === null) {
+    if (stage && stage !== 'routing') return turnStatus(routerStageLabels[stage], uiLanguage);
+    return turnStatus(
+      stage === 'routing' || systemPhase === 'processing'
+        ? 'routerSystemProcessing'
+        : 'routerSystemSending',
+      uiLanguage,
+    );
+  }
   if (operation) return operation;
   if (stage) return turnStatus(routerStageLabels[stage], replyLanguage);
   if (status?.toolName && (replyLanguage || status.toolName === 'searchSamples')) {

@@ -219,14 +219,19 @@ interface RouterRequestOptions {
 // Router can spend seconds finishing a brief after its first field. Only
 // preview a complete header or a closed leading field on a language-bearing
 // tool. Material reads also get a parsed fallback before the reader starts.
-function languagePreview(publish: PreviewLanguage, signal: AbortSignal, tools: typeof ROUTER_TOOLS) {
+function languagePreview(
+  publish: PreviewLanguage,
+  signal: AbortSignal,
+  tools: typeof ROUTER_TOOLS,
+  isActiveAttempt: () => boolean = () => true,
+) {
   const acceptsLanguage = (name: string) => tools.some(({ function: tool }) =>
     tool.name === name && Array.isArray(tool.parameters.required) && tool.parameters.required.includes('replyLanguage'));
   const limit = 96; // Only inspect the start of the stream, never buffer a whole brief.
   let prefix = '';
   let listening = true;
   function show(tag?: string) {
-    if (!listening || signal.aborted) return;
+    if (!listening || signal.aborted || !isActiveAttempt()) return;
     const language = parseReplyLanguage(tag);
     if (!language) return;
     listening = false;
@@ -258,12 +263,15 @@ async function requestRouter<T>(
   tools: typeof ROUTER_TOOLS,
   parse: (response: RouterResponse) => T,
   { signal, onRetry, onLanguagePreview }: RouterRequestOptions,
+  attemptCounter: { current: number } = { current: 0 },
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
+    const attemptSeq = ++attemptCounter.current;
+    const isActiveAttempt = () => attemptCounter.current === attemptSeq;
     const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const preview = onLanguagePreview && languagePreview(onLanguagePreview, requestSignal, tools);
+    const preview = onLanguagePreview && languagePreview(onLanguagePreview, requestSignal, tools, isActiveAttempt);
     try {
       const response = await llm.chatWithTools(
         messages, tools, preview?.text, undefined, requestSignal, false, undefined, preview?.tool,
@@ -274,7 +282,7 @@ async function requestRouter<T>(
       return result;
     } catch (error) {
       signal?.throwIfAborted();
-      onLanguagePreview?.(null);
+      if (isActiveAttempt()) onLanguagePreview?.(null);
       if (attempt > 0 || !(deadline.aborted || error instanceof InvalidRouterResponse || isRetryableRequestError(error, signal))) {
         if (deadline.aborted) throw new Error('Router request timed out');
         throw error;
@@ -381,6 +389,7 @@ export async function routeConversation(
     } } };
   })];
   const readings: PieceReading[] = [];
+  const attemptCounter = { current: 0 };
   let decision: RouterDecision | undefined;
   // One read asked for past the budget is answered with NO_READS_LEFT; a second fails the turn.
   let refusedRead = false;
@@ -388,7 +397,7 @@ export async function routeConversation(
     const canRead = reading.length > tools.length && readings.length < MAX_READS;
     const step = await requestRouter(llm, messages, canRead ? reading : tools,
       canRead || !refusedRead ? stepFrom : response => ({ kind: 'decide' as const, decision: decisionFrom(response) }),
-      options);
+      options, attemptCounter);
     if (step.kind === 'decide') {
       decision = step.decision;
       break;
@@ -403,7 +412,7 @@ export async function routeConversation(
       ...messages,
       { role: 'assistant', content: decision.text },
       { role: 'user', content: SELECTED_OPTION_CHECK },
-    ], tools, decisionFrom, options)
+    ], tools, decisionFrom, options, attemptCounter)
     : decision;
   const resolved = checked.replyLanguage || !decision.replyLanguage
     ? checked : { ...checked, replyLanguage: decision.replyLanguage };

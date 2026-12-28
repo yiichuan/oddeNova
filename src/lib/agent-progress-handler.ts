@@ -1,7 +1,13 @@
+import type { LiveRouterProgress } from '../agent/progress';
 import type { useSessions } from '../hooks/useSessions';
 import type { ProgressEvent } from '../services/llm-loader';
 import { formatToolCall, turnStatus } from './turn-status';
 import { summarizeSampleSearch } from './sample-search-summary';
+
+export type AgentProgressHandler = ((event: ProgressEvent) => void) & {
+  /** Drop any buffered stream deltas and cancel pending flush timers. */
+  cancel?: () => void;
+};
 
 type AgentProgressSessions = Pick<
   ReturnType<typeof useSessions>,
@@ -16,10 +22,15 @@ type AgentProgressSessions = Pick<
 export function createAgentProgressHandler(
   sessions: AgentProgressSessions,
   sessionId: string,
+  turnId?: string,
 ): (event: ProgressEvent) => void {
+  const updateLive = (update: (current: LiveRouterProgress) => LiveRouterProgress) => {
+    sessions.updateLiveRouterProgress?.(sessionId, current =>
+      turnId && current.turnId !== turnId ? current : update(current));
+  };
   return (event) => {
     if (event.kind === 'code_draft') {
-      sessions.updateLiveRouterProgress?.(sessionId, current => ({ ...current, codeDraft: event.draft }));
+      updateLive(current => ({ ...current, codeDraft: event.draft }));
       return;
     }
     if (event.kind === 'request_attempt_discarded') {
@@ -32,17 +43,22 @@ export function createAgentProgressHandler(
     }
     if (event.kind === 'iteration') return;
     if (event.kind === 'router_stage') {
-      sessions.updateLiveRouterProgress?.(sessionId, current => ({ ...current, stage: event.stage, operation: undefined }));
+      updateLive(current => ({
+        ...current,
+        ...(event.stage === 'routing' ? { systemPhase: 'processing' as const } : {}),
+        stage: event.stage,
+        operation: undefined,
+      }));
       return;
     }
     if (event.kind === 'router_reply_complete') {
-      sessions.updateLiveRouterProgress?.(sessionId, current => ({
+      updateLive(current => ({
         ...current, reply: event.text, replyComplete: true,
       }));
       return;
     }
     if (event.kind === 'router_reply_delta' || event.kind === 'router_reply_reset') {
-      sessions.updateLiveRouterProgress?.(sessionId, current => ({
+      updateLive(current => ({
         ...current,
         reply: event.kind === 'router_reply_delta' ? (current.reply ?? '') + event.delta : undefined,
         replyComplete: undefined,
@@ -51,7 +67,7 @@ export function createAgentProgressHandler(
     }
     if (event.kind === 'router_progress') {
       if (event.entry.kind === 'operation') {
-        sessions.updateLiveRouterProgress?.(sessionId, current =>
+        updateLive(current =>
           !current.stage || current.stage === 'composition'
             ? { ...current, operation: event.entry.title }
             : current);
@@ -118,10 +134,17 @@ export function createBatchedAgentProgressHandler(
   sessions: AgentProgressSessions,
   sessionId: string,
   canPublish: () => boolean = () => true,
-): (event: ProgressEvent) => void {
-  const handle = createAgentProgressHandler(sessions, sessionId);
+  turnId?: string,
+): AgentProgressHandler {
+  const handle = createAgentProgressHandler(sessions, sessionId, turnId);
   let pending: StreamDeltaEvent | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const cancel = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    pending = null;
+  };
 
   const flush = (): void => {
     if (timer !== null) clearTimeout(timer);
@@ -131,8 +154,11 @@ export function createBatchedAgentProgressHandler(
     if (event && canPublish()) handle(event);
   };
 
-  return (event) => {
-    if (!canPublish()) return;
+  const dispatch: AgentProgressHandler = (event) => {
+    if (!canPublish()) {
+      cancel();
+      return;
+    }
     if (
       event.kind !== 'assistant_text_delta'
       && event.kind !== 'reasoning_delta'
@@ -154,4 +180,6 @@ export function createBatchedAgentProgressHandler(
     else pending = event;
     if (timer === null) timer = setTimeout(flush, STREAM_RENDER_INTERVAL_MS);
   };
+  dispatch.cancel = cancel;
+  return dispatch;
 }

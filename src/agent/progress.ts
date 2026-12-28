@@ -29,9 +29,17 @@ export interface LiveCodeDraft {
   baseline?: string;
 }
 
+export type SystemProgressPhase = 'submitting' | 'processing';
+
 export interface LiveRouterProgress {
   /** Retries share a message ID but start a fresh stream. */
   turnId?: string;
+  /** Monotonic attempt sequence within a turn; bumped on internal retry. */
+  attemptSeq?: number;
+  /** Submission-time UI language used only for temporary system status before replyLanguage resolves. */
+  uiLanguage?: 'zh' | 'en';
+  /** Temporary client/system phase before Router resolves this turn's replyLanguage. */
+  systemPhase?: SystemProgressPhase;
   /** Live label only. Null until Router supplies a complete tag. Legacy previews omit this. */
   replyLanguage?: string | null;
   stage?: RouterStage;

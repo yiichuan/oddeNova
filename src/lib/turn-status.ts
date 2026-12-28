@@ -5,6 +5,8 @@ import { t } from './i18n';
 // The Router's own narration is already in the requested language.
 const labels = {
   thinking: ['考え中…', 'Réflexion…', 'Pensando…'],
+  routerSystemSending: ['送信中…', 'Envoi…', 'Enviando…'],
+  routerSystemProcessing: ['リクエストを処理中…', 'Traitement de la demande…', 'Procesando tu solicitud…'],
   routerStageRouting: ['内容を確認中…', 'Analyse de la demande…', 'Entendiendo la solicitud…'],
   routerStageImage: ['画像を確認中…', 'Examen de l’image…', 'Analizando la imagen…'],
   routerStageHumming: ['ハミングを聴いています…', 'Écoute du fredonnement…', 'Escuchando el tarareo…'],

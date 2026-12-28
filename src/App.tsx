@@ -1186,7 +1186,8 @@ export default function App() {
   // Build the agent progress→UI handler for a given session. Shared verbatim by
   // handleInstruction and handleMoodInstruction.
   const makeAgentProgressHandler = useCallback(
-    (sessionId: string, canPublish?: () => boolean) => createBatchedAgentProgressHandler(sessions, sessionId, canPublish),
+    (sessionId: string, canPublish?: () => boolean, turnId?: string) =>
+      createBatchedAgentProgressHandler(sessions, sessionId, canPublish, turnId),
     [sessions]
   );
 
@@ -1586,7 +1587,10 @@ export default function App() {
   const rewindBeforeMessage = useCallback(
     (previousCode: string) => {
       const currentSessionId = sessions.currentId;
-      if (currentSessionId) accepting.current.get(currentSessionId)?.abort();
+      if (currentSessionId) {
+        accepting.current.get(currentSessionId)?.abort();
+        sessions.updateLiveRouterProgress?.(currentSessionId);
+      }
       const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
       if (currentSessionId && controller) {
         // Rollback discards the turn, so its cancellation cannot finalize a reply.
