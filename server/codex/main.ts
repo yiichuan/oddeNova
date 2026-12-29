@@ -6,6 +6,9 @@ import { listen } from './http';
 import { AppRuntime, localEnvironment } from './runtime';
 import { defaultAgent } from './settings';
 import { Rpc } from './rpc';
+import { attachDecisionLogger } from './diagnostics';
+
+const detachDecisionLogger = attachDecisionLogger();
 
 const deepSeekKey = process.env.DEEPSEEK_API_KEY?.trim();
 delete process.env.DEEPSEEK_API_KEY;
@@ -65,5 +68,6 @@ try {
   await service.drain();
   if (process.connected) process.disconnect();
 } finally {
+  detachDecisionLogger();
   if ((await readlink(lock)) === pid) await unlink(lock);
 }

@@ -119,7 +119,7 @@ export interface PieceReading {
 }
 
 /** Reads one view of the current piece. */
-export type RouterReader = (tool: string, args: Record<string, unknown>) => Promise<string>;
+export type RouterReader = (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
 
 /** Reads Router may make in one turn before it must answer or delegate. */
 const MAX_READS = 6;
@@ -328,8 +328,9 @@ export async function routeConversation(
   }, options.locale);
   const reading = [...tools, ...reader.schemas];
   const readings: PieceReading[] = [];
-  llm.bindRouterReader?.(async (tool, args) => {
-    const result = await reader.read(tool, args);
+  llm.bindRouterReader?.(async (tool, args, readSignal) => {
+    const result = await reader.read(tool, args, readSignal);
+    readSignal?.throwIfAborted();
     readings.push({ tool, args, result });
     return result;
   });

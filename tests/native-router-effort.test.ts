@@ -147,3 +147,47 @@ it.each(['zh', 'en'] as const)('sends each phase through turn context on the sam
     expect(registrations.at(-1)).toMatchObject({ developerInstructions: routerInstructions[locale] });
   } finally { await router.drain(); }
 });
+
+it('merges same-wave overlapping refusals and stops drive on 2nd independent violation via rpc.onTool with zero underlying read calls', async () => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  const read = vi.fn(async () => ({ success: true, text: JSON.stringify({ url: 'https://example.org/', title: 'Score', text: 'Content' }) }));
+  const onDecisionFailure = vi.fn();
+  const readTools = [
+    { name: 'readWebPage', parameters },
+    { name: 'pieceOverview', parameters: { type: 'object', properties: {} } },
+    { name: 'executeSession', parameters: { type: 'object', properties: {} } },
+  ];
+  simulate = async call => {
+    // Exhaust the 4-call light bucket with 4 legitimate pieceOverview calls
+    for (let i = 0; i < 4; i++) {
+      expect(await call({ ...page, tool: 'pieceOverview', arguments: {} })).toMatchObject({ success: true });
+    }
+    // Wave 1: 2 overlapping parallel refusals in the SAME tick -> merged into 1 violation, drive stays alive!
+    const [r1, r2] = await Promise.all([
+      call({ ...page, tool: 'pieceOverview', arguments: {} }),
+      call({ ...page, tool: 'pieceOverview', arguments: {} }),
+    ]);
+    expect(r1.success).toBe(false);
+    expect(r2.success).toBe(false);
+    // Wave 2 (after microtask): 2nd independent refusal with no progress -> stops drive immediately!
+    const r3 = await call({ ...page, tool: 'pieceOverview', arguments: {} });
+    expect(r3.success).toBe(false);
+    return 'model tried to keep talking';
+  };
+  try {
+    const result = await router.wake({
+      ...nativeWake,
+      runId: 'rpc-violation',
+      input: JSON.stringify({ functions: readTools, instructions: '本轮任务' }),
+      read,
+      onDecisionFailure,
+    }, AbortSignal.timeout(5000), vi.fn(), 'dummy');
+    // Budget denials MUST NOT consume MAX_CORRECTIONS / onDecisionFailure!
+    expect(onDecisionFailure).not.toHaveBeenCalled();
+    // Only the 4 admitted calls reached read(); the 3 refused calls made ZERO underlying calls!
+    expect(read).toHaveBeenCalledTimes(4);
+    // Deterministic fallback reply locked!
+    const parsed = JSON.parse(result) as { reply: string };
+    expect(parsed.reply).toContain('作品');
+  } finally { simulate = undefined; await router.drain(); }
+});

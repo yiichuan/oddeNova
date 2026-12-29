@@ -55,7 +55,7 @@ export type RunControl =
 
 export type RunEvent =
   | { type: 'aligned' }
-  | { type: 'assist'; token: string; request: Assistance }
+  | { type: 'assist'; token: string; request: Assistance; timeoutMs?: number }
   | { type: 'progress'; event: Parameters<NonNullable<ConversationRequest['onProgress']>>[0] }
   /** Legacy event from older servers; clients ignore it safely. */
   | { type: 'language'; language?: string }

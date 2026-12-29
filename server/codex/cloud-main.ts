@@ -9,6 +9,9 @@ import { listen } from './http';
 import { Rpc } from './rpc';
 import { defaultAgent, codexSettings } from './settings';
 import { MusicService } from './service';
+import { attachDecisionLogger } from './diagnostics';
+
+attachDecisionLogger();
 
 process.umask(0o077);
 process.env.PATH = join(process.cwd(), '.tools/node_modules/.bin') + ':' + process.env.PATH;

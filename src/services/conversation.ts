@@ -7,8 +7,9 @@ import { createSampleRetriever } from '../agent/sample-retriever';
 import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type RouterVoice, type RouterHummingTake, type RouterImage, type SessionVersion, type TurnRef } from '../agent/router';
 import { type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
-import { createRouterProgress, waitForProgress, type ProgressContextTurn } from '../agent/router-progress';
-import { sampleSearchPlan, ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage, type SessionProgress } from '../agent/progress';
+import { createRouterProgress, waitForProgress, webImagesOf, webSourcesOf, type ProgressContextTurn } from '../agent/router-progress';
+import { sampleSearchPlan, ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterProgress, type RouterStage, type SessionProgress } from '../agent/progress';
+import { combineReadSignal, HummingFanoutLimiter } from '../../shared/codex-decision';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
 import { midiToNoteName, buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
 import { hummingTakes } from '../lib/humming-transfer';
@@ -234,7 +235,7 @@ export interface ConversationEnvironment {
   webEnabled?: boolean;
   describeImages: typeof import('./image-understanding').describeImages;
   readHummingTake: typeof import('./humming-reader').readHummingTake;
-  soundingEvents: (code: string, bars: number) => Promise<import('../agent/groove').SoundingLayers>;
+  soundingEvents: (code: string, bars: number, signal?: AbortSignal) => Promise<import('../agent/groove').SoundingLayers>;
   findCandidateSound: typeof import('../lib/conversation-sounds').findCandidateSound;
   remote?: boolean;
 }
@@ -353,19 +354,37 @@ export async function conductConversation(request: ConversationRequest, env: Con
         previousRevision: previous?.revisionId, hasCode: Boolean(current.code.trim()), lastReceipt, humming } });
     const hasCode = Boolean(current.code.trim());
     const editTargets = describeEditTargets(current.code);
+    // Direct phase-1 research milestone publishing for native Codex Router turns.
+    // Emits up to 4 localized, deduplicated progress rows without blocking on
+    // the serialized narration tail, and stops immediately on cancel or decision end.
+    const MAX_DIRECT_RESEARCH_PROGRESS = 4;
+    let directResearchCount = 0;
+    let decisionEnded = false;
+    const emittedDirectKeys = new Set<string>();
+    const emitDirectResearch = (key: string, entry: RouterProgress) => {
+      if (!request.nativeRouter || !onProgress || signal.aborted || decisionEnded) return;
+      if (directResearchCount >= MAX_DIRECT_RESEARCH_PROGRESS || emittedDirectKeys.has(key)) return;
+      emittedDirectKeys.add(key);
+      directResearchCount++;
+      trace?.({ from: 'router', to: 'client', label: '直发研究进展', data: entry });
+      onProgress({ kind: 'router_progress', entry });
+    };
+
     // Router reads the current piece itself, from what the code actually plays.
     let facts: Promise<PieceFacts> | undefined;
     type ReaderRole = 'router' | 'session';
-    const readCurrentPiece = (role: ReaderRole) => async (tool: PieceReadTool, args: Record<string, unknown>) => {
+    const readCurrentPiece = (role: ReaderRole) => async (tool: PieceReadTool, args: Record<string, unknown>, readSignal?: AbortSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
       facts ??= (async () => {
         const bars = Math.max(1, Math.ceil(getStrudelLoopCycles(current.code)));
-        return pieceFacts(current.code, await soundingEvents(current.code, bars), bars, current.intent);
+        return pieceFacts(current.code, await soundingEvents(current.code, bars, effective), bars, current.intent);
       })().catch(error => {
         facts = undefined;
         throw error;
       });
       const result = readPiece(await facts, tool, args, locale === 'zh');
-      signal.throwIfAborted();
+      effective.throwIfAborted();
       trace?.({ from: role, label: `读取作品 · ${tool}`, data: { args, result } });
       report({ kind: 'tool', facts: { action: 'read the piece', view: tool, args, observation: result.slice(0, 1200) } });
       return result;
@@ -389,15 +408,15 @@ export async function conductConversation(request: ConversationRequest, env: Con
       return url;
     }
 
-    async function readWithEvidence<T>(url: string, kind: 'page' | 'image', read: () => Promise<T>): Promise<T> {
+    async function readWithEvidence<T>(url: string, kind: 'page' | 'image', read: () => Promise<T>, effectiveSignal: AbortSignal = signal): Promise<T> {
       const key = JSON.stringify([kind, url]);
       try {
         const result = await read();
-        signal.throwIfAborted();
+        effectiveSignal.throwIfAborted();
         webReads.set(key, { url, kind, outcome: 'read' });
         return result;
       } catch (error) {
-        signal.throwIfAborted();
+        effectiveSignal.throwIfAborted();
         const timeout = error instanceof Error
           && (error.message === 'timeout' || /\b(?:UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|ETIMEDOUT)\b/.test(error.message));
         webReads.set(key, { url, kind, outcome: timeout ? 'timeout' : 'failed' });
@@ -414,11 +433,35 @@ export async function conductConversation(request: ConversationRequest, env: Con
       request.onFindings?.({ webResearch: [...webResearchByQuery.values()].slice(-12) });
     };
     if (request.codexResearch) request.codexResearch.report = (event, role) => {
+      const direct = Boolean(request.nativeRouter && role === 'router');
       if (event.type === 'researchStatus') {
-        if (event.phase === 'started') stage(event.action === 'search' ? 'web' : 'webpage');
-        else {
+        if (event.phase === 'started') {
+          stage(event.action === 'search' ? 'web' : 'webpage');
+          if (direct) {
+            emitDirectResearch(`start:${event.action}`, {
+              kind: 'tool',
+              toolAction: event.action === 'search' ? 'search the web' : 'read a web page',
+              title: event.action === 'search'
+                ? (locale === 'zh' ? '联网查找相关资料' : 'Searching the web for references')
+                : (locale === 'zh' ? '查看候选网页' : 'Checking a candidate page'),
+              detail: event.action === 'search'
+                ? (locale === 'zh' ? '正在检索可用的来源和乐谱线索。' : 'Looking for verifiable sources and score leads.')
+                : (locale === 'zh' ? '正在读取网页内容以核对细节。' : 'Opening the candidate page to inspect details.'),
+            });
+          }
+        } else {
           trace?.({ from: role, label: event.action === 'search' ? '联网搜索失败' : '读取网页失败', failed: true, data: event });
           stage(role === 'router' ? 'routing' : 'structure');
+          if (direct) {
+            emitDirectResearch(`failed:${event.action}`, {
+              kind: 'tool',
+              toolAction: event.action === 'search' ? 'search the web' : 'read a web page',
+              title: event.action === 'search'
+                ? (locale === 'zh' ? '联网查找未成功' : 'Web lookup failed')
+                : (locale === 'zh' ? '网页读取失败' : 'Web page read failed'),
+              detail: locale === 'zh' ? '本次查询未能取得可用结果。' : 'This lookup did not return usable results.',
+            });
+          }
         }
         return;
       }
@@ -428,68 +471,181 @@ export async function conductConversation(request: ConversationRequest, env: Con
       for (const source of record.sources) readSourceUrls.set(source.url, source);
       trace?.({ from: role, label: cached ? '复用研究资料' : action === 'search' ? '联网搜索' : '读取网页',
         data: { ...record, cached, action, id: event.id }, durationMs });
-      if (!cached) report({ kind: 'tool', facts: {
+      if (cached) return;
+      if (direct) {
+        const sources = webSourcesOf({ sources: record.sources });
+        if (sources.length) {
+          emitDirectResearch('milestone:sources', {
+            kind: 'tool',
+            toolAction: action === 'search' ? 'search the web' : 'read a web page',
+            title: locale === 'zh' ? '已找到候选来源' : 'Found candidate sources',
+            detail: locale === 'zh'
+              ? `已获取 ${sources.length} 条候选来源，正在核验可用内容。`
+              : `Found ${sources.length} candidate ${sources.length === 1 ? 'source' : 'sources'} to check.`,
+            sources,
+            durationMs,
+          });
+        } else {
+          emitDirectResearch('milestone:no_sources', {
+            kind: 'tool',
+            toolAction: action === 'search' ? 'search the web' : 'read a web page',
+            title: locale === 'zh' ? '未找到可用来源' : 'No usable sources found',
+            detail: locale === 'zh' ? '本次检索未返回可核验的候选链接。' : 'This search returned no verifiable candidate links.',
+            durationMs,
+          });
+        }
+        return;
+      }
+      report({ kind: 'tool', facts: {
         action: action === 'search' ? 'search the web' : 'read a web page',
         query: record.query, page: record.sources[0]?.title, observation: record.answer.slice(0, 1200), sources: record.sources,
       } });
     };
-    const searchWeb = (role: ReaderRole) => request.codexResearch || env.demo || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = []) => {
+    const searchWeb = (role: ReaderRole) => request.codexResearch || env.demo || !webSearchEnabled ? undefined : async (query: string, allowedDomains: string[] = [], readSignal?: AbortSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
       stage('web');
       const started = performance.now();
       try {
         const key = JSON.stringify([query, allowedDomains]);
-        const { result: found, attempts } = await readOnce(searchCache, key, () => env.web!.search(query, allowedDomains, signal));
-        signal.throwIfAborted();
+        const { result: found, attempts } = await readOnce(searchCache, key, () => env.web!.search(query, allowedDomains, effective));
+        effective.throwIfAborted();
         recordResearch(found);
         report({ kind: 'tool', facts: { action: 'search the web', query,
           observation: found.answer.slice(0, 1200), sources: found.sources } });
         trace?.({ from: role, label: '联网搜索', data: { ...found, attempts }, durationMs: performance.now() - started });
         return JSON.stringify(summarizeResearch(found));
       } catch (error) {
-        signal.throwIfAborted();
+        effective.throwIfAborted();
         trace?.({ from: role, label: '联网搜索失败', failed: true, data: { query, error: String(error), attempts: (error as { attempts?: WebSearchAttempt[] } | undefined)?.attempts } });
         throw error;
       } finally {
         if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
       }
     };
-    const readWebPage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string) => {
+    const readWebPage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string, readSignal?: AbortSignal) => {
       const url = authorizeWebUrl(raw);
+      const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      const direct = Boolean(request.nativeRouter && role === 'router');
       stage('webpage');
+      if (direct) {
+        emitDirectResearch('start:page', {
+          kind: 'tool',
+          toolAction: 'read a web page',
+          title: locale === 'zh' ? '读取候选网页' : 'Reading a candidate page',
+          detail: locale === 'zh' ? '正在打开页面并提取正文与谱图链接。' : 'Opening the page to extract text and image links.',
+        });
+      }
       const started = performance.now();
       try {
-        const page = await readOnce(pageCache, url, () => readWithEvidence(url, 'page', () => request.codexResearch?.page(url, allowedWebUrls) ?? env.web!.page(url, signal, allowedWebUrls)));
-        signal.throwIfAborted();
+        const page = await readOnce(pageCache, url, () => readWithEvidence(
+          url,
+          'page',
+          () => request.codexResearch?.page(url, allowedWebUrls, effective) ?? env.web!.page(url, effective, allowedWebUrls),
+          effective,
+        ));
+        effective.throwIfAborted();
         const source = { url: page.url, title: page.title || page.url.slice(0, 500) };
         readSourceUrls.set(page.url, source);
         readSourceUrls.set(url, source);
         recordResearch({ query: page.url.slice(0, 1000), answer: page.text || source.title, sources: [source] });
-        trace?.({ from: role, label: '读取网页', data: page, durationMs: performance.now() - started });
-        report({ kind: 'tool', facts: { action: 'read a web page', page: source.title,
-          observation: page.text.slice(0, 600), sources: [source] } });
+        const durationMs = Math.round(performance.now() - started);
+        trace?.({ from: role, label: '读取网页', data: page, durationMs });
+        if (direct) {
+          const sources = webSourcesOf({ sources: [source] });
+          const pageImages = webImagesOf({ images: page.images });
+          emitDirectResearch(pageImages.length ? 'milestone:page_images' : 'milestone:page_read', {
+            kind: 'tool',
+            toolAction: 'read a web page',
+            title: pageImages.length
+              ? (locale === 'zh' ? '已提取候选谱图' : 'Extracted candidate score images')
+              : (locale === 'zh' ? '已读取网页内容' : 'Read candidate page'),
+            detail: pageImages.length
+              ? (locale === 'zh' ? `从页面提取到 ${pageImages.length} 张候选图片。` : `Extracted ${pageImages.length} candidate ${pageImages.length === 1 ? 'image' : 'images'} from the page.`)
+              : (locale === 'zh' ? '已获取页面正文内容。' : 'Retrieved text content from the page.'),
+            ...(sources.length && { sources }),
+            ...(pageImages.length && { images: pageImages }),
+            durationMs,
+          });
+        } else {
+          report({ kind: 'tool', facts: { action: 'read a web page', page: source.title,
+            observation: page.text.slice(0, 600), sources: [source] } });
+        }
         return JSON.stringify(page);
+      } catch (error) {
+        if (direct && !signal.aborted) {
+          emitDirectResearch('failed:page', {
+            kind: 'tool',
+            toolAction: 'read a web page',
+            title: locale === 'zh' ? '网页读取失败' : 'Web page read failed',
+            detail: locale === 'zh' ? '该候选页面未能成功读取。' : 'Could not read the candidate page.',
+          });
+        }
+        throw error;
       } finally {
         if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
       }
     };
-    const readWebImage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string, focus: string, pageUrl?: string) => {
+    const readWebImage = (role: ReaderRole) => !canReadWeb ? undefined : async (raw: string, focus: string, pageUrl?: string, readSignal?: AbortSignal) => {
       const url = authorizeWebUrl(raw);
       const page = pageUrl && authorizeWebUrl(pageUrl);
+      const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      const direct = Boolean(request.nativeRouter && role === 'router');
       stage('image');
+      if (direct) {
+        emitDirectResearch('start:image', {
+          kind: 'tool',
+          toolAction: 'read an image',
+          title: locale === 'zh' ? '识别谱图内容' : 'Inspecting score image',
+          detail: locale === 'zh' ? '正在查看候选图片中的记谱与细节。' : 'Inspecting the candidate image for notation and details.',
+        });
+      }
+      const started = performance.now();
       const key = JSON.stringify([url, focus, page]);
       try {
-        const observation = await readOnce(webImageCache, key, () => readWithEvidence(url, 'image',
-          () => request.codexResearch?.image(url, focus, page, allowedWebUrls) ?? env.web!.image({ url, focus, page, allowedUrls: allowedWebUrls }, signal)));
-        signal.throwIfAborted();
+        const observation = await readOnce(webImageCache, key, () => readWithEvidence(
+          url,
+          'image',
+          () => request.codexResearch?.image(url, focus, page, allowedWebUrls, effective)
+            ?? env.web!.image({ url, focus, page, allowedUrls: allowedWebUrls }, effective),
+          effective,
+        ));
+        effective.throwIfAborted();
         const source = (page && readSourceUrls.get(page)) || { url, title: url.slice(0, 500) };
         readSourceUrls.set(url, source);
         if (!publicImageReadings.some(item => item.url === url && item.focus === focus && item.page === page)) {
           publicImageReadings.push({ url, page, focus, observation });
         }
-        trace?.({ from: role, label: '读取网页图片', data: { url, page, focus, observation } });
-        report({ kind: 'tool', facts: { action: 'read an image', focus, observation: observation.slice(0, 1200),
-          sources: [source], images: [{ url }] } });
+        const durationMs = Math.round(performance.now() - started);
+        trace?.({ from: role, label: '读取网页图片', data: { url, page, focus, observation }, durationMs });
+        if (direct) {
+          const sources = webSourcesOf({ sources: [source] });
+          const safeImages = webImagesOf({ images: [{ url }] });
+          emitDirectResearch('milestone:image_done', {
+            kind: 'tool',
+            toolAction: 'read an image',
+            title: locale === 'zh' ? '已完成图片识别' : 'Finished image inspection',
+            detail: locale === 'zh' ? '已取得图片核验结果。' : 'Image inspection completed.',
+            ...(sources.length && { sources }),
+            ...(safeImages.length && { images: safeImages }),
+            durationMs,
+          });
+        } else {
+          report({ kind: 'tool', facts: { action: 'read an image', focus, observation: observation.slice(0, 1200),
+            sources: [source], images: [{ url }] } });
+        }
         return JSON.stringify({ url, ...(page && { page }), observation });
+      } catch (error) {
+        if (direct && !signal.aborted) {
+          emitDirectResearch('failed:image', {
+            kind: 'tool',
+            toolAction: 'read an image',
+            title: locale === 'zh' ? '图片识别失败' : 'Image inspection failed',
+            detail: locale === 'zh' ? '本次图片读取未能完成。' : 'Could not complete the image inspection.',
+          });
+        }
+        throw error;
       } finally {
         if (!signal.aborted) stage(role === 'router' ? 'routing' : 'structure');
       }
@@ -498,43 +654,73 @@ export async function conductConversation(request: ConversationRequest, env: Con
     const earlierReadings = earlierImageReadings(history);
     const imageReadings: ImageReading[] = [];
     const imageCache = new Map<string, Promise<Awaited<ReturnType<typeof describeImages>>>>();
-    const lookAtImages = async (focus: string, chosen: NumberedImage[], by: ReaderRole) => {
+    const lookAtImages = async (focus: string, chosen: NumberedImage[], by: ReaderRole, readSignal?: AbortSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      const direct = Boolean(request.nativeRouter && by === 'router');
       stage('image');
+      if (direct) {
+        emitDirectResearch('start:image', {
+          kind: 'tool',
+          toolAction: 'inspect images',
+          title: locale === 'zh' ? '识别图片内容' : 'Inspecting attached images',
+          detail: locale === 'zh' ? '正在查看附件图片中的细节。' : 'Inspecting the attached images.',
+        });
+      }
       const started = performance.now();
       try {
         const key = JSON.stringify([focus, chosen.map(image => image.number)]);
         const { observation, missing } = await readOnce(imageCache, key,
-          () => describeImages(chosen.map(image => image.attachment), focus, signal));
-        signal.throwIfAborted();
+          () => describeImages(chosen.map(image => image.attachment), focus, effective));
+        effective.throwIfAborted();
         if (!observation) throw new Error(locale === 'zh' ? '图片已过期或无法找到。' : 'The images have expired or could not be found.');
         const reading = { focus, images: chosen.map(image => image.attachment.id), observation };
         if (!imageReadings.some(prior => prior.focus === focus && JSON.stringify(prior.images) === JSON.stringify(reading.images))) {
           imageReadings.push(reading);
           request.onFindings?.({ imageReadings: [...imageReadings].slice(-12) });
         }
+        const durationMs = Math.round(performance.now() - started);
         trace?.({ from: by, label: by === 'router' ? '识别图片' : '自动识别图片', data: { ...reading, missing },
-          durationMs: performance.now() - started });
-        report({ kind: 'tool', facts: { action: 'inspect images', focus, imageCount: chosen.length,
-          observation: observation.slice(0, 1200) } });
+          durationMs });
+        if (direct) {
+          emitDirectResearch('milestone:image_done', {
+            kind: 'tool',
+            toolAction: 'inspect images',
+            title: locale === 'zh' ? '已完成图片识别' : 'Finished image inspection',
+            detail: locale === 'zh' ? '已取得图片核验结果。' : 'Image inspection completed.',
+            durationMs,
+          });
+        } else {
+          report({ kind: 'tool', facts: { action: 'inspect images', focus, imageCount: chosen.length,
+            observation: observation.slice(0, 1200) } });
+        }
         return missing
           ? `${observation}\n\n(${missing} of the images have expired or could not be found.)`
           : observation;
       } catch (error) {
-        signal.throwIfAborted();
+        if (direct && !signal.aborted) {
+          emitDirectResearch('failed:image', {
+            kind: 'tool',
+            toolAction: 'inspect images',
+            title: locale === 'zh' ? '图片识别失败' : 'Image inspection failed',
+            detail: locale === 'zh' ? '本次图片读取未能完成。' : 'Could not complete the image inspection.',
+          });
+        }
+        effective.throwIfAborted();
         trace?.({ from: by, label: '识别图片失败', failed: true, data: { focus, error: String(error) } });
         throw error;
       } finally {
         if (!signal.aborted) stage(by === 'router' ? 'routing' : 'structure');
       }
     };
-    const readImage = (role: ReaderRole) => conversationImages.length ? async (focus: string, numbers?: number[]) => {
+    const readImage = (role: ReaderRole) => conversationImages.length ? async (focus: string, numbers?: number[], readSignal?: AbortSignal) => {
       const chosen = numbers
         ? conversationImages.filter(image => numbers.includes(image.number))
         : conversationImages.filter(image => image.from === 'this message');
       const unknown = numbers?.filter(n => !conversationImages.some(image => image.number === n)) ?? [];
       if (unknown.length) throw new Error(`No image ${unknown.map(n => `#${n}`).join(', ')}; the images are ${conversationImages.map(image => `#${image.number}`).join(', ')}`);
       if (!chosen.length) throw new Error('This message has no images; pass numbers from session.images');
-      const reading = await lookAtImages(focus, chosen, role);
+      const reading = await lookAtImages(focus, chosen, role, readSignal);
       return role === 'router' && reading.length > ROUTER_IMAGE_READING_CHARS
         ? `${reading.slice(0, ROUTER_IMAGE_READING_CHARS)}…\n\n(The reading continues; the full reading goes to the Session Agent with the brief.)`
         : reading;
@@ -548,12 +734,23 @@ export async function conductConversation(request: ConversationRequest, env: Con
     // Takes read this turn, by number: the readings the brief carries.
     const hummingReadings = new Map<number, TranscribedHumming>();
     const hummingCache = new Map<string, Promise<TranscribedHumming>>();
-    const readTakes = async (chosen: NumberedTake[], by: ReaderRole) => {
+    const routerHummingLimiter = request.nativeRouter ? new HummingFanoutLimiter(8, 2) : undefined;
+    const readTakes = async (chosen: NumberedTake[], by: ReaderRole, readSignal?: AbortSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
       stage('humming');
       const started = performance.now();
       try {
-        const read = await Promise.all(chosen.map(take => readOnce(hummingCache, String(take.number), () => readHummingTake(takeOf(take), request.ownerKey!, signal, trace && { sink: trace, actor: by }))));
-        signal.throwIfAborted();
+        const readOne = (take: NumberedTake) => readOnce(hummingCache, String(take.number), () => {
+          const rawTake = takeOf(take);
+          const alreadyTranscribed = isTranscribedHumming(rawTake);
+          const execute = () => readHummingTake(rawTake, request.ownerKey!, effective, trace && { sink: trace, actor: by });
+          return by === 'router' && routerHummingLimiter
+            ? routerHummingLimiter.run(alreadyTranscribed, effective, execute)
+            : execute();
+        });
+        const read = await Promise.all(chosen.map(readOne));
+        effective.throwIfAborted();
         chosen.forEach((take, position) => {
           if (hummingReadings.has(take.number)) return;
           hummingReadings.set(take.number, read[position]);
@@ -572,24 +769,26 @@ export async function conductConversation(request: ConversationRequest, env: Con
           '(The full transcriptions, with note timing, rests and pitch contours, go to the Session Agent with the brief.)',
         ].join('\n');
       } catch (error) {
-        signal.throwIfAborted();
+        effective.throwIfAborted();
         trace?.({ from: by, label: '识别哼唱失败', failed: true, data: { takes: chosen.map(take => take.number), error: String(error) } });
         throw error;
       } finally {
         if (!signal.aborted) stage(by === 'router' ? 'routing' : 'structure');
       }
     };
-    const readHumming = (role: ReaderRole) => conversationTakes.length ? async (numbers?: number[]) => {
+    const readHumming = (role: ReaderRole) => conversationTakes.length ? async (numbers?: number[], readSignal?: AbortSignal) => {
       const chosen = numbers
         ? conversationTakes.filter(take => numbers.includes(take.number))
         : conversationTakes.filter(take => take.from === 'this message');
       const unknown = numbers?.filter(n => !conversationTakes.some(take => take.number === n)) ?? [];
       if (unknown.length) throw new Error(`No take ${unknown.map(n => `#${n}`).join(', ')}; the takes are ${conversationTakes.map(take => `#${take.number}`).join(', ')}`);
       if (!chosen.length) throw new Error('This message has no hummed takes; pass numbers from session.hummingTakes');
-      return readTakes(chosen, role);
+      return readTakes(chosen, role, readSignal);
     } : undefined;
     const readCallbacks = (role: ReaderRole) => ({
-      readResearch: request.codexResearch?.read.bind(request.codexResearch),
+      readResearch: request.codexResearch
+        ? (id?: string, readSignal?: AbortSignal) => request.codexResearch!.read(id, readSignal)
+        : undefined,
       readPiece: hasCode ? readCurrentPiece(role) : undefined,
       searchWeb: searchWeb(role),
       readWebPage: readWebPage(role),
@@ -602,21 +801,26 @@ export async function conductConversation(request: ConversationRequest, env: Con
       number: take.number, from: take.from, durationSeconds: take.durationSeconds, read: isTranscribedHumming(takeOf(take)),
     }));
     if (!env.demo) stage('routing');
-    const decision: RouterDecision & { readings?: PieceReading[] } = env.demo
-      ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
-      : await routeConversation(router, routerHistory, preparedUserContent, {
-        uiLanguage,
-        ...(humming && isDefaultHummingInstruction(text) && { defaultHummingInstruction: true }),
-        hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
-        ...(webAccess && { webAccess }),
-        ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
-        ...(imageInventory.length && { images: imageInventory }),
-        ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
-        ...(conversationTakes.length && { hummingTakes: hummingInventory() }),
-      }, {
-        signal, onRetry: () => onProgress?.({ kind: 'request_retry' }),
-        ...readCallbacks('router'), locale,
-      });
+    let decision: RouterDecision & { readings?: PieceReading[] };
+    try {
+      decision = env.demo
+        ? { kind: 'execute', task: { instruction: text, needsSynthesis: false } }
+        : await routeConversation(router, routerHistory, preparedUserContent, {
+          uiLanguage,
+          ...(humming && isDefaultHummingInstruction(text) && { defaultHummingInstruction: true }),
+          hasCode, hasHumming: Boolean(humming), lastReceipt, editTargets, entryPoint: request.entryPoint,
+          ...(webAccess && { webAccess }),
+          ...(earlierResearch.length && { earlierWebResearch: earlierResearch.map(summarizeResearch) }),
+          ...(imageInventory.length && { images: imageInventory }),
+          ...(earlierReadings.length && { earlierImageReadings: earlierReadings.map(reading => routerImageReading(reading, conversationImages)) }),
+          ...(conversationTakes.length && { hummingTakes: hummingInventory() }),
+        }, {
+          signal, onRetry: () => onProgress?.({ kind: 'request_retry' }),
+          ...readCallbacks('router'), locale,
+        });
+    } finally {
+      decisionEnded = true;
+    }
 
     const pieceReadings = decision.readings?.filter(reading => (PIECE_READ_TOOLS as readonly string[]).includes(reading.tool));
     const webResearch = () => [...webResearchByQuery.values()];

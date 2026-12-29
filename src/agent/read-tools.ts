@@ -3,17 +3,17 @@ import { searchDomains } from '../../shared/web-reader';
 import type { LLMCaller } from './loop';
 import { PIECE_READ_TOOLS, type PieceReadTool } from './piece-query';
 
-export type PieceReader = (tool: PieceReadTool, args: Record<string, unknown>) => Promise<string>;
-export type ImageReader = (focus: string, numbers?: number[]) => Promise<string>;
-export type HummingReader = (takes?: number[]) => Promise<string>;
+export type PieceReader = (tool: PieceReadTool, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>;
+export type ImageReader = (focus: string, numbers?: number[], signal?: AbortSignal) => Promise<string>;
+export type HummingReader = (takes?: number[], signal?: AbortSignal) => Promise<string>;
 
 export interface ReadCallbacks {
-  readResearch?: (id?: string) => Promise<string>;
+  readResearch?: (id?: string, signal?: AbortSignal) => Promise<string>;
   readPiece?: PieceReader;
-  searchWeb?: (query: string, allowedDomains?: string[]) => Promise<string>;
-  readWebPage?: (url: string) => Promise<string>;
+  searchWeb?: (query: string, allowedDomains?: string[], signal?: AbortSignal) => Promise<string>;
+  readWebPage?: (url: string, signal?: AbortSignal) => Promise<string>;
   readImage?: ImageReader;
-  readWebImage?: (url: string, focus: string, page?: string) => Promise<string>;
+  readWebImage?: (url: string, focus: string, page?: string, signal?: AbortSignal) => Promise<string>;
   readHumming?: HummingReader;
 }
 
@@ -187,22 +187,25 @@ export function createReadTools(callbacks: ReadCallbacks, locale: 'zh' | 'en' = 
         allowedDomains: { ...parameters.properties.allowedDomains, description: '用户指定网站时填域名，省略协议和路径。' },
       } } } };
     }),
-    async read(tool: string, args: Record<string, unknown>): Promise<string> {
+    async read(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
       switch (tool) {
         case 'readResearch':
           if (!callbacks.readResearch) throw Error('Research unavailable');
-          return callbacks.readResearch(trimmed(args.id) || undefined);
+          return signal
+            ? callbacks.readResearch(trimmed(args.id) || undefined, signal)
+            : callbacks.readResearch(trimmed(args.id) || undefined);
         case 'webSearch': {
           const query = trimmed(args.query);
           if (!query || !callbacks.searchWeb) throw new Error('webSearch is unavailable or missing a query');
           const domains = searchDomains(args.allowedDomains);
           if (!domains || query.length > 1000) throw new Error('Invalid webSearch query or domains');
+          if (signal) return domains.length ? callbacks.searchWeb(query, domains, signal) : callbacks.searchWeb(query, undefined, signal);
           return domains.length ? callbacks.searchWeb(query, domains) : callbacks.searchWeb(query);
         }
         case 'readWebPage': {
           const url = trimmed(args.url);
           if (!/^https?:\/\//i.test(url) || !callbacks.readWebPage) throw new Error('readWebPage needs an http(s) url');
-          return callbacks.readWebPage(url);
+          return signal ? callbacks.readWebPage(url, signal) : callbacks.readWebPage(url);
         }
         case 'readImage': {
           const focus = trimmed(args.focus);
@@ -212,22 +215,25 @@ export function createReadTools(callbacks: ReadCallbacks, locale: 'zh' | 'en' = 
             if (!/^https?:\/\//i.test(url) || !callbacks.readWebImage || args.images !== undefined) {
               throw new Error('readImage needs a public image URL or attachment numbers');
             }
-            return callbacks.readWebImage(url, focus, trimmed(args.page) || undefined);
+            const page = trimmed(args.page) || undefined;
+            return signal ? callbacks.readWebImage(url, focus, page, signal) : callbacks.readWebImage(url, focus, page);
           }
           if (!callbacks.readImage) throw new Error('No attached images; use a public image URL');
           const chosen = numbers(args.images);
-          return callbacks.readImage(focus, chosen?.length ? chosen : undefined);
+          const selected = chosen?.length ? chosen : undefined;
+          return signal ? callbacks.readImage(focus, selected, signal) : callbacks.readImage(focus, selected);
         }
         case 'readHumming': {
           if (!callbacks.readHumming) throw new Error('This conversation has no hummed takes');
           const chosen = numbers(args.takes);
-          return callbacks.readHumming(chosen?.length ? chosen : undefined);
+          const selected = chosen?.length ? chosen : undefined;
+          return signal ? callbacks.readHumming(selected, signal) : callbacks.readHumming(selected);
         }
         default:
           if (!callbacks.readPiece || !(PIECE_READ_TOOLS as readonly string[]).includes(tool)) {
             throw new Error(`Unknown read ${tool}`);
           }
-          return callbacks.readPiece(tool as PieceReadTool, args);
+          return signal ? callbacks.readPiece(tool as PieceReadTool, args, signal) : callbacks.readPiece(tool as PieceReadTool, args);
       }
     },
   };

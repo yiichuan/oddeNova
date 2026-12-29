@@ -138,17 +138,21 @@ it('shares the song directory, corrects a skipped explicit search and only clean
   expect((await stat(project().cwd)).isDirectory()).toBe(true);
 });
 
-it('pauses the generation clock across overlapping searches without resetting it', () => {
+it('pauses the generation clock across overlapping searches and restores the full allowance when the last finishes', () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const clock = generationClock(100);
   vi.advanceTimersByTime(60);
   clock.searching(true);
   clock.searching(true);
+  // 2 -> 1 must not restart the clock.
   clock.searching(false);
   vi.advanceTimersByTime(500);
   expect(clock.signal.aborted).toBe(false);
+  // 1 -> 0 restores a fresh full 100 ms continuous allowance.
   clock.searching(false);
-  vi.advanceTimersByTime(41);
+  vi.advanceTimersByTime(99);
+  expect(clock.signal.aborted).toBe(false);
+  vi.advanceTimersByTime(1);
   expect(clock.signal.aborted).toBe(true);
   clock.close();
 });

@@ -16,7 +16,122 @@ export interface DecisionFailure {
 }
 
 export type RouterFunction = { name: string; description?: string; parameters: object };
-export type RouterRead = { type: 'routerRead'; token: string; tool: string; args: Record<string, unknown> };
+export type RouterRead = {
+  type: 'routerRead';
+  token: string;
+  tool: string;
+  args: Record<string, unknown>;
+  timeoutMs?: number;
+};
+
+// Track per-read deadlines by AbortSignal so both browser and server paths can
+// propagate remaining time through shared readers without changing public signatures.
+const readDeadlines = new WeakMap<AbortSignal, number>();
+
+export function bindReadDeadline(signal: AbortSignal, timeoutMs?: number): AbortSignal {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
+    readDeadlines.set(signal, performance.now() + Math.max(0, timeoutMs));
+  }
+  return signal;
+}
+
+export function combineReadSignal(parent: AbortSignal, child?: AbortSignal): AbortSignal {
+  if (!child) return parent;
+  const combined = AbortSignal.any([parent, child]);
+  const parentDeadline = readDeadlines.get(parent);
+  const childDeadline = readDeadlines.get(child);
+  const earliest = parentDeadline !== undefined && childDeadline !== undefined
+    ? Math.min(parentDeadline, childDeadline)
+    : childDeadline ?? parentDeadline;
+  if (earliest !== undefined) readDeadlines.set(combined, earliest);
+  return combined;
+}
+
+export function remainingReadTimeoutMs(signal?: AbortSignal): number | undefined {
+  const deadline = signal ? readDeadlines.get(signal) : undefined;
+  if (deadline === undefined) return undefined;
+  return Math.max(0, Math.ceil(deadline - performance.now()));
+}
+
+export class HummingFanoutLimiter {
+  private readonly maxNew: number;
+  private readonly maxConcurrency: number;
+  private newUsed = 0;
+  private inFlight = 0;
+  private peakConcurrency = 0;
+  private waiters: Array<() => void> = [];
+
+  constructor(maxNew = 8, maxConcurrency = 2) {
+    this.maxNew = maxNew;
+    this.maxConcurrency = maxConcurrency;
+  }
+
+  stats() {
+    return { newUsed: this.newUsed, inFlight: this.inFlight, peakConcurrency: this.peakConcurrency };
+  }
+
+  async run<T>(isCached: boolean, signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    if (isCached) return task();
+    if (this.newUsed >= this.maxNew) {
+      throw new Error('humming_transcription_limit_reached');
+    }
+    this.newUsed++;
+    const release = await this.acquire(signal);
+    try {
+      signal.throwIfAborted();
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private acquire(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    if (this.inFlight < this.maxConcurrency) {
+      this.inFlight++;
+      if (this.inFlight > this.peakConcurrency) this.peakConcurrency = this.inFlight;
+      return Promise.resolve(this.makeRelease());
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const onAbort = () => {
+        const index = this.waiters.indexOf(grant);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(signal.reason);
+      };
+      const grant = () => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          this.wakeNext();
+          reject(signal.reason);
+          return;
+        }
+        this.inFlight++;
+        if (this.inFlight > this.peakConcurrency) this.peakConcurrency = this.inFlight;
+        resolve(this.makeRelease());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.waiters.push(grant);
+    });
+  }
+
+  private makeRelease() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      this.wakeNext();
+    };
+  }
+
+  private wakeNext() {
+    while (this.inFlight < this.maxConcurrency && this.waiters.length) {
+      const next = this.waiters.shift()!;
+      next();
+    }
+  }
+}
 type Field = { type: string; minimum?: number; items?: Field; maxItems?: number };
 
 // Router tools use scalar fields and arrays of scalars. Reject unknown types.

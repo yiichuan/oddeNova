@@ -39,6 +39,7 @@ export class RunChannel {
   private seq = 0;
   private readonly send: (frame: RunFrame) => void;
   private pending = new Map<string, (data: unknown, failed: boolean) => void>();
+  private timedOutAssists = new Set<string>();
   private received?: () => void;
 
   constructor(ids: RunIds, signal: AbortSignal, record: RecordOfRun, send: (frame: RunFrame) => void) {
@@ -46,18 +47,33 @@ export class RunChannel {
     this.signal = signal;
     this.record = record;
     this.send = send;
+    this.signal.addEventListener('abort', () => { this.timedOutAssists.clear(); }, { once: true });
   }
 
   emit(event: RunEvent) {
     if (!this.signal.aborted) this.send({ ...this.ids, seq: ++this.seq, event });
   }
 
-  assist<T>(request: Assistance): Promise<T> {
+  assist<T>(
+    request: Assistance,
+    options?: { signal?: AbortSignal; timeoutMs?: number; allowLateIgnore?: boolean },
+  ): Promise<T> {
+    if (options?.timeoutMs !== undefined && options.timeoutMs <= 0) {
+      return Promise.reject(Error('material_unavailable'));
+    }
     const token = randomUUID();
-    const deadline = AbortSignal.any([this.signal, AbortSignal.timeout(180_000)]);
+    const boundedMs = typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(1, Math.min(180_000, Math.ceil(options.timeoutMs)))
+      : 180_000;
+    const timeout = AbortSignal.timeout(boundedMs);
+    const localAbort = options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+    const deadline = AbortSignal.any([this.signal, localAbort]);
     deadline.throwIfAborted();
     return new Promise<T>((resolve, reject) => {
-      const abort = () => finish(undefined, true);
+      const abort = () => {
+        if (!this.signal.aborted && options?.allowLateIgnore) this.timedOutAssists.add(token);
+        finish(undefined, true);
+      };
       const finish = (data: unknown, failed: boolean) => {
         deadline.removeEventListener('abort', abort);
         this.pending.delete(token);
@@ -66,14 +82,25 @@ export class RunChannel {
       };
       this.pending.set(token, finish);
       deadline.addEventListener('abort', abort, { once: true });
-      this.emit({ type: 'assist', token, request });
+      this.emit({
+        type: 'assist',
+        token,
+        request,
+        ...(options?.timeoutMs !== undefined && { timeoutMs: boundedMs }),
+      });
     });
   }
 
   respond(token: string, data: unknown, failed: boolean) {
     const finish = this.pending.get(token);
-    if (!finish) throw Error('stale_assistance');
-    finish(data, failed);
+    if (finish) {
+      finish(data, failed);
+      return;
+    }
+    if (this.timedOutAssists.has(token)) {
+      return { ignored: true };
+    }
+    throw Error('stale_assistance');
   }
 
   notifyReceipt() { this.received?.(); }

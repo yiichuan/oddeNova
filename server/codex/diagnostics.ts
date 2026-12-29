@@ -1,8 +1,87 @@
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import type { CodexActivity } from '../../src/lib/codex-progress';
+import type { StopReason } from './decision-budget';
 
 const events = channel('oddenova.codex.run');
+const decisionEvents = channel('oddenova.codex.decision');
+
+export type DecisionEntryPoint = 'router' | 'run' | 'direct';
+export type DecisionDeliveryMode = 'normal' | 'delegated' | 'fallback' | 'locked_fallback' | 'failed' | 'cancelled';
+
+export interface DecisionSummary {
+  trace: string;
+  phase: 'decision' | 'progress' | 'delivery';
+  entry: DecisionEntryPoint;
+  queueMs: number;
+  initMs: number;
+  totalMs: number;
+  cumulativeGenerationWaitMs: number;
+  maxContinuousGenerationWaitMs: number;
+  nativeBatches: number;
+  nativeSubcommands: number;
+  dynamicCalls: {
+    webPage: number;
+    image: number;
+    humming: number;
+    piece: number;
+    research: number;
+  };
+  upstreamCalls: number;
+  cacheHits: number;
+  successes: number;
+  failures: number;
+  rejections: number;
+  maxConcurrency: number;
+  corrections: number;
+  firstStopReason: StopReason;
+  delivery: DecisionDeliveryMode;
+}
+
+function nonNegativeInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+export function publishDecisionSummary(summary: Omit<DecisionSummary, 'trace'>) {
+  if (!decisionEvents.hasSubscribers) return;
+  const payload: DecisionSummary = {
+    trace: randomUUID(),
+    phase: summary.phase,
+    entry: summary.entry,
+    queueMs: nonNegativeInt(summary.queueMs),
+    initMs: nonNegativeInt(summary.initMs),
+    totalMs: nonNegativeInt(summary.totalMs),
+    cumulativeGenerationWaitMs: nonNegativeInt(summary.cumulativeGenerationWaitMs),
+    maxContinuousGenerationWaitMs: nonNegativeInt(summary.maxContinuousGenerationWaitMs),
+    nativeBatches: nonNegativeInt(summary.nativeBatches),
+    nativeSubcommands: nonNegativeInt(summary.nativeSubcommands),
+    dynamicCalls: {
+      webPage: nonNegativeInt(summary.dynamicCalls.webPage),
+      image: nonNegativeInt(summary.dynamicCalls.image),
+      humming: nonNegativeInt(summary.dynamicCalls.humming),
+      piece: nonNegativeInt(summary.dynamicCalls.piece),
+      research: nonNegativeInt(summary.dynamicCalls.research),
+    },
+    upstreamCalls: nonNegativeInt(summary.upstreamCalls),
+    cacheHits: nonNegativeInt(summary.cacheHits),
+    successes: nonNegativeInt(summary.successes),
+    failures: nonNegativeInt(summary.failures),
+    rejections: nonNegativeInt(summary.rejections),
+    maxConcurrency: nonNegativeInt(summary.maxConcurrency),
+    corrections: nonNegativeInt(summary.corrections),
+    firstStopReason: summary.firstStopReason,
+    delivery: summary.delivery,
+  };
+  decisionEvents.publish(payload);
+}
+
+export function attachDecisionLogger(write: (line: string) => void = line => console.info(line)) {
+  const onDecision = (message: unknown) => {
+    write('[codex.decision] ' + JSON.stringify(message));
+  };
+  decisionEvents.subscribe(onDecision);
+  return () => { decisionEvents.unsubscribe(onDecision); };
+}
 type Stage = 'alignment' | 'decision' | 'open' | 'execution' | 'sounds' | 'score' |
   'validation' | 'snapshot' | 'confirmation' | 'commit' | 'receipt' | 'delivery';
 type Outcome = 'started' | 'completed' | 'failed' | 'interrupted' | 'unknown' | 'disconnected';

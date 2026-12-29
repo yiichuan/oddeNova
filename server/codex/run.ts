@@ -1,6 +1,6 @@
 import type { RunDiagnostics } from './diagnostics';
 import { randomUUID } from 'node:crypto';
-import { validateDecision } from '../../shared/codex-decision';
+import { bindReadDeadline, combineReadSignal, remainingReadTimeoutMs, validateDecision } from '../../shared/codex-decision';
 import type { RunInput } from '../../shared/codex-run';
 import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition';
 import type { WebPage } from '../../shared/web-reader';
@@ -31,27 +31,51 @@ function researchReaders(research: Research, channel: RunChannel): NonNullable<C
   };
   return {
     scope: research.scope,
-    read: id => research.read(id),
+    read: async (id, readSignal) => {
+      const effective = combineReadSignal(channel.signal, readSignal);
+      effective.throwIfAborted();
+      const value = await research.read(id);
+      effective.throwIfAborted();
+      return value;
+    },
     receive(event, role) {
       if (event.type === 'research') remember(event.id);
       this.report?.(event, role);
     },
-    async page(url) {
+    async page(url, _allowedUrls, readSignal) {
+      const effective = combineReadSignal(channel.signal, readSignal);
+      effective.throwIfAborted();
+      const timeoutMs = remainingReadTimeoutMs(effective);
       const { entry } = await research.resolve(digest('page:' + url), async () => {
-        const page = await channel.assist<WebPage>({ kind: 'page', url });
+        effective.throwIfAborted();
+        const page = await channel.assist<WebPage>(
+          { kind: 'page', url },
+          { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
+        );
+        effective.throwIfAborted();
         return { key: '', kind: 'pages', title: (page.title || page.url).slice(0, 500), value: JSON.stringify(page) };
       });
+      effective.throwIfAborted();
       remember(entry.id);
       return JSON.parse(entry.value);
     },
-    async image(url, focus, page) {
+    async image(url, focus, page, _allowedUrls, readSignal) {
+      const effective = combineReadSignal(channel.signal, readSignal);
+      effective.throwIfAborted();
+      const timeoutMs = remainingReadTimeoutMs(effective);
       const { entry } = await research.resolve(digest('image:' + JSON.stringify([url, focus, page])), async () => {
-        const { image, observation } = await channel.assist<{ image?: string; observation: string }>({ kind: 'image', url, focus, page });
+        effective.throwIfAborted();
+        const { image, observation } = await channel.assist<{ image?: string; observation: string }>(
+          { kind: 'image', url, focus, page },
+          { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
+        );
+        effective.throwIfAborted();
         if (image && (image.length > 3_000_000 || !/^data:image\/(?:webp|png|jpeg|gif);base64,[a-zA-Z0-9+/=]+$/.test(image)))
           throw Error('invalid_image');
         return { key: '', kind: 'readings', title: (focus + ' · ' + url).slice(0, 500),
           value: JSON.stringify({ url, page, focus, observation }), image };
       });
+      effective.throwIfAborted();
       remember(entry.id);
       return JSON.parse(entry.value).observation;
     },
@@ -85,19 +109,22 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
       if (phase !== 'progress') host.diagnostics?.enter(phase);
       const started = performance.now();
       const pending = host.wakeRouter({
+        entry: 'run',
         adminId, sessionId, webTurnId, runId, sequence: ++sequence, phase, locale, input: payload,
         research: phase === 'decision' ? research : undefined,
         onResearch: event => sources.receive(event, 'router'),
         onSession: value => { deepSeek = value; },
         onImageSupport: value => { supportsImages = value; },
-        async read(tool, args, abort) {
+        async read(tool, args, abort, timeoutMs) {
           abort.throwIfAborted();
           if (phase !== 'decision' || !reader || !functions.some(fn => fn.name === tool)) throw Error('invalid_read');
+          const readSignal = bindReadDeadline(abort, timeoutMs);
           try {
-            const result = await reader(tool, args);
-            abort.throwIfAborted();
+            const result = await reader(tool, args, readSignal);
+            readSignal.throwIfAborted();
             return { success: true, text: result };
           } catch {
+            if (signal.aborted) throw signal.reason;
             return { success: false, text: locale === 'zh' ? '本次读取失败，未取得资料。' : 'This read failed. No evidence returned.' };
           }
         },
@@ -193,9 +220,31 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
 
   const routed = await conductConversation(request, {
     demo: false, remote: true, voice: lang => input.voices[lang],
-    describeImages: (items, focus) => channel.assist({ kind: 'images', ids: items.map(item => item.id), focus }),
-    readHummingTake: async take => isTranscribedHumming(take) ? take : channel.assist({ kind: 'take', id: take.id }),
-    soundingEvents: () => channel.assist({ kind: 'piece' }),
+    describeImages: (items, focus, readSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
+      const timeoutMs = remainingReadTimeoutMs(effective);
+      return channel.assist(
+        { kind: 'images', ids: items.map(item => item.id), focus },
+        { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
+      );
+    },
+    readHummingTake: async (take, _owner, readSignal) => {
+      if (isTranscribedHumming(take)) return take;
+      const effective = combineReadSignal(signal, readSignal);
+      const timeoutMs = remainingReadTimeoutMs(effective);
+      return channel.assist(
+        { kind: 'take', id: take.id },
+        { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
+      );
+    },
+    soundingEvents: (_code, _bars, readSignal) => {
+      const effective = combineReadSignal(signal, readSignal);
+      const timeoutMs = remainingReadTimeoutMs(effective);
+      return channel.assist(
+        { kind: 'piece' },
+        { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
+      );
+    },
     findCandidateSound: sound,
   });
   signal.throwIfAborted();

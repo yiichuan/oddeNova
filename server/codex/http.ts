@@ -87,6 +87,7 @@ export async function listen(
     owner: string;
     finish: (value: import('./rpc').ToolResponse) => void;
   }>();
+  const timedOutReads = new Map<string, string>();
   const server = createServer(async (req, res) => {
     if (req.headers.origin || req.headers.host !== host || req.headers.authorization !== 'Bearer ' + token) {
       res.writeHead(403).end();
@@ -217,10 +218,18 @@ export async function listen(
         const phase = field('phase', 16);
         const owner = () => JSON.stringify([admin, sessionId, field('webTurnId'), field('runId'), field('sequence', 8)]);
         if (phase === 'readResult') {
-          const pending = pendingReads.get(field('token'));
-          if (!admin || !pending || pending.owner !== owner()) throw Error('stale_router_read');
-          pending.finish({ success: optional('failed') !== 'yes', text: field('result', 3_500_000, true) });
-          return void send({ accepted: true });
+          const token = field('token');
+          const reqOwner = owner();
+          const pending = pendingReads.get(token);
+          if (admin && pending && pending.owner === reqOwner) {
+            pending.finish({ success: optional('failed') !== 'yes', text: field('result', 3_500_000, true) });
+            return void send({ accepted: true });
+          }
+          // Idempotently acknowledge late readResult for a same-owner, same-turn timed-out read.
+          if (admin && timedOutReads.get(token) === reqOwner) {
+            return void send({ accepted: true, ignored: true });
+          }
+          throw Error('stale_router_read');
         }
         const research = researchScope && (phase === 'decision' || phase === 'research')
           ? await service.research(sessionId, admin, field('webTurnId'), researchScope) : undefined;
@@ -243,20 +252,36 @@ export async function listen(
           return void send({ id: entry.id, value: entry.value });
         }
         let deepSeekSession: boolean | undefined;
+        const controller = new AbortController();
+        res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+        const reqOwner = owner();
+        const requestReadTokens = new Set<string>();
         const wake = {
+          entry: 'router' as const,
           research,
-          read: (tool: string, args: Record<string, unknown>, signal: AbortSignal) => {
-            signal.throwIfAborted();
+          read: (tool: string, args: Record<string, unknown>, readSignal: AbortSignal, timeoutMs?: number) => {
+            readSignal.throwIfAborted();
             return new Promise<import('./rpc').ToolResponse>((resolve, reject) => {
               const token = randomUUID();
-              const abort = () => { pendingReads.delete(token); reject(signal.reason); };
-              pendingReads.set(token, { owner: owner(), finish(value) {
-                signal.removeEventListener('abort', abort);
+              requestReadTokens.add(token);
+              const abort = () => {
+                pendingReads.delete(token);
+                if (!controller.signal.aborted) timedOutReads.set(token, reqOwner);
+                reject(readSignal.reason);
+              };
+              pendingReads.set(token, { owner: reqOwner, finish(value) {
+                readSignal.removeEventListener('abort', abort);
                 pendingReads.delete(token);
                 resolve(value);
               } });
-              signal.addEventListener('abort', abort, { once: true });
-              res.write(JSON.stringify({ type: 'routerRead', token, tool, args }) + '\n');
+              readSignal.addEventListener('abort', abort, { once: true });
+              res.write(JSON.stringify({
+                type: 'routerRead',
+                token,
+                tool,
+                args,
+                ...(timeoutMs !== undefined && { timeoutMs }),
+              }) + '\n');
             });
           },
           onResearch: (event: ResearchEvent) => {
@@ -271,8 +296,6 @@ export async function listen(
           phase: field('phase', 16), locale: field('locale') === 'en' ? 'en' as const : 'zh' as const,
           input: field('input', 5_900_000),
         };
-        const controller = new AbortController();
-        res.on('close', () => { if (!res.writableEnded) controller.abort(); });
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
         res.flushHeaders();
         try {
@@ -284,7 +307,13 @@ export async function listen(
           const reason = error instanceof Error && ['deepseek_unavailable', 'router_admin_required', 'decision_invalid'].includes(error.message)
             ? error.message : error instanceof Error && error.name === 'TimeoutError' ? 'router_timeout' : 'router_failed';
           if (!res.destroyed) send({ type: 'error', error: reason });
-        } finally { controller.abort(); }
+        } finally {
+          controller.abort();
+          for (const token of requestReadTokens) {
+            pendingReads.delete(token);
+            timedOutReads.delete(token);
+          }
+        }
         return;
       }
       if (req.url === '/status') {

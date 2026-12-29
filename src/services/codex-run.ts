@@ -1,4 +1,5 @@
 import { codexSessionId } from '../../shared/codex-files';
+import { bindReadDeadline } from '../../shared/codex-decision';
 import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunState } from '../../shared/codex-run';
 import type { ConversationRequest, ConversationResult } from './conversation';
 import { getActivePersonaSync } from '../lib/persona-storage';
@@ -165,17 +166,25 @@ export async function runCodexConversation(request: ConversationRequest, researc
         case 'assist': {
           if (candidate || assists.has(event.token) || !event.token) throw Error('stale_assistance');
           assists.add(event.token);
+          const localTimeout = typeof event.timeoutMs === 'number' && event.timeoutMs > 0
+            ? AbortSignal.timeout(event.timeoutMs) : undefined;
+          const assistSignal = localTimeout
+            ? bindReadDeadline(AbortSignal.any([signal, lifetime, localTimeout]), event.timeoutMs)
+            : AbortSignal.any([signal, lifetime]);
           // Independent reads can overlap. Keep consuming progress while the
           // browser resolves the account's local media and signed web requests.
-          void assistRun({ ...request, signal: AbortSignal.any([signal, lifetime]) }, event.request, input.researchScope.web)
-            .then(data => ({ data }), error => {
-              if (error instanceof CodexMaterialError) materialFailure = error;
+          void assistRun({ ...request, signal: assistSignal }, event.request, input.researchScope.web)
+            .then(data => localTimeout?.aborted ? { failed: true } : { data }, error => {
+              if (!localTimeout?.aborted && error instanceof CodexMaterialError) materialFailure = error;
               return { failed: true };
             })
             .then(reply => {
               if (!active() || lifetime.aborted) return;
               return control({ action: 'assist', token: event.token, ...reply }, 120_000);
-            }).catch(() => closed.abort());
+            }).catch(() => {
+              if (localTimeout?.aborted && active() && !lifetime.aborted) return;
+              closed.abort();
+            });
           break;
         }
         case 'candidate':

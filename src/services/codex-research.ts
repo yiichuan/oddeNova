@@ -1,4 +1,5 @@
 import type { ResearchEvent, ResearchRef, ResearchScope } from '../../shared/codex-research';
+import { combineReadSignal } from '../../shared/codex-decision';
 import { codexSessionId } from '../../shared/codex-files';
 import { normalizeWebUrl, type WebPage } from '../../shared/web-reader';
 import { isWebSearchEnabled } from '../lib/web-search-preference';
@@ -35,44 +36,54 @@ export class CodexResearch {
     this.report?.(event, role);
   }
 
-  private async call(body: object) {
+  private async call(body: object, readSignal?: AbortSignal) {
     const { ref, ownerKey, signal } = this.request;
+    const effective = combineReadSignal(signal, readSignal);
+    effective.throwIfAborted();
     const response = await post('router', { phase: 'research', sessionId: codexSessionId(ownerKey, ref.sessionId),
-      webTurnId: ref.turnId, researchScope: this.scope, ...body }, signal, this.request.trace);
+      webTurnId: ref.turnId, researchScope: this.scope, ...body }, effective, this.request.trace);
     const result: { value?: string; id?: string } = await response.json();
-    signal.throwIfAborted();
+    effective.throwIfAborted();
     if (result.id) this.remember(result.id);
     return result.value;
   }
 
-  async read(id?: string) {
-    const value = await this.call({ id });
+  async read(id?: string, readSignal?: AbortSignal) {
+    const value = await this.call({ id }, readSignal);
     if (!value) throw Error('Unknown research record');
     this.request.trace?.({ from: 'tool', label: '读取作品资料', data: { id, cached: true } });
     return value;
   }
 
-  async page(url: string, allowedUrls?: string[]): Promise<WebPage> {
+  async page(url: string, allowedUrls?: string[], readSignal?: AbortSignal): Promise<WebPage> {
+    const effective = combineReadSignal(this.request.signal, readSignal);
+    effective.throwIfAborted();
     const key = 'page:' + (normalizeWebUrl(url) ?? url);
-    const cached = await this.call({ key });
+    const cached = await this.call({ key }, effective);
     if (cached) {
+      effective.throwIfAborted();
       this.request.trace?.({ from: 'tool', label: '复用网页', data: { url, cached: true } });
       return JSON.parse(cached);
     }
-    const page = await readWebPage(url, this.request.signal, allowedUrls);
-    await this.call({ key, title: (page.title || page.url).slice(0, 500), value: JSON.stringify(page) });
+    const page = await readWebPage(url, effective, allowedUrls);
+    effective.throwIfAborted();
+    await this.call({ key, title: (page.title || page.url).slice(0, 500), value: JSON.stringify(page) }, effective);
     return page;
   }
 
-  async image(url: string, focus: string, page?: string, allowedUrls?: string[]) {
+  async image(url: string, focus: string, page?: string, allowedUrls?: string[], readSignal?: AbortSignal) {
+    const effective = combineReadSignal(this.request.signal, readSignal);
+    effective.throwIfAborted();
     const key = 'image:' + JSON.stringify([normalizeWebUrl(url) ?? url, focus, page && (normalizeWebUrl(page) ?? page)]);
-    const cached = await this.call({ key });
+    const cached = await this.call({ key }, effective);
     if (cached) {
+      effective.throwIfAborted();
       this.request.trace?.({ from: 'tool', label: '复用图片识别', data: { url, focus, cached: true } });
       return JSON.parse(cached).observation as string;
     }
-    const { observation, image } = await readWebImageWithCache({ url, focus, page, allowedUrls }, this.request.signal);
-    await this.call({ key, title: (focus + ' · ' + url).slice(0, 500), image, value: JSON.stringify({ url, page, focus, observation }) });
+    const { observation, image } = await readWebImageWithCache({ url, focus, page, allowedUrls }, effective);
+    effective.throwIfAborted();
+    await this.call({ key, title: (focus + ' · ' + url).slice(0, 500), image, value: JSON.stringify({ url, page, focus, observation }) }, effective);
     return observation;
   }
 }

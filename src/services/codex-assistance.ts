@@ -42,7 +42,9 @@ export async function assistRun(request: ConversationRequest, operation: Assista
     case 'piece': {
       const { code } = request.current;
       if (!code.trim()) throw Error('empty_piece');
-      return (await import('./strudel')).soundingEvents(code, Math.max(1, Math.ceil(getStrudelLoopCycles(code))));
+      const result = await (await import('./strudel')).soundingEvents(code, Math.max(1, Math.ceil(getStrudelLoopCycles(code))));
+      signal.throwIfAborted();
+      return result;
     }
     case 'sound':
       if (!isValidCandidateSoundId(operation.id)) throw Error('invalid_sound');
