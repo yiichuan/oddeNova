@@ -3,6 +3,7 @@ import { authHeaders } from './cloud-session-repository';
 import type { ChatMessage } from '../hooks/useChat';
 import type { CodeRevision } from '../hooks/useSessions';
 import { projectChatMessageForTransfer } from '../lib/humming-transfer';
+import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 
 export type ShareLocale = 'zh-CN' | 'en';
 
@@ -52,5 +53,7 @@ export async function uploadShare(input: UploadShareInput): Promise<string> {
 export async function fetchShare(shareId: string): Promise<SharePayload> {
   const res = await fetch(`/api/share?id=${encodeURIComponent(shareId)}`);
   if (!res.ok) throw new Error(`Fetch share failed: ${res.status}`);
-  return res.json() as Promise<SharePayload>;
+  const payload = await res.json() as SharePayload;
+  const messages = sanitizeLegacyMessages(payload.messages);
+  return messages === payload.messages ? payload : { ...payload, messages };
 }

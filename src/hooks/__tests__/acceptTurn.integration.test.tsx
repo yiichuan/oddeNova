@@ -141,10 +141,10 @@ it('persists a background turn’s language on its own message and rejects late 
   const ref = { sessionId: base.id, messageId, turnId: 'first' };
   await act(async () => { app.sessions.newSession(); });
   expect(app.sessions.currentId).not.toBe(base.id);
-  act(() => app.sessions.setMessageFindings(ref, { replyLanguage: 'en' }));
+  act(() => app.sessions.setMessageFindings(ref, { webResearch: [{ query: 'q1', answer: 'a1', sources: [] }] }));
   await app.sessions.flushLocalWrites(base.id);
-  expect((await getSession(base.id, app.ownerKey))?.messages.at(-1)?.replyLanguage).toBe('en');
-  expect(app.sessions.currentSession?.messages.at(-1)?.replyLanguage).toBeUndefined();
+  expect((await getSession(base.id, app.ownerKey))?.messages.at(-1)?.webResearch?.[0]?.query).toBe('q1');
+  expect(app.sessions.currentSession?.messages.at(-1)?.webResearch).toBeUndefined();
   await act(async () => { app.sessions.switchTo(base.id); });
   const prior = app.sessions.currentSession!;
   await act(async () => {
@@ -152,13 +152,24 @@ it('persists a background turn’s language on its own message and rejects late 
       base: prior, snapshot: prior, turnId: 'retry', retryId: messageId, signal: new AbortController().signal,
     });
   });
-  expect(app.sessions.currentSession?.messages.at(-1)?.replyLanguage).toBeUndefined();
+  expect(app.sessions.currentSession?.firstTurnId).toBe('retry');
   act(() => {
-    app.sessions.setMessageFindings({ ...ref, turnId: 'retry' }, { replyLanguage: 'zh' });
-    app.sessions.setMessageFindings(ref, { replyLanguage: 'en' });
+    app.sessions.setMessageFindings({ ...ref, turnId: 'retry' }, { webResearch: [{ query: 'q2', answer: 'a2', sources: [] }] });
+    app.sessions.setMessageFindings(ref, { webResearch: [{ query: 'stale', answer: 'stale', sources: [] }] });
   });
   await app.sessions.flushLocalWrites(base.id);
-  expect((await getSession(base.id, app.ownerKey))?.messages.at(-1)?.replyLanguage).toBe('zh');
+  expect((await getSession(base.id, app.ownerKey))?.messages.at(-1)?.webResearch?.[0]?.query).toBe('q2');
+  // Stale first-turn title from 'first' cannot overwrite retry attempt 'retry'.
+  let staleRename!: ReturnType<typeof app.sessions.renameSessionForFirstMessage>;
+  act(() => {
+    staleRename = app.sessions.renameSessionForFirstMessage(base.id, messageId, 'try some music', 'try some music', 'Stale Title', 'first');
+  });
+  expect(await staleRename).toBeUndefined();
+  let retryRename!: ReturnType<typeof app.sessions.renameSessionForFirstMessage>;
+  act(() => {
+    retryRename = app.sessions.renameSessionForFirstMessage(base.id, messageId, 'try some music', 'try some music', 'Retry Title', 'retry');
+  });
+  expect((await retryRename)?.title).toBe('Retry Title');
 });
 
 it('does not publish or return a cloud detail superseded during acceptance and allows the next send', async () => {
@@ -424,7 +435,7 @@ it.each(rollbackPhases.flatMap(phase => [true, false].map(missing => ({ phase, m
       })).id;
     });
     const ref = { sessionId: id, messageId, turnId: 'working' };
-    act(() => app.sessions.setMessageFindings(ref, { replyLanguage: 'en' }));
+    act(() => app.sessions.updateLiveRouterProgress(id, () => ({ turnId: 'working', stage: 'composition' })));
     const commit = () => app.sessions.commitAgentRevision({
       ref, expectedCode: base.code, beforeCode: base.code, code: 'proposed', summary: 'saved',
       inputMode: 'normal', suggestions: [],
@@ -466,7 +477,7 @@ it.each(rollbackPhases.flatMap(phase => [true, false].map(missing => ({ phase, m
     act(() => {
       if (phase === 'candidate') result = commit();
       else if (phase === 'title') result = app.sessions.renameSessionForFirstMessage(
-        id, messageId, 'compose', active.title, 'Generated', 'en',
+        id, messageId, 'compose', active.title, 'Generated', 'working',
       );
       else app.sessions.updateAgentReceipt(id, 'rev-working', 'played', phase,
         phase === 'synthesis' ? { inputMode: 'normal', suggestions: ['next'] } : undefined);
@@ -488,6 +499,7 @@ it.each(rollbackPhases.flatMap(phase => [true, false].map(missing => ({ phase, m
       expect(current.messages).toEqual(base.messages);
       expect(current.revisions ?? []).toEqual([]);
       expect(current.code).toBe(base.code);
+      expect(app.sessions.liveRouterProgress).toBeUndefined();
     } else if (phase === 'title') {
       expect(current.title).toBe('Generated');
     } else {
@@ -553,7 +565,7 @@ it.each(['playback', 'synthesis', 'missing audio'])(
       } } as Parameters<typeof createAgentTurnDeps>[0]['strudel'],
     });
     deps.router.run = vi.fn().mockResolvedValue({
-      kind: 'execute', status: 'candidate', created: false, replyLanguage: 'en',
+      kind: 'execute', status: 'candidate', created: false,
       result: { committed: true, code: 'proposed-code', suggestions: ['revision idea'], iterations: 1 },
       synthesize: phase === 'playback' ? undefined : async () => {
         await pause();

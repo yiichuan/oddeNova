@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAgentProgressHandler } from '../agent-progress-handler';
+import { createAgentProgressHandler, createBatchedAgentProgressHandler } from '../agent-progress-handler';
 import { t, zh } from '../i18n';
 import type { LiveRouterProgress } from '../../agent/progress';
 
@@ -44,7 +44,7 @@ describe('createAgentProgressHandler', () => {
     let live: LiveRouterProgress = {};
     const sessions = {
       ...makeSessions(),
-      updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress) => {
+      updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
         live = update?.(live) ?? {};
       },
     };
@@ -128,5 +128,37 @@ describe('createAgentProgressHandler', () => {
 
     expect(sessions.discardAgentAttempt).toHaveBeenCalledWith('attempt-1', 'S1');
     expect(sessions.finalizeAgentAttempt).toHaveBeenCalledWith('attempt-2', 'S1');
+  });
+
+  it('clears pending delta timers on dispose or when publishing is disabled and delivers static stage updates immediately', () => {
+    vi.useFakeTimers();
+    try {
+      let live: LiveRouterProgress = {};
+      const sessions = {
+        ...makeSessions(),
+        updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
+          live = update?.(live) ?? {};
+        },
+      };
+      let allowed = true;
+      const handle = createBatchedAgentProgressHandler(sessions, 'S1', () => allowed);
+
+      handle({ kind: 'router_stage', stage: 'routing' });
+      expect(live).toEqual({ stage: 'routing', operation: undefined });
+
+      handle({ kind: 'router_reply_delta', delta: 'pending text' });
+      expect(live.reply).toBeUndefined();
+      handle.dispose();
+      vi.advanceTimersByTime(500);
+      expect(live.reply).toBeUndefined();
+
+      handle({ kind: 'router_reply_delta', delta: 'more text' });
+      allowed = false;
+      handle({ kind: 'router_stage', stage: 'reply' });
+      vi.advanceTimersByTime(500);
+      expect(live).toEqual({ stage: 'routing', operation: undefined });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

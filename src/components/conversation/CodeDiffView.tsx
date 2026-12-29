@@ -7,7 +7,6 @@ import { useIsMobile } from '../../hooks/useIsMobile';
 import { CheckIcon, ChevronRightIcon, CopyIcon, PlayOutlineIcon, PlayStartingMark, StopIcon } from '../icons';
 
 interface CodeDiffViewProps {
-  replyLanguage?: string;
   messageId: string;
   revision: CodeRevision;
   expanded: boolean;
@@ -89,7 +88,6 @@ function highlightedText(text: string, counterpart: string | undefined, kind: 'a
 
 export function CodeDiffView({
   messageId,
-  replyLanguage,
   revision,
   expanded,
   onToggle,
@@ -182,7 +180,7 @@ export function CodeDiffView({
               <span className="text-diff-remove">−{diff.deletions}</span>
             </span>
             {variant === 'turn' && revision.playbackStatus === 'failed' && (
-              <span data-code-diff-playback-failed className="ml-1 truncate text-amber-300/70">{turnStatus('revisionPlaybackFailed', replyLanguage)}</span>
+              <span data-code-diff-playback-failed className="ml-1 truncate text-amber-300/70">{turnStatus('revisionPlaybackFailed')}</span>
             )}
           </button>
           <button

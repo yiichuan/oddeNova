@@ -2,6 +2,7 @@ import { DEFAULT_PAGE_LIMIT, type CursorPage, type SessionSummary } from '../../
 import type { Session } from '../hooks/useSessions';
 import { getAccessToken } from './auth-service';
 import { projectChatMessageForTransfer } from '../lib/humming-transfer';
+import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 
 const CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -123,7 +124,8 @@ export async function getCloudSession(
     { method: 'GET', ...(signal ? { signal } : {}) },
     expectedUserId,
   );
-  return body.session;
+  const messages = sanitizeLegacyMessages(body.session.messages);
+  return messages === body.session.messages ? body.session : { ...body.session, messages };
 }
 
 export async function saveCloudSession(session: Session, expectedUserId?: string): Promise<void> {

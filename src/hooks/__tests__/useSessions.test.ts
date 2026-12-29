@@ -175,32 +175,52 @@ describe('useSessions', () => {
     }
   });
 
-  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first message (%s)', async scenario => {
+  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first attempt (%s)', async scenario => {
     const { root, getHook } = await renderUseSessions({ inMemory: true });
     roots.push(root);
     const id = getHook().currentId!;
     const input = 'try some music';
     let messageId!: string;
     act(() => { messageId = getHook().addUserMessage(input).id; });
-    const ref = { sessionId: id, messageId, turnId: 'original' };
-    act(() => getHook().setMessageFindings(ref, { replyLanguage: 'en' }));
+    const initialTurnId = getHook().currentSession!.firstTurnId!;
     if (scenario === 'retried') {
       act(() => getHook().truncateAndEdit(messageId, input));
-      act(() => getHook().setMessageFindings({ ...ref, turnId: 'retry' }, { replyLanguage: 'zh' }));
+      expect(getHook().currentSession?.firstTurnId).not.toBe(initialTurnId);
     }
     if (scenario.startsWith('renamed')) act(() => { void getHook().renameSession(id, 'My title'); });
     if (scenario === 'renamed-back') act(() => { void getHook().renameSession(id, input); });
     if (scenario === 'edited') act(() => getHook().truncateAndEdit(messageId, 'Different'));
     act(() => { getHook().addUserMessage('后来改用中文'); });
-    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', 'en'); });
+    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', initialTurnId); });
     expect(getHook().currentSession?.title).toBe(scenario === 'unchanged' ? 'Open Jam' : scenario === 'renamed' ? 'My title' : input);
   });
 
-  it('discards the previous language on retry and uses each saved turn’s language on interruption', () => {
+  it('recovers interrupted turns in uiLanguage and clears live progress on delete, account switch and empty updates', async () => {
     const session = makeSession({ pendingAgentMessageId: 'u',
-      messages: [{ id: 'u', role: 'user', content: 'hello', replyLanguage: 'zh-CN', timestamp: 1 }] });
-    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered', 'zh'));
-    expect(applyTruncateAndEdit(session, 'u', 'hello').messages.at(-1)?.replyLanguage).toBeUndefined();
+      messages: [{ id: 'u', role: 'user', content: 'hello', timestamp: 1 }] });
+    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered'));
+    expect(applyTruncateAndEdit(session, 'u', 'hello').firstTurnId).toBeTruthy();
+
+    const { root, getHook, rerender } = await renderUseSessions({ inMemory: true, ownerKey: 'user:a' });
+    roots.push(root);
+    const id = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't1', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't1', stage: 'routing' });
+    // Clearing then receiving a stale updater returning {} must never resurrect an empty object.
+    act(() => getHook().updateLiveRouterProgress(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    act(() => getHook().updateLiveRouterProgress(id, current => current));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Deleting the session clears its live progress.
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't2', stage: 'search' })));
+    act(() => getHook().deleteSession(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Switching account owner clears live progress across accounts.
+    const nextId = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(nextId, () => ({ turnId: 't3', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't3', stage: 'routing' });
+    await rerender({ inMemory: true, ownerKey: 'user:b' });
+    expect(getHook().liveRouterProgress).toBeUndefined();
   });
 
   it('keeps diagnostic conversations in memory and skips the saved session list', async () => {

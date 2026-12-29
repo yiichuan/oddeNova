@@ -399,8 +399,8 @@ export function MessageHummingCards({ humming, pending, ownerKey }: {
   );
 }
 
-function HummingAnalysisSummary({ humming, replyLanguage }: { humming: HummingAttachment; replyLanguage?: string }) {
-  const label = (key: StatusKey) => turnStatus(key, replyLanguage);
+function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
+  const label = (key: StatusKey) => turnStatus(key);
   // Only the takes Router read have a melody to summarize.
   if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
   return (
@@ -686,13 +686,12 @@ export default function ConversationView({
   const turnId = sessionMessages.findLast(message => message.role === 'user')?.id;
   const incomingReplyComplete = liveRouterProgress?.replyComplete;
   const attemptId = liveRouterProgress?.turnId;
-  const replyLanguage = liveRouterProgress?.replyLanguage;
   const incomingStage = liveRouterProgress?.stage;
   const incomingOperation = liveRouterProgress?.operation;
   const stream = useMemo(() => ({
     messages: sessionMessages, reply: incomingReply, replyComplete: incomingReplyComplete,
-    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId, replyLanguage,
-  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId, replyLanguage]);
+    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId,
+  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId]);
   const routedStream = Boolean(liveRouterProgress || sessionMessages.at(-1)?.routerProgress);
   const batch = useStreamBatch(stream, agentLoading && routedStream && !isVideoMode, turnId, revealUntil);
   const { isLoading, reply: liveReply } = batch;
@@ -1583,16 +1582,15 @@ export default function ConversationView({
   const latestConversationMessage = messages.findLast(message => message.role !== 'progress');
   // Only prose has to wait for the preceding lines to finish revealing.
   // Keep the final snapshot while it drains, but show the current attempt's
-  // language and actual tool stage on the same render that receives them.
+  // actual stage on the same render that receives it.
   const progress = agentLoading && liveRouterProgress ? liveRouterProgress : batch;
-  const liveStatus = progress.replyLanguage !== null && lastMessage?.role === 'progress' &&
+  const liveStatus = lastMessage?.role === 'progress' &&
     (lastMessage.progressKind === 'tool_call' || lastMessage.progressKind === 'commit')
     ? lastMessage
     : undefined;
   const isSearchingSamples = liveStatus?.toolName === 'searchSamples';
-  const language = progress.replyLanguage;
   const statusText = (
-    <SoftBlurText key={JSON.stringify([batch.attemptId ?? turnId, language])} text={liveStatusLabel(progress, liveStatus)} />
+    <SoftBlurText key={batch.attemptId ?? turnId} text={liveStatusLabel(progress, liveStatus)} />
   );
   const routerProcess = useMemo(
     () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),
@@ -1655,7 +1653,7 @@ export default function ConversationView({
                 size={markSize}
                 className={`flex-shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
               />
-              <span className="font-bold text-text-primary">{turnStatus('reasoningTitle', routerProcess.languageById.get(msg.id))}</span>
+              <span className="font-bold text-text-primary">{turnStatus('reasoningTitle')}</span>
               {reasoningDurationSec.get(msg.id) != null && (
                 <span>· {formatThinkDuration(reasoningDurationSec.get(msg.id)!)}</span>
               )}
@@ -1673,7 +1671,7 @@ export default function ConversationView({
     // status — don't keep them in the conversation stream once the tool
     // call is done.
     if (msg.progressKind === 'tool_call' && msg.toolName === 'analyzeHummingWaveform') {
-      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{turnStatus('hummingReadingWaveform', routerProcess.languageById.get(msg.id))}</div>;
+      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{turnStatus('hummingReadingWaveform')}</div>;
     }
     if (msg.progressKind === 'tool_call' || msg.progressKind === 'commit') {
       return null;
@@ -1843,7 +1841,7 @@ export default function ConversationView({
               || (msg.routerProgress.kind !== 'operation' && isCodeMaintenanceText(msg.routerProgress.title)))) return null;
             const duration = routerStrategySeconds(msg.routerProgress);
             return <RouterProgressView key={msg.id} entry={msg.routerProgress}
-              live={live} replyLanguage={live ? language : routerProcess.languageById.get(msg.id)}
+              live={live}
               durationLabel={duration === undefined ? undefined : formatThinkDuration(duration)} />;
           }
           if (isLoading && messageIndex > lastUserIndex && msg.progressKind !== 'reasoning'
@@ -1866,7 +1864,7 @@ export default function ConversationView({
                 }}
               >
                 {isHeader && (
-                  <ActionProcessHeader id={gid} replyLanguage={routerProcess.languageById.get(msg.id)} expanded={expanded} onToggle={() => toggleActions(gid)}
+                  <ActionProcessHeader id={gid} expanded={expanded} onToggle={() => toggleActions(gid)}
                     markSize={markSize} duration={formatThinkDuration(actionGroupDurationSec.get(gid)!)} />
                 )}
                 {content && <div className={isHeader ? 'mt-3' : ''}>{content}</div>}
@@ -2004,7 +2002,7 @@ export default function ConversationView({
             <div data-message-id={msg.id} className={`relative w-full rounded-xl px-2 pb-2 ${bodyText} bg-transparent text-text-primary ${
               followsCollapsedActionGroup ? 'pt-0' : 'pt-2'
             }`}>
-              {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} replyLanguage={routerProcess.languageById.get(msg.id)} />}
+              {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} />}
               <ChordPlayContext.Provider value={replyNoteCode !== undefined && onPlayChord
                 ? (name) => onPlayChord(replyNoteCode, name)
                 : null}>
@@ -2034,7 +2032,6 @@ export default function ConversationView({
                 <CodeDiffView
                   messageId={msg.id}
                   revision={revisionsById.get(msg.revisionId)!}
-                  replyLanguage={routerProcess.languageById.get(msg.id)}
                   expanded={guidedReply?.id === msg.id ? guidedReply.expanded : expandedCode.has(msg.id)}
                   onToggle={guidedReply?.id === msg.id
                     ? () => guidedReply.onExpandedChange(!guidedReply.expanded)

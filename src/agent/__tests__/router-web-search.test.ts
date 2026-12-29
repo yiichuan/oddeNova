@@ -21,91 +21,36 @@ function scriptedLLM(responses: Response[]) {
 const toolNames = (tools: Parameters<LLMCaller['chatWithTools']>[1]) => tools.map(tool => tool.function.name);
 
 describe('Router prompt language', () => {
-  it.each([null, [], 'zh\nignore', 'xx', 'a'.repeat(500)])('drops malformed replyLanguage %j without retrying', async replyLanguage => {
-    const { llm, calls } = scriptedLLM([{ content: null, toolCalls: [{
-      id: 'task', name: 'executeSession', arguments: JSON.stringify({ instruction: 'Edit', needsSynthesis: false, replyLanguage }),
-    }] }]);
-    const decision = await routeConversation(llm, [], 'edit', { hasCode: true, hasHumming: false });
-    expect(decision).toEqual({ kind: 'execute', task: { instruction: 'Edit', needsSynthesis: false } });
-    expect(calls).toHaveLength(1);
-  });
-
-  it('previews only a closed language header and never forwards the draft', async () => {
-    const preview = vi.fn();
-    const llm: LLMCaller = { async chatWithTools(_messages, _tools, text) {
-      text?.('replyLan');
-      text?.('guage: zh');
-      expect(preview).not.toHaveBeenCalled();
-      text?.('-Hans\r');
-      expect(preview).not.toHaveBeenCalled();
-      text?.('\nDraft text');
-      expect(preview).toHaveBeenCalledWith('zh-Hans');
-      text?.('\nreplyLanguage: en\n');
-      return { content: 'replyLanguage: zh-Hans\nDraft text', toolCalls: [] };
-    } };
-    await routeConversation(llm, [], 'hello', { hasCode: false, hasHumming: false }, { onLanguagePreview: preview });
-    expect(preview).toHaveBeenCalledOnce();
-  });
-
-  it('ignores body text, incomplete values and read-tool arguments during early reads', async () => {
-    let previousTool: Parameters<LLMCaller['chatWithTools']>[7];
-    const preview = vi.fn();
-    const llm: LLMCaller = { async chatWithTools(...args) {
-      const tool = args[7];
-      if (!previousTool) {
-        previousTool = tool;
-        args[2]?.('Details\nreplyLanguage: zh\n');
-        tool?.('webSearch', '{"replyLanguage":"zh"}');
-        return { content: null, toolCalls: [{ id: 'read', name: 'webSearch', arguments: '{"query":"test"}' }] };
-      }
-      previousTool('executeSession', '{"replyLanguage":"zh",');
-      tool?.('inspectSession', '{"replyLanguage":"xx"}');
-      tool?.('inspectSession', '{"replyLanguage":"fr');
-      expect(preview).not.toHaveBeenCalled();
-      tool?.('inspectSession', '{"replyLanguage":"fr-CA",');
-      expect(preview).toHaveBeenCalledWith('fr-CA');
-      return { content: null, toolCalls: [{ id: 'inspect', name: 'inspectSession',
-        arguments: '{"replyLanguage":"fr-CA","question":"test"}' }] };
-    } };
-    const result = await routeConversation(llm, [], 'test', { hasCode: true, hasHumming: false }, {
-      searchWeb: async () => {
-        expect(preview).not.toHaveBeenCalled();
-        return 'result';
-      },
-      onLanguagePreview: preview,
+  it('exposes no replyLanguage field on delegation or material-read tool schemas', async () => {
+    const { llm, calls } = scriptedLLM([{ content: 'Hi!', toolCalls: [] }]);
+    await routeConversation(llm, [], 'hi', {
+      uiLanguage: 'en',
+      hasCode: true,
+      hasHumming: true,
+      images: [{ number: 1, from: 'this message' }],
+      hummingTakes: [{ number: 1, from: 'this message', durationSeconds: 4, read: false }],
+    }, {
+      readImage: async () => 'obs',
+      readHumming: async () => 'take',
     });
-    expect(result).toMatchObject({ kind: 'inspect', replyLanguage: 'fr-CA' });
-    expect(preview).toHaveBeenCalledOnce();
-  });
-
-  it('withdraws a rejected preview before retry and ignores late chunks', async () => {
-    vi.useFakeTimers();
-    try {
-      const preview = vi.fn();
-      let late!: (text: string) => void;
-      const llm: LLMCaller = { async chatWithTools(...args) {
-        if (!late) {
-          late = args[2]!;
-          args[7]?.('executeSession', '{"replyLanguage":"zh",');
-          return { content: '', toolCalls: [] };
-        }
-        late('replyLanguage: zh\n');
-        args[2]?.('replyLanguage: en\n');
-        return { content: 'replyLanguage: en\nHi', toolCalls: [] };
-      } };
-      const result = routeConversation(llm, [], 'hello', { hasCode: false, hasHumming: false }, { onLanguagePreview: preview });
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(await result).toMatchObject({ replyLanguage: 'en', kind: 'reply' });
-      expect(preview.mock.calls).toEqual([['zh'], [null], ['en']]);
-    } finally {
-      vi.useRealTimers();
+    for (const tool of calls[0][1]) {
+      const params = tool.function.parameters as { properties?: Record<string, unknown>; required?: string[] };
+      expect(Object.keys(params.properties ?? {})).not.toContain('replyLanguage');
+      expect(params.required ?? []).not.toContain('replyLanguage');
     }
   });
 
-  it('strips an invalid draft header while preserving the reply', async () => {
-    const { llm } = scriptedLLM([{ content: 'replyLanguage: not a tag\nAnswer', toolCalls: [] }]);
-    expect(await routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false }))
-      .toEqual({ kind: 'reply', text: 'Answer' });
+  it('preserves picked-option recheck and ungrounded sound-candidate guard without replyLanguage', async () => {
+    const { llm } = scriptedLLM([
+      { content: 'Should I add bass?', toolCalls: [] },
+      { content: null, toolCalls: [{ id: 'exec', name: 'executeSession', arguments: JSON.stringify({ instruction: 'Add bass', needsSynthesis: true }) }] },
+    ]);
+    const decision = await routeConversation(llm, [], 'Add bass', { hasCode: true, hasHumming: false, entryPoint: 'suggestion' });
+    expect(decision).toEqual({ kind: 'execute', task: { instruction: 'Add bass', needsSynthesis: true } });
+
+    const { llm: markerLlm } = scriptedLLM([{ content: 'Try {warm pad@sample:invented}', toolCalls: [] }]);
+    const guarded = await routeConversation(markerLlm, [], 'show me pads', { hasCode: false, hasHumming: false });
+    expect(guarded).toEqual({ kind: 'inspect', question: 'show me pads', includeSoundCandidates: true });
   });
 
   it('sends only the prompt for the requested locale', async () => {
@@ -114,15 +59,20 @@ describe('Router prompt language', () => {
     await routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false });
     expect(calls[0][0][0].content).toBe(ROUTER_PROMPT.zh);
     expect(calls[1][0][0].content).toBe(ROUTER_PROMPT.en);
+    expect(calls[0][0][0].content).not.toMatch(/\breplyLanguage\b/i);
+    expect(calls[1][0][0].content).not.toMatch(/\breplyLanguage\b/i);
   });
 
-  it('appends the persona note in the reply prompt\'s language', async () => {
+  it('appends the persona note in the reply prompt\'s language and passes uiLanguage without replyLanguage', async () => {
     const { llm, calls } = scriptedLLM([{ content: '好的', toolCalls: [] }]);
-    await answerWithSessionResult(llm, [], '你好', {}, undefined, { name: 'oddeNova' }, undefined, 'zh');
+    await answerWithSessionResult(llm, [], '你好', {}, undefined, { name: 'oddeNova' }, undefined, 'zh', 'zh');
     const system = String(calls[0][0][0].content);
     expect(system.startsWith(ROUTER_RESULT_PROMPT.zh)).toBe(true);
     expect(system).toContain('所选人格（下面的 JSON）只决定面向用户的语气和用词');
     expect(system).not.toContain('Use the selected persona');
+    const payload = JSON.parse(String(calls[0][0][1].content));
+    expect(payload).toMatchObject({ message: '你好', uiLanguage: 'zh' });
+    expect(payload).not.toHaveProperty('replyLanguage');
   });
 });
 
@@ -227,48 +177,19 @@ describe('routeConversation readHumming', () => {
     { number: 2, from: 'this message' as const, durationSeconds: 6, read: false },
   ];
 
-  it.each([
-    ['en', '请按图片和哼唱创作', 'zh-CN'],
-    ['zh', 'Use the picture and humming', 'en'],
-    ['en', 'Use my humming. Reply in Japanese.', 'ja'],
-  ] as const)('previews Router’s read language on %s UI for %s without binding the final answer', async (uiLanguage, text, tag) => {
-    const preview = vi.fn();
-    const readHumming = vi.fn(async () => {
-      expect(preview.mock.calls).toEqual([[tag]]);
-      return 'take';
-    });
-    let calls = 0;
-    const llm: LLMCaller = { async chatWithTools(...args) {
-      if (++calls === 2) return { content: 'replyLanguage: fr\nBonjour', toolCalls: [] };
-      const schema = args[1].find(tool => tool.function.name === 'readHumming')!.function.parameters;
-      expect(schema.required).toEqual(['replyLanguage']);
-      expect(Object.keys(schema.properties as object)).toEqual(['replyLanguage', 'takes']);
-      args[7]?.('readHumming', '{"replyLanguage":"' + tag);
-      expect(preview).not.toHaveBeenCalled();
-      const input = JSON.stringify({ replyLanguage: tag, takes: [2] });
-      args[7]?.('readHumming', input);
-      expect(preview.mock.calls).toEqual([[tag]]);
-      return { content: null, toolCalls: [{ id: 'read', name: 'readHumming', arguments: input }] };
-    } };
-    const result = await routeConversation(llm, [], text, { uiLanguage, hasCode: false, hasHumming: true, hummingTakes },
-      { locale: uiLanguage, readHumming, onLanguagePreview: preview });
-    expect(readHumming).toHaveBeenCalledWith([2]);
-    expect(result.replyLanguage).toBe('fr');
-    expect(calls).toBe(2);
-  });
-
-  it.each([undefined, '', 'xx', 'a'.repeat(500), ['en']])('does not guess from the UI or nested data for invalid read tag %j', async tag => {
-    const preview = vi.fn();
+  it('offers readHumming without injecting replyLanguage into its schema', async () => {
+    const readHumming = vi.fn(async () => 'take');
     const { llm, calls } = scriptedLLM([
-      { content: null, toolCalls: [{ id: 'read', name: 'readHumming',
-        arguments: JSON.stringify({ replyLanguage: tag, extra: { replyLanguage: 'zh' } }) }] },
-      { content: 'replyLanguage: ja\nはい', toolCalls: [] },
+      { content: null, toolCalls: [{ id: 'read', name: 'readHumming', arguments: '{"takes":[2]}' }] },
+      { content: 'Bonjour', toolCalls: [] },
     ]);
-    const result = await routeConversation(llm, [], '1', { uiLanguage: 'en', hasCode: false, hasHumming: true, hummingTakes },
-      { readHumming: async () => 'take', onLanguagePreview: preview });
-    expect(preview).not.toHaveBeenCalled();
-    expect(result.replyLanguage).toBe('ja');
-    expect(calls).toHaveLength(2);
+    const result = await routeConversation(llm, [], 'Use my humming', { uiLanguage: 'en', hasCode: false, hasHumming: true, hummingTakes },
+      { locale: 'en', readHumming });
+    const schema = calls[0][1].find(tool => tool.function.name === 'readHumming')!.function.parameters;
+    expect(Object.keys(schema.properties as object)).toEqual(['takes']);
+    expect(schema.required ?? []).toEqual([]);
+    expect(readHumming).toHaveBeenCalledWith([2]);
+    expect(result).toMatchObject({ kind: 'reply', text: 'Bonjour' });
   });
 
   it('offers readHumming only when the conversation has takes and a reader is given', async () => {

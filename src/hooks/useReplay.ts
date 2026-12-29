@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChatMessage } from './useChat';
 import type { Session } from './useSessions';
+import { sanitizeLegacyMessage } from '../lib/legacy-reply-language';
 
 // ── Replay timing configuration (single place to tune all delays) ─────────
 
@@ -97,9 +98,10 @@ export async function runReplay(
       await sleep(delay, signal);
       onAppendMessage(msg);
     } else if (msg.role === 'assistant') {
-      onAppendMessage(msg);
-      if (msg.code) {
-        onPlay(msg.code);
+      const cleaned = sanitizeLegacyMessage(msg);
+      onAppendMessage(cleaned);
+      if (cleaned.code) {
+        onPlay(cleaned.code);
         await sleep(REPLAY_TIMING.afterPlay, signal);
       } else {
         await sleep(REPLAY_TIMING.afterAssistant, signal);

@@ -109,86 +109,94 @@ describe('runAgentTurn', () => {
     expect(deps.router.run).toHaveBeenCalled();
   });
 
-  it.each(['en', 'zh-Hans', 'fr-CA'])('waits for Router before naming the first turn once in %s even in the background', async language => {
+  it('passes submitting for text-only sends and preparing for attachment sends on first frame', async () => {
+    const beginLoading = vi.fn(() => new AbortController());
+    const deps = makeDeps({ beginLoading });
+    await runAgentTurn(makeInput({ text: 'hello' }), deps);
+    expect(beginLoading).toHaveBeenLastCalledWith('S1', expect.any(String), 'submitting');
+
+    await runAgentTurn(makeInput({
+      text: '',
+      images: [{ id: 'img-1', name: 'a.png', path: 'u/a.png', width: 10, height: 10, size: 10, mimeType: 'image/png' }],
+    }), deps);
+    expect(beginLoading).toHaveBeenLastCalledWith('S1', expect.any(String), 'preparing');
+  });
+
+  it('names the first turn after its reply lands, carrying existing attachment summaries without re-reading', async () => {
     const title = vi.fn();
     const accepted = vi.fn();
-    const setTurnLanguage = vi.fn();
     let answer!: () => void;
     const running = new Promise<void>(resolve => { answer = resolve; });
     const deps = makeDeps({
       isCurrentSession: () => false,
       acceptTurn: vi.fn(async () => ({ id: 'first', isFirstUserMessage: true })),
-      router: makeRouter({ setTurnLanguage, run: vi.fn(async request => {
+      router: makeRouter({ run: vi.fn(async request => {
         expect(accepted).toHaveBeenCalledOnce();
         expect(title).not.toHaveBeenCalled();
-        request.onReplyLanguage?.(language);
-        request.onReplyLanguage?.('ja');
+        request.onFindings?.({ imageReadings: [{ focus: 'mood', images: ['img-1'], observation: 'Warm sunset over sea' }] });
         await running;
-        return { kind: 'reply', route: 'reply', text: 'ok', replyLanguage: language } as const;
+        return { kind: 'reply', route: 'reply', text: 'Here is a warm sunset chord progression.' } as const;
       }) }),
     });
-    const pending = runAgentTurn(makeInput({ submission: { onAccepted: accepted }, onFirstUserMessage: title }), deps);
-    await vi.waitFor(() => expect(title).toHaveBeenCalledWith('first', language));
-    expect(setTurnLanguage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'S1', messageId: 'first' }), language);
-    expect(deps.finalizeLastAssistantMessage).not.toHaveBeenCalled();
+    const pending = runAgentTurn(makeInput({
+      text: '',
+      submission: { uiLanguage: 'zh', onAccepted: accepted },
+      onFirstTurnCompleted: title,
+    }), deps);
+    await vi.waitFor(() => expect(accepted).toHaveBeenCalledOnce());
+    expect(title).not.toHaveBeenCalled();
     answer();
     await pending;
     expect(title).toHaveBeenCalledOnce();
-    expect(setTurnLanguage).toHaveBeenCalledOnce();
-  });
-
-  it('keeps streamed tags out of history and title generation until the final decision', async () => {
-    const title = vi.fn();
-    const saveFindings = vi.fn();
-    const setTurnLanguage = vi.fn();
-    const deps = makeDeps({
-      acceptTurn: vi.fn(async () => ({ id: 'first', isFirstUserMessage: true })),
-      router: makeRouter({ setTurnLanguage, saveFindings, run: vi.fn(async request => {
-        request.onLanguagePreview?.('en');
-        request.onLanguagePreview?.(null);
-        expect(title).not.toHaveBeenCalled();
-        expect(saveFindings).not.toHaveBeenCalled();
-        request.onReplyLanguage?.('zh');
-        request.onLanguagePreview?.('fr');
-        return { kind: 'reply', route: 'reply', text: '好的', replyLanguage: 'zh' } as const;
-      }) }),
+    expect(title).toHaveBeenCalledWith({
+      messageId: 'first',
+      turnId: expect.any(String),
+      firstReply: 'Here is a warm sunset chord progression.',
+      attachmentSummary: 'Warm sunset over sea',
+      uiLanguage: 'zh',
     });
-    await runAgentTurn(makeInput({ onFirstUserMessage: title }), deps);
-    expect(setTurnLanguage.mock.calls.map(call => call[1])).toEqual(['en', null, 'zh']);
-    expect(title).toHaveBeenCalledOnce();
-    expect(title).toHaveBeenCalledWith('first', 'zh');
-    expect(saveFindings).toHaveBeenCalledOnce();
-    expect(saveFindings).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'first' }), { replyLanguage: 'zh' });
   });
 
-  it('never lets a superseded language callback name or relabel a retried message', async () => {
-    const setTurnLanguage = vi.fn();
-    const onFirstUserMessage = vi.fn();
+  it('never lets a superseded turn name the session', async () => {
+    const onFirstTurnCompleted = vi.fn();
     let active = true;
     const deps = makeDeps({
       isCurrentController: () => active,
       acceptTurn: vi.fn(async () => ({ id: 'same', isFirstUserMessage: true })),
-      router: makeRouter({ setTurnLanguage, run: vi.fn(async request => {
+      router: makeRouter({ run: vi.fn(async () => {
         active = false;
-        request.onReplyLanguage?.('zh');
-        return { kind: 'reply', route: 'reply', text: 'ok', replyLanguage: 'zh' } as const;
+        return { kind: 'reply', route: 'reply', text: 'ok' } as const;
       }) }),
     });
-    await runAgentTurn(makeInput({ onFirstUserMessage }), deps);
-    expect(setTurnLanguage).not.toHaveBeenCalled();
-    expect(onFirstUserMessage).not.toHaveBeenCalled();
+    await runAgentTurn(makeInput({ onFirstTurnCompleted }), deps);
+    expect(onFirstTurnCompleted).not.toHaveBeenCalled();
   });
 
-  it('does not rename on later turns or retry and accepts the final language when there was no callback', async () => {
-    const onFirstUserMessage = vi.fn();
-    const setTurnLanguage = vi.fn();
-    const deps = makeDeps({ router: makeRouter({
-      setTurnLanguage, run: vi.fn().mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok', replyLanguage: 'zh' }),
-    }) });
-    await runAgentTurn(makeInput({ onFirstUserMessage }), deps);
-    await runAgentTurn(makeInput({ onFirstUserMessage, skipAddMessage: true, messageId: 'message-1', entryPoint: 'retry' }), deps);
-    expect(setTurnLanguage).toHaveBeenCalledTimes(2);
-    expect(onFirstUserMessage).not.toHaveBeenCalled();
+  it('does not rename on later turns or non-first retry and strips legacy dirty headers in lastReceipt', async () => {
+    const onFirstTurnCompleted = vi.fn();
+    const run = vi.fn().mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    const deps = makeDeps({
+      router: makeRouter({
+        run,
+        snapshot: () => ({
+          id: 'S1',
+          title: 'Session',
+          code: 'CURRENT',
+          createdAt: 1,
+          updatedAt: 2,
+          revisions: [{ id: 'rev-1', beforeCode: '', afterCode: 'CURRENT', playbackStatus: 'played', createdAt: 1 }],
+          messages: [
+            { id: 'm1', role: 'user', content: 'make music', timestamp: 1 },
+            { id: 'a1', role: 'assistant', content: 'replyLanguage: en\nCreated a groove.', code: 'CURRENT', revisionId: 'rev-1', timestamp: 2 },
+          ],
+        }),
+      }),
+    });
+    await runAgentTurn(makeInput({ onFirstTurnCompleted }), deps);
+    await runAgentTurn(makeInput({ onFirstTurnCompleted, skipAddMessage: true, messageId: 'message-1', entryPoint: 'retry' }), deps);
+    expect(onFirstTurnCompleted).not.toHaveBeenCalled();
+    const receipt = JSON.parse(run.mock.calls[0][0].lastReceipt);
+    expect(receipt.summary).toBe('Created a groove.');
   });
 
   it('adds the user message by default', async () => {
@@ -505,16 +513,16 @@ describe('runAgentTurn', () => {
     expect(JSON.stringify(finished)).not.toContain('private request details');
   });
 
-  it.each(['off', 'failed', 'on'])('persists the turn language with playback failure and synthesis %s', async mode => {
+  it.each(['off', 'failed', 'on'])('persists client receipt in uiLanguage with playback failure and synthesis %s', async mode => {
     const router = makeRouter({ run: vi.fn().mockResolvedValue({
-      kind: 'execute', created: false, status: 'candidate', result: makeResult(), replyLanguage: 'zh',
+      kind: 'execute', created: false, status: 'candidate', result: makeResult(),
       synthesize: mode === 'off' ? undefined : async () => {
         if (mode === 'failed') throw new Error('synthesis');
         return '已调低鼓声。';
       },
     }) });
     const deps = makeDeps({ router, play: async () => false });
-    await expect(runAgentTurn(makeInput(), deps)).resolves.toBe('sent');
+    await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), deps)).resolves.toBe('sent');
     expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ summary: '已保存音乐修改' }), expect.any(Function));
     expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[3]).toBe(
       (mode === 'on' ? '已调低鼓声。' : '已保存音乐修改') + '\n\n修改已保存，播放失败。');

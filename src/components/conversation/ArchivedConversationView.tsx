@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, 
 import type { ChatMessage } from '../../hooks/useChat';
 import { useClippedEnds } from '../../hooks/useClippedEnds';
 import { useIsMobile } from '../../hooks/useIsMobile';
+import { useLanguage } from '../../hooks/useLanguage';
 import { t } from '../../lib/i18n';
 import { turnStatus } from '../../lib/turn-status';
 import { takeLabel } from '../../lib/favorite-conversations';
@@ -191,6 +192,7 @@ export default function ArchivedConversationView({
      and a collection that set its own type would be the second answer to a
      question the studio has already answered. Reasoning stays the step under
      the reply that it is there too. */
+  useLanguage();
   const isMobile = useIsMobile();
   const bodyText = isMobile ? 'text-base' : 'text-sm';
   const reasoningText = isMobile ? 'text-sm' : 'text-[12px]';
@@ -493,7 +495,7 @@ export default function ArchivedConversationView({
                       size={markSize}
                       className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
                     />
-                    <span>{turnStatus('favoritesReasoningTitle', routerProcess.languageById.get(message.id))}</span>
+                    <span>{turnStatus('favoritesReasoningTitle')}</span>
                   </button>
                   {expanded && (
                     <div className={`mt-1.5 ${reasoningText} text-text-reasoning font-mono break-words leading-relaxed animate-fade-in`}>

@@ -804,7 +804,7 @@ describe('App session sync boundaries', () => {
   it('switches UI language in place without touching playing audio, edits, drafts, messages or a running turn', async () => {
     mocks.isMobile = false;
     mocks.strudel.isPlaying = true;
-    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello', replyLanguage: 'en' }];
+    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello' }];
     setLanguagePreference('en');
     try {
       await renderApp();
@@ -836,7 +836,7 @@ describe('App session sync boundaries', () => {
     }
   });
 
-  it('passes the resolved language to the existing title request once and never retargets it on a session switch', async () => {
+  it('names the first turn from first message and first reply once per attempt without retargeting on session switch', async () => {
     mocks.isMobile = false;
     const first = { ...mocks.session, title: t('newSessionTitle') };
     mocks.sessions.currentSession = first;
@@ -854,13 +854,18 @@ describe('App session sync boundaries', () => {
     mocks.sessions.sessions = [first, second];
     await renderApp();
     await act(async () => {
-      turn.onFirstUserMessage('first', 'en');
-      turn.onFirstUserMessage('first', 'zh');
+      turn.onFirstTurnCompleted({ messageId: 'first', turnId: 'turn-1', firstReply: 'Sure, let us jam!', uiLanguage: 'zh' });
+      turn.onFirstTurnCompleted({ messageId: 'first', turnId: 'turn-1', firstReply: 'Duplicate call', uiLanguage: 'zh' });
     });
     expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
-    expect(mocks.generateConversationTitle).toHaveBeenCalledWith('try some music', 'en');
+    expect(mocks.generateConversationTitle).toHaveBeenCalledWith({
+      firstMessage: 'try some music',
+      firstReply: 'Sure, let us jam!',
+      attachmentSummary: undefined,
+      uiLanguage: 'zh',
+    });
     expect(mocks.sessions.renameSessionForFirstMessage)
-      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'en');
+      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'turn-1');
   });
 
   it.each([

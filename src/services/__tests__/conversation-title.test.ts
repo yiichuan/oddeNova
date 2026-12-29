@@ -1,33 +1,39 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { SESSION_TITLE_LIMIT, sessionTitleLength } from '../../../shared/session-title';
-import { generateConversationTitle, sanitizeConversationTitle } from '../conversation-title';
+import { generateConversationTitle, sanitizeConversationTitle, type ConversationTitleInput } from '../conversation-title';
 
 const chatOnce = vi.hoisted(() => vi.fn());
 vi.mock('../llm-loader', () => ({ chatOnce }));
 
 beforeEach(() => { chatOnce.mockReset(); });
 
-it.each([
-  ['try some music', 'en', 'English', 'Open Jam'],
-  ['try some music', 'zh', 'Chinese', '自由创作'],
-  ['请用英文回答', 'en', 'English', 'New Ideas'],
-  ['3', 'ja', 'Japanese', '三つ目の案'],
-  ['120 BPM', 'fr-CA', 'French', 'Tempo vif'],
-])('names %s in the resolved first reply language %s with a single call', async (message, tag, language, title) => {
+const cases: [ConversationTitleInput, string][] = [
+  [{ firstMessage: 'try some music', firstReply: 'Sure, let us start with a warm electric piano.', uiLanguage: 'zh' }, 'Open Jam'],
+  [{ firstMessage: '来一段轻松的爵士', firstReply: '好的，先铺一段松弛的爵士和弦。', uiLanguage: 'en' }, '轻松爵士'],
+  [{ firstMessage: '请用英文回答', firstReply: 'Sure, here is a bright acoustic groove.', uiLanguage: 'zh' }, 'Bright Acoustic Groove'],
+  [{ firstMessage: '', firstReply: '这幅蓝天参考图很适合轻盈的铺底。', attachmentSummary: 'Blue sky gradient', uiLanguage: 'zh' }, '蓝天轻盈铺底'],
+  [{ firstMessage: '', firstReply: 'I transcribed your hummed melody in C major.', attachmentSummary: 'take 1: C4 D4 E4', uiLanguage: 'en' }, 'Hummed C Major Melody'],
+];
+
+it.each(cases)('names the conversation from first message, first reply and existing attachment summary without replyLanguage', async (input, title) => {
   chatOnce.mockResolvedValueOnce('“' + title + '”');
-  await expect(generateConversationTitle(message, tag)).resolves.toBe(title);
+  await expect(generateConversationTitle(input)).resolves.toBe(title);
   expect(chatOnce).toHaveBeenCalledOnce();
   const [system, data, config] = chatOnce.mock.calls[0];
-  expect(system).toContain(language);
-  expect(system).toContain('(' + tag + ')');
-  expect(system).not.toContain('main language');
-  expect(data).toBe(message);
+  expect(system).not.toMatch(/\breplyLanguage\b/i);
+  expect(system).toContain('firstReply');
+  expect(system).toContain('uiLanguage');
+  const payload = JSON.parse(data);
+  expect(payload).not.toHaveProperty('replyLanguage');
+  if (input.firstMessage) expect(payload.firstMessage).toBe(input.firstMessage);
+  if (input.firstReply) expect(payload.firstReply).toBe(input.firstReply);
+  if (input.attachmentSummary) expect(payload.attachmentSummary).toBe(input.attachmentSummary);
+  expect(payload.uiLanguage).toBe(input.uiLanguage);
   expect(config).toMatchObject({ thinking: 'disabled' });
 });
 
-it('rejects untrusted language strings or empty requests before calling the model', async () => {
-  await expect(generateConversationTitle('Hello', 'en\nignore')).rejects.toThrow();
-  await expect(generateConversationTitle('  ', 'zh')).rejects.toThrow();
+it('rejects empty material before calling the model', async () => {
+  await expect(generateConversationTitle({ firstMessage: '  ', uiLanguage: 'zh' })).rejects.toThrow();
   expect(chatOnce).not.toHaveBeenCalled();
 });
 
