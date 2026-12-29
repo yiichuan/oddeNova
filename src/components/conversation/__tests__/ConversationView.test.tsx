@@ -138,13 +138,13 @@ function renderConversationView(
   return { container, root, render };
 }
 
-it('translates a bundled greeting and default suggestions, keeping history and live Router progress in their original language', () => {
+it('translates bundled greeting, suggestions and static live status on UI language switch while keeping original message content intact', () => {
   setMobileViewport(false);
   const greeting: ChatMessage = { id: 'g', role: 'assistant', content: GREETINGS_ZH[0], isGreeting: true, timestamp: 1 };
   const history: ChatMessage[] = [
     { id: 'u', role: 'user', content: '开始', timestamp: 2 },
     { id: 'a', role: 'assistant', content: '原来的回答', timestamp: 3 },
-    { id: 'u2', role: 'user', content: 'continue', replyLanguage: 'en', timestamp: 4 },
+    { id: 'u2', role: 'user', content: 'continue', timestamp: 4 },
   ];
   function Conversation({ started }: { started: boolean }) {
     useLanguage();
@@ -152,7 +152,7 @@ it('translates a bundled greeting and default suggestions, keeping history and l
     return <>
       <output>{suggestions.join(' ')}</output>
       <ConversationView messages={started ? history : [greeting]} isLoading={started}
-        liveRouterProgress={started ? { turnId: 'turn', stage: 'search', replyLanguage: 'en' } : undefined}
+        liveRouterProgress={started ? { turnId: 'turn', stage: 'search' } : undefined}
         onRollback={vi.fn()} onBranch={vi.fn()} onRetry={vi.fn()} />
     </>;
   }
@@ -173,7 +173,7 @@ it('translates a bundled greeting and default suggestions, keeping history and l
     expect(heading.textContent).toBe('Searching for sounds…');
     act(() => setLanguagePreference('zh'));
     expect(container.querySelector('[data-live-reply-heading]')).toBe(heading);
-    expect(heading.textContent).toBe('Searching for sounds…');
+    expect(heading.querySelector('.soft-blur-layer:not([aria-hidden])')?.textContent).toBe('正在搜索音色…');
     expect(container.textContent).toContain('原来的回答');
   } finally {
     act(() => root.unmount());

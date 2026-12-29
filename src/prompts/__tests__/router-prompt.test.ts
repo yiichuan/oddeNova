@@ -60,4 +60,28 @@ describe('prompt languages', () => {
     expect(prompt.zh).not.toContain('Wording follows');
     expect(prompt.en).not.toContain('措辞跟随');
   });
+
+  it('removes all online replyLanguage protocol requirements and defines 3-tier fallback for no-text inputs', async () => {
+    const { AGENT_SYSTEM_PROMPT_OPENAI, AGENT_SYSTEM_PROMPT_EN } = await import('../active');
+    for (const text of [
+      ROUTER_PROMPT.zh,
+      ROUTER_PROMPT.en,
+      ROUTER_RESULT_PROMPT.zh,
+      ROUTER_RESULT_PROMPT.en,
+      ROUTER_PROGRESS_PROMPT.zh,
+      ROUTER_PROGRESS_PROMPT.en,
+      AGENT_SYSTEM_PROMPT_OPENAI('', 'oddeNova'),
+      AGENT_SYSTEM_PROMPT_EN('', 'oddeNova'),
+    ]) {
+      expect(text).not.toMatch(/\breplyLanguage\b/i);
+    }
+    expect(ROUTER_PROMPT.zh).toContain('session.uiLanguage');
+    expect(ROUTER_PROMPT.en).toContain('session.uiLanguage');
+    expect(ROUTER_PROGRESS_PROMPT.zh).toContain('recentContext');
+    expect(ROUTER_PROGRESS_PROMPT.zh).toContain('uiLanguage');
+    expect(ROUTER_PROGRESS_PROMPT.en).toContain('recentContext');
+    expect(ROUTER_PROGRESS_PROMPT.en).toContain('uiLanguage');
+    expect(ROUTER_RESULT_PROMPT.zh).toContain('uiLanguage');
+    expect(ROUTER_RESULT_PROMPT.en).toContain('uiLanguage');
+  });
 });

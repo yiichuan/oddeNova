@@ -1233,9 +1233,12 @@ export default function App() {
   const requestFirstMessageTitle = useCallback(async (
     sessionId: string,
     messageId: string,
+    turnId: string,
     firstMessage: string,
     fallbackTitle: string,
-    replyLanguage: string,
+    firstReply: string | undefined,
+    attachmentSummary: string | undefined,
+    uiLanguage: 'zh' | 'en',
     ownerScope: symbol,
   ): Promise<void> => {
     if (!hasApiKeyConfigured()) return;
@@ -1246,7 +1249,12 @@ export default function App() {
     );
 
     try {
-      const title = await generateConversationTitle(firstMessage, replyLanguage);
+      const title = await generateConversationTitle({
+        firstMessage,
+        firstReply,
+        attachmentSummary,
+        uiLanguage,
+      });
       if (!isScopeActive()) return;
 
       const updated = await sessions.renameSessionForFirstMessage(
@@ -1255,7 +1263,7 @@ export default function App() {
         firstMessage,
         fallbackTitle,
         title,
-        replyLanguage,
+        turnId,
       );
       if (!updated || !isScopeActive()) return;
 
@@ -1321,15 +1329,30 @@ export default function App() {
       if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
       const sessionId = sessions.currentId;
       const sessionBeforeMessage = sessions.sessions.find((session) => session.id === sessionId);
+      const hasTitleMaterial = Boolean(text.trim() || options?.images?.length || options?.humming);
+      const fallbackTitle = !text.trim() && options?.humming
+        ? t('hummingRecording')
+        : deriveSessionTitle(text, t('newSessionTitle'));
+      const firstExistingUser = sessionBeforeMessage?.messages.find((message) => message.role === 'user');
+      const isInitialFirstMessage = Boolean(
+        !options?.skipAddMessage
+        && sessionBeforeMessage
+        && isNewSessionTitle(sessionBeforeMessage.title)
+        && !firstExistingUser,
+      );
+      const isRetryingUnrenamedFirstMessage = Boolean(
+        options?.skipAddMessage
+        && sessionBeforeMessage
+        && firstExistingUser
+        && options.messageId === firstExistingUser.id
+        && (isNewSessionTitle(sessionBeforeMessage.title) || sessionBeforeMessage.title === fallbackTitle),
+      );
       const shouldGenerateTitle = Boolean(
         sessionId
-        && !options?.skipAddMessage
         && !isDemoMode()
-        && text.trim()
-        && sessionBeforeMessage && isNewSessionTitle(sessionBeforeMessage.title)
-        && !sessionBeforeMessage.messages.some((message) => message.role === 'user'),
+        && hasTitleMaterial
+        && (isInitialFirstMessage || isRetryingUnrenamedFirstMessage),
       );
-      const fallbackTitle = deriveSessionTitle(text, t('newSessionTitle'));
       const sharedImages = [...(sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []),
         ...(options?.images ?? [])].filter(image => image.publicUrl);
       const replacements = new Map<string, ImageAttachment>();
@@ -1353,17 +1376,21 @@ export default function App() {
         initialRevisionId: options?.initialRevisionId,
         initialCode: options?.initialCode,
         suppliedHistory: history?.map(turn => ({ ...turn, images: turn.images?.map(image => replacements.get(image.id) ?? image) })),
-        onFirstUserMessage: shouldGenerateTitle && sessionId
-          ? (messageId, replyLanguage) => {
+        onFirstTurnCompleted: shouldGenerateTitle && sessionId
+          ? ({ messageId, turnId, firstReply, attachmentSummary, uiLanguage }) => {
+              const attemptKey = `${sessionId}:${turnId}`;
               if (activeTitleOwnerScopeRef.current !== titleOwnerScope
-                || !hasApiKeyConfigured() || requestedTitleSessionIdsRef.current.has(sessionId)) return;
-              requestedTitleSessionIdsRef.current.add(sessionId);
+                || !hasApiKeyConfigured() || requestedTitleSessionIdsRef.current.has(attemptKey)) return;
+              requestedTitleSessionIdsRef.current.add(attemptKey);
               void requestFirstMessageTitle(
                 sessionId,
                 messageId,
+                turnId,
                 text,
                 fallbackTitle,
-                replyLanguage,
+                firstReply,
+                attachmentSummary,
+                uiLanguage,
                 titleOwnerScope,
               );
             }
@@ -1592,6 +1619,7 @@ export default function App() {
         // Rollback discards the turn, so its cancellation cannot finalize a reply.
         abortControllersRef.current.delete(currentSessionId);
         controller.abort();
+        sessions.updateLiveRouterProgress?.(currentSessionId);
         setLoadingSessions(previous => {
           const next = new Set(previous);
           next.delete(currentSessionId);
@@ -2459,9 +2487,22 @@ export default function App() {
      action runs. See mobileNavigationRef. */
   const handleDeleteSession = useCallback((id: string) => {
     if (isMobile) ++mobileNavigationRef.current;
+    accepting.current.get(id)?.abort();
+    const controller = abortControllersRef.current.get(id);
+    if (controller) {
+      abortControllersRef.current.delete(id);
+      controller.abort();
+      setLoadingSessions(previous => {
+        if (!previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    }
+    sessions.updateLiveRouterProgress?.(id);
     if (sessions.currentId === id) discardHummingDraft();
     deleteSessionAction(id);
-  }, [deleteSessionAction, discardHummingDraft, isMobile, sessions.currentId]);
+  }, [deleteSessionAction, discardHummingDraft, isMobile, sessions]);
 
 
   const handleOpenFavoriteInStudio = useCallback((code: string) => {

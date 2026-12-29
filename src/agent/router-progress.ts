@@ -85,6 +85,11 @@ export function withoutSettledStarts(batch: SessionProgress[]): SessionProgress[
   });
 }
 
+export interface ProgressContextTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
 export function createRouterProgress(
   llm: LLMCaller,
   message: string,
@@ -92,7 +97,8 @@ export function createRouterProgress(
   signal: AbortSignal,
   publish: (entry: RouterProgress) => void,
   locale: PromptLanguage = 'en',
-  replyLanguage: string = locale,
+  uiLanguage: PromptLanguage = locale,
+  recentContext: ProgressContextTurn[] = [],
 ) {
   let pending: SessionProgress[] = [];
   /** The brief the Session is carrying out, once Router has delegated. */
@@ -157,7 +163,13 @@ export function createRouterProgress(
     try {
       const result = await llm.chatWithTools([
         { role: 'system', content: withVoice(ROUTER_PROGRESS_PROMPT[locale], voice, locale) },
-        { role: 'user', content: JSON.stringify({ message, replyLanguage, ...(task && { task }), events: batch }) },
+        { role: 'user', content: JSON.stringify({
+          message,
+          uiLanguage,
+          ...(recentContext.length > 0 && { recentContext }),
+          ...(task && { task }),
+          events: batch,
+        }) },
       ], [], read, undefined, deadline, false);
       if (!deadline.aborted && !result.toolCalls.length) {
         const entries: unknown = JSON.parse((result.content ?? '').trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));

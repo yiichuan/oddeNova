@@ -2,7 +2,6 @@ import { CircleCheck, Cog, Ear, FileCheck, FileMusic, FilePenLine, Glasses, Glob
 import { useState, type ReactNode } from 'react';
 import { ToolImageViewer, ToolThumbnailList, ToolThumbnails } from './ToolImages';
 import type { RouterProgress } from '../../agent/progress';
-import { zh } from '../../lib/i18n';
 import { turnStatus } from '../../lib/turn-status';
 import { ChevronRightIcon } from '../icons';
 import { handleExternalLinkClick } from '../../lib/open-external';
@@ -113,8 +112,8 @@ function ProgressSummary({ text }: { text: string }) {
   ) : null;
 }
 
-function ProgressList({ kind, label, entries, replyLanguage }: {
-  kind: string; label: string; entries: RouterProgress[]; replyLanguage?: string;
+function ProgressList({ kind, label, entries }: {
+  kind: string; label: string; entries: RouterProgress[];
 }) {
   const disclosure = (
     <Disclosure kind={kind} label={label}>
@@ -135,21 +134,21 @@ function ProgressList({ kind, label, entries, replyLanguage }: {
     </Disclosure>
   );
   if (kind === 'completion') return disclosure;
-  const eastAsian = replyLanguage ? ['zh', 'ja'].includes(replyLanguage.split('-')[0]) : zh;
-  const summaries = [...new Set(entries.map(entry => entry.summary || entry.title))]
+  const uniqueSummaries = [...new Set(entries.map(entry => entry.summary || entry.title))];
+  const eastAsian = uniqueSummaries.some(text => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text));
+  const summaries = uniqueSummaries
     .map(text => /[.!?。！？]$/.test(text) ? text : text + (eastAsian ? '。' : '.'));
   return <div>{disclosure}<ProgressSummary text={summaries.join(eastAsian ? '' : ' ')} /></div>;
 }
 
-export default function RouterProgressView({ entry, live = false, durationLabel, replyLanguage }: {
-  replyLanguage?: string | null;
+export default function RouterProgressView({ entry, live = false, durationLabel }: {
   entry: RouterProgress;
   live?: boolean;
   durationLabel?: string;
 }) {
   const plain = entry.kind === 'plan' || entry.kind === 'operation';
   const strategy = entry.kind === 'strategy';
-  const label = strategy ? [turnStatus('reasoningTitle', replyLanguage), durationLabel].filter(Boolean).join(' · ') : entry.title;
+  const label = strategy ? [turnStatus('reasoningTitle'), durationLabel].filter(Boolean).join(' · ') : entry.title;
   const detail = entry.detail ?? '';
   const toolText = entry.kind === 'tool' ? [detail, entry.application].filter(Boolean).join(' ') : '';
   if (plain) {
@@ -212,8 +211,7 @@ function ToolRow({ entry, live, label, toolText }: { entry: RouterProgress; live
   );
 }
 
-export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize, replyLanguage }: {
-  replyLanguage?: string;
+export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize }: {
   id: string;
   duration?: string;
   expanded: boolean;
@@ -224,7 +222,7 @@ export function ActionProcessHeader({ id, duration, expanded, onToggle, markSize
     <div className="px-2">
       <button type="button" data-action-process-toggle={id} aria-expanded={expanded} onClick={onToggle}
         className="flex items-center gap-1.5 text-sm text-text-secondary/60 hover:text-text-secondary transition-colors [@media(max-width:460px)]:text-base">
-        <span>{turnStatus('actionsTitle', replyLanguage)}</span>
+        <span>{turnStatus('actionsTitle')}</span>
         {duration && <span>· {duration}</span>}
         <ChevronRightIcon size={markSize}
           className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`} />
@@ -243,7 +241,6 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
   formatDuration: (seconds: number) => string;
   renderNarration: (content: string) => ReactNode;
 }) {
-  const { replyLanguage } = process;
   const progress = process.entries.flatMap(message => message.routerProgress ? [message.routerProgress] : []);
   const operations = progress.filter(entry => entry.kind === 'operation');
   const completion = progress.filter(isCompletionTool);
@@ -252,7 +249,7 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
     <div className="animate-fade-in" style={{
       marginBlockEnd: expanded ? 'var(--spacing-action-expanded-content-gap)' : 'var(--spacing-action-divider-to-body)',
     }}>
-      <ActionProcessHeader id={id} replyLanguage={replyLanguage} duration={formatDuration(process.seconds)} expanded={expanded}
+      <ActionProcessHeader id={id} duration={formatDuration(process.seconds)} expanded={expanded}
         markSize={markSize} onToggle={onToggle} />
       {expanded && (
         <div className="mt-3 space-y-5">
@@ -263,13 +260,13 @@ export function RouterProcessView({ id, process, expanded, onToggle, markSize, f
             if (isCompletionTool(entry)) return null;
             if (entry.kind === 'operation') {
               if (id !== firstOperationId) return null;
-              return <ProgressList key={id} kind="arrangement" replyLanguage={replyLanguage} label={turnStatus('routerArrangement', replyLanguage)} entries={operations} />;
+              return <ProgressList key={id} kind="arrangement" label={turnStatus('routerArrangement')} entries={operations} />;
             }
             const seconds = routerStrategySeconds(entry);
-            return <RouterProgressView key={id} entry={entry} replyLanguage={replyLanguage}
+            return <RouterProgressView key={id} entry={entry}
               durationLabel={seconds === undefined ? undefined : formatDuration(seconds)} />;
           })}
-          {completion.length > 0 && <ProgressList kind="completion" label={turnStatus('routerCompletion', replyLanguage)} entries={completion} />}
+          {completion.length > 0 && <ProgressList kind="completion" label={turnStatus('routerCompletion')} entries={completion} />}
         </div>
       )}
     </div>

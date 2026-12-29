@@ -6,9 +6,11 @@ import type { useStrudel } from './useStrudel';
 import type { useSessions, AgentRevisionCommit, PlaybackStatus, Session } from './useSessions';
 import { runConversationTurn } from '../services/llm-loader';
 import type { TurnRef } from '../agent/router';
+import type { RouterStage } from '../agent/progress';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
-import { formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
+import { executionReceiptKey, formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
+import type { SystemNoticeKey } from '../lib/system-notice';
 import type { ConversationRequest, ConversationResult, EarlierHumming } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
 import type { ChatMessage, InputMode, MessageFindings } from './useChat';
@@ -23,13 +25,14 @@ import {
   type AgentTurnOutcome,
 } from '../lib/analytics';
 import { t } from '../lib/i18n';
-import { getLanguageSnapshot } from '../lib/language-preferences';
-import { parseReplyLanguage } from '../lib/reply-language';
+import { getLanguageSnapshot, type InterfaceLanguage } from '../lib/language-preferences';
+import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
+import { summarizeHummingTake } from '../lib/humming-context';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
 import { isAbortError } from '../lib/errors';
-import { projectHummingAttachment } from '../lib/humming-transfer';
-import type { HummingAttachment } from '../types/humming';
+import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
+import { isTranscribedHumming, type HummingAttachment } from '../types/humming';
 import type { Submission } from '../lib/turn-storage';
 import type { IssueFailure } from '../../shared/issue-report';
 
@@ -38,6 +41,14 @@ import type { IssueFailure } from '../../shared/issue-report';
 // One Agent turn: instruction in → LLM generation → playback + persistence.
 // Shared verbatim by the text-instruction and mood-instruction entry points,
 // which differ only in how they build the input. See CONTEXT.md (Agent turn).
+
+export interface FirstTurnTitleContext {
+  messageId: string;
+  turnId: string;
+  firstReply?: string;
+  attachmentSummary?: string;
+  uiLanguage: InterfaceLanguage;
+}
 
 /** Everything that varies per turn. */
 export interface AgentTurnInput {
@@ -62,8 +73,8 @@ export interface AgentTurnInput {
   initialCode?: string;
   /** Explicit history (resend); overrides the snapshot when includeHistory is true. */
   suppliedHistory?: ConversationTurn[];
-  /** Called for a newly added first user message when it can name the session. */
-  onFirstUserMessage?: (messageId: string, replyLanguage: string) => void;
+  /** Called once the first user turn completes with its reply/summary so the session can be named. */
+  onFirstTurnCompleted?: (context: FirstTurnTitleContext) => void;
   /** Local transcription metadata attached to this user message. */
   humming?: HummingAttachment;
 }
@@ -79,13 +90,11 @@ export interface AgentTurnDeps {
   router: {
     run: typeof runConversationTurn;
     snapshot: () => Session | null;
-    /** Only the live indicator. The final decision enters history via saveFindings. */
-    setTurnLanguage?: (ref: TurnRef, language: string | null) => void;
     /** Saves what the turn found (web research, image readings, a humming reading) on a user message. */
     saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
     updateReceipt: (sessionId: string, revisionId: string, status: PlaybackStatus, text: string,
-      metadata?: { inputMode: InputMode; suggestions: string[] }) => void;
+      metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null; playbackFailedNotice?: boolean }) => void;
     flushLocalWrites: (sessionId: string) => Promise<void>;
     /** The draft as the editor holds it. While an older version is being previewed this is still
      *  the draft, not the version on screen: reading is not editing. */
@@ -108,12 +117,12 @@ export interface AgentTurnDeps {
   /** Allocate the hand edit now, publish it together with the user message. */
   prepareManualEdit?: (sessionId: string, beforeCode: string, afterCode: string) => { revisionId: string; messageId: string };
   finalizeLastAssistantMessage: (
-    text: string, sessionId: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure,
+    text: string, sessionId: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure, systemNotice?: SystemNoticeKey,
   ) => void;
   checkpointSession: (sessionId: string) => Promise<void>;
 
   // loading / abort lifecycle (owned by App's controller map + loading set)
-  beginLoading: (sessionId: string, turnId: string) => AbortController;
+  beginLoading: (sessionId: string, turnId: string, initialStage?: RouterStage) => AbortController;
   endLoading: (sessionId: string, controller: AbortController) => void;
   isCurrentController: (sessionId: string, controller: AbortController, turnId: string) => boolean;
 
@@ -179,7 +188,9 @@ function conversationContext(
   }
   const previous = revisions[baseIndex - 1];
   const captured = messages[baseMessage];
-  const capturedSummary = captured?.content;
+  const capturedSummary = captured?.role === 'assistant'
+    ? stripLegacyReplyLanguageHeader(captured.content)
+    : captured?.content;
   return {
     current: { code, revisionId: latest.id, ...planned },
     previous: { code: latest.beforeCode, revisionId: previous?.afterCode === latest.beforeCode ? previous.id : undefined },
@@ -194,9 +205,11 @@ function conversationContext(
 
 type RoutedExecution = Extract<ConversationResult, { kind: 'execute' }>;
 
-function publishRouterAnswer(deps: AgentTurnDeps, text: string, ref: TurnRef) {
+function publishRouterAnswer(deps: AgentTurnDeps, text: string, ref: TurnRef, systemNotice?: SystemNoticeKey) {
   if (isStepwiseChoice(text)) {
     deps.finalizeLastAssistantMessage(text, ref.sessionId, ref.turnId, 'choice');
+  } else if (systemNotice) {
+    deps.finalizeLastAssistantMessage(text, ref.sessionId, ref.turnId, undefined, undefined, systemNotice);
   } else {
     deps.finalizeLastAssistantMessage(text, ref.sessionId, ref.turnId);
   }
@@ -206,6 +219,7 @@ async function applyRoutedExecution(
   router: AgentTurnDeps['router'],
   deps: AgentTurnDeps,
   routed: RoutedExecution,
+  getUiLanguage: () => InterfaceLanguage,
   ref: TurnRef,
   baseline: { beforeCode: string; expectedCode: string; expectedRevisionId?: string; editorCode: string },
   ownsTurn: () => boolean,
@@ -215,27 +229,40 @@ async function applyRoutedExecution(
   onPreparingPlayback: () => void,
   onPlayed: () => void,
   trace?: AgentTraceSink,
-): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string }> {
-  const { result, synthesize, created, status, replyLanguage } = routed;
+): Promise<{ outcome: AgentTurnOutcome; terminationReason?: string; finalReply?: string }> {
+  const { result, synthesize, created, status } = routed;
   if (status !== 'candidate') {
     const receipt = { ref, status, playback: 'not_attempted' } as const;
-    let answer = result.clarification ?? formatExecutionReceipt(created, receipt, replyLanguage);
+    let noticeKey: SystemNoticeKey | undefined = result.clarification ? undefined : executionReceiptKey(created, receipt);
+    let answer = result.clarification ?? formatExecutionReceipt(created, receipt, getUiLanguage());
+    let modelReply = result.clarification ? stripNextSteps(result.clarification) : undefined;
     trace?.({ from: 'router', label: '结束执行 · 未产生修订', data: receipt, failed: status !== 'no_change' });
     if (synthesize && ownsTurn() && !signal.aborted) {
       try {
         answer = await synthesize(receipt);
+        modelReply = stripNextSteps(answer);
+        noticeKey = undefined;
       } catch (error) {
         trace?.({ from: 'router', label: '使用标准回执', data: traceError(error), failed: !signal.aborted });
       }
     }
-    if (ownsTurn()) publishRouterAnswer(deps, signal.aborted ? turnMessage('interrupted', replyLanguage) : answer, ref);
+    if (ownsTurn()) {
+      if (signal.aborted) {
+        publishRouterAnswer(deps, turnMessage('interrupted', getUiLanguage()), ref, 'interrupted');
+      } else {
+        const finalText = noticeKey ? turnMessage(noticeKey, getUiLanguage()) : answer;
+        publishRouterAnswer(deps, finalText, ref, noticeKey);
+      }
+    }
     return {
       outcome: signal.aborted || !ownsTurn() ? 'aborted' : result.clarification ? 'answered' : 'not_committed',
       terminationReason: signal.aborted || !ownsTurn() ? 'aborted' : status,
+      finalReply: signal.aborted || !ownsTurn() ? undefined : modelReply,
     };
   }
 
-  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' }, replyLanguage);
+  const savedNoticeKey: SystemNoticeKey = created ? 'agentRouterCreated' : 'agentRevisionSaved';
+  const summary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' }, getUiLanguage());
   // Session's next steps become the input field's suggestions for this version, without the recommended mark.
   const nextSteps = (result.suggestions ?? []).map(stepwiseOptionMessage).filter(Boolean);
   const canCommit = () => ownsTurn() && !signal.aborted
@@ -250,6 +277,7 @@ async function applyRoutedExecution(
     beforeCode: baseline.beforeCode,
     code: result.code,
     summary,
+    systemNotice: savedNoticeKey,
     layerNotes: result.layerNotes,
     intent: result.intent,
     scoreSource: result.scoreSource,
@@ -259,9 +287,12 @@ async function applyRoutedExecution(
   if (!revisionId) {
     trace?.({ from: 'client', label: '未接受候选版本', failed: !signal.aborted,
       data: { ref, reason: signal.aborted ? 'aborted' : !ownsTurn() ? 'superseded' : 'stale_revision' } });
-    if (ownsTurn()) deps.finalizeLastAssistantMessage(
-      signal.aborted ? turnMessage('interrupted', replyLanguage) : turnMessage('agentRevisionStale', replyLanguage), ref.sessionId, ref.turnId,
-    );
+    if (ownsTurn()) {
+      const notice = signal.aborted ? 'interrupted' : 'agentRevisionStale';
+      deps.finalizeLastAssistantMessage(
+        turnMessage(notice, getUiLanguage()), ref.sessionId, ref.turnId, undefined, undefined, notice,
+      );
+    }
     return signal.aborted || !ownsTurn()
       ? { outcome: 'aborted', terminationReason: 'aborted' }
       : { outcome: 'not_committed', terminationReason: 'stale_revision' };
@@ -293,15 +324,24 @@ async function applyRoutedExecution(
   }
 
   if (playback === 'played') onPlayed();
-  const playbackNote = playback === 'failed' ? turnMessage('agentRevisionPlaybackFailed', replyLanguage) : '';
-  const appendPlaybackNote = (text: string) => [text, playbackNote].filter(Boolean).join('\n\n');
+  const playbackFailed = playback === 'failed';
+  const appendPlaybackNote = (text: string) => {
+    const playbackNote = playbackFailed ? turnMessage('agentRevisionPlaybackFailed', getUiLanguage()) : '';
+    return [text, playbackNote].filter(Boolean).join('\n\n');
+  };
   // Once accepted, the revision keeps its receipt even if a newer turn starts.
   // This write is keyed by revision and becomes a no-op after rollback/deletion.
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
-  trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
-  router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(summary));
+  const liveSummary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' }, getUiLanguage());
+  trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playbackFailed });
+  if (playbackFailed) {
+    router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(liveSummary), { playbackFailedNotice: true });
+  } else {
+    router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(liveSummary));
+  }
   if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
 
+  let synthesizedReply: string | undefined;
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
       trace?.({ from: 'client', to: 'router', label: '交给 Router 综合回复', data: receipt });
@@ -311,8 +351,9 @@ async function applyRoutedExecution(
         const answerSteps = parseNextSteps(answer);
         const suggestions = answerSteps.length ? answerSteps : nextSteps;
         const inputMode = isStepwiseChoice(answer) ? 'choice' : 'normal';
-        router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(stripNextSteps(answer)), {
-          inputMode, suggestions,
+        synthesizedReply = stripNextSteps(answer);
+        router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(synthesizedReply), {
+          inputMode, suggestions, systemNotice: null, ...(playbackFailed ? { playbackFailedNotice: true } : {}),
         });
         if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
       }
@@ -320,13 +361,22 @@ async function applyRoutedExecution(
       trace?.({ from: 'router', to: 'client', label: '保留原执行回执', data: traceError(error), failed: !signal.aborted });
     }
   }
-  return { outcome: playback === 'not_attempted' ? 'generated' : playback === 'played' ? 'played' : 'playback_failed' };
+  return {
+    outcome: playback === 'not_attempted' ? 'generated' : playback === 'played' ? 'played' : 'playback_failed',
+    finalReply: synthesizedReply,
+  };
 }
 
 type TurnResult = 'sent' | 'cancelled' | 'failed';
 
 export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): Promise<TurnResult> {
-  const uiLanguage = input.submission?.uiLanguage ?? getLanguageSnapshot().language;
+  const initialSnapshotLanguage = getLanguageSnapshot().language;
+  const submissionUiLanguage = input.submission?.uiLanguage ?? initialSnapshotLanguage;
+  const liveUiLanguage = (): InterfaceLanguage => {
+    const current = getLanguageSnapshot().language;
+    if (current !== initialSnapshotLanguage) return current;
+    return submissionUiLanguage;
+  };
   const sessionId = deps.getCurrentId();
   const base = deps.router.snapshot();
   if (!sessionId || !base || base.id !== sessionId) return 'failed';
@@ -369,7 +419,10 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
 
   const { provider, model } = deps.getModelConfig();
   const turnId = analyticsId() ?? crypto.randomUUID();
-  const controller = deps.beginLoading(sessionId, turnId);
+  const initialStage: RouterStage = input.submission?.prepare || input.images?.length || input.humming
+    ? 'preparing'
+    : 'submitting';
+  const controller = deps.beginLoading(sessionId, turnId, initialStage);
   const signal = controller.signal;
   const ownsTurn = () => deps.isCurrentController(sessionId, controller, turnId);
   const startedAt = Date.now();
@@ -430,17 +483,31 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     has_existing_code: beforeCode.trim().length > 0,
     has_history: Boolean(history?.length),
   } as const;
-  let replyLanguage: string | undefined;
-  const resolveLanguage = (value?: string) => {
-    if (replyLanguage || signal.aborted || !ownsTurn()) return;
-    const language = parseReplyLanguage(value);
-    if (!language) return;
-    replyLanguage = language;
-    router.setTurnLanguage?.(ref, language);
-    router.saveFindings?.(ref, { replyLanguage: language });
-    // The first turn can still be running in the background. Its title
-    // belongs to that session even if the visible composer has changed.
-    if (insertion.isFirstUserMessage && !input.skipAddMessage) input.onFirstUserMessage?.(messageId, language);
+  let imageReadingSummary: string | undefined;
+  let hummingReadingSummary: string | undefined = input.humming
+    ? hummingTakes(input.humming)
+      .filter(isTranscribedHumming)
+      .map(take => summarizeHummingTake(take, 8))
+      .join('\n')
+      .slice(0, 500) || undefined
+    : undefined;
+  let firstTurnNotified = false;
+  const canNameFirstTurn = Boolean(
+    input.onFirstTurnCompleted
+    && ((insertion.isFirstUserMessage && !input.skipAddMessage)
+      || (insertion.isFirstMessageRetry && input.skipAddMessage)),
+  );
+  const notifyFirstTurnCompleted = (firstReply?: string) => {
+    if (firstTurnNotified || !canNameFirstTurn || signal.aborted || !ownsTurn()) return;
+    firstTurnNotified = true;
+    const attachmentSummary = [imageReadingSummary, hummingReadingSummary].filter(Boolean).join('\n').slice(0, 800) || undefined;
+    input.onFirstTurnCompleted?.({
+      messageId,
+      turnId,
+      ...(firstReply?.trim() ? { firstReply: firstReply.trim() } : {}),
+      ...(attachmentSummary ? { attachmentSummary } : {}),
+      uiLanguage: submissionUiLanguage,
+    });
   };
   let outcome: AgentTurnOutcome = 'agent_failed';
   let iterations = 0;
@@ -456,10 +523,15 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
 
   safelyTrackAnalytics(() => deps.trackAgentTurnStarted(analyticsBase));
 
+  let disposeProgress: (() => void) | undefined;
+  const onAbortProgress = () => disposeProgress?.();
+  signal.addEventListener('abort', onAbortProgress, { once: true });
+
   try {
     signal.throwIfAborted();
     if (!ownsTurn()) return 'cancelled';
     const onProgress = deps.makeProgressHandler(sessionId, () => ownsTurn() && !signal.aborted);
+    disposeProgress = (onProgress as { dispose?: () => void }).dispose;
     const humming = projectHummingAttachment(input.humming) ?? undefined;
     const reportProgress = (event: ProgressEvent) => {
       if (event.kind === 'router_request') {
@@ -490,11 +562,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         || event.kind === 'router_reply_delta' || event.kind === 'router_reply_complete' || event.kind === 'router_reply_reset') onProgress(event);
     };
     const routed = await router.run({
-      uiLanguage,
-      onLanguagePreview: language => {
-        if (!replyLanguage && !signal.aborted && ownsTurn()) router.setTurnLanguage?.(ref, language);
-      },
-      onReplyLanguage: resolveLanguage,
+      uiLanguage: submissionUiLanguage,
       ref,
       text: input.text,
       entryPoint: input.entryPoint,
@@ -507,27 +575,47 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       ownerKey: deps.analyticsOwnerKey,
       signal,
       onFindings: findings => {
-        if (ownsTurn() && !signal.aborted) router.saveFindings?.(ref, findings);
+        if (!ownsTurn() || signal.aborted) return;
+        if (findings.imageReadings?.length) {
+          imageReadingSummary = findings.imageReadings
+            .map(reading => reading.observation)
+            .filter(Boolean)
+            .join('\n')
+            .slice(0, 500) || imageReadingSummary;
+        }
+        router.saveFindings?.(ref, findings);
       },
       // A reading stays on the message whose takes it read, for later turns.
-      onHummingRead: (messageId, read) => {
-        if (ownsTurn() && !signal.aborted) router.saveFindings?.({ ...ref, messageId }, { humming: read });
+      onHummingRead: (targetMessageId, read) => {
+        if (!ownsTurn() || signal.aborted) return;
+        if (targetMessageId === messageId) {
+          hummingReadingSummary = hummingTakes(read)
+            .filter(isTranscribedHumming)
+            .map(take => summarizeHummingTake(take, 8))
+            .join('\n')
+            .slice(0, 500) || hummingReadingSummary;
+        }
+        router.saveFindings?.({ ...ref, messageId: targetMessageId }, { humming: read });
       },
       onProgress: reportProgress,
       trace,
     });
-    resolveLanguage(routed.replyLanguage);
     if (routed.kind === 'reply') {
       if (signal.aborted || !ownsTurn()) {
         outcome = 'aborted';
         terminationReason = 'aborted';
-        if (ownsTurn()) deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId, context.turn_id);
+        if (ownsTurn()) {
+          deps.finalizeLastAssistantMessage(
+            turnMessage('interrupted', liveUiLanguage()), sessionId, context.turn_id, undefined, undefined, 'interrupted',
+          );
+        }
         return 'cancelled';
       }
       routerMetrics.first_answer_ms = Date.now() - startedAt;
       outcome = 'answered';
       terminationReason = routed.route === 'inspect' ? 'session_inspection' : 'text_reply';
       publishRouterAnswer(deps, routed.text, ref);
+      notifyFirstTurnCompleted(stripNextSteps(routed.text));
       return 'sent';
     }
     const { result } = routed;
@@ -540,13 +628,15 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       outcome = 'aborted';
       terminationReason = 'aborted';
       if (ownsTurn()) {
-        deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId);
+        deps.finalizeLastAssistantMessage(
+          turnMessage('interrupted', liveUiLanguage()), sessionId, context.turn_id, undefined, undefined, 'interrupted',
+        );
       }
       return 'cancelled';
     }
 
     stage = 'result';
-    const completion = await applyRoutedExecution(router, deps, { ...routed, replyLanguage: replyLanguage ?? uiLanguage }, ref, {
+    const completion = await applyRoutedExecution(router, deps, routed, liveUiLanguage, ref, {
       beforeCode,
       expectedCode: input.initialCode ?? snapshot?.code ?? beforeCode,
       expectedRevisionId: input.skipAddMessage ? input.initialRevisionId : snapshot?.revisions?.at(-1)?.id,
@@ -561,6 +651,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       failure_stage: 'playback',
       error_code: deps.engineStatus() === 'ready' ? 'playback_failed' : 'engine_unavailable',
     };
+    if (outcome !== 'aborted' && outcome !== 'agent_failed') {
+      notifyFirstTurnCompleted(completion.finalReply);
+    }
   } catch (e: unknown) {
     trace?.({ from: 'client', label: signal.aborted ? '回合已取消' : '回合异常',
       failed: !signal.aborted, data: traceError(e) });
@@ -568,7 +661,9 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       outcome = 'aborted';
       terminationReason = 'aborted';
       if (ownsTurn()) {
-        deps.finalizeLastAssistantMessage(turnMessage('interrupted', replyLanguage ?? uiLanguage), sessionId);
+        deps.finalizeLastAssistantMessage(
+          turnMessage('interrupted', liveUiLanguage()), sessionId, context.turn_id, undefined, undefined, 'interrupted',
+        );
       }
     } else {
       outcome = 'agent_failed';
@@ -581,7 +676,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      deps.finalizeLastAssistantMessage(turnMessage('agentResponseFailed', replyLanguage ?? uiLanguage), sessionId, context.turn_id, undefined, {
+      deps.finalizeLastAssistantMessage(turnMessage('agentResponseFailed', liveUiLanguage()), sessionId, context.turn_id, undefined, {
         kind: 'agent',
         stage,
         errorCode: failure.error_code,
@@ -592,9 +687,11 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         turnId: context.turn_id,
         sessionId,
         at: Date.now(),
-      });
+      }, 'agentResponseFailed');
     }
   } finally {
+    signal.removeEventListener('abort', onAbortProgress);
+    disposeProgress?.();
     trace?.({ from: 'client', label: '回合结束', durationMs: Date.now() - startedAt,
       failed: outcome === 'agent_failed' || outcome === 'playback_failed',
       data: { outcome, terminationReason, iterations, requestRetryCount, toolFailureCount, failure } });
@@ -664,10 +761,6 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     router: {
       run: runConversationTurn,
       snapshot: () => sessions.currentSession,
-      setTurnLanguage: (ref, replyLanguage) => {
-        sessions.updateLiveRouterProgress(ref.sessionId, current =>
-          current.turnId === ref.turnId ? { ...current, replyLanguage } : current);
-      },
       saveFindings: sessions.setMessageFindings,
       commit: sessions.commitAgentRevision,
       updateReceipt: sessions.updateAgentReceipt,
@@ -684,14 +777,16 @@ export function createAgentTurnDeps(cfg: UseAgentRunnerConfig): AgentTurnDeps {
     snapshotHistory: () => conversationHistoryFromMessages(sessions.currentSession?.messages ?? []),
     acceptTurn: sessions.acceptTurn,
     prepareManualEdit: () => ({ revisionId: 'rev-' + crypto.randomUUID(), messageId: 'msg-' + crypto.randomUUID() }),
-    finalizeLastAssistantMessage: (text, id, turnId, mode, failure) => failure
-      ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode, failure)
-      : mode
-        ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
-        : sessions.finalizeLastAssistantMessage(text, id, turnId),
+    finalizeLastAssistantMessage: (text, id, turnId, mode, failure, systemNotice) => systemNotice
+      ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode, failure, systemNotice)
+      : failure
+        ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode, failure)
+        : mode
+          ? sessions.finalizeLastAssistantMessage(text, id, turnId, mode)
+          : sessions.finalizeLastAssistantMessage(text, id, turnId),
     checkpointSession: (id) => sessions.checkpointSession(id),
-    beginLoading: (id, turnId) => {
-      sessions.updateLiveRouterProgress?.(id, () => ({ turnId, replyLanguage: null }));
+    beginLoading: (id, turnId, initialStage = 'submitting') => {
+      sessions.updateLiveRouterProgress?.(id, () => ({ turnId, stage: initialStage }));
       setLoadingSessions((prev) => new Set(prev).add(id));
       const controller = new AbortController();
       abortControllersRef.current.get(id)?.abort();

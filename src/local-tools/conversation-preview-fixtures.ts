@@ -319,7 +319,7 @@ export const conversationPreviewScenes: PreviewScene[] = [
         ...fullCompleted,
         name: '已保存，播放失败',
         messages: fullCompleted.messages.map(entry => entry.id === fullSummary.id
-          ? { ...entry, content: [entry.content, t('agentRevisionPlaybackFailed')].join('\n\n') } : entry),
+          ? { ...entry, content: [entry.content, t('agentRevisionPlaybackFailed')].join('\n\n'), playbackFailedNotice: true as const } : entry),
         props: { ...fullCompleted.props, revisions: [{ ...fullRevision, playbackStatus: 'failed' }] },
       },
     ],

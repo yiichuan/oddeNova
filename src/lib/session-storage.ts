@@ -9,6 +9,7 @@ import {
   pendingSessionMarkerKey,
 } from './session-sync-keys';
 import { normalizeSessionTitle } from './session-title';
+import { sanitizeLegacyMessage } from './legacy-reply-language';
 import {
   isOddeNovaBridgeSnapshot,
   normalizeOddeNovaBridgeBaseUrl,
@@ -148,7 +149,13 @@ export function normalizeSession(session: StoredSession): Session {
       ?.filter((revision) => revision.playbackStatus === 'failed')
       .map((revision) => revision.id) ?? [],
   );
-  const messages = normalized.messages.map((message) => {
+  const messages = normalized.messages.map((rawMessage) => {
+    const sanitized = sanitizeLegacyMessage(rawMessage);
+    let message = sanitized;
+    if ('replyLanguage' in sanitized) {
+      const { replyLanguage: _legacyReplyLanguage, ...rest } = sanitized as typeof sanitized & { replyLanguage?: unknown };
+      message = rest;
+    }
     if (
       message.role !== 'assistant'
       || !message.code
@@ -167,7 +174,7 @@ export function normalizeSession(session: StoredSession): Session {
   )?.inputMode;
 
   return inferredInputMode === undefined
-    ? { ...normalized, title }
+    ? { ...normalized, title, messages }
     : { ...normalized, title, messages, inputMode: normalized.inputMode ?? inferredInputMode };
 }
 
