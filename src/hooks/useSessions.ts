@@ -23,10 +23,11 @@ import {
 } from '../lib/session-storage';
 import { isNewSessionTitle, t } from '../lib/i18n';
 import { turnStatus } from '../lib/turn-status';
-import { turnMessage } from '../agent/router-presentation';
 import { forgetServiceRun } from '../lib/codex-mode';
 import { codexSessionId } from '../../shared/codex-files';
 import type { RunState } from '../../shared/codex-run';
+import type { SystemNoticeKey } from '../lib/system-notice';
+import { sanitizeLegacyMessages, stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import { deriveSessionTitle, normalizeSessionTitle, titleWithSuffix } from '../lib/session-title';
 import { pickGreeting } from '../lib/greetings';
 import {
@@ -159,6 +160,7 @@ export interface AgentRevisionCommit {
   beforeCode: string;
   code: string;
   summary: string;
+  systemNotice?: SystemNoticeKey;
   layerNotes?: Record<string, string>;
   intent?: PieceIntent;
   scoreSource?: ScoreSource;
@@ -182,6 +184,8 @@ export interface Session {
   pendingCodexPlayback?: string;
   /** Local write generation. Retries reuse the message ID but never the turn ID. */
   localTurnId?: string;
+  /** Attempt identity of the first user message. Retrying that message changes it so an earlier title request cannot overwrite the retry. */
+  firstTurnId?: string;
   /**
    * Next-step suggestion chips, bound to the code they were generated for.
    * Persisted so a page refresh can restore them without regenerating.
@@ -367,55 +371,68 @@ function hasCodexTurn(session?: Session | null) {
 }
 
 export function recoverInterruptedAgentTurn(session: Session): Session {
+  const messages = sanitizeLegacyMessages(session.messages);
   const pendingId = session.pendingAgentMessageId;
-  if (!pendingId) return session;
-  const lastConversation = session.messages.findLast(message => message.role !== 'progress');
+  if (!pendingId) return messages === session.messages ? session : { ...session, messages };
+  const lastConversation = messages.findLast(message => message.role !== 'progress');
   if (lastConversation?.role !== 'user' || lastConversation.id !== pendingId) {
-    return { ...session, pendingAgentMessageId: undefined };
+    return { ...session, messages, pendingAgentMessageId: undefined };
   }
+  const notice: SystemNoticeKey = lastConversation.codexTurnId && lastConversation.codexTurnId === session.localTurnId
+    ? 'codexTurnUnconfirmed'
+    : 'agentTurnRecovered';
   return {
     ...session,
     pendingAgentMessageId: undefined,
-    messages: [...session.messages, {
+    messages: [...messages, {
       id: `interrupted-${pendingId}`, role: 'assistant',
-      content: lastConversation.codexTurnId && lastConversation.codexTurnId === session.localTurnId
-        ? unconfirmedTurn(lastConversation.replyLanguage)
-        : turnStatus('agentTurnRecovered', lastConversation.replyLanguage), timestamp: lastConversation.timestamp,
+      content: turnStatus(notice), systemNotice: notice, timestamp: lastConversation.timestamp,
     }],
   };
-}
-
-function unconfirmedTurn(language?: string) {
-  return language?.startsWith('zh') ? '本轮已中断，结果待核对。' : 'The turn was interrupted. Its result is unconfirmed.';
 }
 
 // Recovery only reconciles facts about a local turn. Neither a candidate
 // nor a remote save is authority to install code, play, or start another run.
 function recoverCodexResult(session: Session, user: ChatMessage, state?: RunState): Session {
   const rev = session.pendingCodexPlayback;
-  const language = user.replyLanguage;
-  const chinese = language?.startsWith('zh');
   if (rev) {
     if (session.revisions?.at(-1)?.id !== rev || session.revisions.at(-1)?.afterCode !== session.code) return session;
     const receipt = state?.receipt;
     const playback = state?.accepted?.revisionId === rev && receipt?.revisionId === rev && receipt.status === 'saved'
       ? receipt.playback : 'unknown';
-    const content = playback === 'unknown'
-      ? (chinese ? '修订已保存，播放状态待核对。' : 'Revision saved. Playback is unconfirmed.')
-      : turnMessage(playback === 'failed' ? 'agentRevisionPlaybackFailed' : 'agentRevisionSaved', language);
+    const systemNotice: SystemNoticeKey = playback === 'unknown'
+      ? 'codexPlaybackUnconfirmed'
+      : playback === 'failed' ? 'agentRevisionPlaybackFailed' : 'agentRevisionSaved';
+    const content = turnStatus(systemNotice);
     return {
-      ...session, messages: session.messages.map(m => m.revisionId === rev ? { ...m, content } : m),
+      ...session, messages: session.messages.map(m => m.revisionId === rev ? { ...m, content, systemNotice } : m),
       ...(playback !== 'unknown' && {
         pendingCodexPlayback: undefined,
         revisions: session.revisions.map(r => r.id === rev ? { ...r, playbackStatus: playback } : r),
       }),
     };
   }
-  const content = state?.phase === 'finished' && !state.accepted && state.final ? state.final
-    : state?.receipt?.status === 'not_applied' ? turnMessage('agentRevisionStale', language)
-    : state?.accepted ? (chinese ? '候选已确认，未核实本机保存和播放结果。' : 'Candidate accepted. Local save and playback are unconfirmed.')
-    : unconfirmedTurn(language);
-  return { ...session, messages: session.messages.map(m => m.id === 'interrupted-' + user.id ? { ...m, content } : m) };
+  const cleanedFinal = state?.phase === 'finished' && !state.accepted && state.final
+    ? stripLegacyReplyLanguageHeader(state.final).trim()
+    : '';
+  if (cleanedFinal) {
+    return {
+      ...session,
+      messages: session.messages.map(m => {
+        if (m.id !== 'interrupted-' + user.id) return m;
+        const { systemNotice: _oldNotice, ...rest } = m;
+        return { ...rest, content: cleanedFinal };
+      }),
+    };
+  }
+  const systemNotice: SystemNoticeKey = state?.receipt?.status === 'not_applied'
+    ? 'agentRevisionStale'
+    : state?.accepted ? 'codexCandidateUnconfirmed' : 'codexTurnUnconfirmed';
+  const content = turnStatus(systemNotice);
+  return {
+    ...session,
+    messages: session.messages.map(m => m.id === 'interrupted-' + user.id ? { ...m, content, systemNotice } : m),
+  };
 }
 
 function isEffectivelyEmpty(s: Session): boolean {
@@ -544,14 +561,13 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     ...s.messages[index],
     role: 'user' as const,
     content: newContent,
-    // The same user bubble starts a new attempt with a new language decision.
-    replyLanguage: undefined,
     // Resent now: the turn's elapsed time starts here, not at the first send.
     timestamp: Date.now(),
     ...(newContent !== s.messages[index].content ? { selectedChoice: undefined } : {}),
   };
   const messages = [...before, newMsg];
-  const shouldDeriveTitle = !before.some((m) => m.role === 'user') && isNewSessionTitle(s.title);
+  const isFirstUser = !before.some((m) => m.role === 'user');
+  const shouldDeriveTitle = isFirstUser && isNewSessionTitle(s.title);
   const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
   return {
     ...s,
@@ -559,6 +575,7 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     revisions: revisionsReferencedBy(messages, s.revisions),
     pendingAgentMessageId: undefined,
     pendingCodexPlayback: undefined,
+    ...(isFirstUser ? { firstTurnId: crypto.randomUUID() } : {}),
     inputMode: inputModeReferencedBy(messages),
     title,
   };
@@ -571,12 +588,14 @@ export function applyTruncate(s: Session, targetMessageId: string): Session {
   // Rolling back the send returns the edit to the working draft.
   const submittedEdit = s.messages[index].role === 'user' && s.messages[index - 1]?.manualEdit;
   const messages = s.messages.slice(0, submittedEdit ? index - 1 : index);
+  const hasUser = messages.some((m) => m.role === 'user');
   return {
     ...s,
     messages,
     revisions: revisionsReferencedBy(messages, s.revisions),
     pendingAgentMessageId: undefined,
     pendingCodexPlayback: undefined,
+    ...(hasUser ? {} : { firstTurnId: undefined }),
     inputMode: inputModeReferencedBy(messages),
   };
 }
@@ -677,12 +696,16 @@ export function applyFinalizeAgentAttempt(s: Session, attemptId: string): Sessio
 export function applyFinalizeLastAssistantMessage(
   s: Session,
   content: string,
+  systemNotice?: SystemNoticeKey,
 ): Session {
   const messages = [...s.messages];
   const last = messages[messages.length - 1];
 
   if (last?.role === 'assistant' && !last.code) {
-    messages[messages.length - 1] = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
+    const updated: ChatMessage = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
+    if (systemNotice) updated.systemNotice = systemNotice;
+    else delete updated.systemNotice;
+    messages[messages.length - 1] = updated;
     return { ...s, messages };
   }
 
@@ -694,6 +717,7 @@ export function applyFinalizeLastAssistantMessage(
         id: newMessageId(),
         role: 'assistant' as const,
         content,
+        ...(systemNotice ? { systemNotice } : {}),
         timestamp: Date.now(),
       },
     ],
@@ -711,17 +735,29 @@ export function useSessions(options: UseSessionsOptions = {}) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [liveRouterBySession, setLiveRouterBySession] = useState<Record<string, LiveRouterProgress>>({});
   const updateLiveRouterProgress = useCallback(
-    (id: string, update?: (current: LiveRouterProgress) => LiveRouterProgress) => {
+    (id: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
       setLiveRouterBySession(previous => {
-        if (update) return { ...previous, [id]: update(previous[id] ?? {}) };
-        if (!previous[id]) return previous;
-        const next = { ...previous };
-        delete next[id];
-        return next;
+        if (!update) {
+          if (!previous[id]) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        }
+        const updated = update(previous[id] ?? {});
+        if (!updated || Object.keys(updated).length === 0) {
+          if (!previous[id]) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        }
+        return { ...previous, [id]: updated };
       });
     },
     [],
   );
+  useLayoutEffect(() => {
+    setLiveRouterBySession({});
+  }, [ownerKey]);
   // Read by callbacks that must see the current list without taking it as a
   // dependency — an identity that changed on every session write would ripple
   // through the cloud library and out to every consumer of a switch handler.
@@ -1415,6 +1451,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       const publish = (list: Session[]) => list.map(item => item === base ? next : item);
       sessionsRef.current = publish(sessionsRef.current);
       setSessions(publish);
+      updateLiveRouterProgress(base.id);
       manualSyncPresentation.clear(base.id);
       void sessionCloudSync?.checkpoint(next).catch(() => undefined);
       return true;
@@ -1426,7 +1463,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       settle(historyChanged || activeBarriers.current !== writeBarriers
         || !sessionsRef.current.some(item => item.id === base.id && item.localTurnId === base.localTurnId));
     }
-  }, [replacing, writeBarriers, beginRollback, holdsSnapshot, inMemory, isPersistent, localWrites, manualSyncPresentation, sessionCloudSync, superseded]);
+  }, [replacing, writeBarriers, beginRollback, holdsSnapshot, inMemory, isPersistent, localWrites, manualSyncPresentation, sessionCloudSync, superseded, updateLiveRouterProgress]);
 
   /**
    * Open a session on a cloud read. The read is authoritative only where the
@@ -1437,7 +1474,9 @@ export function useSessions(options: UseSessionsOptions = {}) {
    * first subsequent editor mutation the only operation that can enqueue a
    * save.
    */
-  const adoptCloudDetail = useCallback(async (session: Session, options: { activate?: boolean } = {}): Promise<Session | undefined> => {
+  const adoptCloudDetail = useCallback(async (rawSession: Session, options: { activate?: boolean } = {}): Promise<Session | undefined> => {
+    const sanitizedMessages = sanitizeLegacyMessages(rawSession.messages);
+    const session = sanitizedMessages === rawSession.messages ? rawSession : { ...rawSession, messages: sanitizedMessages };
     const sameOwner = () => ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers;
     if (!ownerLoaded || !sameOwner()) return;
     const lookup = (list: Session[]) => list.find(existing => existing.id === session.id);
@@ -1612,9 +1651,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
           },
         ];
         // Auto-rename on first user message.
-        const shouldDeriveTitle = !s.messages.some((m) => m.role === 'user') && isNewSessionTitle(s.title);
+        const isFirst = !s.messages.some((m) => m.role === 'user');
+        const shouldDeriveTitle = isFirst && isNewSessionTitle(s.title);
         const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
-        return { ...s, messages, title };
+        return { ...s, messages, title, ...(isFirst ? { firstTurnId: messageId } : {}) };
       });
       return { id: messageId, isFirstUserMessage };
     },
@@ -1641,6 +1681,12 @@ export function useSessions(options: UseSessionsOptions = {}) {
     const messageId = retryId ?? newMessageId();
     const { codeAtSend, ...attachments } = options;
     const first = !retryId && !manuallyNamed.current.has(id) && isNewSessionTitle(base.title) && !base.messages.some(m => m.role === 'user');
+    const isRetryingFirstUser = Boolean(retryId && base.messages.find(m => m.role === 'user')?.id === retryId);
+    const isFirstMessageRetry = Boolean(
+      isRetryingFirstUser
+      && !manuallyNamed.current.has(id)
+      && (isNewSessionTitle(base.title) || base.title === deriveTitle(base.messages)),
+    );
     const now = Date.now();
     const manualBase = draftBaseCode(snapshot.messages);
     const user: ChatMessage = {
@@ -1661,8 +1707,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
         legacyCodexTurnId: optionsCodex && !request.serviceRun ? turnId : undefined,
       };
     }
+    const isFirstUserMessageInSession = !retryId && !base.messages.some(m => m.role === 'user');
     const next: Session = {
       ...prepared, messages, updatedAt: now, localTurnId: turnId, pendingAgentMessageId: messageId,
+      ...(isFirstUserMessageInSession || isRetryingFirstUser ? { firstTurnId: turnId } : {}),
       title: first ? deriveTitle(messages) : prepared.title,
       code: retryId ? codeAtSend ?? base.code : base.code,
     };
@@ -1708,7 +1756,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           console.error('[sessions] unable to register accepted turn for cloud sync', error);
         }
       }
-      return { id: messageId, isFirstUserMessage: first };
+      return { id: messageId, isFirstUserMessage: first, ...(isFirstMessageRetry ? { isFirstMessageRetry: true } : {}) };
     } finally {
       writeBarriers.delete(id);
       release();
@@ -1812,7 +1860,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [localWrites, ownerKey, codexBases, writeBarriers]);
 
   const commitAgentRevision = useCallback(async (commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, systemNotice, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
     const rollback = replacing.rollbacks.get(ref.sessionId);
     if (rollback && await rollback) return null;
     const guarded = codexBases.get(ref.sessionId)?.localTurnId === ref.turnId;
@@ -1839,7 +1887,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
         revisions: [...(session.revisions ?? []), revision],
         messages: [...session.messages, {
-          id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
+          id: messageId, role: 'assistant', content: summary, ...(systemNotice ? { systemNotice } : {}), code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
           ...(scoreSource && { scoreSource }), timestamp: now,
         }],
       };
@@ -1958,7 +2006,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const updateAgentReceipt = useCallback((
     sessionId: string, revisionId: string, playbackStatus: PlaybackStatus, content: string,
-    metadata?: { inputMode: InputMode; suggestions: string[] },
+    metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null; playbackFailedNotice?: boolean },
   ): void => {
     getTurnApply(sessionId)(session => {
       if (activeBarriers.current !== writeBarriers || ownerKeyRef.current !== ownerKey
@@ -1970,13 +2018,27 @@ export function useSessions(options: UseSessionsOptions = {}) {
         ...session,
         ...(session.pendingCodexPlayback === revisionId && { pendingCodexPlayback: undefined }),
         ...(metadata && isCurrent && {
-          inputMode: metadata.inputMode,
-          suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
+          ...(metadata.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          ...(metadata.suggestions !== undefined && {
+            suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
+          }),
         }),
         // The receipt lands after playback and synthesis; stamp it so the
         // turn's elapsed time covers the whole reply.
-        messages: session.messages.map(message => message.revisionId === revisionId
-          ? { ...message, content, timestamp: Math.max(message.timestamp, Date.now()), ...(metadata && { inputMode: metadata.inputMode }) } : message),
+        messages: session.messages.map(message => {
+          if (message.revisionId !== revisionId) return message;
+          const nextMessage: ChatMessage = {
+            ...message,
+            content,
+            timestamp: Math.max(message.timestamp, Date.now()),
+            ...(metadata?.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          };
+          if (metadata?.systemNotice === null) delete nextMessage.systemNotice;
+          else if (metadata?.systemNotice) nextMessage.systemNotice = metadata.systemNotice;
+          if (metadata?.playbackFailedNotice === true) nextMessage.playbackFailedNotice = true;
+          else if (metadata?.playbackFailedNotice === false) delete nextMessage.playbackFailedNotice;
+          return nextMessage;
+        }),
         revisions: session.revisions?.map(revision => revision.id === revisionId ? { ...revision, playbackStatus } : revision),
       };
     });
@@ -2094,11 +2156,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const finalizeLastAssistantMessage = useCallback(
-    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure): void => {
+    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure, systemNotice?: SystemNoticeKey): void => {
       const apply = getTurnApply(sessionId);
       apply((s) => {
         const updated = applyFinalizeLastAssistantMessage(
-          s.pendingAgentMessageId ? { ...s, pendingAgentMessageId: undefined } : s, content,
+          s.pendingAgentMessageId ? { ...s, pendingAgentMessageId: undefined } : s, content, systemNotice,
         );
         const message = updated.messages.at(-1);
         if (!message) return updated;
@@ -2253,7 +2315,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       firstMessageContent: string,
       expectedTitle: string,
       nextTitle: string,
-      expectedLanguage: string,
+      expectedTurnId: string,
     ): Promise<Session | undefined> => {
       while (true) {
         const rollback = replacing.rollbacks.get(sessionId);
@@ -2281,7 +2343,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
               firstUserMessage?.id !== firstMessageId
               || firstUserMessage.content !== firstMessageContent
               // Retrying can keep both the message ID and the original text.
-              || firstUserMessage.replyLanguage !== expectedLanguage
+              || session.firstTurnId !== expectedTurnId
             ) return session;
 
             const title = normalizeSessionTitle(nextTitle, session.title);
@@ -2320,6 +2382,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const deleteSession = useCallback(
     (id: string, onCloudDeleted?: () => void) => {
+      updateLiveRouterProgress(id);
       setSessions((prev) => {
         const next = prev.filter((s) => s.id !== id);
         const wasPersisted = persistedSessionIdsRef.current.has(id);
@@ -2389,6 +2452,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ownerKey,
       persistLocalSession,
       sessionCloudSync,
+      updateLiveRouterProgress,
     ],
   );
 
@@ -2401,13 +2465,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
     ): Promise<void> => {
       const id = payload.id && isUuid(payload.id) ? payload.id : newSessionId();
       const now = Date.now();
+      const cleanMessages = sanitizeLegacyMessages(payload.messages);
       const session: Session = {
         id,
         title: normalizeSessionTitle(`${payload.title}`, t('newSessionTitle')),
-        messages: payload.messages,
+        messages: cleanMessages,
         code: payload.code,
-        inputMode: payload.inputMode ?? inputModeReferencedBy(payload.messages),
-        revisions: importedRevisions(payload.messages, payload.revisions),
+        inputMode: payload.inputMode ?? inputModeReferencedBy(cleanMessages),
+        revisions: importedRevisions(cleanMessages, payload.revisions),
         suggestions: payload.suggestions,
         externalSource: payload.externalSource,
         favoritedAt: payload.favoritedAt,
@@ -2950,7 +3015,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     currentDisplayTitle: currentSession && !manuallyNamed.current.has(currentSession.id)
       && currentSession.messages.every(message => message.isGreeting)
       && isNewSessionTitle(currentSession.title) ? t('newSessionTitle') : currentSession?.title,
-    liveRouterProgress: currentSession ? liveRouterBySession[currentSession.id] : undefined,
+    liveRouterProgress: ownerLoaded && currentSession ? liveRouterBySession[currentSession.id] : undefined,
     updateLiveRouterProgress,
     currentSyncStatus: currentSession
       ? (

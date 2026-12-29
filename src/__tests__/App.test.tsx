@@ -806,7 +806,7 @@ describe('App session sync boundaries', () => {
   it('switches UI language in place without touching playing audio, edits, drafts, messages or a running turn', async () => {
     mocks.isMobile = false;
     mocks.strudel.isPlaying = true;
-    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello', replyLanguage: 'en' }];
+    mocks.session.messages = [{ id: 'u', timestamp: 1, role: 'user', content: 'hello' }];
     setLanguagePreference('en');
     try {
       await renderApp();
@@ -838,7 +838,7 @@ describe('App session sync boundaries', () => {
     }
   });
 
-  it('passes the resolved language to the existing title request once and never retargets it on a session switch', async () => {
+  it('names the first turn from first message and first reply once per attempt without retargeting on session switch', async () => {
     mocks.isMobile = false;
     const first = { ...mocks.session, title: t('newSessionTitle') };
     mocks.sessions.currentSession = first;
@@ -856,13 +856,18 @@ describe('App session sync boundaries', () => {
     mocks.sessions.sessions = [first, second];
     await renderApp();
     await act(async () => {
-      turn.onFirstUserMessage!('first', 'en');
-      turn.onFirstUserMessage!('first', 'zh');
+      turn.onFirstTurnCompleted!({ messageId: 'first', turnId: 'turn-1', firstReply: 'Sure, let us jam!', uiLanguage: 'zh' });
+      turn.onFirstTurnCompleted!({ messageId: 'first', turnId: 'turn-1', firstReply: 'Duplicate call', uiLanguage: 'zh' });
     });
     expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
-    expect(mocks.generateConversationTitle).toHaveBeenCalledWith('try some music', 'en');
+    expect(mocks.generateConversationTitle).toHaveBeenCalledWith({
+      firstMessage: 'try some music',
+      firstReply: 'Sure, let us jam!',
+      attachmentSummary: undefined,
+      uiLanguage: 'zh',
+    });
     expect(mocks.sessions.renameSessionForFirstMessage)
-      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'en');
+      .toHaveBeenCalledWith('s-1', 'first', 'try some music', 'try some music', 'Open Jam', 'turn-1');
   });
 
   it('generates and syncs the first-message title in Codex mode without retargeting on a session switch', async () => {
@@ -885,7 +890,7 @@ describe('App session sync boundaries', () => {
         await (mocks.sidebarProps!.onSendText as (text: string, entry: string) => Promise<unknown>)('make a midnight lo-fi beat', 'text');
       });
       const turn = mocks.runAgent.mock.calls[0][0];
-      expect(turn.onFirstUserMessage).toBeTypeOf('function');
+      expect(turn.onFirstTurnCompleted).toBeTypeOf('function');
       expect(mocks.generateConversationTitle).not.toHaveBeenCalled();
       const second = { ...mocks.session, id: 's-2', title: 'Other' };
       mocks.sessions.currentId = second.id;
@@ -893,16 +898,21 @@ describe('App session sync boundaries', () => {
       mocks.sessions.sessions = [first, second];
       await renderApp();
       await act(async () => {
-        turn.onFirstUserMessage!('first', 'en');
-        turn.onFirstUserMessage!('first', 'zh');
+        turn.onFirstTurnCompleted!({ messageId: 'first', turnId: 'turn-1', firstReply: 'Here is a midnight lo-fi beat.', uiLanguage: 'en' });
+        turn.onFirstTurnCompleted!({ messageId: 'first', turnId: 'turn-1', firstReply: 'Duplicate', uiLanguage: 'zh' });
       });
       await vi.waitFor(() => {
         expect(mocks.cloudLibrary.refreshSearches).toHaveBeenCalledOnce();
       });
       expect(mocks.generateConversationTitle).toHaveBeenCalledOnce();
-      expect(mocks.generateConversationTitle).toHaveBeenCalledWith('make a midnight lo-fi beat', 'en');
+      expect(mocks.generateConversationTitle).toHaveBeenCalledWith({
+        firstMessage: 'make a midnight lo-fi beat',
+        firstReply: 'Here is a midnight lo-fi beat.',
+        attachmentSummary: undefined,
+        uiLanguage: 'en',
+      });
       expect(mocks.sessions.renameSessionForFirstMessage).toHaveBeenCalledWith(
-        's-1', 'first', 'make a midnight lo-fi beat', 'make a midnight lo-fi beat', 'Midnight Lo-Fi', 'en',
+        's-1', 'first', 'make a midnight lo-fi beat', 'make a midnight lo-fi beat', 'Midnight Lo-Fi', 'turn-1',
       );
       expect(mocks.cloudLibrary.upsertHistorySummary).toHaveBeenCalledWith(
         { id: 's-1', title: 'Midnight Lo-Fi', updatedAt: 42 }, 0,
@@ -929,9 +939,14 @@ describe('App session sync boundaries', () => {
       });
       const turn = mocks.runAgent.mock.calls[0][0];
       await act(async () => {
-        turn.onFirstUserMessage!('first', 'en');
+        turn.onFirstTurnCompleted!({ messageId: 'first', turnId: 'turn-1', firstReply: 'A rainy piano sketch is ready.', uiLanguage: 'en' });
       });
-      expect(mocks.generateConversationTitle).toHaveBeenCalledWith('rainy piano sketch', 'en');
+      expect(mocks.generateConversationTitle).toHaveBeenCalledWith({
+        firstMessage: 'rainy piano sketch',
+        firstReply: 'A rainy piano sketch is ready.',
+        attachmentSummary: undefined,
+        uiLanguage: 'en',
+      });
       expect(mocks.sessions.renameSessionForFirstMessage).not.toHaveBeenCalled();
       expect(mocks.sessions.flushCloudSaves).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith('[sessions] failed to generate conversation title', expect.any(Error));

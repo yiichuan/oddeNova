@@ -275,13 +275,13 @@ it('applies a mid-turn AI title during a Codex service run without breaking comm
     messageId = accepted.id;
   });
   const ref = { sessionId: id, messageId, turnId };
-  await act(async () => { page().setMessageFindings(ref, { replyLanguage: 'en' }); });
   expect(page().currentSession?.title).toBe(prompt);
+  expect(page().currentSession?.firstTurnId).toBe(turnId);
 
   // AI title arrives and syncs while the Codex service turn is still composing.
   let renamePromise!: Promise<Session | undefined>;
   await act(async () => {
-    renamePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Dreamy Lo-Fi', 'en');
+    renamePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Dreamy Lo-Fi', turnId);
   });
   const renamed = await renamePromise;
   await act(async () => { await page().flushCloudSaves(id); });
@@ -331,14 +331,13 @@ it('preserves both the AI title and committed revision when title write races wi
     })).id;
   });
   const ref = { sessionId: id, messageId, turnId };
-  await act(async () => { page().setMessageFindings(ref, { replyLanguage: 'en' }); });
   await page().flushLocalWrites(id);
 
   // Trigger renameSessionForFirstMessage right while commitAgentRevision is writing to IDB.
   let titlePromise!: Promise<Session | undefined>;
   const put = IDBObjectStore.prototype.put;
   const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (this: IDBObjectStore, value, key) {
-    titlePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Jazz Waltz', 'en');
+    titlePromise = page().renameSessionForFirstMessage(id, messageId, prompt, prompt, 'Jazz Waltz', turnId);
     return put.call(this, value, key);
   });
   let commitPromise!: Promise<string | null>;
@@ -386,8 +385,6 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
       signal: new AbortController().signal,
     })).id;
   });
-  const ref = { sessionId: firstId, messageId, turnId: 't1' };
-  await act(async () => { pageA().setMessageFindings(ref, { replyLanguage: 'en' }); });
   await pageA().flushLocalWrites(firstId);
 
   // 1) Switch to secondId: AI title still targets firstId only, never secondId.
@@ -395,7 +392,7 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
   expect(pageA().currentId).toBe(secondId);
   let switchRename!: Promise<Session | undefined>;
   await act(async () => {
-    switchRename = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, prompt, 'Ambient Pad', 'en');
+    switchRename = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, prompt, 'Ambient Pad', 't1');
   });
   await switchRename;
   await pageA().flushLocalWrites(firstId);
@@ -413,14 +410,13 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
       signal: new AbortController().signal,
     })).id;
   });
-  await act(async () => { pageManual().setMessageFindings({ sessionId: thirdId, messageId: thirdMsgId, turnId: 't3' }, { replyLanguage: 'en' }); });
   let manual1!: Promise<void>;
   let manual2!: Promise<void>;
   let ignored!: Promise<Session | undefined>;
   await act(async () => {
     manual1 = pageManual().renameSession(thirdId, 'My Hand Title');
     manual2 = pageManual().renameSession(thirdId, prompt);
-    ignored = pageManual().renameSessionForFirstMessage(thirdId, thirdMsgId, prompt, prompt, 'AI Title', 'en');
+    ignored = pageManual().renameSessionForFirstMessage(thirdId, thirdMsgId, prompt, prompt, 'AI Title', 't3');
   });
   await manual1;
   await manual2;
@@ -438,7 +434,6 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
       signal: new AbortController().signal,
     })).id;
   });
-  await act(async () => { tab1().setMessageFindings({ sessionId: conflictId, messageId: conflictMsgId, turnId: 't4' }, { replyLanguage: 'en' }); });
   await tab1().flushLocalWrites(conflictId);
 
   const tab2 = await tab(conflictId, undefined, cloudB);
@@ -448,7 +443,7 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
   cloudA.saveSession.mockClear();
   let staleRename!: Promise<Session | undefined>;
   await act(async () => {
-    staleRename = tab1().renameSessionForFirstMessage(conflictId, conflictMsgId, prompt, prompt, 'Stale Title', 'en');
+    staleRename = tab1().renameSessionForFirstMessage(conflictId, conflictMsgId, prompt, prompt, 'Stale Title', 't4');
   });
   await staleRename;
   await act(async () => {
@@ -462,7 +457,35 @@ it('guards manual renames, session switches, deletions, and cross-tab conflicts 
   await act(async () => { pageA().deleteSession(firstId); });
   let missing!: Promise<Session | undefined>;
   await act(async () => {
-    missing = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, 'Ambient Pad', 'Late', 'en');
+    missing = pageA().renameSessionForFirstMessage(firstId, messageId, prompt, 'Ambient Pad', 'Late', 't1');
   });
   expect(await missing).toBeUndefined();
+
+  // 5) Retry race guard: retrying the first Codex message updates firstTurnId so a stale attempt cannot rename it.
+  const retryId = crypto.randomUUID();
+  await putSession({ id: retryId, title: '新会话', code: 'A', messages: [], createdAt: 5, updatedAt: 5 }, ownerKey);
+  const pageRetry = await tab(retryId, undefined, cloudA);
+  let retryMsgId = '';
+  await act(async () => {
+    retryMsgId = (await pageRetry().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base: pageRetry().currentSession!, snapshot: pageRetry().currentSession!, turnId: 'codex-first-1', serviceRun: true,
+      signal: new AbortController().signal,
+    })).id;
+  });
+  await act(async () => {
+    const retried = await pageRetry().acceptTurn(prompt, { codeAtSend: 'A' }, {
+      base: pageRetry().currentSession!, snapshot: pageRetry().currentSession!, turnId: 'codex-first-2', serviceRun: true,
+      retryId: retryMsgId, signal: new AbortController().signal,
+    });
+    expect(retried.isFirstMessageRetry).toBe(true);
+  });
+  expect(pageRetry().currentSession?.firstTurnId).toBe('codex-first-2');
+  let staleAttempt!: Promise<Session | undefined>;
+  let freshAttempt!: Promise<Session | undefined>;
+  await act(async () => {
+    staleAttempt = pageRetry().renameSessionForFirstMessage(retryId, retryMsgId, prompt, prompt, 'Stale Attempt', 'codex-first-1');
+    freshAttempt = pageRetry().renameSessionForFirstMessage(retryId, retryMsgId, prompt, prompt, 'Fresh Attempt', 'codex-first-2');
+  });
+  expect(await staleAttempt).toBeUndefined();
+  expect((await freshAttempt)?.title).toBe('Fresh Attempt');
 });

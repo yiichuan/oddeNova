@@ -15,7 +15,7 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, 
 import { t, zh } from '../../lib/i18n';
 import { displayGreeting } from '../../lib/greetings';
 import { useLanguage } from '../../hooks/useLanguage';
-import { turnStatus, type StatusKey } from '../../lib/turn-status';
+import { resolveAssistantNoticeContent, turnStatus, type StatusKey } from '../../lib/turn-status';
 import { DRAFT_SEGMENT_ID, draftBaseCode, manualEditRevisions } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
 import { parseStepwiseChoice, visibleReplyText } from '../../services/suggestions';
@@ -401,8 +401,8 @@ export function MessageHummingCards({ humming, pending, ownerKey }: {
   );
 }
 
-function HummingAnalysisSummary({ humming, replyLanguage }: { humming: HummingAttachment; replyLanguage?: string }) {
-  const label = (key: StatusKey) => turnStatus(key, replyLanguage);
+function HummingAnalysisSummary({ humming }: { humming: HummingAttachment }) {
+  const label = (key: StatusKey) => turnStatus(key);
   // Only the takes Router read have a melody to summarize.
   if (!hummingTakes(humming).some(isTranscribedHumming)) return null;
   return (
@@ -688,13 +688,12 @@ export default function ConversationView({
   const turnId = sessionMessages.findLast(message => message.role === 'user')?.id;
   const incomingReplyComplete = liveRouterProgress?.replyComplete;
   const attemptId = liveRouterProgress?.turnId;
-  const replyLanguage = liveRouterProgress?.replyLanguage;
   const incomingStage = liveRouterProgress?.stage;
   const incomingOperation = liveRouterProgress?.operation;
   const stream = useMemo(() => ({
     messages: sessionMessages, reply: incomingReply, replyComplete: incomingReplyComplete,
-    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId, replyLanguage,
-  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId, replyLanguage]);
+    stage: incomingStage, operation: incomingOperation, isLoading: agentLoading, attemptId,
+  }), [sessionMessages, incomingReply, incomingReplyComplete, incomingStage, incomingOperation, agentLoading, attemptId]);
   const routedStream = Boolean(liveRouterProgress || sessionMessages.at(-1)?.routerProgress);
   const batch = useStreamBatch(stream, agentLoading && routedStream && !isVideoMode, turnId, revealUntil);
   const { isLoading, reply: liveReply } = batch;
@@ -1590,18 +1589,17 @@ export default function ConversationView({
   const latestConversationMessage = messages.findLast(message => message.role !== 'progress');
   // Only prose has to wait for the preceding lines to finish revealing.
   // Keep the final snapshot while it drains, but show the current attempt's
-  // language and actual tool stage on the same render that receives them.
+  // actual stage on the same render that receives it.
   const progress = agentLoading && liveRouterProgress ? liveRouterProgress : batch;
-  const liveStatus = progress.replyLanguage !== null && lastMessage?.role === 'progress' &&
+  const liveStatus = lastMessage?.role === 'progress' &&
     (lastMessage.progressKind === 'tool_call' || lastMessage.progressKind === 'commit')
     ? lastMessage
     : undefined;
   const isSearchingSamples = liveStatus?.toolName === 'searchSamples';
   const liveMusic = useMemo(() => isLoading ? musicGroups(messages, lastUserIndex + 1, true).rows : undefined,
     [messages, isLoading, lastUserIndex]);
-  const language = progress.replyLanguage;
   const statusText = (
-    <SoftBlurText key={JSON.stringify([batch.attemptId ?? turnId, language])} text={liveStatusLabel(progress, liveStatus)} />
+    <SoftBlurText key={batch.attemptId ?? turnId} text={liveStatusLabel(progress, liveStatus)} />
   );
   const routerProcess = useMemo(
     () => groupRouterProcess(messages, isLoading ? lastUserIndex : undefined),
@@ -1664,7 +1662,7 @@ export default function ConversationView({
                 size={markSize}
                 className={`flex-shrink-0 transition-transform ${isExpanded ? 'rotate-90' : ''}`}
               />
-              <span className="font-bold text-text-primary">{turnStatus('reasoningTitle', routerProcess.languageById.get(msg.id))}</span>
+              <span className="font-bold text-text-primary">{turnStatus('reasoningTitle')}</span>
               {reasoningDurationSec.get(msg.id) != null && (
                 <span>· {formatThinkDuration(reasoningDurationSec.get(msg.id)!)}</span>
               )}
@@ -1682,7 +1680,7 @@ export default function ConversationView({
     // status — don't keep them in the conversation stream once the tool
     // call is done.
     if (msg.progressKind === 'tool_call' && msg.toolName === 'analyzeHummingWaveform') {
-      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{turnStatus('hummingReadingWaveform', routerProcess.languageById.get(msg.id))}</div>;
+      return <div key={msg.id} data-progress-message={msg.id} className={`px-2 ${bodyText} text-text-muted`}>{turnStatus('hummingReadingWaveform')}</div>;
     }
     if (msg.progressKind === 'tool_call' || msg.progressKind === 'commit') {
       return null;
@@ -1853,7 +1851,7 @@ export default function ConversationView({
               const group = liveMusic?.get(msg.id);
               if (group === null || group?.kind === 'completion') return null;
               if (group)
-                return <MusicGroup key={msg.id} {...group} replyLanguage={language} live formatDuration={formatThinkDuration} />;
+                return <MusicGroup key={msg.id} {...group} live formatDuration={formatThinkDuration} />;
               if (entry.studio && entry.kind === 'tool'
                 && !['searchSamples', 'read the piece', 'inspect score versions', 'nova-inspect'].includes(entry.toolAction ?? '')
                 && !entry.sources?.length && !entry.images?.length) return null;
@@ -1861,7 +1859,7 @@ export default function ConversationView({
             }
             const duration = routerStrategySeconds(msg.routerProgress);
             return <RouterProgressView key={msg.id} entry={msg.routerProgress}
-              live={live} replyLanguage={live ? language : routerProcess.languageById.get(msg.id)}
+              live={live}
               durationLabel={duration === undefined ? undefined : formatThinkDuration(duration)} />;
           }
           if (isLoading && messageIndex > lastUserIndex && msg.progressKind !== 'reasoning'
@@ -1884,7 +1882,7 @@ export default function ConversationView({
                 }}
               >
                 {isHeader && (
-                  <ActionProcessHeader id={gid} replyLanguage={routerProcess.languageById.get(msg.id)} expanded={expanded} onToggle={() => toggleActions(gid)}
+                  <ActionProcessHeader id={gid} expanded={expanded} onToggle={() => toggleActions(gid)}
                     markSize={markSize} duration={formatThinkDuration(actionGroupDurationSec.get(gid)!)} />
                 )}
                 {content && <div className={isHeader ? 'mt-3' : ''}>{content}</div>}
@@ -2002,7 +2000,8 @@ export default function ConversationView({
         // come back if the edit is undone.
         const choiceHandler = msg === latestConversationMessage && !turnInProgress && !isVideoMode && !hasDraftSegment
           ? onSelectChoice : undefined;
-        const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(msg.content) : null;
+        const resolvedContent = resolveAssistantNoticeContent(msg);
+        const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(resolvedContent) : null;
         const analyzedHumming = showsTurnActions
           ? messages.slice(0, messageIndex).findLast(message => message.role === 'user')?.humming
           : undefined;
@@ -2022,7 +2021,7 @@ export default function ConversationView({
             <div data-message-id={msg.id} className={`relative w-full rounded-xl px-2 pb-2 ${bodyText} bg-transparent text-text-primary ${
               followsCollapsedActionGroup ? 'pt-0' : 'pt-2'
             }`}>
-              {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} replyLanguage={routerProcess.languageById.get(msg.id)} />}
+              {analyzedHumming && <HummingAnalysisSummary humming={analyzedHumming} />}
               <ChordPlayContext.Provider value={replyNoteCode !== undefined && onPlayChord
                 ? (name) => onPlayChord(replyNoteCode, name)
                 : null}>
@@ -2039,7 +2038,7 @@ export default function ConversationView({
                 <MarkdownText liveBatch={isLiveAssistant}
                   completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
                   barTiming={onSeekBar ? replyVersion?.timing : null}
-                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
+                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? resolvedContent} />
               </BarSeekContext.Provider>
               </CandidateSoundPlayContext.Provider>
               </SoundPlayContext.Provider>
@@ -2052,7 +2051,6 @@ export default function ConversationView({
                 <CodeDiffView
                   messageId={msg.id}
                   revision={revisionsById.get(msg.revisionId)!}
-                  replyLanguage={routerProcess.languageById.get(msg.id)}
                   expanded={guidedReply?.id === msg.id ? guidedReply.expanded : expandedCode.has(msg.id)}
                   onToggle={guidedReply?.id === msg.id
                     ? () => guidedReply.onExpandedChange(!guidedReply.expanded)

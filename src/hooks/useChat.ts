@@ -10,6 +10,7 @@ import type { HummingAttachment } from '../types/humming.js';
 import type { WebResearch } from '../lib/web-research.js';
 import type { ImageReading } from '../lib/image-readings.js';
 import type { IssueFailure } from '../../shared/issue-report.js';
+import type { SystemNoticeKey } from '../lib/system-notice.js';
 
 export type ChatRole = 'user' | 'assistant' | 'progress';
 export type InputMode = 'normal' | 'choice';
@@ -39,8 +40,6 @@ export interface ChatMessage {
   /** A retry keeps its bubble id but owns a different Codex round. */
   codexTurnId?: string;
   legacyCodexTurnId?: string;
-  /** Router's resolved language for the turn beginning at this user message. */
-  replyLanguage?: string;
   /** Editor code at send time, when it differs from the last recorded version. */
   manualEditCode?: string;
   images?: ImageAttachment[];
@@ -69,6 +68,14 @@ export interface ChatMessage {
   /** Present only while an LLM stream attempt is incomplete. */
   agentAttemptId?: string;
   /**
+   * Structured key for client-owned static assistant notices (interruption,
+   * generic error, recovery, standard execution receipts). Rendered dynamically
+   * in the live `uiLanguage` while `content` keeps a readable fallback.
+   */
+  systemNotice?: SystemNoticeKey;
+  /** Set only when the client actually appended a playback-failed notice to this assistant message. */
+  playbackFailedNotice?: true;
+  /**
    * For an assistant reply that ended the turn in failure: what went wrong,
    * sent with a problem report from its feedback button. Local only: never
    * leaves the device with a cloud session or a share.
@@ -96,4 +103,4 @@ export interface ChatMessage {
 }
 
 /** What Router found for a user message, kept on it for later turns: searches, image readings, the humming once read. */
-export type MessageFindings = Pick<ChatMessage, 'studioResearch' | 'webResearch' | 'imageReadings' | 'humming' | 'replyLanguage'>;
+export type MessageFindings = Pick<ChatMessage, 'studioResearch' | 'webResearch' | 'imageReadings' | 'humming'>;

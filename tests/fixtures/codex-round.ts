@@ -13,8 +13,8 @@ export const scenarios = [
   { text: '你好', decision: { reply: '你好。' }, compose: false },
   { text: '改一下', decision: { reply: '你想改哪里？' }, compose: false },
   { text: '比较两版', decision: { name: 'inspectSession', arguments: {
-    replyLanguage: 'zh', question: '比较两版', includeSoundCandidates: false } }, compose: false },
+    question: '比较两版', includeSoundCandidates: false } }, compose: false },
   ...['降低音量', '保持原样'].map(text => ({ text, decision: {
-    name: 'executeSession', arguments: { replyLanguage: 'zh', instruction: text, needsSynthesis: false },
+    name: 'executeSession', arguments: { instruction: text, needsSynthesis: false },
   }, compose: true })),
 ];

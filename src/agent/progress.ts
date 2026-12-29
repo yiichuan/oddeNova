@@ -40,8 +40,9 @@ export function sampleSearchPlan(queries: unknown): SessionProgress {
   } };
 }
 
-export type RouterStage = 'routing' | 'image' | 'humming' | 'web' | 'webpage' | 'search' | 'analysis'
-  | 'composition' | 'adjusting' | 'mixing' | 'structure' | 'preview' | 'scoring' | 'validation' | 'repair' | 'playback' | 'reply';
+export type RouterStage = 'submitting' | 'preparing' | 'routing' | 'image' | 'humming' | 'web' | 'webpage'
+  | 'search' | 'analysis' | 'composition' | 'adjusting' | 'mixing' | 'structure' | 'preview' | 'scoring'
+  | 'validation' | 'repair' | 'playback' | 'reply';
 
 export interface LiveCodeDraft {
   code: string;
@@ -52,8 +53,6 @@ export interface LiveCodeDraft {
 export interface LiveRouterProgress {
   /** Retries share a message ID but start a fresh stream. */
   turnId?: string;
-  /** Live label only. Null until Router supplies a complete tag. Legacy previews omit this. */
-  replyLanguage?: string | null;
   stage?: RouterStage;
   operation?: string;
   reply?: string;

@@ -1,6 +1,7 @@
 import type { ConversationTurn } from '../agent/loop';
 import type { ChatMessage } from '../hooks/useChat';
 import { projectHummingAttachment } from './humming-transfer';
+import { stripLegacyReplyLanguageHeader } from './legacy-reply-language';
 
 type ConversationMessage = ChatMessage & { role: 'user' | 'assistant' };
 
@@ -14,7 +15,8 @@ export function conversationHistoryFromMessages(messages: ChatMessage[]): Conver
     .map((message) => {
       // The takes travel as they are; each reader of the history summarizes them.
       const humming = message.role === 'user' ? projectHummingAttachment(message.humming) : null;
-      return { role: message.role, content: message.content,
+      return { role: message.role,
+        content: message.role === 'assistant' ? stripLegacyReplyLanguageHeader(message.content) : message.content,
         ...(humming ? { humming } : {}),
         ...(message.images?.length ? { images: message.images } : {}),
         ...(message.webResearch?.length ? { webResearch: message.webResearch } : {}),

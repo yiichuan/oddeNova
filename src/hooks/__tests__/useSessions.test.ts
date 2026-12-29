@@ -180,32 +180,52 @@ describe('useSessions', () => {
     }
   });
 
-  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first message (%s)', async scenario => {
+  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first attempt (%s)', async scenario => {
     const { root, getHook } = await renderUseSessions({ inMemory: true });
     roots.push(root);
     const id = getHook().currentId!;
     const input = 'try some music';
     let messageId!: string;
     act(() => { messageId = getHook().addUserMessage(input).id; });
-    const ref = { sessionId: id, messageId, turnId: 'original' };
-    act(() => getHook().setMessageFindings(ref, { replyLanguage: 'en' }));
+    const initialTurnId = getHook().currentSession!.firstTurnId!;
     if (scenario === 'retried') {
       act(() => getHook().truncateAndEdit(messageId, input));
-      act(() => getHook().setMessageFindings({ ...ref, turnId: 'retry' }, { replyLanguage: 'zh' }));
+      expect(getHook().currentSession?.firstTurnId).not.toBe(initialTurnId);
     }
     if (scenario.startsWith('renamed')) act(() => { void getHook().renameSession(id, 'My title'); });
     if (scenario === 'renamed-back') act(() => { void getHook().renameSession(id, input); });
     if (scenario === 'edited') act(() => getHook().truncateAndEdit(messageId, 'Different'));
     act(() => { getHook().addUserMessage('后来改用中文'); });
-    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', 'en'); });
+    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', initialTurnId); });
     expect(getHook().currentSession?.title).toBe(scenario === 'unchanged' ? 'Open Jam' : scenario === 'renamed' ? 'My title' : input);
   });
 
-  it('discards the previous language on retry and uses each saved turn’s language on interruption', () => {
+  it('recovers interrupted turns in uiLanguage and clears live progress on delete, account switch and empty updates', async () => {
     const session = makeSession({ pendingAgentMessageId: 'u',
-      messages: [{ id: 'u', role: 'user', content: 'hello', replyLanguage: 'zh-CN', timestamp: 1 }] });
-    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered', 'zh'));
-    expect(applyTruncateAndEdit(session, 'u', 'hello').messages.at(-1)?.replyLanguage).toBeUndefined();
+      messages: [{ id: 'u', role: 'user', content: 'hello', timestamp: 1 }] });
+    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered'));
+    expect(applyTruncateAndEdit(session, 'u', 'hello').firstTurnId).toBeTruthy();
+
+    const { root, getHook, rerender } = await renderUseSessions({ inMemory: true, ownerKey: 'user:a' });
+    roots.push(root);
+    const id = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't1', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't1', stage: 'routing' });
+    // Clearing then receiving a stale updater returning {} must never resurrect an empty object.
+    act(() => getHook().updateLiveRouterProgress(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    act(() => getHook().updateLiveRouterProgress(id, current => current));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Deleting the session clears its live progress.
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't2', stage: 'search' })));
+    act(() => getHook().deleteSession(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Switching account owner clears live progress across accounts.
+    const nextId = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(nextId, () => ({ turnId: 't3', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't3', stage: 'routing' });
+    await rerender({ inMemory: true, ownerKey: 'user:b' });
+    expect(getHook().liveRouterProgress).toBeUndefined();
   });
 
   it('keeps diagnostic conversations in memory and skips the saved session list', async () => {
@@ -222,15 +242,22 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).toHaveBeenCalledTimes(writes);
   });
 
-  it.each(['played', 'unknown', 'candidate', 'reply'] as const)('only queries the interrupted Codex round when reopening (%s)', async status => {
-    const user = { id: 'm', role: 'user' as const, content: 'edit', timestamp: 1, codexTurnId: 'one', replyLanguage: 'en' };
+  it.each(['played', 'unknown', 'candidate', 'reply'] as const)('only queries the interrupted Codex round when reopening and sanitizes legacy headers (%s)', async status => {
+    const user = { id: 'm', role: 'user' as const, content: 'edit', timestamp: 1, codexTurnId: 'one' };
     const adopted = status === 'played' || status === 'unknown';
-    const prior = makeSession({ localTurnId: 'one', messages: [user], pendingAgentMessageId: 'm' });
+    const prior = makeSession({
+      localTurnId: 'one',
+      messages: [
+        { id: 'old-a', role: 'assistant' as const, content: 'replyLanguage: zh\n旧版脏头回复', timestamp: 0 },
+        user,
+      ],
+      pendingAgentMessageId: 'm',
+    });
     const session = adopted ? { ...prior, pendingAgentMessageId: undefined, pendingCodexPlayback: 'rev-one', code: 'B',
-      messages: [user, { id: 'reply-one', role: 'assistant' as const, content: 'pending', code: 'B', revisionId: 'rev-one', timestamp: 2 }],
+      messages: [...prior.messages, { id: 'reply-one', role: 'assistant' as const, content: 'pending', code: 'B', revisionId: 'rev-one', timestamp: 2 }],
       revisions: [{ id: 'rev-one', beforeCode: 'A', afterCode: 'B', playbackStatus: 'not_attempted' as const, createdAt: 1 }] } : prior;
     storageMocks.getAllSessions.mockResolvedValueOnce([session]);
-    queryRun.mockResolvedValueOnce(status === 'reply' ? { phase: 'finished', final: 'verified reply', route: 'inspect' }
+    queryRun.mockResolvedValueOnce(status === 'reply' ? { phase: 'finished', final: 'replyLanguage: en\nverified reply', route: 'inspect' }
       : { phase: 'interrupted', accepted: { revisionId: 'rev-one', changed: true },
         ...(adopted && { receipt: { revisionId: 'rev-one', status: 'saved', playback: status } }) });
     const { root, getHook } = await renderUseSessions({ ownerKey: 'user:test', codex: true });
@@ -245,12 +272,19 @@ describe('useSessions', () => {
     const restored = getHook().currentSession!;
     expect(restored.code).toBe(session.code);
     expect(restored.revisions?.length ?? 0).toBe(Number(adopted));
-    const answer = restored.messages.at(-1)!.content;
+    expect(restored.messages[0].content).toBe('旧版脏头回复');
+    const last = restored.messages.at(-1)!;
     if (status === 'played') {
       expect(restored.revisions?.at(-1)?.playbackStatus).toBe('played');
       expect(restored.pendingCodexPlayback).toBeUndefined();
-    } else if (status === 'reply') expect(answer).toBe('verified reply');
-    else expect(answer).toMatch(status === 'candidate' ? /accepted/i : /playback.*unconfirmed/i);
+      expect(last.systemNotice).toBe('agentRevisionSaved');
+    } else if (status === 'reply') {
+      expect(last.content).toBe('verified reply');
+      expect(last.systemNotice).toBeUndefined();
+    } else {
+      expect(last.systemNotice).toBe(status === 'candidate' ? 'codexCandidateUnconfirmed' : 'codexPlaybackUnconfirmed');
+      expect(last.content).toBe(t(last.systemNotice!));
+    }
     expect(storageMocks.putSession).not.toHaveBeenCalled();
   });
 
@@ -323,13 +357,14 @@ describe('useSessions', () => {
     await act(async () => {
       pending = getHook().commitAgentRevision(commit, () => true);
       stale = getHook().commitAgentRevision({ ...commit, ref: { ...commit.ref, turnId: 'turn-2' } }, () => true);
-      getHook().updateAgentReceipt(session.id, 'rev-turn-1', 'failed', 'Saved, playback failed');
+      getHook().updateAgentReceipt(session.id, 'rev-turn-1', 'failed', 'Saved, playback failed', { playbackFailedNotice: true });
     });
     await expect(pending).resolves.toBeNull();
     await expect(stale).resolves.toBeNull();
     expect(getHook().currentSession?.revisions).toEqual([expect.objectContaining({ id: 'rev-turn-1', playbackStatus: 'failed' })]);
     expect(getHook().currentSession?.messages).toHaveLength(2);
     expect(getHook().currentSession?.messages.at(-1)?.content).toBe('Saved, playback failed');
+    expect(getHook().currentSession?.messages.at(-1)?.playbackFailedNotice).toBe(true);
   });
 
   beforeEach(() => {

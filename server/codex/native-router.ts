@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultRouterSettings, type RouterPhase, type RouterSettings, type CodexAgentConfig } from '../../shared/codex-agent';
 import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
+import { stripLegacyReplyLanguageHeader } from '../../src/lib/legacy-reply-language';
 import { alphaRelay } from './alpha-search';
 import type { ResearchEvent } from '../../shared/codex-research';
 import type { Research } from './research';
@@ -235,10 +236,15 @@ async function generate(drive: Driver, thread: Thread, wake: Wake, deadline: Abo
     if (!input) return text;
     try {
       const decision = validateDecision(text, input.functions ?? [], wake.locale === 'zh');
+      const cleanedReply = decision.reply !== undefined
+        ? stripLegacyReplyLanguageHeader(decision.reply).trim()
+        : undefined;
       if (request && !searched) throw new DecisionError(wake.locale === 'zh'
         ? '用户明确要求联网，尚未调用 Codex 原生搜索。请先使用原生 web_search 搜索，再根据返回的来源作出决策。'
         : 'Online research was explicitly requested. Call native web_search first and ground the decision in the returned sources.');
-      if (decision.reply && /^([`]{3}(json)?\s*)?\{\s*"(?:name|reply|arguments)"\s*:/.test(decision.reply))
+      if (decision.reply !== undefined && !cleanedReply)
+        throw new DecisionError(wake.locale === 'zh' ? '直接回答只含非空字符串 reply。' : 'A direct answer contains only a nonempty reply string.');
+      if (cleanedReply && /^([`]{3}(json)?\s*)?\{\s*"(?:name|reply|arguments)"\s*:/.test(cleanedReply))
         throw new DecisionError(wake.locale === 'zh' ? '请直接回答或实际调用工具。' : 'Answer directly or invoke a real tool.');
       if (needsImage && hasImage && decision.reply && !reads.has('readImage') && !reads.has('readResearch'))
         throw new DecisionError(wake.locale === 'zh' ? '请先读取所指图片或已有识谱记录，再根据实际结果回答。' : 'Read the requested image or a saved transcription before answering.');

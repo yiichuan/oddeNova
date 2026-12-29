@@ -61,7 +61,8 @@ type Settings = {
   cloud?: boolean; deepSeek?: boolean; legacy?: boolean; failPlayback?: boolean; saveUnknown?: boolean; drop?: string;
   afterClaim?: () => Promise<void>;
   relayMs?: number; reject?: number; accepted?: boolean; afterExpiry?: () => Promise<void>; deliveryFailure?: boolean; timeout?: number; pauseProgress?: boolean; read?: 'piece' | 'image' | 'web' | 'take' | 'report';
-  edit?: () => string; beforeCandidate?: () => void; onConfirm?: () => void; beforeWrite?: () => void; onDecision?: () => void; onDelivery?: () => void; decisionLanguage?: string;
+  edit?: () => string; beforeCandidate?: () => void; onConfirm?: () => void; beforeWrite?: () => void; onDecision?: () => void; onDelivery?: () => void;
+  injectLegacyLanguageFrame?: boolean; dirtyDelivery?: boolean; dirtyRecoveredFinal?: boolean;
 };
 
 // The external models and the Sandbox allocation are the only remote dependencies.
@@ -119,7 +120,7 @@ async function harness(settings: Settings = {}) {
       },
     }),
   });
-  const router = new NativeRouter(async () => agent, async (_, wake, signal, _delta, key) => {
+  const router = new NativeRouter(async () => agent, async (_, wake, signal, delta, key) => {
     expect(key).toBe('fixture');
     phases.push(wake.phase);
     const payload = JSON.parse(wake.input);
@@ -143,9 +144,6 @@ async function harness(settings: Settings = {}) {
       }
       settings.onDecision?.();
       const base = scenarios.find(s => query.message.startsWith(s.text))!.decision;
-      if (settings.decisionLanguage && 'arguments' in base) {
-        return JSON.stringify({ ...base, arguments: { ...base.arguments, replyLanguage: settings.decisionLanguage } });
-      }
       return JSON.stringify(base);
     }
     if (wake.phase === 'progress') {
@@ -157,6 +155,10 @@ async function harness(settings: Settings = {}) {
     if (settings.onDelivery) {
       settings.onDelivery();
       return 'late answer\n[[options]]\n- stale suggestion\n- stale option';
+    }
+    if (settings.dirtyDelivery) {
+      for (const chunk of ['reply', 'Language: zh\n', '烟雨', '江南']) delta(chunk);
+      return 'replyLanguage: zh\n烟雨江南';
     }
     return 'answer ' + (query.sessionResult.playback ?? 'read-only');
   });
@@ -214,6 +216,9 @@ async function harness(settings: Settings = {}) {
     if (settings.accepted && route === 'run-status') return Response.json({ state: {
       phase: 'interrupted', accepted: { changed: true, revisionId: 'r', nativeId: 'seen' },
     } });
+    if (settings.dirtyRecoveredFinal && route === 'run-status') return Response.json({ state: {
+      phase: 'finished', route: 'reply', final: 'replyLanguage: zh\n恢复后的干净回复',
+    } });
     if (body.control?.action === 'confirm' && (settings.drop === 'uplink' || settings.drop === 'all-uploads')) {
       if (settings.drop === 'uplink') settings.drop = undefined;
       throw Error('simulated lost upload');
@@ -223,6 +228,16 @@ async function harness(settings: Settings = {}) {
     if (route === 'run' && settings.drop === 'hold-second' && requests.length === 2) {
       if (!options.signal!.aborted) await once(options.signal!, 'abort');
       options.signal!.throwIfAborted();
+    }
+    if (route === 'run' && settings.injectLegacyLanguageFrame) {
+      const stream = await response.text();
+      const lines = stream.split('\n').filter(Boolean).map(line => JSON.parse(line) as RunFrame);
+      const first = lines[0];
+      const injected: RunFrame[] = [
+        { ...first, seq: 1, event: { type: 'language', language: 'zh' } },
+        ...lines.map((frame, index) => ({ ...frame, seq: index + 2 })),
+      ];
+      return new Response(injected.map(frame => JSON.stringify(frame)).join('\n') + '\n', { headers: response.headers });
     }
     if (route === 'run' && settings.drop === 'inspection-final') {
       const stream = await response.text();
@@ -297,7 +312,7 @@ async function studio(settings: Settings, scenario = scenarios[3]) {
       flushLocalWrites: async () => {} },
     play: vi.fn(async () => { h.mark('play'); return !settings.failPlayback; }),
     engineStatus: () => 'ready', getCurrentId: () => song, isCurrentSession: () => current,
-    isCurrentController: () => active, makeProgressHandler: () => progress, beginLoading: () => controller,
+    isCurrentController: () => active, makeProgressHandler: () => progress, beginLoading: vi.fn(() => controller),
     endLoading: vi.fn(), checkpointSession: async () => {}, snapshotHistory: () => [],
     finalizeLastAssistantMessage: vi.fn(), setCommitSuggestions: vi.fn(), resetSuggestions: vi.fn(),
     acceptTurn: async (text, _, { turnId }) => {
@@ -312,7 +327,7 @@ async function studio(settings: Settings, scenario = scenarios[3]) {
     account: () => { active = false; }, cancel: () => controller.abort(),
     revision: () => { session.revisions![0].id = 'different'; } };
   const title = vi.fn();
-  const execute = (next = scenario) => runAgentTurn({ text: next.text, entryPoint: 'text', includeHistory: true, onFirstUserMessage: title,
+  const execute = (next = scenario) => runAgentTurn({ text: next.text, entryPoint: 'text', includeHistory: true, onFirstTurnCompleted: title,
     ...(settings.read === 'take' && { humming: hummingRecording() }),
     ...(settings.read === 'report' && { humming: hummingAttachment() }),
     ...(settings.read === 'image' && { images: [{ id: 'image', name: 'test', width: 10, height: 10, mimeType: 'image/jpeg', size: 1, path: 'alice/image' }] }),
@@ -411,40 +426,34 @@ describe('Codex service-owned rounds', () => {
     expect(h.native).toHaveLength(1);
   });
 
-  it('does not publish a late answer or suggestions after the turn is replaced during delivery', async () => {
+  it('does not publish a late answer, suggestions, or title after the turn is replaced during delivery', async () => {
     const settings: Settings = {};
     const h = await studio(settings);
     settings.onDelivery = h.changes.account;
     await h.execute();
-    // Language resolved during decision while the turn was still owned.
-    expect(h.title).toHaveBeenCalledOnce();
-    expect(h.title).toHaveBeenCalledWith('m', 'zh');
+    expect(h.title).not.toHaveBeenCalled();
     expect(h.deps.setCommitSuggestions).not.toHaveBeenCalled();
     expect(h.deps.router.updateReceipt).toHaveBeenCalledOnce();
     expect(JSON.stringify(vi.mocked(h.deps.router.updateReceipt).mock.calls)).not.toContain('late answer');
     expect(h.deps.play).toHaveBeenCalledOnce();
   });
 
-  it('names the first Codex service turn in its resolved replyLanguage, skips later turns, and suppresses naming when replaced before language arrives', async () => {
-    const h = await studio({ decisionLanguage: 'en' });
-    let seenBeforeCandidate = false;
+  it('names the first Codex service turn upon completion with uiLanguage, skips later turns, and suppresses naming when replaced', async () => {
+    const h = await studio({});
     await h.execute();
+    expect(h.deps.beginLoading).toHaveBeenCalledWith(song, expect.any(String), 'submitting');
     expect(h.title).toHaveBeenCalledOnce();
-    expect(h.title).toHaveBeenCalledWith('m', 'en');
+    expect(h.title).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'm',
+      turnId: expect.any(String),
+      firstReply: 'answer played',
+      uiLanguage: 'en',
+    }));
     // A second turn in the same session must not re-trigger first-message naming.
     await h.execute(scenarios[0]);
     expect(h.title).toHaveBeenCalledOnce();
 
-    // Verify language triggers title generation as soon as the language frame arrives (before candidate).
-    const earlySettings: Settings = {
-      beforeCandidate: () => { seenBeforeCandidate = early.title.mock.calls.length === 1; },
-    };
-    const early = await studio(earlySettings);
-    await early.execute();
-    expect(seenBeforeCandidate).toBe(true);
-    expect(early.title).toHaveBeenCalledWith('m', 'zh');
-
-    // If the turn is replaced before language resolves, title naming must not fire.
+    // If the turn is replaced during decision, title naming must not fire.
     const replacedSettings: Settings = {};
     const replaced = await studio(replacedSettings);
     replacedSettings.onDecision = replaced.changes.account;
@@ -1108,6 +1117,52 @@ describe('Codex service-owned rounds', () => {
     expect(h.tools).toEqual(['write']);
     expect(h.timings).toMatchObject({ candidate: expect.any(Number), play: expect.any(Number), progress: expect.any(Number) });
     console.info('round-replay', { legacy, phases: h.phases, tools: h.tools, routes: h.routes, ms: h.timings });
+  });
+
+  it('ignores legacy language NDJSON frames safely without throwing', async () => {
+    const h = await studio({ injectLegacyLanguageFrame: true }, scenarios[0]);
+    expect(await h.execute()).toBe('sent');
+    expect(h.deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('answer read-only', song, expect.any(String));
+  });
+
+  it('strips split legacy replyLanguage headers across /run streaming, finished.text, and status recovery', async () => {
+    const h = await studio({ dirtyDelivery: true }, scenarios[0]);
+    expect(await h.execute()).toBe('sent');
+    const events = h.progress.mock.calls.map(([event]) => event) as Array<{ kind: string; delta?: string; text?: string }>;
+    const deltas = events.filter(event => event.kind === 'router_reply_delta').map(event => event.delta ?? '').join('');
+    const complete = events.find(event => event.kind === 'router_reply_complete')?.text;
+    expect(deltas).toBe('烟雨江南');
+    expect(deltas).not.toContain('replyLanguage');
+    expect(complete).toBe('烟雨江南');
+    expect(h.deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('烟雨江南', song, expect.any(String));
+
+    const recovered = await studio({ drop: 'inspection-final', dirtyRecoveredFinal: true }, scenarios[0]);
+    expect(await recovered.execute()).toBe('sent');
+    expect(recovered.deps.finalizeLastAssistantMessage).toHaveBeenCalledWith('恢复后的干净回复', song, expect.any(String));
+  });
+
+  it('marks Codex /run commit with codexSaveUnconfirmed and updates receipt with playbackFailedNotice on playback failure', async () => {
+    const h = await studio({ failPlayback: true });
+    expect(await h.execute()).toBe('sent');
+    expect(h.deps.router.commit).toHaveBeenCalledWith(expect.objectContaining({
+      systemNotice: 'codexSaveUnconfirmed',
+    }), expect.any(Function));
+    expect(h.deps.router.updateReceipt).toHaveBeenNthCalledWith(
+      1,
+      song,
+      expect.any(String),
+      'failed',
+      expect.any(String),
+      expect.objectContaining({ systemNotice: 'agentRevisionSaved', playbackFailedNotice: true }),
+    );
+    expect(h.deps.router.updateReceipt).toHaveBeenNthCalledWith(
+      2,
+      song,
+      expect.any(String),
+      'failed',
+      expect.stringContaining('answer failed'),
+      expect.objectContaining({ systemNotice: null, playbackFailedNotice: true }),
+    );
   });
 });
 

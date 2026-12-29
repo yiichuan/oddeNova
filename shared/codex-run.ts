@@ -40,7 +40,6 @@ export type RunState = {
   phase: 'running' | 'candidate' | 'accepted' | 'finished' | 'interrupted';
   confirmed?: boolean;
   route?: 'reply' | 'inspect' | 'execute';
-  replyLanguage?: string;
   accepted?: { nativeId: string; revisionId: string | null; changed: boolean };
   receipt?: RunReceipt;
   final?: string;
@@ -58,14 +57,15 @@ export type RunEvent =
   | { type: 'aligned' }
   | { type: 'assist'; token: string; request: Assistance }
   | { type: 'progress'; event: Parameters<NonNullable<ConversationRequest['onProgress']>>[0] }
-  | { type: 'language'; language: string }
+  /** Legacy event from older servers; clients ignore it safely. */
+  | { type: 'language'; language?: string }
   | { type: 'findings'; data: Parameters<NonNullable<ConversationRequest['onFindings']>>[0] }
   | { type: 'humming'; messageId: string; data: NonNullable<ConversationRequest['humming']> }
   | { type: 'researchRef'; id: string }
   | { type: 'candidate'; token: string; code: string; changed: boolean }
   | { type: 'apply'; token: string; nativeId: string; revisionId: string | null;
       execution: Omit<Extract<ConversationResult, { kind: 'execute' }>, 'synthesize'> }
-  | { type: 'finished'; receipt?: RunReceipt; text: string; route: 'reply' | 'inspect' | 'execute'; replyLanguage?: string }
+  | { type: 'finished'; receipt?: RunReceipt; text: string; route: 'reply' | 'inspect' | 'execute' }
   | { type: 'duplicate'; state: RunState }
   | { type: 'error'; error: string };
 

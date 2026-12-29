@@ -7,7 +7,7 @@ import { createSampleRetriever } from '../agent/sample-retriever';
 import { answerWithSessionResult, routeConversation, type PieceReading, type RouterDecision, type RouterVoice, type RouterHummingTake, type RouterImage, type SessionVersion, type TurnRef } from '../agent/router';
 import { type AgentTraceSink } from '../lib/agent-trace';
 import { describeEditTargets } from '../agent/score-layout';
-import { createRouterProgress, waitForProgress } from '../agent/router-progress';
+import { createRouterProgress, waitForProgress, type ProgressContextTurn } from '../agent/router-progress';
 import { sampleSearchPlan, ROUTER_STREAM_BATCH_MS, ROUTER_STREAM_LINE_REVEAL_MS, type RouterStage, type SessionProgress } from '../agent/progress';
 import { inspectSession, inspectSoundCandidates } from '../agent/session-inspection';
 import { midiToNoteName, buildHummingTakeReport, HUMMING_BRIEF_GUIDANCE, summarizeHumming, summarizeHummingTake } from '../lib/humming-context';
@@ -27,7 +27,6 @@ import type { ScoreSource } from '../agent/score-source';
 import { earlierImageReadings, type ImageReading } from '../lib/image-readings';
 import type { WebSearchResult } from './web-search';
 import { isDefaultHummingInstruction, isZh } from '../lib/i18n';
-import { promptLocale } from '../lib/reply-language';
 import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
@@ -157,9 +156,6 @@ export interface ConversationRequest {
   trace?: AgentTraceSink;
   ref: TurnRef;
   entryPoint?: string;
-  /** Display only. A discarded stream cannot name the conversation or change history. */
-  onLanguagePreview?: (language: string | null) => void;
-  onReplyLanguage?: (language: string) => void;
   moodContext?: string;
   text: string;
   current: SessionVersion;
@@ -188,7 +184,7 @@ export interface ExecutionReceipt {
   playback: 'played' | 'failed' | 'not_attempted';
 }
 
-export type ConversationResult = { replyLanguage?: string } & (
+export type ConversationResult =
   | { kind: 'reply'; route: 'reply' | 'inspect'; text: string }
   | {
       kind: 'execute';
@@ -197,7 +193,7 @@ export type ConversationResult = { replyLanguage?: string } & (
       status: Exclude<ExecutionStatus, 'saved'> | 'candidate';
       result: Omit<RunAgentResult, 'explanation'>;
       synthesize?: (receipt: ExecutionReceipt) => Promise<string>;
-    });
+    };
 
 /** Longest program reading of a page's jianpu that Router sees. */
 /** An earlier image reading as Router sees it: the images by their number, the observation shortened. */
@@ -254,9 +250,9 @@ export async function conductConversation(request: ConversationRequest, env: Con
     imageIds: images?.map(image => image.id), humming: Boolean(humming), historyTurns: history?.length ?? 0,
   } });
   const uiLanguage = request.uiLanguage ?? (isZh() ? 'zh' : 'en');
-  let replyLanguage: string = uiLanguage;
-  let locale: 'zh' | 'en' = uiLanguage;
-  let voice: RouterVoice;
+  const locale: 'zh' | 'en' = uiLanguage;
+  const persona = env.voice(locale);
+  const voice: RouterVoice = { name: persona.name, prompt: persona.block };
   function forPhase(phase: 'decision' | 'progress' | 'delivery'): LLMCaller {
     const caller = request.nativeRouter?.(phase) ?? env.defaultRouter!();
     return {
@@ -276,13 +272,9 @@ export async function conductConversation(request: ConversationRequest, env: Con
     };
   }
   const router = forPhase('decision');
-  // Reads may finish before Router decides. Narrate them only once the
-  // language is known, including the first batch of tool events.
   let progress: ReturnType<typeof createRouterProgress> | undefined;
-  const earlyReads: SessionProgress[] = [];
   const report = (event: SessionProgress) => {
-    if (progress) progress.add(event);
-    else if (onProgress && !env.demo) earlyReads.push(event);
+    progress?.add(event);
   };
   // Native runs can cancel narration immediately. Its latency must not
   // extend the candidate lease or defer the playback receipt.
@@ -303,7 +295,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
     try {
       const auditionMode = options?.auditionSoundIds !== undefined;
       const onDelta = onProgress && !auditionMode ? (delta: string) => onProgress({ kind: 'router_reply_delta', delta }) : undefined;
-      const answer = await answerWithSessionResult(request.nativeRouter ? forPhase('delivery') : router, history, message, result, signal, voice, onDelta, locale, replyLanguage);
+      const answer = await answerWithSessionResult(request.nativeRouter ? forPhase('delivery') : router, history, message, result, signal, voice, onDelta, locale, uiLanguage);
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
@@ -341,6 +333,19 @@ export async function conductConversation(request: ConversationRequest, env: Con
     ].filter(Boolean).join('\n\n');
     const preparedHistory = routerConversationHistory(history, conversationImages, conversationTakes);
     const { history: routerHistory, resolveId: resolveHistoryCandidateId } = aliasHistoryCandidateSounds(preparedHistory);
+    const recentProgressContext: ProgressContextTurn[] = routerHistory
+      .slice(-4)
+      .flatMap((msg): ProgressContextTurn[] => {
+        if ((msg.role !== 'user' && msg.role !== 'assistant') || typeof msg.content !== 'string') return [];
+        const snippet = msg.content.trim().slice(0, 160);
+        return snippet ? [{ role: msg.role, text: snippet }] : [];
+      });
+    if (onProgress && !env.demo) {
+      progress = createRouterProgress(request.nativeRouter ? forPhase('progress') : router, text, voice, signal, entry => {
+        trace?.({ from: 'router', to: 'client', label: '发布进度', data: entry });
+        onProgress({ kind: 'router_progress', entry });
+      }, locale, uiLanguage, recentProgressContext);
+    }
     signal.throwIfAborted();
     const preparationMs = Date.now() - startedAt;
     trace?.({ from: 'client', to: 'router', label: '传入本轮消息与上下文', durationMs: preparationMs,
@@ -610,21 +615,9 @@ export async function conductConversation(request: ConversationRequest, env: Con
         ...(conversationTakes.length && { hummingTakes: hummingInventory() }),
       }, {
         signal, onRetry: () => onProgress?.({ kind: 'request_retry' }),
-        onLanguagePreview: request.onLanguagePreview, ...readCallbacks('router'), locale,
+        ...readCallbacks('router'), locale,
       });
 
-    replyLanguage = decision.replyLanguage ?? uiLanguage;
-    locale = promptLocale(replyLanguage);
-    request.onReplyLanguage?.(replyLanguage);
-    const persona = env.voice(locale);
-    voice = { name: persona.name, prompt: persona.block };
-    if (onProgress && !env.demo) {
-      progress = createRouterProgress(request.nativeRouter ? forPhase('progress') : router, text, voice, signal, entry => {
-        trace?.({ from: 'router', to: 'client', label: '发布进度', data: entry });
-        onProgress({ kind: 'router_progress', entry });
-      }, locale, replyLanguage);
-      earlyReads.forEach(progress.add);
-    }
     const pieceReadings = decision.readings?.filter(reading => (PIECE_READ_TOOLS as readonly string[]).includes(reading.tool));
     const webResearch = () => [...webResearchByQuery.values()];
     const allImageReadings = () => [...earlierReadings, ...imageReadings].map(reading => routerImageReading(reading, conversationImages, 20_000));
@@ -663,7 +656,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
         trace?.({ from: 'router', label: '角色回复生成失败，使用对话草稿', failed: true });
       }
       trace?.({ from: 'router', to: 'client', label: '发布对话回复', data: { reply } });
-      return { kind: 'reply', replyLanguage, route: 'reply', text: reply };
+      return { kind: 'reply', route: 'reply', text: reply };
     }
     if (decision.kind === 'inspect') {
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
@@ -695,7 +688,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
         stage('reply');
         onProgress?.({ kind: 'router_reply_complete', text: answer });
         trace?.({ from: 'router', to: 'client', label: '独立试听', durationMs, data: { ...preview, answer } });
-        return { kind: 'reply', replyLanguage, route: 'inspect', text: answer };
+        return { kind: 'reply', route: 'inspect', text: answer };
       }
       const soundCandidates = decision.includeSoundCandidates
         ? await inspectSoundCandidates(decision.question, createSampleRetriever(router, { signal, locale }), locale === 'zh')
@@ -728,7 +721,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
         aliasedCandidates ? { auditionSoundIds: aliasedCandidates.resolveIds } : undefined,
       );
       trace?.({ from: 'router', to: 'client', label: '根据作品证据回复', data: { answer } });
-      return { kind: 'reply', replyLanguage, route: 'inspect', text: answer };
+      return { kind: 'reply', route: 'inspect', text: answer };
     }
 
     const { task } = decision;
@@ -737,7 +730,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
     const candidate = resolvedCandidateId ? await findCandidateSound(resolvedCandidateId).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if (candidateId && !candidate) {
-      return { kind: 'reply', replyLanguage, route: 'reply', text: locale === 'zh'
+      return { kind: 'reply', route: 'reply', text: locale === 'zh'
         ? '这个候选音色暂时无法确认。你想用刚才提到的哪一个音色？'
         : 'I couldn’t verify that sound. Which of the earlier sounds did you want to use?' };
     }
@@ -757,7 +750,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
     }
     const briefsReadOnWeb = briefResearch.map(summarizeResearch);
     const brief = JSON.stringify({
-      replyLanguage,
+      uiLanguage,
       userRequest: text,
       task: task.instruction,
       ...(request.executeSession && request.moodContext && { moodContext: request.moodContext }),
@@ -882,7 +875,6 @@ export async function conductConversation(request: ConversationRequest, env: Con
       data: { status, result, implementationNote: explanation } });
     return {
       kind: 'execute',
-      replyLanguage,
       created: !hasCode,
       status,
       result,

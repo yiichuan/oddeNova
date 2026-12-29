@@ -33,15 +33,33 @@ it('presents all four kinds in source order and rejects ungrounded indexes', asy
   expect(chatWithTools.mock.calls[0][0][1].content).toContain('.release(3.2)');
 });
 
-it('hands narration the delegated brief once Router has set it', async () => {
+it('hands narration the delegated brief, uiLanguage and recent conversation context without replyLanguage', async () => {
   const chatWithTools = vi.fn().mockResolvedValue({ toolCalls: [], content: '[]' });
-  const progress = createRouterProgress({ chatWithTools }, 'the third one', { name: 'Test' }, new AbortController().signal, vi.fn(), 'en', 'fr');
+  const recentContext = [
+    { role: 'user' as const, text: 'Peux-tu composer un piano doux ?' },
+    { role: 'assistant' as const, text: 'Voici trois propositions de piano.' },
+  ];
+  const progress = createRouterProgress(
+    { chatWithTools },
+    'the third one',
+    { name: 'Test' },
+    new AbortController().signal,
+    vi.fn(),
+    'en',
+    'zh',
+    recentContext,
+  );
   progress.setTask('Swap both layers to the chosen piano; keep every note.');
   progress.add({ kind: 'operation', facts: { layer: 'BASS', patterns: 'unchanged' } });
   await progress.finish();
-  expect(JSON.parse(chatWithTools.mock.calls[0][0][1].content)).toMatchObject({
-    replyLanguage: 'fr', message: 'the third one', task: 'Swap both layers to the chosen piano; keep every note.',
+  const payload = JSON.parse(chatWithTools.mock.calls[0][0][1].content);
+  expect(payload).toMatchObject({
+    uiLanguage: 'zh',
+    recentContext,
+    message: 'the third one',
+    task: 'Swap both layers to the chosen piano; keep every note.',
   });
+  expect(payload).not.toHaveProperty('replyLanguage');
 });
 
 it('does not publish an update after cancellation', async () => {

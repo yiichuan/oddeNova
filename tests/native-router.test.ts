@@ -91,7 +91,7 @@ it.each([true, false])('retries a flat decision on the server with scoped feedba
   const server = new NativeRouter(async () => ({ engine: 'codex' }), async (_thread, wake) => {
     calls.push(wake);
     const text = JSON.stringify({ name: 'executeSession', ...(corrected && calls.length === 2
-      ? { arguments: { replyLanguage: 'en', ...args } } : { ...args, instruction: 'untrusted-output' }) });
+      ? { arguments: args } : { ...args, instruction: 'untrusted-output' }) });
     return text;
   });
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
@@ -105,7 +105,7 @@ it.each([true, false])('retries a flat decision on the server with scoped feedba
     const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: 'piano', signal, current: { code: '' } });
     const result = routeConversation(router('decision'), [], 'piano', { hasCode: false, hasHumming: true,
       hummingTakes: [{ number: 1, from: 'this message', durationSeconds: 7, read: false }] }, { signal, readHumming });
-    if (corrected) await expect(result).resolves.toMatchObject({ kind: 'execute', replyLanguage: 'en', task: args });
+    if (corrected) await expect(result).resolves.toMatchObject({ kind: 'execute', task: args });
     else await expect(result).rejects.toThrow('decision_invalid');
     expect(fetch).toHaveBeenCalledOnce();
     expect(readHumming).not.toHaveBeenCalled();
@@ -124,7 +124,7 @@ it('carries decisions, live events and a receipt over the Router endpoint in one
   const row = JSON.stringify([{ index: 0, title: '鼓点', detail: '第二拍回应。' }]);
   vi.spyOn(service, 'wakeRouter').mockImplementation(async (wake, _signal, delta) => {
     events.push(wake);
-    if (wake.phase === 'decision') return JSON.stringify({ name: 'executeSession', arguments: { replyLanguage: 'zh', instruction: 'write drums', needsSynthesis: true } });
+    if (wake.phase === 'decision') return JSON.stringify({ name: 'executeSession', arguments: { instruction: 'write drums', needsSynthesis: true } });
     const text = wake.phase === 'progress' ? row : '完成了';
     delta(text);
     return text;
@@ -300,4 +300,79 @@ it.each([true, false])('requires a real image read only when a score is availabl
     expect(JSON.parse(result).reply).toBe(linked ? '识别超时' : '请提供图片');
     expect(drive).toHaveBeenCalledTimes(linked ? 2 : 1);
   } finally { await server.drain(); }
+});
+
+it('intercepts pseudo-tool JSON and header-only empty replies even when prefixed with legacy replyLanguage headers', async () => {
+  const outputs = [
+    JSON.stringify({ reply: 'replyLanguage: zh\n{"name":"executeSession","arguments":{}}' }),
+    JSON.stringify({ reply: 'replyLanguage: zh' }),
+    JSON.stringify({ reply: '好的，我先保持现有编曲。' }),
+  ];
+  const drive = vi.fn(async () => outputs.shift()!);
+  const server = new NativeRouter(async () => ({ engine: 'codex' }), drive);
+  try {
+    const result = await server.wake(input, AbortSignal.timeout(5000), vi.fn(), 'dummy');
+    expect(JSON.parse(result).reply).toBe('好的，我先保持现有编曲。');
+    expect(drive).toHaveBeenCalledTimes(3);
+  } finally { await server.drain(); }
+
+  const rejectDrive = vi.fn(async () => JSON.stringify({ reply: 'replyLanguage: zh\n{"name":"executeSession","arguments":{}}' }));
+  const rejectingServer = new NativeRouter(async () => ({ engine: 'codex' }), rejectDrive);
+  try {
+    await expect(rejectingServer.wake(input, AbortSignal.timeout(5000), vi.fn(), 'dummy')).rejects.toThrow('decision_invalid');
+    expect(rejectDrive).toHaveBeenCalledTimes(4);
+  } finally { await rejectingServer.drain(); }
+});
+
+it('keeps Codex same-thread decision -> delivery free of replyLanguage protocol, strips split headers, and passes normal first chunks through immediately', async () => {
+  const service = new MusicService('unused');
+  const wakes: Wake[] = [];
+  let mode: 'dirty' | 'clean' = 'dirty';
+  vi.spyOn(service, 'wakeRouter').mockImplementation(async (wake, _signal, delta) => {
+    wakes.push(wake);
+    const parsed = JSON.parse(wake.input);
+    expect(parsed.instructions ?? '').not.toMatch(/\breplyLanguage\b/i);
+    if (wake.phase === 'decision') {
+      return JSON.stringify({ reply: 'replyLanguage: zh\n烟雨江南' });
+    }
+    if (mode === 'dirty') {
+      delta('reply');
+      delta('Language: zh\n');
+      delta('烟雨');
+      delta('江南');
+      return 'replyLanguage: zh\n烟雨江南';
+    }
+    delta('烟雨');
+    delta('江南');
+    return '烟雨江南';
+  });
+  const api = await listen(service);
+  const native = globalThis.fetch;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    expect(path).toBe('/api/local/codex/router');
+    return native(api.url + '/router', { ...init, headers: { ...init.headers, 'x-nova-admin': 'a', Authorization: 'Bearer ' + api.token } });
+  });
+  try {
+    const signal = AbortSignal.timeout(5000);
+    const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w1' }, text: '写一段烟雨江南', uiLanguage: 'zh', signal, current: { code: '' } });
+    const decision = await routeConversation(router('decision'), [], '写一段烟雨江南', { hasCode: false, hasHumming: false, uiLanguage: 'zh' }, { signal, locale: 'zh' });
+    expect(decision).toEqual({ kind: 'reply', text: '烟雨江南' });
+
+    const dirtyDeltas: string[] = [];
+    const dirtyReply = await answerWithSessionResult(router('delivery'), [], '写一段烟雨江南', { conversationDraft: '烟雨江南', scoreChanged: false }, signal, undefined, chunk => dirtyDeltas.push(chunk), 'zh', 'zh');
+    expect(dirtyReply).toBe('烟雨江南');
+    expect(dirtyDeltas.join('')).toBe('烟雨江南');
+    expect(dirtyDeltas.join('')).not.toContain('replyLanguage');
+
+    mode = 'clean';
+    const router2 = createCodexRouter({ ref: { sessionId: 's', messageId: 'm2', turnId: 'w2' }, text: '写一段烟雨江南', uiLanguage: 'zh', signal, current: { code: '' } });
+    await routeConversation(router2('decision'), [], '写一段烟雨江南', { hasCode: false, hasHumming: false, uiLanguage: 'zh' }, { signal, locale: 'zh' });
+    const cleanDeltas: string[] = [];
+    const cleanReply = await answerWithSessionResult(router2('delivery'), [], '写一段烟雨江南', { conversationDraft: '烟雨江南', scoreChanged: false }, signal, undefined, chunk => cleanDeltas.push(chunk), 'zh', 'zh');
+    expect(cleanReply).toBe('烟雨江南');
+    // Normal first chunk passes through immediately without waiting for subsequent chunks.
+    expect(cleanDeltas[0]).toBe('烟雨');
+    expect(cleanDeltas.join('')).toBe('烟雨江南');
+    expect(wakes.map(w => w.phase)).toEqual(['decision', 'delivery', 'decision', 'delivery']);
+  } finally { vi.unstubAllGlobals(); await api.close(); }
 });

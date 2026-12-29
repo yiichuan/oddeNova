@@ -42,7 +42,7 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
         const functions = tools.map(tool => tool.function);
         const input = JSON.stringify(audition ? { phase, audition } : { phase, instructions: messages[0]?.content, ...(functions.length && { functions }),
           messages: phase === 'decision' ? messages.slice(1) : messages.slice(-1) });
-        const body = { sessionId, runId, researchScope: phase === 'decision' ? request.codexResearch?.scope : undefined, webTurnId: request.ref.turnId, sequence: String(++sequence), phase, locale: zh ? 'zh' : 'en', input };
+        const body = { sessionId, runId, researchScope: phase === 'decision' ? request.codexResearch?.scope : undefined, webTurnId: request.ref.turnId, sequence: String(++sequence), phase, locale: request.uiLanguage ?? (zh ? 'zh' : 'en'), input };
         request.trace?.({ from: 'router', label: 'Codex Agent · ' + phase, data: { runId, sequence, chars: input.length } });
         const failed = new AbortController();
         const signal = AbortSignal.any([cancellation, failed.signal, AbortSignal.timeout(routerTimeouts[phase].client)]);

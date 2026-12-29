@@ -3,7 +3,10 @@ import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunS
 import type { ConversationRequest, ConversationResult } from './conversation';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { resolvePersonaBlock } from '../prompts/build-system-prompt';
-import { t, zh } from '../lib/i18n';
+import { t } from '../lib/i18n';
+import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
+import type { SystemNoticeKey } from '../lib/system-notice';
+import { turnStatus } from '../lib/turn-status';
 import { pendingCodexRollback } from './codex-rollback';
 import { CodexMaterialError } from './codex-materials';
 import { assistRun } from './codex-assistance';
@@ -38,10 +41,16 @@ async function* runFrames(first: Response, ids: RunIds, signal: AbortSignal) {
   }
 }
 
+function noticeError(key: SystemNoticeKey): Error {
+  const error = Error(turnStatus(key)) as Error & { systemNotice?: SystemNoticeKey };
+  error.systemNotice = key;
+  return error;
+}
+
 function uncertain(state?: RunState) {
-  if (state?.receipt?.status === 'saved') return Error(zh ? '修订已保存，请核对播放状态。' : 'Revision saved. Check playback status.');
-  if (state?.accepted) return Error(zh ? '候选已确认，保存和播放状态待核对。' : 'Candidate accepted. Save and playback are unconfirmed.');
-  return Error(zh ? '本轮已中断，结果待核对。' : 'The turn was interrupted. Its result is unconfirmed.');
+  if (state?.receipt?.status === 'saved') return noticeError('codexPlaybackUnconfirmed');
+  if (state?.accepted) return noticeError('codexCandidateUnconfirmed');
+  return noticeError('codexTurnUnconfirmed');
 }
 
 // A stopped successor may never have reached the server. Remember the last
@@ -147,7 +156,8 @@ export async function runCodexConversation(request: ConversationRequest, researc
           pending?.acknowledge();
           forgetConfirmedHead(ids.sessionId);
           break;
-        case 'language': request.onReplyLanguage?.(event.language); break;
+        // Legacy runs could emit a standalone language frame; ignore safely.
+        case 'language': break;
         case 'progress': request.onProgress?.(event.event); break;
         case 'findings': request.onFindings?.(event.data); break;
         case 'humming': request.onHummingRead?.(event.messageId, event.data); break;
@@ -171,7 +181,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
         case 'candidate':
           if (candidate || !event.token || event.changed !== (event.code !== current.code)) throw Error('invalid_candidate');
           candidate = event;
-          if (!await matches()) throw Error(t('agentRevisionStale'));
+          if (!await matches()) throw noticeError('agentRevisionStale');
           trace?.({ from: 'session', label: '确认候选', data: { changed: event.changed, turnId: ref.turnId } });
           for (let attempt = 0; ; attempt++) {
             try {
@@ -183,7 +193,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
               const state = await status();
               if (state?.accepted || state?.confirmed) break;
               if (attempt || state?.phase !== 'candidate') throw uncertain(state);
-              if (!active() || !await matches()) throw Error(t('agentRevisionStale'));
+              if (!active() || !await matches()) throw noticeError('agentRevisionStale');
             }
           }
           break;
@@ -204,7 +214,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
           applyUntil = sent + remainingMs;
           const currentRun = await status();
           if (currentRun?.phase !== 'accepted' || currentRun.receipt || currentRun.accepted?.nativeId !== event.nativeId
-            || !await matches() || !canApply()) throw Error(t('agentRevisionStale'));
+            || !await matches() || !canApply()) throw noticeError('agentRevisionStale');
           return event;
         }
         case 'finished':
@@ -234,7 +244,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
     const result = await next();
     if (result.type === 'finished') {
       return { saved, close, canApply, routed: { kind: 'reply', route: result.route === 'inspect' ? 'inspect' : 'reply',
-        text: result.text, replyLanguage: result.replyLanguage } };
+        text: stripLegacyReplyLanguageHeader(result.text) } };
     }
     return {
       saved, close, canApply,
@@ -248,13 +258,13 @@ export async function runCodexConversation(request: ConversationRequest, researc
           if (event.type !== 'finished' || event.receipt?.status !== receipt.status ||
             event.receipt.revisionId !== receipt.revisionId || event.receipt.playback !== receipt.playback)
             throw Error('missing_final');
-          return event.text;
+          return stripLegacyReplyLanguageHeader(event.text);
         } catch (error) {
           if (active()) {
             const state = await status();
             if (state?.phase === 'finished' && state.finalReceipt?.status === receipt.status &&
               state.finalReceipt.revisionId === receipt.revisionId && state.finalReceipt.playback === receipt.playback && state.final)
-              return state.final;
+              return stripLegacyReplyLanguageHeader(state.final);
           }
           throw error;
         }
@@ -266,9 +276,12 @@ export async function runCodexConversation(request: ConversationRequest, researc
     if (!receivedError && !finished && active() && !(error instanceof Error && error.message === t('agentRevisionStale'))) {
       const state = await status();
       if (state?.phase === 'finished' && state.final && !state.accepted) {
-        finished = true;
-        return { saved, close, canApply, routed: { kind: 'reply', route: state.route === 'inspect' ? 'inspect' : 'reply',
-          replyLanguage: state.replyLanguage, text: state.final } };
+        const cleaned = stripLegacyReplyLanguageHeader(state.final).trim();
+        if (cleaned) {
+          finished = true;
+          return { saved, close, canApply, routed: { kind: 'reply', route: state.route === 'inspect' ? 'inspect' : 'reply',
+            text: cleaned } };
+        }
       }
       if (!state && error instanceof CodexHttpError) receivedError = true;
       else failure = uncertain(state);

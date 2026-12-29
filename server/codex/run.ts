@@ -120,7 +120,6 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     onProgress: event => channel.emit({ type: 'progress', event }),
     onFindings: data => channel.emit({ type: 'findings', data }),
     onHummingRead: (messageId, data) => channel.emit({ type: 'humming', messageId, data }),
-    onReplyLanguage: language => channel.emit({ type: 'language', language }),
     async auditionSession(task) {
       const result = await caller('delivery', task).chatWithTools([], []);
       const preview: CodexAudition = JSON.parse(result.content ?? '{}');
@@ -200,7 +199,6 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     findCandidateSound: sound,
   });
   signal.throwIfAborted();
-  const { replyLanguage } = routed;
   let answer: string;
   if (routed.kind === 'reply') answer = routed.text;
   else {
@@ -223,21 +221,20 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
       answer = receipt?.status === 'saved'
         ? (locale === 'zh' ? '修订已保存，播放状态待核对。' : 'Revision saved. Playback is unconfirmed.')
         : (locale === 'zh' ? '候选已确认，保存和播放状态待核对。' : 'Candidate accepted. Save and playback are unconfirmed.');
-    } else if (receipt.status === 'not_applied') answer = turnMessage('agentRevisionStale', replyLanguage);
+    } else if (receipt.status === 'not_applied') answer = turnMessage('agentRevisionStale', locale);
     else {
       const facts: ExecutionReceipt = { ref, status: receipt.status, revisionId: receipt.revisionId, playback: receipt.playback };
       try {
         answer = await synthesize!(facts);
       } catch {
         signal.throwIfAborted();
-        answer = formatExecutionReceipt(routed.created, facts, replyLanguage);
+        answer = formatExecutionReceipt(routed.created, facts, locale);
       }
     }
   }
   signal.throwIfAborted();
   record.state.final = answer;
   record.state.route = routed.kind === 'reply' ? routed.route : 'execute';
-  record.state.replyLanguage = replyLanguage;
   record.state.phase = 'finished';
-  channel.emit({ type: 'finished', receipt: record.state.finalReceipt, text: answer, replyLanguage, route: record.state.route });
+  channel.emit({ type: 'finished', receipt: record.state.finalReceipt, text: answer, route: record.state.route });
 }

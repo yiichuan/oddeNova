@@ -1,9 +1,9 @@
 import { auditionFields, readAuditionQuery, type AuditionQuery } from '../../shared/codex-audition';
-import { parseReplyLanguage } from '../lib/reply-language';
 import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import type { PromptLanguage } from '../prompts/modules/types';
 import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
+import { createReplyLanguageHeaderFilter, stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
 import type { PieceIntent } from './piece-form';
@@ -25,10 +25,10 @@ export interface SessionVersion {
   scoreSource?: ScoreSource;
 }
 
-export type RouterDecision = { replyLanguage?: string } & (
+export type RouterDecision =
   | { kind: 'reply'; text: string }
   | { kind: 'inspect'; question: string; includeSoundCandidates?: boolean; audition?: AuditionQuery }
-  | { kind: 'execute'; task: SessionTask });
+  | { kind: 'execute'; task: SessionTask };
 
 export interface SessionTask {
   instruction: string;
@@ -74,8 +74,6 @@ export interface RouterImage {
 
 type RouterResponse = Awaited<ReturnType<LLMCaller['chatWithTools']>>;
 
-const replyLanguage = { type: 'string', description: 'BCP 47 language tag chosen for this turn, e.g. ja.' };
-
 const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
   {
     type: 'function',
@@ -85,11 +83,10 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
       parameters: {
         type: 'object',
         properties: {
-          replyLanguage,
           question: { type: 'string', description: 'What to inspect, or which sounds the user wants to hear, in one sentence.' },
           includeSoundCandidates: { type: 'boolean', description: 'True to return playable catalog sounds for the user to audition and compare.' },
         },
-        required: ['replyLanguage', 'question'],
+        required: ['question'],
         additionalProperties: false,
       },
     },
@@ -102,12 +99,11 @@ const ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
       parameters: {
         type: 'object',
         properties: {
-          replyLanguage,
           instruction: { type: 'string', description: 'The brief: the audible outcome, what stays as it is, and any reference resolved from the conversation. For a stepwise step, also the step (sketch, development or finish), what it develops (a role, or a stretch of form) and whether it is a checkpoint.' },
           needsSynthesis: { type: 'boolean', description: 'True to write the reply from the Session\'s result, so it can say what was heard and changed. False leaves the reply to the app\'s receipt of the saved music.' },
           sampleCandidateId: { type: 'string', description: 'The exact ID from an earlier {label@sample:ID} in this conversation, when the user has chosen that candidate.' },
         },
-        required: ['replyLanguage', 'instruction', 'needsSynthesis'],
+        required: ['instruction', 'needsSynthesis'],
         additionalProperties: false,
       },
     },
@@ -140,11 +136,10 @@ const EMPTY_SCORE_INSPECT_TOOL: Parameters<LLMCaller['chatWithTools']>[1][number
     parameters: {
       type: 'object',
       properties: {
-        replyLanguage,
         question: { type: 'string', description: 'Which sounds the user wants to hear, in one sentence.' },
         includeSoundCandidates: { type: 'boolean', description: 'Always true while the score is empty.' },
       },
-      required: ['replyLanguage', 'question', 'includeSoundCandidates'],
+      required: ['question', 'includeSoundCandidates'],
       additionalProperties: false,
     },
   },
@@ -157,17 +152,13 @@ const EMPTY_SCORE_ROUTER_TOOLS: Parameters<LLMCaller['chatWithTools']>[1] = [
 
 export class InvalidRouterResponse extends Error {}
 
-const REPLY_LANGUAGE_HEADER = /^replyLanguage:[ \t]*([^\r\n]*)\r?\n/i;
-
 function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
   // A response without a tool call is Router's answer to the user.
   if (response.toolCalls.length === 0 && text) {
-    const header = REPLY_LANGUAGE_HEADER.exec(text);
-    const body = text.slice(header?.[0].length ?? 0).trim();
-    if (!body) throw new InvalidRouterResponse('Empty reply');
-    const language = parseReplyLanguage(header?.[1].trim());
-    return { kind: 'reply', text: body, ...(language && { replyLanguage: language }) };
+    const cleaned = stripLegacyReplyLanguageHeader(text).trim();
+    if (!cleaned) throw new InvalidRouterResponse('Empty reply');
+    return { kind: 'reply', text: cleaned };
   }
   if (response.toolCalls.length !== 1) throw new InvalidRouterResponse('Expected one answer or delegation');
 
@@ -181,15 +172,13 @@ function decisionFrom(response: RouterResponse): RouterDecision {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new InvalidRouterResponse('Expected a delegation object');
   }
-  const { replyLanguage: rawLanguage, ...properties } = args as Record<string, unknown>;
-  const language = parseReplyLanguage(rawLanguage);
-  const metadata = language ? { replyLanguage: language } : {};
+  const properties = args as Record<string, unknown>;
   if (name === 'inspectSession'
     && Object.keys(properties).every(key => key === 'question' || key === 'includeSoundCandidates' || Object.hasOwn(auditionFields(false), key))
     && (properties.includeSoundCandidates === undefined || typeof properties.includeSoundCandidates === 'boolean')
     && typeof properties.question === 'string' && properties.question.trim()) {
     const audition = readAuditionQuery(properties);
-    return { ...metadata, kind: 'inspect', question: properties.question.trim(),
+    return { kind: 'inspect', question: properties.question.trim(),
       ...(properties.includeSoundCandidates && Object.keys(audition).length && { audition }),
       ...(properties.includeSoundCandidates && { includeSoundCandidates: true }) };
   }
@@ -199,7 +188,7 @@ function decisionFrom(response: RouterResponse): RouterDecision {
     && typeof properties.instruction === 'string' && properties.instruction.trim()
     && typeof properties.needsSynthesis === 'boolean'
     && (properties.sampleCandidateId === undefined || typeof properties.sampleCandidateId === 'string' && isValidCandidateSoundId(properties.sampleCandidateId))) {
-    return { ...metadata, kind: 'execute', task: {
+    return { kind: 'execute', task: {
       instruction: properties.instruction.trim(),
       needsSynthesis: properties.needsSynthesis,
       ...(properties.sampleCandidateId && { sampleCandidateId: properties.sampleCandidateId }),
@@ -214,49 +203,9 @@ function routerDeadline(llm: LLMCaller, signal?: AbortSignal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-const isMaterialRead = (name: string) => name === 'readImage' || name === 'readHumming';
-
-type PreviewLanguage = (language: string | null) => void;
 interface RouterRequestOptions {
   signal?: AbortSignal;
   onRetry?: () => void;
-  onLanguagePreview?: PreviewLanguage;
-}
-
-// Router can spend seconds finishing a brief after its first field. Only
-// preview a complete header or a closed leading field on a language-bearing
-// tool. Material reads also get a parsed fallback before the reader starts.
-function languagePreview(publish: PreviewLanguage, signal: AbortSignal, tools: typeof ROUTER_TOOLS) {
-  const acceptsLanguage = (name: string) => tools.some(({ function: tool }) =>
-    tool.name === name && Array.isArray(tool.parameters.required) && tool.parameters.required.includes('replyLanguage'));
-  const limit = 96; // Only inspect the start of the stream, never buffer a whole brief.
-  let prefix = '';
-  let listening = true;
-  function show(tag?: string) {
-    if (!listening || signal.aborted) return;
-    const language = parseReplyLanguage(tag);
-    if (!language) return;
-    listening = false;
-    publish(language);
-  }
-  return {
-    text(delta: string) {
-      if (!listening || prefix.length >= limit) return;
-      prefix += delta.slice(0, limit - prefix.length);
-      show(REPLY_LANGUAGE_HEADER.exec(prefix.trimStart())?.[1].trim());
-    },
-    tool(name: string, args: string) {
-      if (!listening || !acceptsLanguage(name)) return;
-      show(/^\s*\{\s*"replyLanguage"\s*:\s*"([a-zA-Z0-9-]+)"/.exec(args.slice(0, limit))?.[1]);
-    },
-    material(name: string, args: string) {
-      if (!listening || !isMaterialRead(name) || !acceptsLanguage(name)) return;
-      let input;
-      try { input = JSON.parse(args); } catch { return; }
-      show(input?.replyLanguage);
-    },
-    close() { listening = false; },
-  };
 }
 
 async function requestRouter<T>(
@@ -264,31 +213,25 @@ async function requestRouter<T>(
   messages: ChatMsg[],
   tools: typeof ROUTER_TOOLS,
   parse: (response: RouterResponse) => T,
-  { signal, onRetry, onLanguagePreview }: RouterRequestOptions,
+  { signal, onRetry }: RouterRequestOptions,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     const deadline = routerDeadline(llm, signal);
-    const preview = onLanguagePreview && languagePreview(onLanguagePreview, deadline, tools);
     try {
       const response = await llm.chatWithTools(
-        messages, tools, preview?.text, undefined, deadline, false, undefined, preview?.tool,
+        messages, tools, undefined, undefined, deadline, false,
       );
       deadline.throwIfAborted();
-      const result = parse(response);
-      for (const call of response.toolCalls) preview?.material(call.name, call.arguments);
-      return result;
+      return parse(response);
     } catch (error) {
       signal?.throwIfAborted();
-      onLanguagePreview?.(null);
       if (llm.managesRouterRequest && error instanceof Error && error.name === 'TimeoutError') throw error;
       const invalid = error instanceof InvalidRouterResponse && !llm.managesRouterRequest;
       if (attempt > 0 || !(deadline.aborted || invalid || isRetryableRequestError(error, signal))) {
         if (deadline.aborted) throw new Error('Router request timed out');
         throw error;
       }
-    } finally {
-      preview?.close();
     }
     onRetry?.();
     await waitForRetryDelay(getRetryDelayMs(1), signal);
@@ -383,17 +326,7 @@ export async function routeConversation(
     readImage: sessionContext.images?.length ? options.readImage : undefined,
     readHumming: sessionContext.hummingTakes?.length ? options.readHumming : undefined,
   }, options.locale);
-  // Only Router chooses the language. Keep the shared Session readers unchanged.
-  const reading = [...tools, ...reader.schemas.map(tool => {
-    const { name } = tool.function;
-    if (!isMaterialRead(name) || (name === 'readImage' && !sessionContext.images?.length)) return tool;
-    const parameters = tool.function.parameters as { properties: Record<string, unknown>; required?: string[] };
-    return { ...tool, function: { ...tool.function, parameters: {
-      ...parameters,
-      properties: { replyLanguage, ...parameters.properties },
-      required: ['replyLanguage', ...(parameters.required ?? [])],
-    } } };
-  })];
+  const reading = [...tools, ...reader.schemas];
   const readings: PieceReading[] = [];
   llm.bindRouterReader?.(async (tool, args) => {
     const result = await reader.read(tool, args);
@@ -425,13 +358,11 @@ export async function routeConversation(
       { role: 'user', content: SELECTED_OPTION_CHECK },
     ], tools, decisionFrom, options)
     : decision;
-  const resolved = checked.replyLanguage || !decision.replyLanguage
-    ? checked : { ...checked, replyLanguage: decision.replyLanguage };
-  if (resolved.kind === 'reply' && hasCandidateSoundMarker(resolved.text)) {
+  if (checked.kind === 'reply' && hasCandidateSoundMarker(checked.text)) {
     // A reply cannot supply its own candidate IDs. Inspect using the user's request.
-    return { ...(resolved.replyLanguage && { replyLanguage: resolved.replyLanguage }), kind: 'inspect', question: userContent.trim().slice(0, 500), includeSoundCandidates: true };
+    return { kind: 'inspect', question: userContent.trim().slice(0, 500), includeSoundCandidates: true };
   }
-  return readings.length ? { ...resolved, readings } : resolved;
+  return readings.length ? { ...checked, readings } : checked;
 }
 
 export async function answerWithSessionResult(
@@ -443,21 +374,27 @@ export async function answerWithSessionResult(
   voice?: RouterVoice,
   onTextDelta?: (delta: string) => void,
   locale: PromptLanguage = 'en',
-  replyLanguage: string = locale,
+  uiLanguage: PromptLanguage = locale,
 ): Promise<string> {
   signal?.throwIfAborted();
   const deadline = routerDeadline(llm, signal);
   try {
+    const streamFilter = onTextDelta
+      ? createReplyLanguageHeaderFilter(delta => {
+          if (!deadline.aborted) onTextDelta(delta);
+        })
+      : undefined;
     const response = await llm.chatWithTools([
       { role: 'system', content: withVoice(ROUTER_RESULT_PROMPT[locale], voice, locale) },
       ...history,
-      { role: 'user', content: JSON.stringify({ message: userContent, sessionResult: result, replyLanguage }) },
-    ], [], onTextDelta && (delta => {
-      if (!deadline.aborted) onTextDelta(delta);
+      { role: 'user', content: JSON.stringify({ message: userContent, sessionResult: result, uiLanguage }) },
+    ], [], streamFilter && (delta => {
+      if (!deadline.aborted) streamFilter.push(delta);
     }), undefined, deadline, false);
     signal?.throwIfAborted();
     if (deadline.aborted) throw new Error('Router answer timed out');
-    const text = response.content?.trim();
+    streamFilter?.flush();
+    const text = stripLegacyReplyLanguageHeader(response.content ?? '').trim();
     if (!text || response.toolCalls.length) throw new InvalidRouterResponse('Expected a final answer');
     return text;
   } catch (error) {

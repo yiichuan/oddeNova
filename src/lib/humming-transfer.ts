@@ -1,4 +1,5 @@
-import { parseReplyLanguage } from './reply-language.js';
+import { stripLegacyReplyLanguageHeader } from './legacy-reply-language.js';
+import { isSystemNoticeKey } from './system-notice.js';
 import { isImageAttachments } from './image-types.js';
 import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
@@ -74,7 +75,13 @@ const MESSAGE_KEYS = new Set([
   'humming',
   'images',
   'selectedChoice',
-  'replyLanguage', 'codexTurnId', 'legacyCodexTurnId',
+  'systemNotice',
+  'playbackFailedNotice',
+  'codexTurnId',
+  'legacyCodexTurnId',
+  // Legacy field from older sessions (replaced by natural language alignment);
+  // still accepted on deserialization, but no longer carried along.
+  'replyLanguage',
   'layerNotes',
   'intent',
   'scoreSource',
@@ -279,8 +286,9 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
     if (turn !== undefined && (value.role !== 'user' || typeof turn !== 'string'
       || !/^[a-zA-Z0-9_-]{1,256}$/.test(turn))) return false;
   }
-  if (value.replyLanguage !== undefined
-    && (value.role !== 'user' || parseReplyLanguage(value.replyLanguage) !== value.replyLanguage)) return false;
+  if (value.replyLanguage !== undefined && typeof value.replyLanguage !== 'string') return false;
+  if (value.systemNotice !== undefined && (value.role !== 'assistant' || !isSystemNoticeKey(value.systemNotice))) return false;
+  if (value.playbackFailedNotice !== undefined && (value.role !== 'assistant' || value.playbackFailedNotice !== true)) return false;
   if (value.selectedChoice !== undefined && value.selectedChoice !== true) return false;
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
@@ -341,11 +349,12 @@ export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage
   return {
     id: value.id,
     role: value.role,
-    content: value.content,
+    content: value.role === 'assistant' ? stripLegacyReplyLanguageHeader(value.content) : value.content,
     timestamp: value.timestamp,
     ...(value.images !== undefined ? { images: value.images } : {}),
-    ...(value.replyLanguage ? { replyLanguage: value.replyLanguage } : {}),
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
+    ...(value.systemNotice ? { systemNotice: value.systemNotice } : {}),
+    ...(value.playbackFailedNotice ? { playbackFailedNotice: true as const } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),
     ...(value.scoreSource !== undefined ? { scoreSource: value.scoreSource } : {}),

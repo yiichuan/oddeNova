@@ -107,6 +107,10 @@ type StreamDeltaEvent = Extract<
 
 const STREAM_RENDER_INTERVAL_MS = 100;
 
+export type BatchedAgentProgressHandler = ((event: ProgressEvent) => void) & {
+  dispose: () => void;
+};
+
 /**
  * Coalesce token deltas before they reach React state. React's development
  * component track snapshots changed props on every render, so streaming a
@@ -118,10 +122,16 @@ export function createBatchedAgentProgressHandler(
   sessions: AgentProgressSessions,
   sessionId: string,
   canPublish: () => boolean = () => true,
-): (event: ProgressEvent) => void {
+): BatchedAgentProgressHandler {
   const handle = createAgentProgressHandler(sessions, sessionId);
   let pending: StreamDeltaEvent | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const dispose = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    pending = null;
+  };
 
   const flush = (): void => {
     if (timer !== null) clearTimeout(timer);
@@ -131,8 +141,11 @@ export function createBatchedAgentProgressHandler(
     if (event && canPublish()) handle(event);
   };
 
-  return (event) => {
-    if (!canPublish()) return;
+  const handler = ((event: ProgressEvent) => {
+    if (!canPublish()) {
+      dispose();
+      return;
+    }
     if (
       event.kind !== 'assistant_text_delta'
       && event.kind !== 'reasoning_delta'
@@ -153,5 +166,7 @@ export function createBatchedAgentProgressHandler(
     if (pending) pending = { ...pending, delta: pending.delta + event.delta };
     else pending = event;
     if (timer === null) timer = setTimeout(flush, STREAM_RENDER_INTERVAL_MS);
-  };
+  }) as BatchedAgentProgressHandler;
+  handler.dispose = dispose;
+  return handler;
 }

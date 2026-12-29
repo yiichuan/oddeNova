@@ -6,6 +6,8 @@ import type { ChatMessage } from '../../../hooks/useChat';
 import type { LiveRouterProgress, RouterStage } from '../../../agent/progress';
 import { isSafeChatMessageTransfer, projectChatMessageForTransfer } from '../../../lib/humming-transfer';
 import { t } from '../../../lib/i18n';
+import { turnStatus } from '../../../lib/turn-status';
+import { formatExecutionReceipt, turnMessage } from '../../../agent/router-presentation';
 import { hummingAttachment } from '../../../lib/__tests__/fixtures/humming';
 import { routerStageLabels } from '../router-progress-display';
 import ConversationView from '../ConversationView';
@@ -41,138 +43,263 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it.each([false, true])('uses the current turn for every stage in both UI directions (mobile: %s)', mobile => {
+it.each([false, true])('shows first-frame real status immediately in zh/en UI without ellipsis lock or premature arranging (mobile: %s)', mobile => {
   env.mobile = mobile;
-  for (const [ui, replyLanguage] of [['zh', 'en-US'], ['en', 'zh-CN']]) {
+  for (const [ui, submitting, preparing, routing] of [
+    ['zh', '正在提交…', '正在准备附件…', '正在理解…'],
+    ['en', 'Sending…', 'Preparing attachments…', 'Figuring out what you need…'],
+  ] as const) {
+    env.ui = ui;
+    render({ turnId: ui + '-submit', stage: 'submitting' });
+    expect(status()).toBe(submitting);
+    expect(status()).not.toBe('…');
+    expect(status()).not.toBe(t('routerStageComposition', ui));
+
+    render({ turnId: ui + '-prepare', stage: 'preparing' });
+    expect(status()).toBe(preparing);
+    expect(status()).not.toBe('…');
+    expect(status()).not.toBe(t('routerStageComposition', ui));
+
+    render({ turnId: ui + '-route', stage: 'routing' });
+    expect(status()).toBe(routing);
+    expect(node.querySelector('[data-agent-stage-animation="understanding"]')).not.toBeNull();
+  }
+});
+
+it.each([false, true])('renders every static stage in uiLanguage even on cross-language turns (mobile: %s)', mobile => {
+  env.mobile = mobile;
+  for (const ui of ['zh', 'en'] as const) {
     env.ui = ui;
     for (const [stage, key] of Object.entries(routerStageLabels)) {
-      render({ turnId: ui + stage, stage: stage as RouterStage, replyLanguage });
-      expect(status()).toBe(t(key, replyLanguage));
-      expect(status()).not.toBe(t(key));
-      if (stage === 'structure') expect(status()).toBe(ui === 'zh' ? 'Thinking…' : '正在构思…');
-      if (stage === 'search') expect(status()).toBe(ui === 'zh' ? 'Searching for sounds…' : '正在搜索音色…');
+      render({ turnId: ui + stage, stage: stage as RouterStage }, [
+        { ...user, content: ui === 'zh' ? 'Make a jazz piano groove' : '来一段温暖的爵士钢琴' },
+      ]);
+      expect(status()).toBe(t(key, ui));
     }
   }
 });
 
-it('never flashes the previous language or operation during a retry with the same message ID', () => {
+it('falls back to English for non-zh/en UI locales without ja/fr/es static stage or receipt tables', () => {
+  for (const locale of ['ja-JP', 'fr-CA', 'es', 'ko']) {
+    expect(turnStatus('routerStageStructure', locale)).toBe(t('routerStageStructure', 'en'));
+    expect(turnStatus('routerStageRouting', locale)).toBe(t('routerStageRouting', 'en'));
+    expect(turnStatus('actionsTitle', locale)).toBe(t('actionsTitle', 'en'));
+    expect(turnMessage('interrupted', locale)).toBe(t('interrupted', 'en'));
+    expect(formatExecutionReceipt(false, { ref: { sessionId: 's', messageId: 'm', turnId: 't' }, status: 'saved', playback: 'played' }, locale))
+      .toBe(t('agentRevisionSaved', 'en'));
+  }
+});
+
+it('keeps dynamic AI operation text in conversation language while static stages follow uiLanguage on retry', () => {
   vi.useFakeTimers();
-  render({ turnId: 'old', replyLanguage: 'zh', stage: 'composition', operation: '编写和弦' });
+  env.ui = 'en';
+  render({ turnId: 'old', stage: 'composition', operation: '编写和弦' });
   expect(status()).toBe('编写和弦');
-  render({ turnId: 'retry', replyLanguage: null, stage: 'image' }, [{ ...user, replyLanguage: 'zh' }]);
-  expect(status()).toBe('…');
+
+  render({ turnId: 'retry', stage: 'submitting' }, [user]);
+  expect(status()).toBe('Sending…');
+
+  render({ turnId: 'retry', stage: 'image' }, [user]);
+  expect(node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent)
+    .toBe('Looking at the image…');
   expect(node.querySelector('[data-agent-stage-animation="image"]')).not.toBeNull();
-  render({ turnId: 'retry', replyLanguage: 'en', stage: 'search' });
-  expect(status()).toBe('Searching for sounds…');
+
+  render({ turnId: 'retry', stage: 'search' });
   act(() => { vi.advanceTimersByTime(500); });
-  expect(status()).toBe('Searching for sounds…');
-  render({ turnId: 'next', replyLanguage: null, stage: 'routing' }, [{ ...user, id: 'next' }]);
-  expect(status()).toBe('…');
+  expect(node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent)
+    .toBe('Searching for sounds…');
 });
 
-it.each([
-  ['ja-JP', '構想中…'], ['fr-CA', 'Réflexion…'], ['es', 'Pensando…'], ['ko', '…'],
-])('uses local copy or a neutral indicator for %s', (replyLanguage, expected) => {
-  render({ turnId: 'id', replyLanguage, stage: 'structure' });
-  expect(status()).toBe(expected);
-});
-
-it('uses the tool identity rather than a stale translated label when a stage is absent', () => {
+it('uses the tool identity in uiLanguage when a stage is absent', () => {
+  env.ui = 'en';
   const previous: ChatMessage = { id: 'p', role: 'progress', content: '上一轮', timestamp: 2, progressKind: 'tool_call' };
   for (const [toolName, key] of [['styleGuide', 'readingStyleGuide'], ['searchSamples', 'searchingSamples'],
     ['readImage', 'routerStageImage'], ['webSearch', 'routerStageWeb'], ['setCode', 'routerStageComposition']]) {
-    render({ turnId: toolName, replyLanguage: 'en' }, [user, { ...previous, toolName }]);
+    render({ turnId: toolName }, [user, { ...previous, toolName }]);
     expect(status()).toBe(t(key, 'en'));
   }
-  render({ turnId: 'commit', replyLanguage: 'en' }, [user, { ...previous, progressKind: 'commit' }]);
+  render({ turnId: 'commit' }, [user, { ...previous, progressKind: 'commit' }]);
   expect(status()).toBe('Preparing to play…');
 });
 
-it.each([false, true])('keeps each saved turn’s own process labels through transfer (archive: %s)', archive => {
+it.each([false, true])('renders process labels in uiLanguage while preserving dynamic replies and legacy transfer compatibility (archive: %s)', archive => {
   env.ui = 'en';
-  const messages = ['zh-CN', 'en', undefined].flatMap((replyLanguage, i): ChatMessage[] => [
-    { ...user, id: 'u' + i, replyLanguage },
-    { id: 'p' + i, role: 'progress', timestamp: 2, content: 'plan', progressKind: 'router_progress',
-      routerProgress: { kind: 'strategy', title: 'plan', detail: 'detail' } },
-    { id: 'o' + i, role: 'progress', timestamp: 3, content: 'edit', progressKind: 'router_progress',
-      routerProgress: { kind: 'operation', title: 'edit', summary: 'edit' } },
-    { id: 't' + i, role: 'progress', timestamp: 4, content: 'finish', progressKind: 'router_progress',
-      routerProgress: { kind: 'tool', title: 'finish', toolAction: 'commit' } },
-    { id: 'a' + i, role: 'assistant', timestamp: 5, content: 'Original reply' },
-  ]).map(projectChatMessageForTransfer);
+  const rawMessages: ChatMessage[] = [
+    { ...user, id: 'u0', content: '写一段慢板钢琴', replyLanguage: 'zh-CN' } as ChatMessage,
+    { id: 'p0', role: 'progress', timestamp: 2, content: '构思', progressKind: 'router_progress',
+      routerProgress: { kind: 'strategy', title: '构思', detail: '用温暖电钢琴起头' } },
+    { id: 'o0', role: 'progress', timestamp: 3, content: '编写和弦', progressKind: 'router_progress',
+      routerProgress: { kind: 'operation', title: '编写和弦', summary: '铺了一组慢板和弦' } },
+    { id: 't0', role: 'progress', timestamp: 4, content: '完成', progressKind: 'router_progress',
+      routerProgress: { kind: 'tool', title: '完成', toolAction: 'commit' } },
+    { id: 'a0', role: 'assistant', timestamp: 5, content: '已为你写出温暖的慢板钢琴。' },
+  ];
+  const messages = rawMessages.map(projectChatMessageForTransfer);
+
+  expect('replyLanguage' in messages[0]).toBe(false);
   if (archive) act(() => root.render(<ArchivedConversationView messages={messages}
     onSelectCode={vi.fn()} onPlayCode={vi.fn()} onStopCode={vi.fn()} playingCodeMessageId={null} selectedCodeMessageId={null} />));
   else render(undefined, messages);
+
   const buttons = Array.from(node.querySelectorAll<HTMLButtonElement>('[data-action-process-toggle]'));
-  expect(buttons.map(button => button.querySelector('span')?.textContent)).toEqual(['行动过程', 'Process', 'Process']);
+  expect(buttons.map(button => button.querySelector('span')?.textContent)).toEqual(['Process']);
   act(() => { buttons.forEach(button => button.click()); });
   const captions = (kind: string) => Array.from(node.querySelectorAll('[data-router-progress="' + kind + '"] summary'), el => el.textContent);
-  expect(captions('strategy')).toEqual(['构思', 'Ideation', 'Ideation']);
-  expect(captions('arrangement')).toEqual(['编排', 'Arrangement', 'Arrangement']);
-  expect(captions('completion')).toEqual(['完成', 'Completion', 'Completion']);
-  expect(node.textContent).toContain('Original reply');
+  expect(captions('strategy')).toEqual(['Ideation']);
+  expect(captions('arrangement')).toEqual(['Arrangement']);
+  expect(captions('completion')).toEqual(['Completion']);
+  expect(node.textContent).toContain('已为你写出温暖的慢板钢琴。');
   expect(t('retry')).toBe('Retry');
 });
 
-it('rejects invalid language metadata and language tags on non-user messages', () => {
-  expect(isSafeChatMessageTransfer({ ...user, replyLanguage: 'bad tag' })).toBe(false);
-  expect(isSafeChatMessageTransfer({ ...user, replyLanguage: 'en', role: 'assistant' })).toBe(false);
+it('accepts legacy string replyLanguage fields safely and rejects non-string malformed values', () => {
+  expect(isSafeChatMessageTransfer({ ...user, replyLanguage: 'zh-CN' })).toBe(true);
+  expect(isSafeChatMessageTransfer({ ...user, replyLanguage: 42 })).toBe(false);
 });
 
-it('localizes completed humming tool results but leaves feedback controls in the UI language', () => {
+it('keeps humming analysis fixed field names and feedback controls in uiLanguage while keeping user/assistant text intact', () => {
   env.ui = 'en';
   render(undefined, [
-    { ...user, replyLanguage: 'zh', humming: hummingAttachment() },
-    { id: 'a', role: 'assistant', content: '已完成', timestamp: 5 },
+    { ...user, content: '帮我把这段哼唱编出来', humming: hummingAttachment() },
+    { id: 'a', role: 'assistant', content: '已按你的哼唱写出主旋律。', timestamp: 5 },
   ]);
-  expect(node.querySelector('[data-humming-analysis]')?.textContent).toContain('已识别音高、音符长短和停顿');
-  expect(node.querySelector('[data-humming-analysis]')?.textContent).toContain('估计速度');
+  expect(node.querySelector('[data-humming-analysis]')?.textContent).toContain(t('hummingWaveformReadComplete', 'en'));
+  expect(node.querySelector('[data-humming-analysis]')?.textContent).toContain(t('hummingReportTempo', 'en'));
+  expect(node.textContent).toContain('已按你的哼唱写出主旋律。');
   expect(node.querySelector('button[title="Retry"]')).not.toBeNull();
 });
 
-it('localizes archived composition reasoning per turn and preserves the UI fallback on old records', () => {
-  const messages = ['en', undefined].flatMap((replyLanguage, index): ChatMessage[] => [
-    { ...user, id: 'user' + index, replyLanguage },
-    { id: 'idea' + index, role: 'progress', progressKind: 'reasoning', content: 'Idea', timestamp: 2 },
-    { id: 'tool' + index, role: 'progress', progressKind: 'tool_call', toolName: 'setCode', content: 'Edit', timestamp: 3 },
-    { id: 'answer' + index, role: 'assistant', content: 'OK', timestamp: 4 },
-  ]);
+it('renders archived composition reasoning headers in uiLanguage', () => {
+  env.ui = 'zh';
+  const messages: ChatMessage[] = [
+    { ...user, id: 'user0' },
+    { id: 'idea0', role: 'progress', progressKind: 'reasoning', content: 'Idea in English', timestamp: 2 },
+    { id: 'tool0', role: 'progress', progressKind: 'tool_call', toolName: 'setCode', content: 'Edit', timestamp: 3 },
+    { id: 'answer0', role: 'assistant', content: 'OK', timestamp: 4 },
+  ];
   act(() => root.render(<ArchivedConversationView messages={messages}
     onSelectCode={vi.fn()} onPlayCode={vi.fn()} onStopCode={vi.fn()} playingCodeMessageId={null} selectedCodeMessageId={null} />));
   expect(Array.from(node.querySelectorAll('[data-reasoning-header]'), entry => entry.textContent))
-    .toEqual(['Ideation process', '构思过程']);
+    .toEqual(['构思过程']);
 });
 
-it.each([false, true])('shows a resolved stage immediately while the first progress paragraph is delayed (mobile: %s)', mobile => {
+it.each([false, true])('shows static stage updates immediately without prose batching delay (mobile: %s)', mobile => {
   vi.useFakeTimers();
   env.mobile = mobile;
   env.ui = 'en';
-  render({ turnId: 'next', replyLanguage: null, stage: 'routing' });
-  expect(status()).toBe('…');
-  act(() => vi.advanceTimersByTime(1738));
-  render({ turnId: 'next', replyLanguage: 'zh', stage: 'structure', reply: '第一段\n\n' }, [{ ...user, replyLanguage: 'zh' }]);
-  expect(status()).toBe('正在构思…');
+  render({ turnId: 'next', stage: 'submitting' });
+  expect(status()).toBe('Sending…');
+  render({ turnId: 'next', stage: 'structure', reply: '第一段\n\n' }, [user]);
+  expect(node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent)
+    .toBe('Thinking…');
   expect(node.querySelector('[data-live-router-reply]')).toBeNull();
   act(() => vi.advanceTimersByTime(400));
   expect(node.querySelector('[data-live-router-reply]')?.textContent).toContain('第一段');
 });
 
-it.each([false, true])('shows the current routing language before decision, never the old turn or a guessed phase (mobile: %s)', mobile => {
-  vi.useFakeTimers();
-  env.mobile = mobile;
-  const active = () => node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent;
-  render({ turnId: 'old', replyLanguage: 'zh', stage: 'composition' });
-  render({ turnId: 'retry', replyLanguage: null, stage: 'routing' });
-  act(() => vi.advanceTimersByTime(250));
-  render({ turnId: 'retry', replyLanguage: 'en', stage: 'routing' });
-  expect(status()).toBe(t('routerStageRouting', 'en'));
-  expect(node.querySelector('[data-agent-stage-animation="understanding"]')).not.toBeNull();
-  act(() => vi.advanceTimersByTime(1488));
-  render({ turnId: 'retry', replyLanguage: 'en', stage: 'structure' });
-  expect(active()).toBe('Thinking…');
-  expect(node.querySelector('[data-agent-stage-animation="planning"]')).not.toBeNull();
-  act(() => vi.advanceTimersByTime(18_040));
-  expect(status()).toBe('Thinking…');
-  render({ turnId: 'retry', replyLanguage: 'en', stage: 'search' });
-  expect(active()).toBe('Searching for sounds…');
+it.each([false, true])('re-renders static notices live when uiLanguage switches while keeping AI prose unchanged (archive: %s)', archive => {
+  const turns: Array<Omit<ChatMessage, 'role' | 'timestamp'>> = [
+    { id: 'a-stop', content: 'Interrupted', systemNotice: 'interrupted' },
+    { id: 'a-err', content: '网络发生错误，请重试', systemNotice: 'agentResponseFailed' },
+    { id: 'a-saved', content: '已保存音乐修改\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved', playbackFailedNotice: true },
+    { id: 'a-created', content: 'New composition saved.', systemNotice: 'agentRouterCreated' },
+    { id: 'a-nochange', content: '本轮没有产生新的作品改动。', systemNotice: 'agentRouterNoChange' },
+    { id: 'a-failed', content: '本轮未能完成改动，已保留当前版本。', systemNotice: 'agentRouterExecutionFailed' },
+    { id: 'a-stale', content: '作品在处理期间已更新，请基于当前版本重试。', systemNotice: 'agentRevisionStale' },
+    { id: 'a-recovered', content: '上次处理已中断，你可以重试。', systemNotice: 'agentTurnRecovered' },
+    { id: 'a-codex-turn', content: '本轮已中断，结果待核对。', systemNotice: 'codexTurnUnconfirmed' },
+    { id: 'a-codex-save', content: '已采用修订，保存状态待核对。', systemNotice: 'codexSaveUnconfirmed' },
+    { id: 'a-codex-playback', content: '修订已保存，播放状态待核对。', systemNotice: 'codexPlaybackUnconfirmed' },
+    { id: 'a-codex-candidate', content: '候选已确认，未核实本机保存和播放结果。', systemNotice: 'codexCandidateUnconfirmed' },
+    { id: 'a-synth-playback-failed', content: '已调低鼓声。\n\n修改已保存，播放失败。', playbackFailedNotice: true },
+    { id: 'a-quoted-prose', content: '这是原文：\n\n修改已保存，播放失败。' },
+    { id: 'a-prose', content: '已为你保留温和的电钢琴铺底。' },
+  ];
+  const messages: ChatMessage[] = turns.flatMap((reply, index): ChatMessage[] => [
+    { ...user, id: 'u-' + index, content: 'turn ' + index, timestamp: index * 2 + 1 },
+    { ...reply, role: 'assistant', timestamp: index * 2 + 2 },
+  ]);
+  const renderView = () => {
+    if (archive) {
+      act(() => root.render(<ArchivedConversationView messages={messages}
+        onSelectCode={vi.fn()} onPlayCode={vi.fn()} onStopCode={vi.fn()} playingCodeMessageId={null} selectedCodeMessageId={null} />));
+    } else {
+      render(undefined, messages);
+    }
+  };
+
+  env.ui = 'zh';
+  renderView();
+  expect(node.textContent).toContain('已中断');
+  expect(node.textContent).not.toContain('Interrupted');
+  expect(node.textContent).toContain('网络发生错误，请重试');
+  expect(node.textContent).toContain('已保存音乐修改');
+  expect(node.textContent).toContain('修改已保存，播放失败。');
+  expect(node.textContent).toContain('已保存新作品。');
+  expect(node.textContent).toContain('本轮没有产生新的作品改动。');
+  expect(node.textContent).toContain('本轮未能完成改动，已保留当前版本。');
+  expect(node.textContent).toContain('作品在处理期间已更新，请基于当前版本重试。');
+  expect(node.textContent).toContain('上次处理已中断，你可以重试。');
+  expect(node.textContent).toContain('本轮已中断，结果待核对。');
+  expect(node.textContent).toContain('已采用修订，保存状态待核对。');
+  expect(node.textContent).toContain('修订已保存，播放状态待核对。');
+  expect(node.textContent).toContain('候选已确认，未核实本机保存和播放结果。');
+  expect(node.textContent).toContain('已调低鼓声。');
+  expect(node.textContent).toContain('这是原文：');
+  expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
+
+  env.ui = 'en';
+  renderView();
+  expect(node.textContent).toContain('Interrupted');
+  expect(node.textContent).not.toContain('已中断');
+  expect(node.textContent).toContain('A network error occurred. Please retry');
+  expect(node.textContent).not.toContain('网络发生错误，请重试');
+  expect(node.textContent).toContain('Music revision saved');
+  expect(node.textContent).toContain('Changes saved. Playback failed.');
+  expect(node.textContent).toContain('New composition saved.');
+  expect(node.textContent).toContain('This turn produced no changes to the composition.');
+  expect(node.textContent).toContain('The edit could not be completed. Your current version is preserved.');
+  expect(node.textContent).toContain('The composition changed during this turn. Retry from the current version.');
+  expect(node.textContent).toContain('The last turn was interrupted. You can retry it.');
+  expect(node.textContent).toContain('The turn was interrupted. Its result is unconfirmed.');
+  expect(node.textContent).toContain('Revision applied. Save status is unconfirmed.');
+  expect(node.textContent).toContain('Revision saved. Playback is unconfirmed.');
+  expect(node.textContent).toContain('Candidate accepted. Local save and playback are unconfirmed.');
+  // Real playback-failed notice on synthesized prose switches while prose stays original.
+  expect(node.textContent).toContain('已调低鼓声。');
+  // Unmarked normal AI prose quoting the exact phrase must NEVER be rewritten.
+  const quotedText = Array.from(node.querySelectorAll('[data-message-id="a-quoted-prose"], [data-favorites-turn="a-quoted-prose"]'))
+    .map(el => el.textContent)
+    .join('');
+  expect(quotedText).toContain('这是原文：');
+  expect(quotedText).toContain('修改已保存，播放失败。');
+  expect(quotedText).not.toContain('Changes saved. Playback failed.');
+  // AI-generated prose stays untouched in its original language.
+  expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
+});
+
+it('renders Codex stages (scoring, adjusting, mixing, preview) and initial submitting/preparing in uiLanguage without ellipsis lock', () => {
+  const cases = [
+    ['submitting', '正在提交…', 'Sending…'],
+    ['preparing', '正在准备附件…', 'Preparing attachments…'],
+    ['routing', '正在理解…', 'Figuring out what you need…'],
+    ['scoring', '正在编排…', 'Arranging…'],
+    ['adjusting', '正在编排…', 'Arranging…'],
+    ['mixing', '正在编排…', 'Arranging…'],
+    ['preview', '正在试听…', 'Listening…'],
+  ] as const;
+
+  const activeStatus = () => node.querySelector('[data-live-reply-heading] .soft-blur-layer:not([aria-hidden])')?.textContent?.trim();
+
+  for (const [stage, zhLabel, enLabel] of cases) {
+    env.ui = 'zh';
+    render({ turnId: `codex-zh-${stage}`, stage });
+    expect(activeStatus()).toBe(zhLabel);
+    expect(activeStatus()).not.toBe('…');
+
+    env.ui = 'en';
+    render({ turnId: `codex-en-${stage}`, stage });
+    expect(activeStatus()).toBe(enLabel);
+    expect(activeStatus()).not.toBe('…');
+  }
 });

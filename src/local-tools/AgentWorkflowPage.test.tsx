@@ -61,7 +61,7 @@ async function send(value: string, img = false) {
 }
 beforeEach(async () => {
   changeImageOwner('owner');
-  run.mockReset().mockResolvedValue({ kind: 'reply', route: 'reply', text: 'OK', replyLanguage: 'en' });
+  run.mockReset().mockResolvedValue({ kind: 'reply', route: 'reply', text: 'OK' });
   vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   el = document.createElement('div');
@@ -115,36 +115,31 @@ it('consumes the submitted image even for a clarification', async () => {
   expect(attached()).toBe(false);
 });
 
-it('resets the live language for each attempt and stores it on the right user message', async () => {
+it('sets first-frame live stage immediately for text and attachments and clears live progress on finish', async () => {
   let request!: ConversationRequest;
   let finish!: () => void;
-  for (const [index, language] of ['en', 'zh'].entries()) {
+  for (const [index, withImage] of [false, true].entries()) {
     run.mockImplementationOnce((input: ConversationRequest) => {
       request = input;
-      input.onProgress?.({ kind: 'router_stage', stage: 'routing' });
       return new Promise(resolve => {
-        finish = () => resolve({ kind: 'reply', route: 'reply', text: language, replyLanguage: language });
+        finish = () => resolve({ kind: 'reply', route: 'reply', text: index === 0 ? 'English reply' : '中文回复' });
       });
     });
-    await send('same');
-    expect(conversation.liveRouterProgress).toMatchObject({ replyLanguage: null, stage: 'routing' });
-    const previous = run.mock.calls[0][0];
-    if (index) act(() => {
-      previous.onReplyLanguage('ja');
-      previous.onLanguagePreview('ja');
+    await send(withImage ? '看图写曲' : 'same', withImage);
+    expect(conversation.liveRouterProgress).toMatchObject({
+      turnId: request.ref.turnId,
+      stage: withImage ? 'preparing' : 'submitting',
     });
-    expect(conversation.liveRouterProgress?.replyLanguage).toBeNull();
-    act(() => request.onLanguagePreview?.(language));
-    expect(conversation.liveRouterProgress).toMatchObject({ replyLanguage: language, stage: 'routing' });
-    expect(conversation.messages.at(-1)?.replyLanguage).toBeUndefined();
+    expect('replyLanguage' in (conversation.liveRouterProgress ?? {})).toBe(false);
     act(() => {
-      request.onReplyLanguage?.(language);
-      request.onLanguagePreview?.(null);
+      request.onProgress?.({ kind: 'router_stage', stage: 'routing' });
+    });
+    expect(conversation.liveRouterProgress).toMatchObject({ turnId: request.ref.turnId, stage: 'routing' });
+    act(() => {
       request.onProgress?.({ kind: 'router_stage', stage: 'search' });
     });
-    expect(conversation.liveRouterProgress).toMatchObject({ replyLanguage: language, stage: 'search' });
+    expect(conversation.liveRouterProgress).toMatchObject({ turnId: request.ref.turnId, stage: 'search' });
     await act(async () => finish());
     expect(conversation.liveRouterProgress).toBeUndefined();
   }
-  expect(conversation.messages.filter(m => m.role === 'user').map(m => m.replyLanguage)).toEqual(['en', 'zh']);
 });

@@ -84,6 +84,8 @@ function Overlay({ children }: { children: ReactNode }) {
 const drawingPath = 'M3.8 12 C5.2 9.9 8 7.1 8.7 8.5 C10.1 9.9 7.3 14.8 8.7 15.5 C10.1 16.2 12.2 14.1 13.6 12.7';
 
 const stageAnimation = {
+  submitting: 'thinking',
+  preparing: 'thinking',
   routing: 'understanding',
   web: 'globe',
   webpage: 'globe',
