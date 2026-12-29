@@ -375,7 +375,7 @@ export async function answerWithSessionResult(
     signal?.throwIfAborted();
     if (deadline.aborted) throw new Error('Router answer timed out');
     streamFilter?.flush();
-    const text = stripLegacyReplyLanguageHeader(response.content?.trim() ?? '').trim();
+    const text = stripLegacyReplyLanguageHeader(response.content ?? '').trim();
     if (!text || response.toolCalls.length) throw new InvalidRouterResponse('Expected a final answer');
     return text;
   } catch (error) {

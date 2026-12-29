@@ -1,161 +1,321 @@
-// Pure, idempotent projection and streaming filter for cleaning up legacy or
-// abnormal assistant text that starts with standalone `replyLanguage: <tag>`
-// protocol lines. Never mutates stored records and never touches normal prose.
-const LEADING_WHITESPACE = /^[ \t\r\n]+/;
-
-const LEADING_REPLY_LANGUAGE_LINE =
-  /^[ \t]*replyLanguage[ \t]*[:：][ \t]*[a-z]{2,3}(?:-[a-z0-9]{2,8})*[ \t]*(?:\r?\n|$)/i;
-
-const LEADING_REPLY_LANGUAGE_LINE_WITH_NEWLINE =
-  /^[ \t]*replyLanguage[ \t]*[:：][ \t]*[a-z]{2,3}(?:-[a-z0-9]{2,8})*[ \t]*\r?\n/i;
-
-const LEADING_BLANK_LINE = /^[ \t]*\r?\n/;
+// Pure, idempotent projection and char-by-char DFA streaming filter for
+// cleaning up legacy or abnormal assistant text that starts with standalone
+// `replyLanguage: <tag>` protocol lines. Never mutates stored records and never
+// touches normal prose.
 const REPLY_LANGUAGE_KEY = 'replylanguage';
-const STREAM_PREFIX_LIMIT = 96;
-const MAX_LEADING_WHITESPACE = 8192;
+const MAX_WS_RUNS = 128;
+const MAX_TAG_LENGTH = 32;
 
-function stripLeadingBlankLines(text: string): string {
-  let current = text;
-  while (LEADING_BLANK_LINE.test(current)) {
-    current = current.replace(LEADING_BLANK_LINE, '');
-  }
-  return current;
+interface WhitespaceRun {
+  ch: string;
+  count: number;
 }
 
-export function stripLegacyReplyLanguageHeader(text: string): string {
-  let current = text;
-  let matched = false;
-  while (true) {
-    const candidate = current.replace(LEADING_WHITESPACE, '');
-    const match = LEADING_REPLY_LANGUAGE_LINE.exec(candidate);
-    if (!match) break;
-    matched = true;
-    current = stripLeadingBlankLines(candidate.slice(match[0].length));
-  }
-  return matched ? current : text;
+type FilterState =
+  | 'leading_ws'
+  | 'key'
+  | 'before_colon'
+  | 'after_colon'
+  | 'tag'
+  | 'after_tag_ws'
+  | 'after_cr'
+  | 'passthrough';
+
+function isLeadingWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
 }
 
-/**
- * Returns true only while `buffer` (starting at a non-whitespace character and
- * containing no `\n` yet) can still grow into a standalone `replyLanguage: <tag>\r?\n`
- * line. Any normal opening character (e.g. Chinese text or "Try...") returns
- * false immediately so callers pass it through with zero latency.
- */
-function canBeLeadingHeaderPrefix(buffer: string): boolean {
-  if (!buffer) return true;
-  if (buffer.length <= REPLY_LANGUAGE_KEY.length) {
-    return REPLY_LANGUAGE_KEY.startsWith(buffer.toLowerCase());
+function isHorizontalWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+function isAsciiLetter(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiAlphaNum(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function matchesAsciiLower(ch: string, expectedLower: string): boolean {
+  const code = ch.charCodeAt(0);
+  const lower = code >= 65 && code <= 90 ? code + 32 : code;
+  return lower === expectedLower.charCodeAt(0);
+}
+
+function wouldOverflowRuns(runs: WhitespaceRun[], ch: string): boolean {
+  if (runs.length < MAX_WS_RUNS) return false;
+  return runs[runs.length - 1].ch !== ch;
+}
+
+function appendRun(runs: WhitespaceRun[], ch: string): void {
+  const last = runs[runs.length - 1];
+  if (last && last.ch === ch) {
+    last.count += 1;
+  } else {
+    runs.push({ ch, count: 1 });
   }
-  if (buffer.slice(0, REPLY_LANGUAGE_KEY.length).toLowerCase() !== REPLY_LANGUAGE_KEY) {
+}
+
+function materializeRuns(runs: WhitespaceRun[]): string {
+  let out = '';
+  for (let i = 0; i < runs.length; i++) {
+    out += runs[i].ch.repeat(runs[i].count);
+  }
+  return out;
+}
+
+function isBlankLinePrefix(runs: WhitespaceRun[]): boolean {
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (run.ch === ' ' || run.ch === '\t') continue;
+    if (run.ch === '\r' && run.count === 1 && i === runs.length - 1) return true;
     return false;
   }
-  let afterKey = buffer.slice(REPLY_LANGUAGE_KEY.length).replace(/^[ \t]+/, '');
-  if (!afterKey) return true;
-  if (afterKey[0] !== ':' && afterKey[0] !== '：') return false;
-  afterKey = afterKey.slice(1).replace(/^[ \t]+/, '');
-  if (!afterKey) return true;
-  // Partial or complete BCP 47-like tag (e.g. "e", "zh", "zh-", "zh-CN", "en-US  \r").
-  return /^[a-z]{1,3}$/i.test(afterKey)
-    || /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*-?$/i.test(afterKey)
-    || /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*[ \t]*\r?$/i.test(afterKey);
+  return true;
 }
 
 /**
- * Streaming gate that suppresses leading standalone `replyLanguage: <tag>`
- * protocol lines (even after leading newlines or spaces) across arbitrary chunk
- * splits without delaying normal prose.
+ * Chunk-split-invariant, char-by-char DFA streaming gate with bounded RLE
+ * whitespace buffering. Suppresses leading standalone `replyLanguage: <tag>`
+ * protocol lines across arbitrary chunk splits without delaying normal prose.
  */
 export function createReplyLanguageHeaderFilter(onDelta: (delta: string) => void) {
-  let mode: 'leading_whitespace' | 'header_candidate' | 'passthrough' = 'leading_whitespace';
-  let leadingWhitespace = '';
-  let buffer = '';
+  let state: FilterState = 'leading_ws';
   let strippedAny = false;
+  let leadingWs: WhitespaceRun[] = [];
+  let keyText = '';
+  let beforeColonWs: WhitespaceRun[] = [];
+  let colonChar = '';
+  let afterColonWs: WhitespaceRun[] = [];
+  let tagText = '';
+  let inSubtag = false;
+  let segmentLen = 0;
+  let afterTagWs: WhitespaceRun[] = [];
+  let sawCr = false;
 
-  const emitPassthrough = (text: string) => {
-    mode = 'passthrough';
-    leadingWhitespace = '';
-    buffer = '';
-    if (text) onDelta(text);
+  const resetHeaderBuffers = () => {
+    leadingWs = [];
+    keyText = '';
+    beforeColonWs = [];
+    colonChar = '';
+    afterColonWs = [];
+    tagText = '';
+    inSubtag = false;
+    segmentLen = 0;
+    afterTagWs = [];
+    sawCr = false;
   };
 
-  const pendingPrefix = () => (strippedAny ? stripLeadingBlankLines(leadingWhitespace) : leadingWhitespace);
+  const isTagComplete = (): boolean => (
+    inSubtag
+      ? segmentLen >= 2 && segmentLen <= 8
+      : segmentLen >= 2 && segmentLen <= 3
+  );
 
-  const processCandidate = () => {
-    while (mode === 'header_candidate') {
-      if (!buffer) {
-        mode = 'leading_whitespace';
-        return;
-      }
+  const materializePending = (): string => (
+    materializeRuns(leadingWs)
+    + keyText
+    + materializeRuns(beforeColonWs)
+    + colonChar
+    + materializeRuns(afterColonWs)
+    + tagText
+    + materializeRuns(afterTagWs)
+    + (sawCr ? '\r' : '')
+  );
 
-      const completeLine = LEADING_REPLY_LANGUAGE_LINE_WITH_NEWLINE.exec(buffer);
-      if (completeLine) {
-        strippedAny = true;
-        leadingWhitespace = '';
-        const rest = buffer.slice(completeLine[0].length);
-        buffer = '';
-        mode = 'leading_whitespace';
-        if (rest) feedLeadingWhitespace(rest);
-        return;
-      }
-
-      if (
-        buffer.includes('\n')
-        || buffer.length > STREAM_PREFIX_LIMIT
-        || !canBeLeadingHeaderPrefix(buffer)
-      ) {
-        emitPassthrough(pendingPrefix() + buffer);
-        return;
-      }
-
-      return;
-    }
+  const failToPassthrough = (): string => {
+    const pending = materializePending();
+    resetHeaderBuffers();
+    state = 'passthrough';
+    return pending;
   };
 
-  const feedLeadingWhitespace = (chunk: string) => {
-    const firstNonWs = chunk.search(/\S/);
-    if (firstNonWs === -1) {
-      if (leadingWhitespace.length + chunk.length > MAX_LEADING_WHITESPACE) {
-        emitPassthrough(pendingPrefix() + chunk);
-        return;
+  const acceptHeaderLine = (): null => {
+    strippedAny = true;
+    resetHeaderBuffers();
+    state = 'leading_ws';
+    return null;
+  };
+
+  // Advances by one character. Returns `null` while still inside the header
+  // gate, or the buffered prefix preceding `ch` when switching to passthrough.
+  const step = (ch: string): string | null => {
+    switch (state) {
+      case 'leading_ws': {
+        if (isLeadingWhitespace(ch)) {
+          if (strippedAny && ch === '\n' && isBlankLinePrefix(leadingWs)) {
+            leadingWs = [];
+            return null;
+          }
+          if (wouldOverflowRuns(leadingWs, ch)) {
+            return failToPassthrough();
+          }
+          appendRun(leadingWs, ch);
+          return null;
+        }
+        if (ch === 'r' || ch === 'R') {
+          keyText = ch;
+          state = 'key';
+          return null;
+        }
+        return failToPassthrough();
       }
-      leadingWhitespace += chunk;
-      return;
+
+      case 'key': {
+        if (matchesAsciiLower(ch, REPLY_LANGUAGE_KEY[keyText.length])) {
+          keyText += ch;
+          if (keyText.length === REPLY_LANGUAGE_KEY.length) {
+            state = 'before_colon';
+          }
+          return null;
+        }
+        return failToPassthrough();
+      }
+
+      case 'before_colon': {
+        if (isHorizontalWhitespace(ch)) {
+          if (wouldOverflowRuns(beforeColonWs, ch)) {
+            return failToPassthrough();
+          }
+          appendRun(beforeColonWs, ch);
+          return null;
+        }
+        if (ch === ':' || ch === '：') {
+          colonChar = ch;
+          state = 'after_colon';
+          return null;
+        }
+        return failToPassthrough();
+      }
+
+      case 'after_colon': {
+        if (isHorizontalWhitespace(ch)) {
+          if (wouldOverflowRuns(afterColonWs, ch)) {
+            return failToPassthrough();
+          }
+          appendRun(afterColonWs, ch);
+          return null;
+        }
+        if (isAsciiLetter(ch)) {
+          tagText = ch;
+          inSubtag = false;
+          segmentLen = 1;
+          state = 'tag';
+          return null;
+        }
+        return failToPassthrough();
+      }
+
+      case 'tag': {
+        if (!inSubtag) {
+          if (isAsciiLetter(ch) && segmentLen < 3 && tagText.length < MAX_TAG_LENGTH) {
+            tagText += ch;
+            segmentLen += 1;
+            return null;
+          }
+        } else if (isAsciiAlphaNum(ch) && segmentLen < 8 && tagText.length < MAX_TAG_LENGTH) {
+          tagText += ch;
+          segmentLen += 1;
+          return null;
+        }
+
+        if (ch === '-' && isTagComplete() && tagText.length < MAX_TAG_LENGTH) {
+          tagText += '-';
+          inSubtag = true;
+          segmentLen = 0;
+          return null;
+        }
+        if (isTagComplete()) {
+          if (isHorizontalWhitespace(ch)) {
+            appendRun(afterTagWs, ch);
+            state = 'after_tag_ws';
+            return null;
+          }
+          if (ch === '\r') {
+            sawCr = true;
+            state = 'after_cr';
+            return null;
+          }
+          if (ch === '\n') {
+            return acceptHeaderLine();
+          }
+        }
+        return failToPassthrough();
+      }
+
+      case 'after_tag_ws': {
+        if (isHorizontalWhitespace(ch)) {
+          if (wouldOverflowRuns(afterTagWs, ch)) {
+            return failToPassthrough();
+          }
+          appendRun(afterTagWs, ch);
+          return null;
+        }
+        if (ch === '\r') {
+          sawCr = true;
+          state = 'after_cr';
+          return null;
+        }
+        if (ch === '\n') {
+          return acceptHeaderLine();
+        }
+        return failToPassthrough();
+      }
+
+      case 'after_cr': {
+        if (ch === '\n') {
+          return acceptHeaderLine();
+        }
+        return failToPassthrough();
+      }
+
+      case 'passthrough':
+        return '';
     }
-    if (firstNonWs > 0) {
-      leadingWhitespace += chunk.slice(0, firstNonWs);
-    }
-    buffer = chunk.slice(firstNonWs);
-    mode = 'header_candidate';
-    processCandidate();
   };
 
   return {
     push(delta: string) {
       if (!delta) return;
-      if (mode === 'passthrough') {
+      if (state === 'passthrough') {
         onDelta(delta);
         return;
       }
-      if (mode === 'leading_whitespace') {
-        feedLeadingWhitespace(delta);
-        return;
+      for (let i = 0; i < delta.length; i++) {
+        const flushedBefore = step(delta[i]);
+        if (flushedBefore !== null) {
+          const tail = i === 0 ? delta : delta.slice(i);
+          const output = flushedBefore ? flushedBefore + tail : tail;
+          if (output) onDelta(output);
+          return;
+        }
       }
-      buffer += delta;
-      processCandidate();
     },
     flush() {
-      if (mode === 'passthrough') return;
-      const combined = leadingWhitespace + buffer;
-      leadingWhitespace = '';
-      buffer = '';
-      mode = 'passthrough';
-      if (!combined) return;
-      const cleaned = strippedAny
-        ? stripLeadingBlankLines(stripLegacyReplyLanguageHeader(combined))
-        : stripLegacyReplyLanguageHeader(combined);
-      if (cleaned) onDelta(cleaned);
+      if (state === 'passthrough') return;
+      if ((state === 'tag' && isTagComplete()) || state === 'after_tag_ws') {
+        resetHeaderBuffers();
+        state = 'passthrough';
+        return;
+      }
+      const pending = failToPassthrough();
+      if (pending) onDelta(pending);
     },
   };
+}
+
+export function stripLegacyReplyLanguageHeader(text: string): string {
+  if (!text) return text;
+  let result = '';
+  const filter = createReplyLanguageHeaderFilter((delta) => {
+    result = result ? result + delta : delta;
+  });
+  filter.push(text);
+  filter.flush();
+  return result;
 }
 
 export function sanitizeLegacyMessage<T extends { role: string; content: string }>(message: T): T {

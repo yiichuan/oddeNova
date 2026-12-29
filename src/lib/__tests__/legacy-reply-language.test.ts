@@ -30,6 +30,9 @@ describe('stripLegacyReplyLanguageHeader', () => {
     ['case-insensitive header', 'REPLYLANGUAGE: fr-CA\nBonjour', 'Bonjour'],
     ['leading newline before header', '\nreplyLanguage: en\nHi', 'Hi'],
     ['leading 97 spaces before header', ' '.repeat(97) + 'replyLanguage: en\nHi', 'Hi'],
+    ['leading 8193 spaces before header', ' '.repeat(8193) + 'replyLanguage: en\nHi', 'Hi'],
+    ['97-char header line with 80 trailing spaces', 'replyLanguage: en' + ' '.repeat(80) + '\nHi', 'Hi'],
+    ['header-only EOF with 80 trailing spaces', 'replyLanguage: en' + ' '.repeat(80), ''],
   ])('strips %s idempotently', (_name, input, expected) => {
     const once = stripLegacyReplyLanguageHeader(input);
     expect(once).toBe(expected);
@@ -61,8 +64,16 @@ describe('stripLegacyReplyLanguageHeader', () => {
 });
 
 describe('createReplyLanguageHeaderFilter', () => {
+  const runChunks = (chunks: string[]): string => {
+    const emitted: string[] = [];
+    const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+    for (const chunk of chunks) filter.push(chunk);
+    filter.flush();
+    return emitted.join('');
+  };
+
   it('passes normal opening chunks through immediately with zero buffering delay', () => {
-    for (const firstChunk of ['Try dawn or sunset.', '你好，先听一段钢琴。', 'Rhythm feels tight.']) {
+    for (const firstChunk of ['T', 'Hi', '烟', 'Try dawn or sunset.', '你好，先听一段钢琴。', 'Rhythm feels tight.']) {
       const emitted: string[] = [];
       const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
       filter.push(firstChunk);
@@ -148,6 +159,63 @@ describe('createReplyLanguageHeaderFilter', () => {
     eofFilter.push('replyLanguage: en');
     eofFilter.flush();
     expect(headerOnlyAfterWs).toEqual([]);
+  });
+
+  it('handles 8193 leading spaces and 97-char trailing-space header lines identically across single, boundary, and 1-char splits', () => {
+    const leading8193 = ' '.repeat(8193) + 'replyLanguage: en\nHi';
+    expect(stripLegacyReplyLanguageHeader(leading8193)).toBe('Hi');
+    expect(runChunks([leading8193])).toBe('Hi');
+    expect(runChunks([' '.repeat(8193), 'replyLanguage: en\n', 'Hi'])).toBe('Hi');
+    expect(runChunks([...leading8193])).toBe('Hi');
+
+    const trailing80 = 'replyLanguage: en' + ' '.repeat(80) + '\nHi';
+    expect(stripLegacyReplyLanguageHeader(trailing80)).toBe('Hi');
+    expect(runChunks([trailing80])).toBe('Hi');
+    expect(runChunks(['replyLanguage: en' + ' '.repeat(80), '\nHi'])).toBe('Hi');
+    expect(runChunks([...trailing80])).toBe('Hi');
+
+    // Alternating whitespace that exceeds the RLE run limit still matches single-chunk stripping identically.
+    const alternatingOverflow = ' \t'.repeat(140) + 'replyLanguage: en\nHi';
+    const expectedOverflow = stripLegacyReplyLanguageHeader(alternatingOverflow);
+    expect(runChunks([' \t'.repeat(140), 'replyLanguage: en\n', 'Hi'])).toBe(expectedOverflow);
+    expect(runChunks([...alternatingOverflow])).toBe(expectedOverflow);
+  });
+
+  it('is chunk-split invariant across all 1-cut, 2-cut, and 1-char splits for representative inputs', () => {
+    const cases: Array<[string, string]> = [
+      ['replyLanguage: en\nHi', 'Hi'],
+      ['replyLanguage: zh\r\n\r\nreplyLanguage：en-US\n  Hi', '  Hi'],
+      ['\n  replyLanguage  :  zh-Hant-TW   \nHi', 'Hi'],
+      ['replyLanguage: en' + ' '.repeat(24) + '\r\nHi', 'Hi'],
+      ['replyLanguage：ja\n烟雨江南', '烟雨江南'],
+      ['replyLanguage: ', 'replyLanguage: '],
+      ['replyLanguage: en-1\nHi', 'replyLanguage: en-1\nHi'],
+      ['replyLanguage: en extra\nHi', 'replyLanguage: en extra\nHi'],
+      ['replyLanguage: en\r', 'replyLanguage: en\r'],
+      ['replyLanguage: en\rHi', 'replyLanguage: en\rHi'],
+      ['\n  Hi there', '\n  Hi there'],
+      ['Hello\nreplyLanguage: en\nWorld', 'Hello\nreplyLanguage: en\nWorld'],
+      ['  replyLanguage: en   ', ''],
+      ['replyLanguage: en\n\n', ''],
+      ['replyLanguage: en\n   replyLanguage: ', '   replyLanguage: '],
+    ];
+
+    for (const [input, expected] of cases) {
+      expect(stripLegacyReplyLanguageHeader(input)).toBe(expected);
+      expect(runChunks([...input])).toBe(expected);
+
+      // Every 1-cut split.
+      for (let i = 1; i < input.length; i++) {
+        expect(runChunks([input.slice(0, i), input.slice(i)])).toBe(expected);
+      }
+
+      // Every 2-cut split.
+      for (let i = 1; i < input.length - 1; i++) {
+        for (let j = i + 1; j < input.length; j++) {
+          expect(runChunks([input.slice(0, i), input.slice(i, j), input.slice(j)])).toBe(expected);
+        }
+      }
+    }
   });
 });
 

@@ -105,6 +105,19 @@ describe('Router prompt language', () => {
       .resolves.toBe('Hello!');
     expect(doubleStreamed).toEqual(['Hello!']);
 
+    for (const firstChunk of ['T', 'Hi', '烟']) {
+      const immediateStreamed: string[] = [];
+      const immediateLlm: LLMCaller = {
+        async chatWithTools(_messages, _tools, onText) {
+          onText?.(firstChunk);
+          expect(immediateStreamed).toEqual([firstChunk]);
+          return { content: firstChunk, toolCalls: [] };
+        },
+      };
+      await expect(answerWithSessionResult(immediateLlm, [], 'hi', {}, undefined, undefined, delta => immediateStreamed.push(delta)))
+        .resolves.toBe(firstChunk);
+    }
+
     const normalStreamed: string[] = [];
     const normalLlm: LLMCaller = {
       async chatWithTools(_messages, _tools, onText) {
@@ -120,6 +133,8 @@ describe('Router prompt language', () => {
     for (const leadingChunks of [
       ['\n', 'replyLanguage: en\n', 'Hi'],
       [' '.repeat(97), 'replyLanguage: en\n', 'Hi'],
+      [' '.repeat(8193), 'replyLanguage: en\n', 'Hi'],
+      ['replyLanguage: en' + ' '.repeat(80), '\nHi'],
     ]) {
       const wsStreamed: string[] = [];
       const wsLlm: LLMCaller = {
