@@ -191,3 +191,107 @@ it('merges same-wave overlapping refusals and stops drive on 2nd independent vio
     expect(parsed.reply).toContain('作品');
   } finally { simulate = undefined; await router.drain(); }
 });
+
+it('requires reading the specifically requested image number (image #2 cannot be satisfied by reading image #1)', async () => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  const read = vi.fn(async (_tool: string, args: Record<string, unknown>) => ({
+    success: true,
+    text: `read images ${JSON.stringify(args.images)}`,
+  }));
+  const onDecisionFailure = vi.fn();
+  const imageTool = {
+    name: 'readImage',
+    parameters: {
+      type: 'object',
+      required: ['focus'],
+      properties: {
+        focus: { type: 'string' },
+        images: { type: 'array', items: { type: 'integer' } },
+      },
+    },
+  };
+  let turnCount = 0;
+  simulate = async call => {
+    turnCount++;
+    if (turnCount === 1) {
+      // First attempt reads ONLY image #1 even though user asked for 图2!
+      const res = await call({ ...page, tool: 'readImage', arguments: { focus: 'transcribe', images: [1] } });
+      expect(res.success).toBe(true);
+      return '完成1';
+    }
+    // Correction attempt reads image #2!
+    const res = await call({ ...page, tool: 'readImage', arguments: { focus: 'transcribe', images: [2] } });
+    expect(res.success).toBe(true);
+    return '完成2';
+  };
+  const input = JSON.stringify({
+    functions: [imageTool],
+    instructions: '本轮任务',
+    messages: [{
+      role: 'user',
+      content: JSON.stringify({
+        message: '请识谱图2',
+        session: {
+          images: [
+            { number: 1, from: 'this message', name: 'first.png' },
+            { number: 2, from: 'this message', name: 'second.png' },
+          ],
+        },
+      }),
+    }],
+  });
+  try {
+    const result = await router.wake(
+      { ...nativeWake, runId: 'target-img-2', input, read, onDecisionFailure },
+      AbortSignal.timeout(5000),
+      vi.fn(),
+      'dummy',
+    );
+    expect(turnCount).toBe(2);
+    expect(onDecisionFailure).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(result).reply).toBe('完成2');
+  } finally { simulate = undefined; await router.drain(); }
+});
+
+it('does not swallow the soft reminder when the 8th dynamic readWebPage fails; delivers it once on the 9th success', async () => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  let callIndex = 0;
+  const read = vi.fn(async () => {
+    callIndex++;
+    if (callIndex === 8) return { success: false, text: '本次读取失败，未取得资料。' };
+    return {
+      success: true,
+      text: JSON.stringify({ url: `https://example.org/p${callIndex}`, title: `Page ${callIndex}`, text: `Body ${callIndex}` }),
+    };
+  });
+  const responses: ToolResponse[] = [];
+  simulate = async call => {
+    for (let i = 1; i <= 9; i++) {
+      responses.push(await call({ ...page, tool: 'readWebPage', arguments: { url: `https://example.org/p${i}` } }));
+    }
+    return '总结完毕';
+  };
+  try {
+    const result = await router.wake(
+      { ...nativeWake, runId: 'soft-reminder-8th-fail', read },
+      AbortSignal.timeout(5000),
+      vi.fn(),
+      'dummy',
+    );
+    expect(JSON.parse(result).reply).toBe('总结完毕');
+    expect(responses).toHaveLength(9);
+    // Calls 1..7 have no reminder
+    for (let i = 0; i < 7; i++) {
+      expect(responses[i].success).toBe(true);
+      expect(responses[i].text).not.toContain('研究进度提醒');
+    }
+    // Call 8 failed and did NOT swallow the reminder
+    expect(responses[7].success).toBe(false);
+    expect(responses[7].text).not.toContain('研究进度提醒');
+    // Call 9 succeeded and carries the one-time reminder!
+    expect(responses[8].success).toBe(true);
+    expect(responses[8].text).toContain('研究进度提醒');
+    expect(responses.filter(r => r.text.includes('研究进度提醒'))).toHaveLength(1);
+  } finally { simulate = undefined; await router.drain(); }
+});

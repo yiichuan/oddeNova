@@ -103,7 +103,7 @@ describe('Direct research progress publishing & sanitized decision telemetry', (
     expect(directEntries[0].title).toContain('联网查找');
     expect(directEntries[1].sources).toEqual([{ url: 'https://example.com/1', title: '江南简谱 1' }]);
     expect(directEntries[2].title).toContain('未找到可用来源');
-    expect(directEntries[3].title).toContain('网页读取失败');
+    expect(directEntries[3].title).toContain('网页打开失败');
 
     // Release decision and blocked progress tail -> no duplicates, no post-terminal rows!
     decisionGate.resolve();
@@ -238,5 +238,64 @@ describe('Direct research progress publishing & sanitized decision telemetry', (
     expect(progressRows).toHaveLength(1);
     expect(progressRows[0].title).toBe('Searching the web for references');
     expect(progressRows[0].studio).toBeUndefined();
+  });
+
+  it.each(['zh', 'en'] as const)('gives open and find distinct visible copy and deduplicates identical display entries across grouping (%s)', async locale => {
+    const events: ProgressEvent[] = [];
+    const req = {
+      ref: { sessionId: `s-dedupe-${locale}`, messageId: `m-dedupe-${locale}`, turnId: `t-dedupe-${locale}` },
+      text: locale === 'zh' ? '查谱子' : 'Find score',
+      uiLanguage: locale,
+      current: { code: '' },
+      signal: new AbortController().signal,
+      onProgress: (e: ProgressEvent) => events.push(e),
+      nativeRouter: (phase: 'decision' | 'progress' | 'delivery') => ({
+        managesRouterRequest: true,
+        async chatWithTools() {
+          if (phase === 'decision') {
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'search', phase: 'started' }, 'router');
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'search', phase: 'started' }, 'router');
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'open', phase: 'started' }, 'router');
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'find', phase: 'started' }, 'router');
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'open', phase: 'failed' }, 'router');
+            req.codexResearch!.receive({ type: 'researchStatus', action: 'find', phase: 'failed' }, 'router');
+            return { content: 'done', toolCalls: [] };
+          }
+          return { content: 'done', toolCalls: [] };
+        },
+      }),
+    } as Parameters<typeof conductConversation>[0];
+    req.codexResearch = new CodexResearch(req, [], () => {}, true);
+
+    await conductConversation(req, {
+      demo: false,
+      voice: () => ({ name: 'v', block: '' }),
+      describeImages: vi.fn(),
+      readHummingTake: vi.fn(),
+      soundingEvents: vi.fn(),
+      findCandidateSound: vi.fn(),
+    });
+
+    const entries = events
+      .filter((e): e is Extract<ProgressEvent, { kind: 'router_progress' }> => e.kind === 'router_progress')
+      .map(e => e.entry);
+    // Capped at 4 rows, and every single visible entry has a distinct title/detail/action combination!
+    expect(entries).toHaveLength(4);
+    const titles = entries.map(e => e.title);
+    expect(new Set(titles).size).toBe(entries.length);
+    const displayFingerprints = entries.map(e => JSON.stringify([e.toolAction, e.title, e.detail]));
+    expect(new Set(displayFingerprints).size).toBe(entries.length);
+
+    // Grouping after reload retains all 4 distinct rows with zero visible duplicates
+    const grouped = groupRouterProcess([
+      { id: 'u', role: 'user', content: req.text, timestamp: 1000 },
+      ...entries.map((entry, idx) => ({
+        id: `p${idx}`, role: 'progress' as const, content: entry.title, timestamp: 2000 + idx * 1000, routerProgress: entry,
+      })),
+      { id: 'a', role: 'assistant', content: 'done', timestamp: 8000 },
+    ]);
+    const groupedTitles = grouped.groups.get('p0')!.entries.map(m => m.routerProgress!.title);
+    expect(groupedTitles).toHaveLength(4);
+    expect(new Set(groupedTitles).size).toBe(4);
   });
 });

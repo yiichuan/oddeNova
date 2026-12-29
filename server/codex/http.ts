@@ -266,8 +266,11 @@ export async function listen(
               requestReadTokens.add(token);
               const abort = () => {
                 pendingReads.delete(token);
-                if (!controller.signal.aborted) timedOutReads.set(token, reqOwner);
-                reject(readSignal.reason);
+                const reason = readSignal.reason;
+                const isTimeout = typeof reason === 'object' && reason !== null && 'name' in reason
+                  && (reason as { name?: unknown }).name === 'TimeoutError';
+                if (!controller.signal.aborted && isTimeout) timedOutReads.set(token, reqOwner);
+                reject(reason);
               };
               pendingReads.set(token, { owner: reqOwner, finish(value) {
                 readSignal.removeEventListener('abort', abort);

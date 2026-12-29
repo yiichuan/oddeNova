@@ -419,4 +419,103 @@ describe('Late read receipt cancellation races & dual-entry regression (/router,
     expect(research.list()).toEqual([]);
     expect(frames.some(f => f.event.type === 'researchRef')).toBe(false);
   });
+
+  it('rejects non-timeout AbortError cancellations immediately on both /router (HTTP 400) and /run RunChannel (stale_assistance)', async () => {
+    // Part A: /run RunChannel with 10s timeoutMs + allowLateIgnore=true, child signal aborted with AbortError (NOT TimeoutError)
+    const frames: RunFrame[] = [];
+    const runController = new AbortController();
+    const record: RecordOfRun = { messageId: 'm-abort', fingerprint: 'fp', state: { phase: 'running' } };
+    const channel = new RunChannel(
+      { sessionId: '["user:a","s"]', messageId: 'm-abort', webTurnId: 'w-abort' },
+      runController.signal,
+      record,
+      frame => frames.push(frame),
+    );
+    const childCancel = new AbortController();
+    const pCancel = channel.assist(
+      { kind: 'page', url: 'https://example.com/cancelled' },
+      { signal: childCancel.signal, timeoutMs: 10_000, allowLateIgnore: true },
+    );
+    const cancelledToken = (frames.at(-1)?.event as { token: string }).token;
+    childCancel.abort(new DOMException('explicit cancel', 'AbortError'));
+    await expect(pCancel).rejects.toThrow('material_unavailable');
+    // Must NOT be idempotently ignored because it was NOT a timeout!
+    expect(() => channel.respond(cancelledToken, { stale: true }, false)).toThrow('stale_assistance');
+
+    // Contrast: real TimeoutError on child signal IS idempotently ignored while run is alive
+    const childTimeout = new AbortController();
+    const pTimeout = channel.assist(
+      { kind: 'page', url: 'https://example.com/timedout' },
+      { signal: childTimeout.signal, timeoutMs: 10_000, allowLateIgnore: true },
+    );
+    const timedOutToken = (frames.at(-1)?.event as { token: string }).token;
+    childTimeout.abort(new DOMException('145s cutoff', 'TimeoutError'));
+    await expect(pTimeout).rejects.toThrow('material_unavailable');
+    expect(channel.respond(timedOutToken, { late: true }, false)).toEqual({ ignored: true });
+
+    // Part B: /router with outer stream alive, 20s timeoutMs, child readSignal aborted at 30ms with non-timeout AbortError
+    const service = new MusicService('unused');
+    const keepOpen = Promise.withResolvers<void>();
+    const readIssued = Promise.withResolvers<void>();
+    let capturedToken = '';
+    vi.spyOn(service, 'wakeRouter').mockImplementation(async wake => {
+      const childAbort = new AbortController();
+      setTimeout(() => childAbort.abort(new DOMException('manual abort', 'AbortError')), 30);
+      try {
+        const p = wake.read!('readWebPage', { url: 'https://example.com/c' }, childAbort.signal, 20_000);
+        readIssued.resolve();
+        await p;
+      } catch {
+        // expected child abort while outer /router stream stays alive
+      }
+      await keepOpen.promise;
+      return JSON.stringify({ reply: 'done' });
+    });
+    const api = await listen(service);
+    const nativeFetch = globalThis.fetch;
+    try {
+      const streamRes = await nativeFetch(api.url + '/router', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-nova-admin': 'a', Authorization: 'Bearer ' + api.token },
+        body: JSON.stringify({
+          phase: 'decision',
+          sessionId: '["user:a","s"]',
+          webTurnId: 'w-c',
+          runId: 'r-c',
+          sequence: '1',
+          locale: 'zh',
+          input: '{}',
+        }),
+      });
+      await readIssued.promise;
+      const reader = streamRes.body!.getReader();
+      const firstChunk = await reader.read();
+      const line = new TextDecoder().decode(firstChunk.value).trim();
+      capturedToken = (JSON.parse(line) as { token: string }).token;
+      // Wait for the 30ms AbortError to fire while outer stream is still alive
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      // Sending readResult for the non-timeout aborted token MUST return HTTP 400 stale_router_read (NOT 200 ignored)!
+      const lateRes = await nativeFetch(api.url + '/router', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-nova-admin': 'a', Authorization: 'Bearer ' + api.token },
+        body: JSON.stringify({
+          phase: 'readResult',
+          sessionId: '["user:a","s"]',
+          webTurnId: 'w-c',
+          runId: 'r-c',
+          sequence: '1',
+          token: capturedToken,
+          result: 'late-after-cancel',
+        }),
+      });
+      expect(lateRes.status).toBe(400);
+      expect(await lateRes.json()).toMatchObject({ error: 'stale_router_read' });
+      keepOpen.resolve();
+      await reader.cancel();
+    } finally {
+      keepOpen.resolve();
+      await api.close();
+    }
+  });
 });

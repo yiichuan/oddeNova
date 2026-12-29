@@ -71,7 +71,14 @@ export class RunChannel {
     deadline.throwIfAborted();
     return new Promise<T>((resolve, reject) => {
       const abort = () => {
-        if (!this.signal.aborted && options?.allowLateIgnore) this.timedOutAssists.add(token);
+        const signalReason = options?.signal?.reason;
+        const signalTimedOut = Boolean(options?.signal?.aborted)
+          && typeof signalReason === 'object' && signalReason !== null && 'name' in signalReason
+          && (signalReason as { name?: unknown }).name === 'TimeoutError';
+        const isTimeout = timeout.aborted || signalTimedOut;
+        if (!this.signal.aborted && options?.allowLateIgnore && isTimeout) {
+          this.timedOutAssists.add(token);
+        }
         finish(undefined, true);
       };
       const finish = (data: unknown, failed: boolean) => {

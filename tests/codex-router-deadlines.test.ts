@@ -434,4 +434,74 @@ describe('Stepped deadlines, continuous 35s clock, deterministic fallback, and 4
       await router.drain();
     }
   });
+
+  it('aborts hung select() initialization at 180s with locked fallback and ignores late select resolution', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const selectGate = Promise.withResolvers<{ engine: 'codex' }>();
+    const onSession = vi.fn();
+    const drive = vi.fn(async () => JSON.stringify({ reply: 'should-not-run' }));
+    const router = new NativeRouter(() => selectGate.promise, drive);
+    try {
+      let settled = false;
+      const wakePromise = router.wake(
+        { ...baseWake, runId: 'hung-select', onSession },
+        new AbortController().signal,
+        vi.fn(),
+        'dummy',
+      ).then(value => {
+        settled = true;
+        return value;
+      });
+
+      // At 179_999ms, still pending
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(settled).toBe(false);
+
+      // At 180_000ms, converges immediately to deterministic fallback without waiting for select()
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      const first = JSON.parse(await wakePromise) as { reply: string };
+      expect(first.reply).toContain('尚未完成资料查询');
+      expect(drive).not.toHaveBeenCalled();
+      expect(onSession).not.toHaveBeenCalled();
+
+      // Releasing select() late at 210_001ms must NOT call onSession or overwrite locked finalReply
+      await vi.advanceTimersByTimeAsync(30_001);
+      selectGate.resolve({ engine: 'codex' });
+      await Promise.resolve();
+      expect(onSession).not.toHaveBeenCalled();
+
+      // Subsequent delivery in the same Run returns the exact locked fallback without waking driver or select
+      const delivered = await router.wake(
+        { ...baseWake, runId: 'hung-select', sequence: 2, phase: 'delivery', input: '{}' },
+        new AbortController().signal,
+        vi.fn(),
+        'dummy',
+      );
+      expect(delivered).toBe(first.reply);
+      expect(drive).not.toHaveBeenCalled();
+    } finally {
+      selectGate.resolve({ engine: 'codex' });
+      await router.drain();
+    }
+  });
+
+  it('aborts hung select() initialization immediately on external cancellation without forging fallback', async () => {
+    const selectGate = Promise.withResolvers<{ engine: 'codex' }>();
+    const stop = new AbortController();
+    const router = new NativeRouter(() => selectGate.promise, vi.fn());
+    try {
+      const p = router.wake(
+        { ...baseWake, runId: 'cancel-select' },
+        stop.signal,
+        vi.fn(),
+        'dummy',
+      );
+      stop.abort(new DOMException('cancelled', 'AbortError'));
+      await expect(p).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      selectGate.resolve({ engine: 'codex' });
+      await router.drain();
+    }
+  });
 });

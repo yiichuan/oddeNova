@@ -180,14 +180,31 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
         if (budget && budgeted) {
           if (isDynamicHeavyTool(budgeted)) {
             releaseSlot = await budget.acquireHeavySlot(signal);
+            const startCheck = budget.canStartAfterAcquire(budgeted);
+            if (!startCheck.ok) {
+              return { success: false, text: startCheck.message };
+            }
           } else {
             releaseSlot = budget.enterLightInFlight();
+            if (budget.isStopNewReadsReached() || budget.isConvergeReached() || budget.driveStopSignal.aborted) {
+              return {
+                success: false,
+                text: wake.locale === 'zh'
+                  ? '本轮研究已进入收束阶段，本次读取未执行。请直接总结已有证据并回复用户。'
+                  : 'This turn has entered wrap-up; this read was not started. Summarize current evidence and answer directly.',
+              };
+            }
           }
         }
         const timeoutMs = budget && budgeted ? budget.timeoutFor(budgeted) : undefined;
         if (budget && budgeted && (timeoutMs === undefined || timeoutMs <= 0)) {
           if (isDynamicHeavyTool(budgeted)) {
-            budget.recordHeavyOutcome({ tool: budgeted, success: false, timedOut: true });
+            budget.recordHeavyOutcome({
+              tool: budgeted,
+              success: false,
+              timedOut: true,
+              marksRequired: budgeted !== 'readImage',
+            });
           } else {
             budget.recordLightOutcome(false, false, true);
           }
@@ -217,8 +234,16 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
           if (signal.aborted) throw signal.reason;
           budget?.recordStopReason(readTimeoutAbort.signal.aborted ? 'read_timeout' : 'read_deadline_reached');
           if (budget && budgeted) {
-            if (isDynamicHeavyTool(budgeted)) budget.recordHeavyOutcome({ tool: budgeted, success: false, timedOut: true });
-            else budget.recordLightOutcome(false, false, true);
+            if (isDynamicHeavyTool(budgeted)) {
+              budget.recordHeavyOutcome({
+                tool: budgeted,
+                success: false,
+                timedOut: true,
+                marksRequired: budgeted !== 'readImage',
+              });
+            } else {
+              budget.recordLightOutcome(false, false, true);
+            }
           }
           wake.onRead?.(name, false, call.arguments.id, call.arguments);
           return {
@@ -243,6 +268,7 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
               budget.recordHeavyOutcome({
                 tool: budgeted,
                 success: toolResult.success,
+                marksRequired: budgeted !== 'readImage',
                 contentDigest: toolResult.success && toolResult.text.trim()
                   ? digest(budgeted + ':' + JSON.stringify(call.arguments) + ':' + toolResult.text.slice(0, 8000))
                   : undefined,
@@ -253,18 +279,38 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
           }
         }
         wake.onRead?.(name, toolResult.success, call.arguments.id, call.arguments);
-        const reminder = budget?.consumeSoftReminder();
-        if (reminder && toolResult.success) {
-          return { success: true, text: `[${reminder}]\n${toolResult.text}` };
+        // Only consume the one-time soft reminder on a response that will actually carry it to the model.
+        if (toolResult.success) {
+          const reminder = budget?.consumeSoftReminder();
+          if (reminder) {
+            return { success: true, text: `[${reminder}]\n${toolResult.text}` };
+          }
         }
         return toolResult;
       } catch (error) {
         if (signal.aborted) throw error;
+        if (!startedSearching && budget?.isStopNewReadsReached()) {
+          budget.recordStopReason('read_deadline_reached');
+          return {
+            success: false,
+            text: wake.locale === 'zh'
+              ? '本轮研究已进入收束阶段，不再发起新的读取。请直接总结已有证据并回复用户。'
+              : 'This turn has entered wrap-up and will not start new reads. Summarize the evidence gathered so far and answer the user directly.',
+          };
+        }
         const timedOut = readTimeoutAbort.signal.aborted || !!budget?.isInFlightCutOff();
         if (timedOut) budget?.recordStopReason(readTimeoutAbort.signal.aborted ? 'read_timeout' : 'read_deadline_reached');
         if (budget && budgeted) {
-          if (isDynamicHeavyTool(budgeted)) budget.recordHeavyOutcome({ tool: budgeted, success: false, timedOut });
-          else budget.recordLightOutcome(false, false, timedOut);
+          if (isDynamicHeavyTool(budgeted)) {
+            budget.recordHeavyOutcome({
+              tool: budgeted,
+              success: false,
+              timedOut,
+              marksRequired: budgeted !== 'readImage',
+            });
+          } else {
+            budget.recordLightOutcome(false, false, timedOut);
+          }
         }
         wake.onRead?.(name, false, call.arguments.id, call.arguments);
         return {
@@ -398,7 +444,7 @@ function searchRequest(input: { messages?: { role: string; content: string }[] }
 }
 
 function requestedImageNumbers(message: string): number[] {
-  const matches = [...message.matchAll(/(?:#|图\s*|第\s*|image\s*#?)(\d{1,2})\b/gi)];
+  const matches = [...message.matchAll(/(?:#|(?:图片|谱图|照片|图|第)\s*|images?\s*#?)(\d{1,2})(?!\d)(?!\s*(?:小节|拍|秒|遍|次|行|段|线|品|度|分|小时|bars?|beats?|seconds?|s\b|ms\b))/gi)];
   return [...new Set(matches.map(m => Number(m[1])).filter(n => Number.isInteger(n) && n >= 1 && n <= 10))];
 }
 
@@ -442,16 +488,36 @@ async function generate(
   const last = input?.messages?.findLast(m => m.role === 'user');
   let user = '';
   let hasImage = false;
+  let sessionImages: Array<{ number?: unknown; from?: unknown; name?: unknown }> = [];
   try {
     const { message, session } = JSON.parse(last?.content ?? '{}');
     user = message ?? '';
-    hasImage = !!session?.images?.length || !!input?.messages?.some(m =>
+    if (Array.isArray(session?.images)) sessionImages = session.images;
+    hasImage = !!sessionImages.length || !!input?.messages?.some(m =>
       typeof m.content === 'string' && /https?:\/\/[^\s"]+\.(?:jpe?g|png|gif|webp)\b/i.test(m.content));
   } catch { /* Non-session follow-up. */ }
   const needsImage = !!input?.functions?.some(fn => fn.name === 'readImage') &&
     /readImage|读图|识谱|(?:识别|读出|读取|辨认).{0,30}(?:音高|时值|音符|谱图)|transcribe.*(?:score|image)/i.test(user) &&
     !/(?:不要|不用|无需|别).{0,5}(?:读图|识谱|识别|readImage)/i.test(user);
-  const targetImageNumbers = needsImage ? requestedImageNumbers(user) : [];
+  const availableImageNumbers = new Set(
+    sessionImages
+      .map(item => item?.number)
+      .filter((n): n is number => typeof n === 'number' && Number.isInteger(n)),
+  );
+  const thisMessageImageNumbers = sessionImages
+    .filter(item => item?.from === 'this message' && typeof item.number === 'number' && Number.isInteger(item.number))
+    .map(item => item.number as number);
+  const parsedRequestedNumbers = needsImage ? requestedImageNumbers(user) : [];
+  const targetImageNumbers = availableImageNumbers.size
+    ? parsedRequestedNumbers.filter(n => availableImageNumbers.has(n))
+    : parsedRequestedNumbers;
+  const coveredTargetImageNumbers = new Set<number>();
+  const failedTargetImageNumbers = new Set<number>();
+  const targetImageNames = new Set(
+    sessionImages
+      .filter(item => typeof item?.number === 'number' && targetImageNumbers.includes(item.number) && typeof item.name === 'string' && item.name.trim())
+      .map(item => (item.name as string).trim().toLowerCase()),
+  );
   const hasReadWebPageTool = !!input?.functions?.some(fn => fn.name === 'readWebPage');
   budget?.setRequiredReads({
     search: !!request,
@@ -494,18 +560,40 @@ async function generate(
         onRead(name, success, id, args) {
           if (drive !== codex) budget?.markExternalReadActivity(success);
           if (name === 'readImage') {
-            const coversRequested = !targetImageNumbers.length
-              || !args
-              || !Array.isArray(args.images)
-              || targetImageNumbers.some(n => (args.images as unknown[]).includes(n))
-              || typeof args.url === 'string';
-            if (coversRequested) budget?.markRequiredRead('readImage', success ? 'succeeded' : 'failed');
+            if (!targetImageNumbers.length) {
+              budget?.markRequiredRead('readImage', success ? 'succeeded' : 'failed');
+            } else if (!args) {
+              // Backwards compatibility for custom test drivers invoking onRead without args.
+              budget?.markRequiredRead('readImage', success ? 'succeeded' : 'failed');
+            } else if (typeof args.url === 'string' && !availableImageNumbers.size) {
+              budget?.markRequiredRead('readImage', success ? 'succeeded' : 'failed');
+            } else {
+              const readNumbers = Array.isArray(args.images)
+                ? (args.images as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+                : args.url === undefined
+                  ? thisMessageImageNumbers
+                  : [];
+              for (const n of readNumbers) {
+                if (!targetImageNumbers.includes(n)) continue;
+                if (success) coveredTargetImageNumbers.add(n);
+                else failedTargetImageNumbers.add(n);
+              }
+              if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n))) {
+                budget?.markRequiredRead('readImage', 'succeeded');
+              } else if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n) || failedTargetImageNumbers.has(n))) {
+                budget?.markRequiredRead('readImage', 'failed');
+              }
+            }
           } else if (name === 'readWebPage') {
             budget?.markRequiredRead('readWebPage', success ? 'succeeded' : 'failed');
           } else if (name === 'readResearch') {
             // An index alone is never a transcription; only a visible readings entry satisfies readImage.
-            if (success && wake.research?.list().some(item => item.id === id && item.kind === 'readings')) {
-              budget?.markRequiredRead('readImage', 'succeeded');
+            const item = success ? wake.research?.list().find(entry => entry.id === id && entry.kind === 'readings') : undefined;
+            if (item) {
+              const titleLower = item.title.toLowerCase();
+              const matchesTarget = !targetImageNumbers.length
+                || [...targetImageNames].some(imageName => titleLower.includes(imageName));
+              if (matchesTarget) budget?.markRequiredRead('readImage', 'succeeded');
             }
           }
           wake.onRead?.(name, success, id, args);
@@ -717,6 +805,30 @@ function awaitTailOrAbort(tail: Promise<void>, signal: AbortSignal): Promise<voi
   });
 }
 
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 type Run = {
   sessionId: string;
   sequence: number;
@@ -781,11 +893,10 @@ export class NativeRouter {
 
     const priorTail = run.tail;
     const work = (async () => {
-      if (phase === 'decision' && run.budget) {
-        await awaitTailOrAbort(priorTail, AbortSignal.any([deadline, run.budget.convergeSignal]));
-      } else {
-        await priorTail;
-      }
+      const waitSignal = phase === 'decision' && run.budget
+        ? AbortSignal.any([deadline, run.budget.convergeSignal])
+        : deadline;
+      await awaitTailOrAbort(priorTail, waitSignal);
       stats.queueMs = performance.now() - enqueuedAt;
       externalSignal.throwIfAborted();
 
@@ -812,12 +923,47 @@ export class NativeRouter {
       deadline.throwIfAborted();
       const initStarted = performance.now();
       if (!run.thread) {
-        const session = await this.select(sessionId);
-        wake.onSession?.(session.provider === 'deepseek');
-        wake.onImageSupport?.(session.provider !== 'deepseek' || session.model === 'deepseek-flash');
-        const root = await mkdtemp(join(tmpdir(), 'nova-router-'));
-        run.thread = { temp: root, cwd: wake.research?.cwd ?? join(root, 'work'), settings: session.router ?? defaultRouterSettings };
-        if (!wake.research) await mkdir(run.thread.cwd, { mode: 0o700 });
+        const initSignal = phase === 'decision' && run.budget
+          ? AbortSignal.any([deadline, run.budget.convergeSignal])
+          : deadline;
+        try {
+          const session = await raceAbort(this.select(sessionId), initSignal);
+          initSignal.throwIfAborted();
+          const rootPromise = mkdtemp(join(tmpdir(), 'nova-router-'));
+          const root = await raceAbort(rootPromise, initSignal).catch(error => {
+            // If mkdtemp finishes after abort, remove the orphaned temp directory.
+            void rootPromise.then(dir => rm(dir, { recursive: true, force: true }).catch(() => {}), () => {});
+            throw error;
+          });
+          if (initSignal.aborted) {
+            await rm(root, { recursive: true, force: true }).catch(() => {});
+            initSignal.throwIfAborted();
+          }
+          const cwd = wake.research?.cwd ?? join(root, 'work');
+          if (!wake.research) {
+            await raceAbort(mkdir(cwd, { mode: 0o700 }), initSignal).catch(async error => {
+              await rm(root, { recursive: true, force: true }).catch(() => {});
+              throw error;
+            });
+          }
+          if (initSignal.aborted) {
+            await rm(root, { recursive: true, force: true }).catch(() => {});
+            initSignal.throwIfAborted();
+          }
+          wake.onSession?.(session.provider === 'deepseek');
+          wake.onImageSupport?.(session.provider !== 'deepseek' || session.model === 'deepseek-flash');
+          run.thread = { temp: root, cwd, settings: session.router ?? defaultRouterSettings };
+        } catch (error) {
+          stats.initMs = performance.now() - initStarted;
+          externalSignal.throwIfAborted();
+          if (phase === 'decision' && run.budget?.isConvergeReached() && !run.delegated) {
+            const reply = run.budget.buildFallbackReply(wake.locale);
+            run.finalReply = reply;
+            stats.delivery = 'fallback';
+            return JSON.stringify({ reply });
+          }
+          throw error;
+        }
       }
       stats.initMs = performance.now() - initStarted;
       const thread = run.thread;

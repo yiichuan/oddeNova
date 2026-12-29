@@ -361,10 +361,21 @@ export async function conductConversation(request: ConversationRequest, env: Con
     let directResearchCount = 0;
     let decisionEnded = false;
     const emittedDirectKeys = new Set<string>();
+    const emittedDirectDisplays = new Set<string>();
     const emitDirectResearch = (key: string, entry: RouterProgress) => {
       if (!request.nativeRouter || !onProgress || signal.aborted || decisionEnded) return;
       if (directResearchCount >= MAX_DIRECT_RESEARCH_PROGRESS || emittedDirectKeys.has(key)) return;
+      const displayKey = JSON.stringify([
+        entry.kind,
+        entry.toolAction ?? '',
+        entry.title,
+        entry.detail ?? '',
+        entry.sources?.map(s => s.url) ?? [],
+        entry.images?.map(i => i.url) ?? [],
+      ]);
+      if (emittedDirectDisplays.has(displayKey)) return;
       emittedDirectKeys.add(key);
+      emittedDirectDisplays.add(displayKey);
       directResearchCount++;
       trace?.({ from: 'router', to: 'client', label: '直发研究进展', data: entry });
       onProgress({ kind: 'router_progress', entry });
@@ -438,29 +449,47 @@ export async function conductConversation(request: ConversationRequest, env: Con
         if (event.phase === 'started') {
           stage(event.action === 'search' ? 'web' : 'webpage');
           if (direct) {
-            emitDirectResearch(`start:${event.action}`, {
-              kind: 'tool',
-              toolAction: event.action === 'search' ? 'search the web' : 'read a web page',
-              title: event.action === 'search'
-                ? (locale === 'zh' ? '联网查找相关资料' : 'Searching the web for references')
-                : (locale === 'zh' ? '查看候选网页' : 'Checking a candidate page'),
-              detail: event.action === 'search'
-                ? (locale === 'zh' ? '正在检索可用的来源和乐谱线索。' : 'Looking for verifiable sources and score leads.')
-                : (locale === 'zh' ? '正在读取网页内容以核对细节。' : 'Opening the candidate page to inspect details.'),
-            });
+            const copy = event.action === 'search'
+              ? {
+                toolAction: 'search the web',
+                title: locale === 'zh' ? '联网查找相关资料' : 'Searching the web for references',
+                detail: locale === 'zh' ? '正在检索可用的来源和乐谱线索。' : 'Looking for verifiable sources and score leads.',
+              }
+              : event.action === 'open'
+                ? {
+                  toolAction: 'read a web page',
+                  title: locale === 'zh' ? '打开候选网页' : 'Opening a candidate page',
+                  detail: locale === 'zh' ? '正在打开网页并核对正文细节。' : 'Opening the candidate page to inspect its contents.',
+                }
+                : {
+                  toolAction: 'find in web page',
+                  title: locale === 'zh' ? '在网页中定位关键信息' : 'Searching within the page',
+                  detail: locale === 'zh' ? '正在当前网页内查找相关乐谱或关键段落。' : 'Looking for relevant score details inside the page.',
+                };
+            emitDirectResearch(`start:${event.action}`, { kind: 'tool', ...copy });
           }
         } else {
           trace?.({ from: role, label: event.action === 'search' ? '联网搜索失败' : '读取网页失败', failed: true, data: event });
           stage(role === 'router' ? 'routing' : 'structure');
           if (direct) {
-            emitDirectResearch(`failed:${event.action}`, {
-              kind: 'tool',
-              toolAction: event.action === 'search' ? 'search the web' : 'read a web page',
-              title: event.action === 'search'
-                ? (locale === 'zh' ? '联网查找未成功' : 'Web lookup failed')
-                : (locale === 'zh' ? '网页读取失败' : 'Web page read failed'),
-              detail: locale === 'zh' ? '本次查询未能取得可用结果。' : 'This lookup did not return usable results.',
-            });
+            const copy = event.action === 'search'
+              ? {
+                toolAction: 'search the web',
+                title: locale === 'zh' ? '联网查找未成功' : 'Web lookup failed',
+                detail: locale === 'zh' ? '本次联网检索未能取得可用结果。' : 'This web search did not return usable results.',
+              }
+              : event.action === 'open'
+                ? {
+                  toolAction: 'read a web page',
+                  title: locale === 'zh' ? '网页打开失败' : 'Failed to open page',
+                  detail: locale === 'zh' ? '该候选网页未能成功打开。' : 'Could not open the candidate page.',
+                }
+                : {
+                  toolAction: 'find in web page',
+                  title: locale === 'zh' ? '页内查找未成功' : 'In-page search failed',
+                  detail: locale === 'zh' ? '未能在该网页中定位到匹配内容。' : 'Could not locate matching content inside the page.',
+                };
+            emitDirectResearch(`failed:${event.action}`, { kind: 'tool', ...copy });
           }
         }
         return;

@@ -71,6 +71,8 @@ export interface HeavyOutcome {
   success: boolean;
   cached?: boolean;
   timedOut?: boolean;
+  /** Whether this outcome should update the required-read state for its tool (default true). */
+  marksRequired?: boolean;
   sources?: { url: string; title?: string }[];
   imageUrls?: string[];
   contentDigest?: string;
@@ -215,9 +217,11 @@ export class DecisionBudget {
   private firstStopReason: StopReason = 'none';
   private driveStopReason?: StopReason;
 
+  private readonly stopNewReadsController = new AbortController();
   private readonly inFlightCutoffController = new AbortController();
   private readonly convergeController = new AbortController();
   private readonly driveStopController = new AbortController();
+  private stopNewReadsTimer?: ReturnType<typeof setTimeout>;
   private inFlightCutoffTimer?: ReturnType<typeof setTimeout>;
   private convergeTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
@@ -231,6 +235,12 @@ export class DecisionBudget {
       this.limits.maxHummingConcurrency,
     );
     this.startedAt = this.now();
+
+    this.stopNewReadsTimer = setTimeout(() => {
+      if (this.closed) return;
+      this.stopNewReadsController.abort(new DOMException('Stop new reads deadline', 'TimeoutError'));
+    }, this.limits.stopNewReadsMs);
+    this.stopNewReadsTimer.unref?.();
 
     this.inFlightCutoffTimer = setTimeout(() => {
       if (this.closed) return;
@@ -247,6 +257,7 @@ export class DecisionBudget {
     this.convergeTimer.unref?.();
   }
 
+  get stopNewReadsSignal() { return this.stopNewReadsController.signal; }
   get inFlightCutoffSignal() { return this.inFlightCutoffController.signal; }
   get convergeSignal() { return this.convergeController.signal; }
   get driveStopSignal() { return this.driveStopController.signal; }
@@ -267,7 +278,9 @@ export class DecisionBudget {
   }
 
   isStopNewReadsReached(): boolean {
-    return this.elapsedMs() >= this.limits.stopNewReadsMs || this.inFlightCutoffController.signal.aborted;
+    return this.elapsedMs() >= this.limits.stopNewReadsMs
+      || this.stopNewReadsController.signal.aborted
+      || this.inFlightCutoffController.signal.aborted;
   }
 
   isInFlightCutOff(): boolean {
@@ -488,12 +501,35 @@ export class DecisionBudget {
       : `Research wrap-up notice: nearing the turn limit (${heavyLeft} heavy reads left, ${nativeLeft} native). Prioritize verifying existing candidates/scores and prepare to conclude.`;
   }
 
+  /**
+   * Re-check start eligibility AFTER acquiring a concurrency slot and immediately
+   * BEFORE launching an upstream/reader request. Enforces the 120s stop-new-reads
+   * boundary and stall state at actual launch time.
+   */
+  canStartAfterAcquire(tool: HeavyTool): { ok: true } | { ok: false; reason: 'read_deadline_reached' | 'search_stalled'; message: string } {
+    if (this.isStopNewReadsReached() || this.isConvergeReached() || this.driveStopController.signal.aborted) {
+      this.recordStopReason('read_deadline_reached');
+      return { ok: false, reason: 'read_deadline_reached', message: this.denialMessage('read_deadline_reached') };
+    }
+    if (tool === 'search_query' && this.searchStalled) {
+      this.recordStopReason('search_stalled');
+      return { ok: false, reason: 'search_stalled', message: this.denialMessage('search_stalled') };
+    }
+    return { ok: true };
+  }
+
   /** Shared heavy concurrency semaphore (peak <= 2 across native & dynamic heavy reads). */
   acquireHeavySlot(signal: AbortSignal): Promise<() => void> {
-    const combined = AbortSignal.any([signal, this.inFlightCutoffController.signal, this.convergeController.signal]);
+    const combined = AbortSignal.any([
+      signal,
+      this.stopNewReadsController.signal,
+      this.inFlightCutoffController.signal,
+      this.convergeController.signal,
+    ]);
     combined.throwIfAborted();
-    if (this.isInFlightCutOff()) {
-      throw new DOMException('In-flight read deadline', 'TimeoutError');
+    if (this.isStopNewReadsReached()) {
+      this.recordStopReason('read_deadline_reached');
+      throw new DOMException('Stop new reads deadline', 'TimeoutError');
     }
     if (this.heavyInFlight < this.limits.maxHeavyConcurrency) {
       this.heavyInFlight++;
@@ -508,9 +544,10 @@ export class DecisionBudget {
       };
       const grant = () => {
         combined.removeEventListener('abort', onAbort);
-        if (combined.aborted || this.isInFlightCutOff()) {
+        if (combined.aborted || this.isStopNewReadsReached()) {
           this.wakeNextHeavy();
-          reject(combined.aborted ? combined.reason : new DOMException('In-flight read deadline', 'TimeoutError'));
+          if (this.isStopNewReadsReached()) this.recordStopReason('read_deadline_reached');
+          reject(combined.aborted ? combined.reason : new DOMException('Stop new reads deadline', 'TimeoutError'));
           return;
         }
         this.heavyInFlight++;
@@ -580,12 +617,14 @@ export class DecisionBudget {
       if (outcome.timedOut) this.timedOutReads++;
     }
 
-    if (outcome.tool === 'search_query') {
-      this.markRequiredRead('search', outcome.success ? 'succeeded' : 'failed');
-    } else if (outcome.tool === 'readWebPage') {
-      this.markRequiredRead('readWebPage', outcome.success ? 'succeeded' : 'failed');
-    } else if (outcome.tool === 'readImage') {
-      this.markRequiredRead('readImage', outcome.success ? 'succeeded' : 'failed');
+    if (outcome.marksRequired !== false) {
+      if (outcome.tool === 'search_query') {
+        this.markRequiredRead('search', outcome.success ? 'succeeded' : 'failed');
+      } else if (outcome.tool === 'readWebPage') {
+        this.markRequiredRead('readWebPage', outcome.success ? 'succeeded' : 'failed');
+      } else if (outcome.tool === 'readImage') {
+        this.markRequiredRead('readImage', outcome.success ? 'succeeded' : 'failed');
+      }
     }
 
     if (outcome.success && outcome.verifiedCandidates?.length) {
@@ -706,8 +745,10 @@ export class DecisionBudget {
 
   close() {
     this.closed = true;
+    clearTimeout(this.stopNewReadsTimer);
     clearTimeout(this.inFlightCutoffTimer);
     clearTimeout(this.convergeTimer);
+    this.stopNewReadsTimer = undefined;
     this.inFlightCutoffTimer = undefined;
     this.convergeTimer = undefined;
     // Wake any remaining waiters so they exit cleanly.

@@ -261,6 +261,60 @@ describe('alphaRelay & alphaCommands protocol hardening', () => {
     }
   });
 
+  it('rejects a queued open request submitted at 119_999ms when the concurrency slot only frees after 120_000ms (zero upstream call, HTTP 200 stop notice, in-flight ops keep running to 145s)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const store = await openResearch('boundary-120s-queue');
+    const budget = new DecisionBudget({ locale: 'zh' });
+    const upstreamStarted: string[] = [];
+    try {
+      // Occupy both heavy concurrency slots at t = 100_000ms (already in-flight before 120s!)
+      vi.advanceTimersByTime(100_000);
+      const release1 = await budget.acquireHeavySlot(new AbortController().signal);
+      const release2 = await budget.acquireHeavySlot(new AbortController().signal);
+      expect(budget.totalInFlight).toBe(2);
+
+      // Advance to 119_999ms and submit `open` which gets admitted and queues for a concurrency slot
+      vi.advanceTimersByTime(19_999);
+      expect(budget.elapsedMs()).toBe(119_999);
+      const openPromise = alphaCommands(
+        { commands: { open: [{ ref_id: 'https://example.com/queued-at-119999' }] } },
+        store,
+        vi.fn(),
+        async body => {
+          upstreamStarted.push(JSON.stringify(body.commands));
+          return {
+            output: JSON.stringify([{ url: 'https://example.com/queued-at-119999', title: 'Late', content: 'Should never run' }]),
+            results: [{ command: { ref_id: 'https://example.com/queued-at-119999' }, status: 'success' }],
+          };
+        },
+        { budget, locale: 'zh' },
+      );
+
+      // Advance to 120_001ms and release one slot
+      await vi.advanceTimersByTimeAsync(2);
+      expect(budget.elapsedMs()).toBe(120_001);
+      release1();
+
+      // Queued `open` MUST NOT launch upstream and MUST synthesize HTTP 200 read_deadline_reached!
+      const result = await openPromise;
+      const rows = JSON.parse(result.output) as Array<Record<string, unknown>>;
+      expect(upstreamStarted).toEqual([]);
+      expect(rows).toEqual([expect.objectContaining({
+        error: 'read_deadline_reached',
+        ref_id: 'https://example.com/queued-at-119999',
+      })]);
+      expect(result.results).toEqual([{ command: { ref_id: 'https://example.com/queued-at-119999' }, status: 'failed' }]);
+      // The still-in-flight slot 2 was NOT cut off at 120s (inFlightCutoffSignal still active until 145s)
+      expect(budget.inFlightCutoffSignal.aborted).toBe(false);
+      expect(budget.totalInFlight).toBe(1);
+      release2();
+      expect(budget.totalInFlight).toBe(0);
+    } finally {
+      budget.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('verifies pinned codex-cli 0.177.1 loopback contract: synthesized HTTP 200 reaches next /responses in 1 search call without 5x retry storm', async () => {
     const codexBin = findCachedCodex01771();
     if (!codexBin) {

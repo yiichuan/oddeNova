@@ -163,11 +163,22 @@ export async function alphaCommands(
 
       let releaseSlot: (() => void) | undefined;
       let subTimer: ReturnType<typeof setTimeout> | undefined;
+      let subStarted = false;
       const subAbort = new AbortController();
       try {
         if (budget) {
           const waitSignal = signal ?? new AbortController().signal;
           releaseSlot = await budget.acquireHeavySlot(waitSignal);
+          const startCheck = budget.canStartAfterAcquire(nativeTool);
+          if (!startCheck.ok) {
+            output.push({
+              error: startCheck.reason,
+              ...(action === 'search' ? { query } : { ref_id: query }),
+              message: startCheck.message,
+            });
+            results.push({ command, status: 'failed' });
+            continue;
+          }
           const timeoutMs = budget.timeoutFor(nativeTool);
           if (timeoutMs <= 0) {
             budget.recordHeavyOutcome({ tool: nativeTool, success: false, timedOut: true });
@@ -193,6 +204,7 @@ export async function alphaCommands(
             ])
           : signal;
 
+        subStarted = true;
         const { entry, cached } = await research.resolve(key, async () => {
           subSignal?.throwIfAborted();
           searching?.(true);
@@ -250,12 +262,27 @@ export async function alphaCommands(
           record,
         });
       } catch (error) {
-        failure();
-        if (!budget) throw error;
-        // External cancel / disconnect or fatal auth/infrastructure errors must propagate.
-        if (signal?.aborted || error instanceof AlphaFatalError || budget.isConvergeReached()) {
+        if (!budget) {
+          failure();
           throw error;
         }
+        // External cancel / disconnect or fatal auth/infrastructure errors must propagate.
+        if (signal?.aborted || error instanceof AlphaFatalError || budget.isConvergeReached()) {
+          if (subStarted) failure();
+          throw error;
+        }
+        // Queued request hit the 120s stop-new-reads boundary before launching upstream.
+        if (!subStarted && budget.isStopNewReadsReached()) {
+          budget.recordStopReason('read_deadline_reached');
+          output.push({
+            error: 'read_deadline_reached',
+            ...(action === 'search' ? { query } : { ref_id: query }),
+            message: deadlineMessage(locale),
+          });
+          results.push({ command, status: 'failed' });
+          continue;
+        }
+        failure();
         if (budget.isInFlightCutOff()) {
           budget.recordHeavyOutcome({ tool: nativeTool, success: false, timedOut: true });
           output.push({
