@@ -56,20 +56,21 @@ const PLAYBACK_FAILED_SUFFIXES = [
 /**
  * Renders client-owned static assistant notices in the live `uiLanguage`
  * while keeping model-generated prose untouched in its original language.
+ * Never rewrites unmarked assistant prose based on bare text suffixes.
  */
 export function resolveAssistantNoticeContent(
-  message: { content: string; systemNotice?: SystemNoticeKey },
+  message: { content: string; systemNotice?: SystemNoticeKey; playbackFailedNotice?: true },
   uiLanguage?: string,
 ): string {
-  const matchedSuffix = PLAYBACK_FAILED_SUFFIXES.find((suffix) => message.content.endsWith(suffix));
   if (message.systemNotice) {
     const base = turnStatus(message.systemNotice, uiLanguage);
-    return matchedSuffix
+    return message.playbackFailedNotice
       ? `${base}\n\n${turnStatus('agentRevisionPlaybackFailed', uiLanguage)}`
       : base;
   }
-  if (matchedSuffix) {
-    const body = message.content.slice(0, -matchedSuffix.length);
+  if (message.playbackFailedNotice) {
+    const matchedSuffix = PLAYBACK_FAILED_SUFFIXES.find((suffix) => message.content.endsWith(suffix));
+    const body = matchedSuffix ? message.content.slice(0, -matchedSuffix.length) : message.content;
     return `${body}\n\n${turnStatus('agentRevisionPlaybackFailed', uiLanguage)}`;
   }
   return message.content;

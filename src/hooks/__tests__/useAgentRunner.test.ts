@@ -580,9 +580,10 @@ describe('runAgentTurn', () => {
     expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[3]).toBe(
       (mode === 'on' ? '已调低鼓声。' : '已保存音乐修改') + '\n\n修改已保存，播放失败。');
     if (mode === 'on') {
-      expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({ systemNotice: null });
+      expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({ systemNotice: null, playbackFailedNotice: true });
       expect(title).toHaveBeenCalledWith(expect.objectContaining({ firstReply: '已调低鼓声。' }));
     } else {
+      expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({ playbackFailedNotice: true });
       expect(title).toHaveBeenCalledWith(expect.not.objectContaining({ firstReply: expect.any(String) }));
     }
   });
@@ -683,7 +684,8 @@ describe('routed turns', () => {
     expect(router.commit).toHaveBeenCalledOnce();
     expect(router.updateReceipt).toHaveBeenCalledOnce();
     expect(router.updateReceipt).toHaveBeenCalledWith('S1', 'revision-1', 'failed',
-      t('agentRevisionSaved') + '\n\n' + t('agentRevisionPlaybackFailed'));
+      t('agentRevisionSaved') + '\n\n' + t('agentRevisionPlaybackFailed'),
+      { playbackFailedNotice: true });
     expect(synthesize).toHaveBeenCalledWith(expect.objectContaining({ revisionId: 'revision-1', playback: 'failed' }));
     expect(deps.finalizeLastAssistantMessage).not.toHaveBeenCalled();
   });

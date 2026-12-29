@@ -116,6 +116,22 @@ describe('Router prompt language', () => {
     };
     await expect(answerWithSessionResult(normalLlm, [], '你好', {}, undefined, undefined, delta => normalStreamed.push(delta)))
       .resolves.toBe('你好\nreplyLanguage: en\n正文提及不误伤');
+
+    for (const leadingChunks of [
+      ['\n', 'replyLanguage: en\n', 'Hi'],
+      [' '.repeat(97), 'replyLanguage: en\n', 'Hi'],
+    ]) {
+      const wsStreamed: string[] = [];
+      const wsLlm: LLMCaller = {
+        async chatWithTools(_messages, _tools, onText) {
+          for (const chunk of leadingChunks) onText?.(chunk);
+          return { content: leadingChunks.join(''), toolCalls: [] };
+        },
+      };
+      const wsFinal = await answerWithSessionResult(wsLlm, [], 'hi', {}, undefined, undefined, delta => wsStreamed.push(delta));
+      expect(wsStreamed).toEqual(['Hi']);
+      expect(wsFinal).toBe('Hi');
+    }
   });
 
   it('rejects header-only EOF responses in answerWithSessionResult and strips abnormal headers from direct Router drafts', async () => {

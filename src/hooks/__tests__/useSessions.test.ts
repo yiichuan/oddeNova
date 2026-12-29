@@ -273,13 +273,14 @@ describe('useSessions', () => {
     await act(async () => {
       pending = getHook().commitAgentRevision(commit, () => true);
       stale = getHook().commitAgentRevision({ ...commit, ref: { ...commit.ref, turnId: 'turn-2' } }, () => true);
-      getHook().updateAgentReceipt(session.id, 'rev-turn-1', 'failed', 'Saved, playback failed');
+      getHook().updateAgentReceipt(session.id, 'rev-turn-1', 'failed', 'Saved, playback failed', { playbackFailedNotice: true });
     });
     await expect(pending).resolves.toBeNull();
     await expect(stale).resolves.toBeNull();
     expect(getHook().currentSession?.revisions).toEqual([expect.objectContaining({ id: 'rev-turn-1', playbackStatus: 'failed' })]);
     expect(getHook().currentSession?.messages).toHaveLength(2);
     expect(getHook().currentSession?.messages.at(-1)?.content).toBe('Saved, playback failed');
+    expect(getHook().currentSession?.messages.at(-1)?.playbackFailedNotice).toBe(true);
   });
 
   beforeEach(() => {

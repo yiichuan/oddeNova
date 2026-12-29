@@ -70,6 +70,8 @@ export interface ChatMessage {
    * in the live `uiLanguage` while `content` keeps a readable fallback.
    */
   systemNotice?: SystemNoticeKey;
+  /** Set only when the client actually appended a playback-failed notice to this assistant message. */
+  playbackFailedNotice?: true;
   /**
    * For an assistant reply that ended the turn in failure: what went wrong,
    * sent with a problem report from its feedback button. Local only: never

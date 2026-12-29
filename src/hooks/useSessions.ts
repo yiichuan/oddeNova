@@ -1678,7 +1678,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const updateAgentReceipt = useCallback((
     sessionId: string, revisionId: string, playbackStatus: PlaybackStatus, content: string,
-    metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null },
+    metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null; playbackFailedNotice?: boolean },
   ): void => {
     getTurnApply(sessionId)(session => {
       if (activeBarriers.current !== writeBarriers || ownerKeyRef.current !== ownerKey
@@ -1706,6 +1706,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
           };
           if (metadata?.systemNotice === null) delete nextMessage.systemNotice;
           else if (metadata?.systemNotice) nextMessage.systemNotice = metadata.systemNotice;
+          if (metadata?.playbackFailedNotice === true) nextMessage.playbackFailedNotice = true;
+          else if (metadata?.playbackFailedNotice === false) delete nextMessage.playbackFailedNotice;
           return nextMessage;
         }),
         revisions: session.revisions?.map(revision => revision.id === revisionId ? { ...revision, playbackStatus } : revision),

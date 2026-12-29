@@ -94,7 +94,7 @@ export interface AgentTurnDeps {
     saveFindings?: (ref: TurnRef, findings: MessageFindings) => void;
     commit: (commit: AgentRevisionCommit, canCommit: () => boolean) => Promise<string | null>;
     updateReceipt: (sessionId: string, revisionId: string, status: PlaybackStatus, text: string,
-      metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null }) => void;
+      metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null; playbackFailedNotice?: boolean }) => void;
     flushLocalWrites: (sessionId: string) => Promise<void>;
     /** The draft as the editor holds it. While an older version is being previewed this is still
      *  the draft, not the version on screen: reading is not editing. */
@@ -324,16 +324,21 @@ async function applyRoutedExecution(
   }
 
   if (playback === 'played') onPlayed();
+  const playbackFailed = playback === 'failed';
   const appendPlaybackNote = (text: string) => {
-    const playbackNote = playback === 'failed' ? turnMessage('agentRevisionPlaybackFailed', getUiLanguage()) : '';
+    const playbackNote = playbackFailed ? turnMessage('agentRevisionPlaybackFailed', getUiLanguage()) : '';
     return [text, playbackNote].filter(Boolean).join('\n\n');
   };
   // Once accepted, the revision keeps its receipt even if a newer turn starts.
   // This write is keyed by revision and becomes a no-op after rollback/deletion.
   const receipt = { ref, revisionId, status: 'saved' as const, playback };
   const liveSummary = formatExecutionReceipt(created, { ref, status: 'saved', playback: 'not_attempted' }, getUiLanguage());
-  trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playback === 'failed' });
-  router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(liveSummary));
+  trace?.({ from: 'router', to: 'client', label: '更新执行回执', data: receipt, failed: playbackFailed });
+  if (playbackFailed) {
+    router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(liveSummary), { playbackFailedNotice: true });
+  } else {
+    router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(liveSummary));
+  }
   if (nextSteps.length && ownsTurn() && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
 
   let synthesizedReply: string | undefined;
@@ -348,7 +353,7 @@ async function applyRoutedExecution(
         const inputMode = isStepwiseChoice(answer) ? 'choice' : 'normal';
         synthesizedReply = stripNextSteps(answer);
         router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(synthesizedReply), {
-          inputMode, suggestions, systemNotice: null,
+          inputMode, suggestions, systemNotice: null, ...(playbackFailed ? { playbackFailedNotice: true } : {}),
         });
         if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
       }

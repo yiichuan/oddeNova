@@ -201,12 +201,14 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   const turns: Array<Omit<ChatMessage, 'role' | 'timestamp'>> = [
     { id: 'a-stop', content: 'Interrupted', systemNotice: 'interrupted' },
     { id: 'a-err', content: '网络发生错误，请重试', systemNotice: 'agentResponseFailed' },
-    { id: 'a-saved', content: '已保存音乐修改\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved' },
+    { id: 'a-saved', content: '已保存音乐修改\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved', playbackFailedNotice: true },
     { id: 'a-created', content: 'New composition saved.', systemNotice: 'agentRouterCreated' },
     { id: 'a-nochange', content: '本轮没有产生新的作品改动。', systemNotice: 'agentRouterNoChange' },
     { id: 'a-failed', content: '本轮未能完成改动，已保留当前版本。', systemNotice: 'agentRouterExecutionFailed' },
     { id: 'a-stale', content: '作品在处理期间已更新，请基于当前版本重试。', systemNotice: 'agentRevisionStale' },
     { id: 'a-recovered', content: '上次处理已中断，你可以重试。', systemNotice: 'agentTurnRecovered' },
+    { id: 'a-synth-playback-failed', content: '已调低鼓声。\n\n修改已保存，播放失败。', playbackFailedNotice: true },
+    { id: 'a-quoted-prose', content: '这是原文：\n\n修改已保存，播放失败。' },
     { id: 'a-prose', content: '已为你保留温和的电钢琴铺底。' },
   ];
   const messages: ChatMessage[] = turns.flatMap((reply, index): ChatMessage[] => [
@@ -234,6 +236,8 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   expect(node.textContent).toContain('本轮未能完成改动，已保留当前版本。');
   expect(node.textContent).toContain('作品在处理期间已更新，请基于当前版本重试。');
   expect(node.textContent).toContain('上次处理已中断，你可以重试。');
+  expect(node.textContent).toContain('已调低鼓声。');
+  expect(node.textContent).toContain('这是原文：');
   expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
 
   env.ui = 'en';
@@ -249,6 +253,15 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   expect(node.textContent).toContain('The edit could not be completed. Your current version is preserved.');
   expect(node.textContent).toContain('The composition changed during this turn. Retry from the current version.');
   expect(node.textContent).toContain('The last turn was interrupted. You can retry it.');
+  // Real playback-failed notice on synthesized prose switches while prose stays original.
+  expect(node.textContent).toContain('已调低鼓声。');
+  // Unmarked normal AI prose quoting the exact phrase must NEVER be rewritten.
+  const quotedText = Array.from(node.querySelectorAll('[data-message-id="a-quoted-prose"], [data-favorites-turn="a-quoted-prose"]'))
+    .map(el => el.textContent)
+    .join('');
+  expect(quotedText).toContain('这是原文：');
+  expect(quotedText).toContain('修改已保存，播放失败。');
+  expect(quotedText).not.toContain('Changes saved. Playback failed.');
   // AI-generated prose stays untouched in its original language.
   expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
 });

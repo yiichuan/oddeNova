@@ -28,6 +28,8 @@ describe('stripLegacyReplyLanguageHeader', () => {
     ['header-only EOF without newline', 'replyLanguage: en', ''],
     ['header-only EOF with trailing newline', 'replyLanguage: zh-Hant-TW\r\n', ''],
     ['case-insensitive header', 'REPLYLANGUAGE: fr-CA\nBonjour', 'Bonjour'],
+    ['leading newline before header', '\nreplyLanguage: en\nHi', 'Hi'],
+    ['leading 97 spaces before header', ' '.repeat(97) + 'replyLanguage: en\nHi', 'Hi'],
   ])('strips %s idempotently', (_name, input, expected) => {
     const once = stripLegacyReplyLanguageHeader(input);
     expect(once).toBe(expected);
@@ -41,6 +43,8 @@ describe('stripLegacyReplyLanguageHeader', () => {
     ['invalid tag text', 'replyLanguage: not a tag\nAnswer'],
     ['empty value', 'replyLanguage:\nAnswer'],
     ['numeric value', 'replyLanguage: 123\nAnswer'],
+    ['leading newline before normal prose', '\nHello'],
+    ['leading spaces before normal prose', '   Hello'],
   ])('never damages %s', (_name, text) => {
     expect(stripLegacyReplyLanguageHeader(text)).toBe(text);
   });
@@ -114,6 +118,36 @@ describe('createReplyLanguageHeaderFilter', () => {
     filterB.push('Hello\nreplyLanguage: en\nWorld');
     filterB.flush();
     expect(emittedMidProse.join('')).toBe('Hello\nreplyLanguage: en\nWorld');
+  });
+
+  it('handles leading newline and >96 spaces before protocol header identically to final stripping without losing normal leading whitespace', () => {
+    for (const chunks of [
+      ['\n', 'replyLanguage: en\n', 'Hi'],
+      [' '.repeat(97), 'replyLanguage: en\n', 'Hi'],
+      [' '.repeat(97), 'reply', 'Language:', ' en\n', 'Hi'],
+      ['\r\n\n', 'replyLanguage: zh\r\n', 'replyLanguage：en-US\n', 'Hi'],
+    ]) {
+      const emitted: string[] = [];
+      const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+      for (const chunk of chunks) filter.push(chunk);
+      filter.flush();
+      expect(emitted).toEqual(['Hi']);
+      expect(stripLegacyReplyLanguageHeader(chunks.join(''))).toBe('Hi');
+    }
+
+    const normalLeading: string[] = [];
+    const normalFilter = createReplyLanguageHeaderFilter(delta => normalLeading.push(delta));
+    normalFilter.push('\n');
+    normalFilter.push('Hi');
+    normalFilter.flush();
+    expect(normalLeading).toEqual(['\nHi']);
+
+    const headerOnlyAfterWs: string[] = [];
+    const eofFilter = createReplyLanguageHeaderFilter(delta => headerOnlyAfterWs.push(delta));
+    eofFilter.push('\n');
+    eofFilter.push('replyLanguage: en');
+    eofFilter.flush();
+    expect(headerOnlyAfterWs).toEqual([]);
   });
 });
 
@@ -238,5 +272,17 @@ describe('legacy dirty header projection and field compatibility across read ent
     expect(projectChatMessageForTransfer(noticeAssistant).systemNotice).toBe('interrupted');
     expect(isSafeChatMessageTransfer({ ...noticeAssistant, role: 'user' })).toBe(false);
     expect(isSafeChatMessageTransfer({ ...noticeAssistant, systemNotice: 'unknownKey' })).toBe(false);
+
+    const playbackFailedAssistant: ChatMessage = {
+      id: 'a-playback-failed',
+      role: 'assistant',
+      content: '已调低鼓声。\n\n修改已保存，播放失败。',
+      playbackFailedNotice: true,
+      timestamp: 4,
+    };
+    expect(isSafeChatMessageTransfer(playbackFailedAssistant)).toBe(true);
+    expect(projectChatMessageForTransfer(playbackFailedAssistant).playbackFailedNotice).toBe(true);
+    expect(isSafeChatMessageTransfer({ ...playbackFailedAssistant, role: 'user' })).toBe(false);
+    expect(isSafeChatMessageTransfer({ ...playbackFailedAssistant, playbackFailedNotice: false })).toBe(false);
   });
 });
