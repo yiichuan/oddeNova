@@ -15,7 +15,7 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, 
 import { t, zh } from '../../lib/i18n';
 import { displayGreeting } from '../../lib/greetings';
 import { useLanguage } from '../../hooks/useLanguage';
-import { turnStatus, type StatusKey } from '../../lib/turn-status';
+import { resolveAssistantNoticeContent, turnStatus, type StatusKey } from '../../lib/turn-status';
 import { DRAFT_SEGMENT_ID, draftBaseCode, manualEditRevisions } from '../../lib/draft-diff';
 import { CodeDiffView } from './CodeDiffView';
 import { parseStepwiseChoice, visibleReplyText } from '../../services/suggestions';
@@ -1982,7 +1982,8 @@ export default function ConversationView({
         // come back if the edit is undone.
         const choiceHandler = msg === latestConversationMessage && !turnInProgress && !isVideoMode && !hasDraftSegment
           ? onSelectChoice : undefined;
-        const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(msg.content) : null;
+        const resolvedContent = resolveAssistantNoticeContent(msg);
+        const stepwiseChoice = msg.inputMode === 'choice' || choiceHandler ? parseStepwiseChoice(resolvedContent) : null;
         const analyzedHumming = showsTurnActions
           ? messages.slice(0, messageIndex).findLast(message => message.role === 'user')?.humming
           : undefined;
@@ -2019,7 +2020,7 @@ export default function ConversationView({
                 <MarkdownText liveBatch={isLiveAssistant}
                   completeBlocksOnly={msg.id === liveReplyMessageId && onlyCompleteLiveBlocks}
                   barTiming={onSeekBar ? replyVersion?.timing : null}
-                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? msg.content} />
+                  content={msg.id === liveReplyMessageId ? visibleReplyText(liveReply ?? '') : stepwiseChoice?.content ?? resolvedContent} />
               </BarSeekContext.Provider>
               </CandidateSoundPlayContext.Provider>
               </SoundPlayContext.Provider>

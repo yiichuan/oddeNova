@@ -74,6 +74,76 @@ describe('Router prompt language', () => {
     expect(payload).toMatchObject({ message: '你好', uiLanguage: 'zh' });
     expect(payload).not.toHaveProperty('replyLanguage');
   });
+
+  it('intercepts abnormal split replyLanguage headers in answerWithSessionResult streaming and final text while passing normal first chunks through immediately', async () => {
+    const streamed: string[] = [];
+    const llm: LLMCaller = {
+      async chatWithTools(_messages, _tools, onText) {
+        onText?.('reply');
+        onText?.('Language:');
+        onText?.(' en\n');
+        expect(streamed).toEqual([]);
+        onText?.('Try dawn or sunset.');
+        expect(streamed).toEqual(['Try dawn or sunset.']);
+        return { content: 'replyLanguage: en\nTry dawn or sunset.', toolCalls: [] };
+      },
+    };
+    const final = await answerWithSessionResult(llm, [], 'hi', {}, undefined, undefined, delta => streamed.push(delta), 'en', 'en');
+    expect(final).toBe('Try dawn or sunset.');
+    expect(streamed).toEqual(['Try dawn or sunset.']);
+
+    const doubleStreamed: string[] = [];
+    const doubleLlm: LLMCaller = {
+      async chatWithTools(_messages, _tools, onText) {
+        onText?.('replyLanguage: zh\r\nreplyLanguage：en-US\r\n');
+        expect(doubleStreamed).toEqual([]);
+        onText?.('Hello!');
+        return { content: 'replyLanguage: zh\r\nreplyLanguage：en-US\r\nHello!', toolCalls: [] };
+      },
+    };
+    await expect(answerWithSessionResult(doubleLlm, [], 'hi', {}, undefined, undefined, delta => doubleStreamed.push(delta)))
+      .resolves.toBe('Hello!');
+    expect(doubleStreamed).toEqual(['Hello!']);
+
+    const normalStreamed: string[] = [];
+    const normalLlm: LLMCaller = {
+      async chatWithTools(_messages, _tools, onText) {
+        onText?.('你好');
+        expect(normalStreamed).toEqual(['你好']);
+        onText?.('\nreplyLanguage: en\n正文提及不误伤');
+        return { content: '你好\nreplyLanguage: en\n正文提及不误伤', toolCalls: [] };
+      },
+    };
+    await expect(answerWithSessionResult(normalLlm, [], '你好', {}, undefined, undefined, delta => normalStreamed.push(delta)))
+      .resolves.toBe('你好\nreplyLanguage: en\n正文提及不误伤');
+  });
+
+  it('rejects header-only EOF responses in answerWithSessionResult and strips abnormal headers from direct Router drafts', async () => {
+    const headerOnlyStreamed: string[] = [];
+    const headerOnlyLlm: LLMCaller = {
+      async chatWithTools(_messages, _tools, onText) {
+        onText?.('reply');
+        onText?.('Language: en');
+        return { content: 'replyLanguage: en', toolCalls: [] };
+      },
+    };
+    await expect(answerWithSessionResult(headerOnlyLlm, [], 'hi', {}, undefined, undefined, delta => headerOnlyStreamed.push(delta)))
+      .rejects.toThrow('Expected a final answer');
+    expect(headerOnlyStreamed).toEqual([]);
+
+    const { llm } = scriptedLLM([
+      { content: 'replyLanguage: en', toolCalls: [] },
+      { content: 'replyLanguage: en\nTry dawn or sunset.', toolCalls: [] },
+    ]);
+    vi.useFakeTimers();
+    try {
+      const pending = routeConversation(llm, [], 'hi', { hasCode: false, hasHumming: false });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await pending).toEqual({ kind: 'reply', text: 'Try dawn or sunset.' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('routeConversation web search', () => {

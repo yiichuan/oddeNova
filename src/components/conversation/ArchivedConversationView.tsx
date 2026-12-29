@@ -7,7 +7,7 @@ import { useClippedEnds } from '../../hooks/useClippedEnds';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useLanguage } from '../../hooks/useLanguage';
 import { t } from '../../lib/i18n';
-import { turnStatus } from '../../lib/turn-status';
+import { resolveAssistantNoticeContent, turnStatus } from '../../lib/turn-status';
 import { takeLabel } from '../../lib/favorite-conversations';
 import { ChevronRightIcon, PlayIcon, StopIcon } from '../icons';
 import { formatThinkDuration, MarkdownText, MessageHummingCards, UserMessageBubble } from './ConversationView';
@@ -549,7 +549,7 @@ export default function ArchivedConversationView({
               <div className={`relative w-full rounded-xl px-2 ${bodyText} bg-transparent text-text-primary ${
                 followsReasoning || isFirst ? 'pt-0' : 'pt-2'
               } ${isLast ? 'pb-0' : 'pb-2'}`}>
-                <MarkdownText content={message.content} />
+                <MarkdownText content={resolveAssistantNoticeContent(message)} />
                 {message.code && (
                   /* The widget that points at a take used to be cut from the
                      window that shows it — the Featured detail's glass fill

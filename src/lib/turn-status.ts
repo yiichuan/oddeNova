@@ -1,8 +1,10 @@
 import { t } from './i18n';
+import type { SystemNoticeKey } from './system-notice';
 
 // All static stage, tool, humming-field and section labels follow uiLanguage
 // (zh / en, falling back to en for any other interface locale).
 export type StatusKey =
+  | SystemNoticeKey
   | 'thinking'
   | 'routerStageSubmitting'
   | 'routerStagePreparing'
@@ -40,11 +42,37 @@ export type StatusKey =
   | 'reasoningTitle'
   | 'routerArrangement'
   | 'routerCompletion'
-  | 'revisionPlaybackFailed'
-  | 'agentTurnRecovered';
+  | 'revisionPlaybackFailed';
 
 export function turnStatus(key: StatusKey, uiLanguage?: string): string {
   return t(key, uiLanguage);
+}
+
+const PLAYBACK_FAILED_SUFFIXES = [
+  `\n\n${t('agentRevisionPlaybackFailed', 'zh')}`,
+  `\n\n${t('agentRevisionPlaybackFailed', 'en')}`,
+] as const;
+
+/**
+ * Renders client-owned static assistant notices in the live `uiLanguage`
+ * while keeping model-generated prose untouched in its original language.
+ */
+export function resolveAssistantNoticeContent(
+  message: { content: string; systemNotice?: SystemNoticeKey },
+  uiLanguage?: string,
+): string {
+  const matchedSuffix = PLAYBACK_FAILED_SUFFIXES.find((suffix) => message.content.endsWith(suffix));
+  if (message.systemNotice) {
+    const base = turnStatus(message.systemNotice, uiLanguage);
+    return matchedSuffix
+      ? `${base}\n\n${turnStatus('agentRevisionPlaybackFailed', uiLanguage)}`
+      : base;
+  }
+  if (matchedSuffix) {
+    const body = message.content.slice(0, -matchedSuffix.length);
+    return `${body}\n\n${turnStatus('agentRevisionPlaybackFailed', uiLanguage)}`;
+  }
+  return message.content;
 }
 
 const tools: Record<string, StatusKey> = {

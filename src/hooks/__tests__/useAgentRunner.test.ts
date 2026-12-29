@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createAgentTurnDeps, runAgentTurn } from '../useAgentRunner';
 import type { AgentTurnDeps, AgentTurnInput, UseAgentRunnerConfig } from '../useAgentRunner';
 import type { RunAgentResult, ConversationTurn } from '../../services/llm';
-import { setLanguagePreference } from '../../lib/language-preferences';
 import { t } from '../../lib/i18n';
+import { setLanguagePreference } from '../../lib/language-preferences';
 import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
 
 // services/strudel pulls in the audio/soundfont chain (@kabelsalat/web) at module
@@ -254,7 +254,7 @@ describe('runAgentTurn', () => {
       }) }),
     });
     await runAgentTurn(makeInput(), deps);
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1');
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1', expect.any(String), undefined, undefined, 'interrupted');
     expect(deps.play).not.toHaveBeenCalled();
     expect(deps.router.commit).not.toHaveBeenCalled();
     expect(deps.checkpointSession).toHaveBeenCalledOnce();
@@ -325,7 +325,7 @@ describe('runAgentTurn', () => {
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
       t('agentResponseFailed'), 'S1', expect.any(String), undefined, expect.objectContaining({
         kind: 'agent', errorName: 'Error', errorMessage: 'boom', provider: 'p', model: 'm', sessionId: 'S1',
-      }),
+      }), 'agentResponseFailed',
     );
     expect(consoleError).toHaveBeenCalledWith('[agent] Request failed', {
       provider: 'p',
@@ -366,7 +366,7 @@ describe('runAgentTurn', () => {
     const turn = runAgentTurn(makeInput(), deps);
     await vi.waitFor(() => expect(deps.checkpointSession).toHaveBeenCalledOnce());
 
-    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1');
+    expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(t('interrupted'), 'S1', expect.any(String), undefined, undefined, 'interrupted');
     expect(deps.endLoading).toHaveBeenCalledWith('S1', controller);
 
     releaseCheckpoint();
@@ -513,7 +513,53 @@ describe('runAgentTurn', () => {
     expect(JSON.stringify(finished)).not.toContain('private request details');
   });
 
+  it('uses live uiLanguage and structured systemNotice when UI switches mid-turn before stop or error', async () => {
+    setLanguagePreference('zh');
+    try {
+      const abortController = new AbortController();
+      const depsAbort = makeDeps({
+        beginLoading: () => abortController,
+        router: makeRouter({
+          run: vi.fn(async ({ signal }) => {
+            setLanguagePreference('en');
+            abortController.abort();
+            signal.throwIfAborted();
+            return { kind: 'reply', route: 'reply', text: 'never' } as const;
+          }),
+        }),
+      });
+      await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), depsAbort)).resolves.toBe('cancelled');
+      expect(depsAbort.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+        'Interrupted', 'S1', expect.any(String), undefined, undefined, 'interrupted',
+      );
+
+      setLanguagePreference('zh');
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const depsError = makeDeps({
+        router: makeRouter({
+          run: vi.fn(async () => {
+            setLanguagePreference('en');
+            throw new Error('HTTP 400');
+          }),
+        }),
+      });
+      await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), depsError)).resolves.toBe('failed');
+      consoleError.mockRestore();
+      expect(depsError.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+        'A network error occurred. Please retry',
+        'S1',
+        expect.any(String),
+        undefined,
+        expect.objectContaining({ kind: 'agent', errorMessage: 'HTTP 400' }),
+        'agentResponseFailed',
+      );
+    } finally {
+      setLanguagePreference('system');
+    }
+  });
+
   it.each(['off', 'failed', 'on'])('persists client receipt in uiLanguage with playback failure and synthesis %s', async mode => {
+    const title = vi.fn();
     const router = makeRouter({ run: vi.fn().mockResolvedValue({
       kind: 'execute', created: false, status: 'candidate', result: makeResult(),
       synthesize: mode === 'off' ? undefined : async () => {
@@ -521,11 +567,24 @@ describe('runAgentTurn', () => {
         return '已调低鼓声。';
       },
     }) });
-    const deps = makeDeps({ router, play: async () => false });
-    await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), deps)).resolves.toBe('sent');
-    expect(router.commit).toHaveBeenCalledWith(expect.objectContaining({ summary: '已保存音乐修改' }), expect.any(Function));
+    const deps = makeDeps({
+      acceptTurn: vi.fn(async () => ({ id: 'first', isFirstUserMessage: true })),
+      router,
+      play: async () => false,
+    });
+    await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' }, onFirstTurnCompleted: title }), deps)).resolves.toBe('sent');
+    expect(router.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ summary: '已保存音乐修改', systemNotice: 'agentRevisionSaved' }),
+      expect.any(Function),
+    );
     expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[3]).toBe(
       (mode === 'on' ? '已调低鼓声。' : '已保存音乐修改') + '\n\n修改已保存，播放失败。');
+    if (mode === 'on') {
+      expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({ systemNotice: null });
+      expect(title).toHaveBeenCalledWith(expect.objectContaining({ firstReply: '已调低鼓声。' }));
+    } else {
+      expect(title).toHaveBeenCalledWith(expect.not.objectContaining({ firstReply: expect.any(String) }));
+    }
   });
 
   it('keeps playback and saving successful when analytics throws', async () => {
@@ -648,7 +707,7 @@ describe('routed turns', () => {
     const deps = makeRoutedDeps(router);
     await runAgentTurn(makeInput(), deps);
     expect(router.updateReceipt).toHaveBeenLastCalledWith('S1', 'revision-1', 'played', '贝斯更稳了。',
-      { inputMode: 'normal', suggestions: ['补一条低音线'] });
+      { inputMode: 'normal', suggestions: ['补一条低音线'], systemNotice: null });
   });
 
   it('saves background revisions without touching the active editor or playing', async () => {
@@ -689,7 +748,7 @@ describe('routed turns', () => {
     expect(deps.play).not.toHaveBeenCalled();
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledOnce();
     expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
-      t('agentRevisionStale'), 'S1', expect.any(String),
+      t('agentRevisionStale'), 'S1', expect.any(String), undefined, undefined, 'agentRevisionStale',
     );
   });
 

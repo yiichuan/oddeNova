@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createReplyLanguageHeaderFilter,
   sanitizeLegacyMessage,
   sanitizeLegacyMessages,
   stripLegacyReplyLanguageHeader,
@@ -55,6 +56,67 @@ describe('stripLegacyReplyLanguageHeader', () => {
   });
 });
 
+describe('createReplyLanguageHeaderFilter', () => {
+  it('passes normal opening chunks through immediately with zero buffering delay', () => {
+    for (const firstChunk of ['Try dawn or sunset.', '你好，先听一段钢琴。', 'Rhythm feels tight.']) {
+      const emitted: string[] = [];
+      const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+      filter.push(firstChunk);
+      expect(emitted).toEqual([firstChunk]);
+      filter.push(' More text.');
+      filter.flush();
+      expect(emitted).toEqual([firstChunk, ' More text.']);
+    }
+  });
+
+  it('suppresses split protocol header chunks across arbitrary boundaries without flashing', () => {
+    const emitted: string[] = [];
+    const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+    filter.push('reply');
+    filter.push('Language:');
+    filter.push(' en\n');
+    expect(emitted).toEqual([]);
+    filter.push('Try dawn or sunset.');
+    expect(emitted).toEqual(['Try dawn or sunset.']);
+    filter.flush();
+    expect(emitted).toEqual(['Try dawn or sunset.']);
+  });
+
+  it('suppresses consecutive double lines, full-width colon, split CRLF and blank lines', () => {
+    const emitted: string[] = [];
+    const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+    for (const chunk of ['  replyLanguage: zh\r', '\n', 'replyLanguage', '：en-US\r\n\r\n', 'Hello!']) {
+      filter.push(chunk);
+    }
+    filter.flush();
+    expect(emitted.join('')).toBe('Hello!');
+  });
+
+  it('emits nothing for header-only EOF streams', () => {
+    const emitted: string[] = [];
+    const filter = createReplyLanguageHeaderFilter(delta => emitted.push(delta));
+    filter.push('reply');
+    filter.push('Language: en');
+    filter.flush();
+    expect(emitted).toEqual([]);
+  });
+
+  it('flushes non-protocol text starting with replyLanguage without losing characters and keeps mid-prose mentions intact', () => {
+    const emittedNonProtocol: string[] = [];
+    const filterA = createReplyLanguageHeaderFilter(delta => emittedNonProtocol.push(delta));
+    filterA.push('reply');
+    filterA.push('Language: en is a legacy header.\nNext line.');
+    filterA.flush();
+    expect(emittedNonProtocol.join('')).toBe('replyLanguage: en is a legacy header.\nNext line.');
+
+    const emittedMidProse: string[] = [];
+    const filterB = createReplyLanguageHeaderFilter(delta => emittedMidProse.push(delta));
+    filterB.push('Hello\nreplyLanguage: en\nWorld');
+    filterB.flush();
+    expect(emittedMidProse.join('')).toBe('Hello\nreplyLanguage: en\nWorld');
+  });
+});
+
 describe('legacy dirty header projection and field compatibility across read entry points', () => {
   const dirtyAssistant: ChatMessage = {
     id: 'a-legacy',
@@ -70,12 +132,16 @@ describe('legacy dirty header projection and field compatibility across read ent
     timestamp: 1,
   };
 
-  it('sanitizes assistant messages in normalizeSession even on the no-inputMode branch without mutating stored records', () => {
+  it('sanitizes assistant messages and strips legacy replyLanguage keys in normalizeSession even on the no-inputMode branch without mutating stored records', () => {
+    const dirtyAssistantWithLegacyKey = {
+      ...dirtyAssistant,
+      replyLanguage: 'en',
+    };
     const stored = {
       id: 's-no-input-mode',
       title: 'Legacy Session',
       code: '',
-      messages: [legacyUser, dirtyAssistant],
+      messages: [legacyUser, dirtyAssistantWithLegacyKey],
       createdAt: 1,
       updatedAt: 2,
     };
@@ -83,8 +149,12 @@ describe('legacy dirty header projection and field compatibility across read ent
     expect(normalized.inputMode).toBeUndefined();
     expect(normalized.messages[0].content).toBe('replyLanguage: zh\n帮我看看');
     expect(normalized.messages[1].content).toBe('已为你编好主旋律。');
-    // Original stored object is untouched.
-    expect(dirtyAssistant.content).toContain('replyLanguage: en');
+    expect('replyLanguage' in normalized.messages[0]).toBe(false);
+    expect('replyLanguage' in normalized.messages[1]).toBe(false);
+    // Original stored objects are untouched.
+    expect(dirtyAssistantWithLegacyKey.content).toContain('replyLanguage: en');
+    expect(dirtyAssistantWithLegacyKey.replyLanguage).toBe('en');
+    expect(legacyUser.replyLanguage).toBe('zh-CN');
   });
 
   it('sanitizes assistant messages in conversationHistoryFromMessages', () => {
@@ -156,5 +226,17 @@ describe('legacy dirty header projection and field compatibility across read ent
     expect('replyLanguage' in projectedUser).toBe(false);
     const projectedAssistant = projectChatMessageForTransfer(dirtyAssistant);
     expect(projectedAssistant.content).toBe('已为你编好主旋律。');
+
+    const noticeAssistant: ChatMessage = {
+      id: 'a-notice',
+      role: 'assistant',
+      content: 'Interrupted',
+      systemNotice: 'interrupted',
+      timestamp: 3,
+    };
+    expect(isSafeChatMessageTransfer(noticeAssistant)).toBe(true);
+    expect(projectChatMessageForTransfer(noticeAssistant).systemNotice).toBe('interrupted');
+    expect(isSafeChatMessageTransfer({ ...noticeAssistant, role: 'user' })).toBe(false);
+    expect(isSafeChatMessageTransfer({ ...noticeAssistant, systemNotice: 'unknownKey' })).toBe(false);
   });
 });

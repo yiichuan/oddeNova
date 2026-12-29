@@ -150,7 +150,12 @@ export function normalizeSession(session: StoredSession): Session {
       .map((revision) => revision.id) ?? [],
   );
   const messages = normalized.messages.map((rawMessage) => {
-    const message = sanitizeLegacyMessage(rawMessage);
+    const sanitized = sanitizeLegacyMessage(rawMessage);
+    let message = sanitized;
+    if ('replyLanguage' in sanitized) {
+      const { replyLanguage: _legacyReplyLanguage, ...rest } = sanitized as typeof sanitized & { replyLanguage?: unknown };
+      message = rest;
+    }
     if (
       message.role !== 'assistant'
       || !message.code

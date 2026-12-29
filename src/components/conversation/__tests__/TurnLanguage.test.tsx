@@ -196,3 +196,59 @@ it.each([false, true])('shows static stage updates immediately without prose bat
   act(() => vi.advanceTimersByTime(400));
   expect(node.querySelector('[data-live-router-reply]')?.textContent).toContain('第一段');
 });
+
+it.each([false, true])('re-renders static notices live when uiLanguage switches while keeping AI prose unchanged (archive: %s)', archive => {
+  const turns: Array<Omit<ChatMessage, 'role' | 'timestamp'>> = [
+    { id: 'a-stop', content: 'Interrupted', systemNotice: 'interrupted' },
+    { id: 'a-err', content: '网络发生错误，请重试', systemNotice: 'agentResponseFailed' },
+    { id: 'a-saved', content: '已保存音乐修改\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved' },
+    { id: 'a-created', content: 'New composition saved.', systemNotice: 'agentRouterCreated' },
+    { id: 'a-nochange', content: '本轮没有产生新的作品改动。', systemNotice: 'agentRouterNoChange' },
+    { id: 'a-failed', content: '本轮未能完成改动，已保留当前版本。', systemNotice: 'agentRouterExecutionFailed' },
+    { id: 'a-stale', content: '作品在处理期间已更新，请基于当前版本重试。', systemNotice: 'agentRevisionStale' },
+    { id: 'a-recovered', content: '上次处理已中断，你可以重试。', systemNotice: 'agentTurnRecovered' },
+    { id: 'a-prose', content: '已为你保留温和的电钢琴铺底。' },
+  ];
+  const messages: ChatMessage[] = turns.flatMap((reply, index): ChatMessage[] => [
+    { ...user, id: 'u-' + index, content: 'turn ' + index, timestamp: index * 2 + 1 },
+    { ...reply, role: 'assistant', timestamp: index * 2 + 2 },
+  ]);
+  const renderView = () => {
+    if (archive) {
+      act(() => root.render(<ArchivedConversationView messages={messages}
+        onSelectCode={vi.fn()} onPlayCode={vi.fn()} onStopCode={vi.fn()} playingCodeMessageId={null} selectedCodeMessageId={null} />));
+    } else {
+      render(undefined, messages);
+    }
+  };
+
+  env.ui = 'zh';
+  renderView();
+  expect(node.textContent).toContain('已中断');
+  expect(node.textContent).not.toContain('Interrupted');
+  expect(node.textContent).toContain('网络发生错误，请重试');
+  expect(node.textContent).toContain('已保存音乐修改');
+  expect(node.textContent).toContain('修改已保存，播放失败。');
+  expect(node.textContent).toContain('已保存新作品。');
+  expect(node.textContent).toContain('本轮没有产生新的作品改动。');
+  expect(node.textContent).toContain('本轮未能完成改动，已保留当前版本。');
+  expect(node.textContent).toContain('作品在处理期间已更新，请基于当前版本重试。');
+  expect(node.textContent).toContain('上次处理已中断，你可以重试。');
+  expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
+
+  env.ui = 'en';
+  renderView();
+  expect(node.textContent).toContain('Interrupted');
+  expect(node.textContent).not.toContain('已中断');
+  expect(node.textContent).toContain('A network error occurred. Please retry');
+  expect(node.textContent).not.toContain('网络发生错误，请重试');
+  expect(node.textContent).toContain('Music revision saved');
+  expect(node.textContent).toContain('Changes saved. Playback failed.');
+  expect(node.textContent).toContain('New composition saved.');
+  expect(node.textContent).toContain('This turn produced no changes to the composition.');
+  expect(node.textContent).toContain('The edit could not be completed. Your current version is preserved.');
+  expect(node.textContent).toContain('The composition changed during this turn. Retry from the current version.');
+  expect(node.textContent).toContain('The last turn was interrupted. You can retry it.');
+  // AI-generated prose stays untouched in its original language.
+  expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
+});

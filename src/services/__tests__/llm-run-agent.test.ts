@@ -642,6 +642,47 @@ describe('Router and Session integration', () => {
     expect(input.sessionResult.conversationDraft).toBe('はい。');
   });
 
+  it('strips abnormal replyLanguage lines from streamed delivery and falls back to sanitized draft on header-only delivery', async () => {
+    const draftWithHeader = respond('replyLanguage: en\nTry dawn or sunset.');
+    const splitDelivery = respond('replyLanguage: en\nTry dawn or sunset.');
+    splitDelivery.on.mockImplementation((event, listener) => {
+      if (event === 'text') {
+        listener('reply');
+        listener('Language:');
+        listener(' en\n');
+        listener('Try dawn or sunset.');
+      }
+    });
+    anthropicStreamMock.mockReturnValueOnce(draftWithHeader).mockReturnValueOnce(splitDelivery);
+    const streamed: string[] = [];
+    const turn = await runConversationTurn(request('What mood should I try?', {
+      onProgress: event => {
+        if (event.kind === 'router_reply_delta') streamed.push(event.delta);
+      },
+    }));
+    expect(turn).toEqual({ kind: 'reply', route: 'reply', text: 'Try dawn or sunset.' });
+    expect(streamed.join('')).toBe('Try dawn or sunset.');
+    expect(streamed.join('')).not.toContain('replyLanguage');
+
+    const draftFallback = respond('replyLanguage: en\nTry warm pads.');
+    const headerOnlyDelivery = respond('replyLanguage: en');
+    headerOnlyDelivery.on.mockImplementation((event, listener) => {
+      if (event === 'text') {
+        listener('reply');
+        listener('Language: en');
+      }
+    });
+    anthropicStreamMock.mockReturnValueOnce(draftFallback).mockReturnValueOnce(headerOnlyDelivery);
+    const fallbackStreamed: string[] = [];
+    const fallbackTurn = await runConversationTurn(request('What mood should I try?', {
+      onProgress: event => {
+        if (event.kind === 'router_reply_delta') fallbackStreamed.push(event.delta);
+      },
+    }));
+    expect(fallbackTurn).toEqual({ kind: 'reply', route: 'reply', text: 'Try warm pads.' });
+    expect(fallbackStreamed).toEqual([]);
+  });
+
   it('passes recent conversation context and uiLanguage to dynamic progress narration without replyLanguage', async () => {
     anthropicStreamMock
       .mockReturnValueOnce(respond('', 'executeSession', editTask(false)))

@@ -1,4 +1,5 @@
 import { stripLegacyReplyLanguageHeader } from './legacy-reply-language.js';
+import { isSystemNoticeKey } from './system-notice.js';
 import { isImageAttachments } from './image-types.js';
 import { parseHummingModelRhythm } from '../../shared/humming-waveform-tool.js';
 import { parseMusicUnderstanding } from '../../shared/music-understanding.js';
@@ -74,6 +75,7 @@ const MESSAGE_KEYS = new Set([
   'humming',
   'images',
   'selectedChoice',
+  'systemNotice',
   // Legacy field from older sessions (replaced by natural language alignment);
   // still accepted on deserialization, but no longer carried along.
   'replyLanguage',
@@ -276,6 +278,7 @@ export function isSafeChatMessageTransfer(value: unknown): boolean {
     if (!isImageAttachments(value.images.map(({ publicUrl: _publicUrl, ...image }) => image))) return false;
   }
   if (value.replyLanguage !== undefined && typeof value.replyLanguage !== 'string') return false;
+  if (value.systemNotice !== undefined && (value.role !== 'assistant' || !isSystemNoticeKey(value.systemNotice))) return false;
   if (value.selectedChoice !== undefined && value.selectedChoice !== true) return false;
   if (value.layerNotes !== undefined && (!isRecord(value.layerNotes)
     || !Object.values(value.layerNotes).every(note => typeof note === 'string'))) return false;
@@ -333,6 +336,7 @@ export function projectChatMessageForTransfer(message: ChatMessage): ChatMessage
     timestamp: value.timestamp,
     ...(value.images !== undefined ? { images: value.images } : {}),
     ...(value.selectedChoice ? { selectedChoice: value.selectedChoice } : {}),
+    ...(value.systemNotice ? { systemNotice: value.systemNotice } : {}),
     ...(value.layerNotes !== undefined ? { layerNotes: value.layerNotes } : {}),
     ...(value.intent !== undefined ? { intent: value.intent } : {}),
     ...(value.scoreSource !== undefined ? { scoreSource: value.scoreSource } : {}),

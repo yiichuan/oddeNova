@@ -22,6 +22,7 @@ import {
 } from '../lib/session-storage';
 import { isNewSessionTitle, t } from '../lib/i18n';
 import { turnStatus } from '../lib/turn-status';
+import type { SystemNoticeKey } from '../lib/system-notice';
 import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 import { deriveSessionTitle, normalizeSessionTitle, titleWithSuffix } from '../lib/session-title';
 import { pickGreeting } from '../lib/greetings';
@@ -155,6 +156,7 @@ export interface AgentRevisionCommit {
   beforeCode: string;
   code: string;
   summary: string;
+  systemNotice?: SystemNoticeKey;
   layerNotes?: Record<string, string>;
   intent?: PieceIntent;
   scoreSource?: ScoreSource;
@@ -369,7 +371,7 @@ export function recoverInterruptedAgentTurn(session: Session): Session {
     pendingAgentMessageId: undefined,
     messages: [...session.messages, {
       id: `interrupted-${pendingId}`, role: 'assistant',
-      content: turnStatus('agentTurnRecovered'), timestamp: lastConversation.timestamp,
+      content: turnStatus('agentTurnRecovered'), systemNotice: 'agentTurnRecovered', timestamp: lastConversation.timestamp,
     }],
   };
 }
@@ -633,12 +635,16 @@ export function applyFinalizeAgentAttempt(s: Session, attemptId: string): Sessio
 export function applyFinalizeLastAssistantMessage(
   s: Session,
   content: string,
+  systemNotice?: SystemNoticeKey,
 ): Session {
   const messages = [...s.messages];
   const last = messages[messages.length - 1];
 
   if (last?.role === 'assistant' && !last.code) {
-    messages[messages.length - 1] = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
+    const updated: ChatMessage = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
+    if (systemNotice) updated.systemNotice = systemNotice;
+    else delete updated.systemNotice;
+    messages[messages.length - 1] = updated;
     return { ...s, messages };
   }
 
@@ -650,6 +656,7 @@ export function applyFinalizeLastAssistantMessage(
         id: newMessageId(),
         role: 'assistant' as const,
         content,
+        ...(systemNotice ? { systemNotice } : {}),
         timestamp: Date.now(),
       },
     ],
@@ -1619,7 +1626,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
   }, [ownerKey, updateSession]);
 
   const commitAgentRevision = useCallback(async (commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
-    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, systemNotice, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
     const rollback = replacing.rollbacks.get(ref.sessionId);
     if (rollback && await rollback) return null;
     const revisionId = `rev-${ref.turnId}`;
@@ -1657,7 +1664,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
           revisions: [...(session.revisions ?? []), revision],
           messages: [...session.messages, {
-            id: messageId, role: 'assistant', content: summary, code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
+            id: messageId, role: 'assistant', content: summary, ...(systemNotice ? { systemNotice } : {}), code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
             ...(scoreSource && { scoreSource }), timestamp: now,
           }],
         };
@@ -1671,7 +1678,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const updateAgentReceipt = useCallback((
     sessionId: string, revisionId: string, playbackStatus: PlaybackStatus, content: string,
-    metadata?: { inputMode: InputMode; suggestions: string[] },
+    metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null },
   ): void => {
     getTurnApply(sessionId)(session => {
       if (activeBarriers.current !== writeBarriers || ownerKeyRef.current !== ownerKey
@@ -1682,13 +1689,25 @@ export function useSessions(options: UseSessionsOptions = {}) {
       return {
         ...session,
         ...(metadata && isCurrent && {
-          inputMode: metadata.inputMode,
-          suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
+          ...(metadata.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          ...(metadata.suggestions !== undefined && {
+            suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
+          }),
         }),
         // The receipt lands after playback and synthesis; stamp it so the
         // turn's elapsed time covers the whole reply.
-        messages: session.messages.map(message => message.revisionId === revisionId
-          ? { ...message, content, timestamp: Math.max(message.timestamp, Date.now()), ...(metadata && { inputMode: metadata.inputMode }) } : message),
+        messages: session.messages.map(message => {
+          if (message.revisionId !== revisionId) return message;
+          const nextMessage: ChatMessage = {
+            ...message,
+            content,
+            timestamp: Math.max(message.timestamp, Date.now()),
+            ...(metadata?.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          };
+          if (metadata?.systemNotice === null) delete nextMessage.systemNotice;
+          else if (metadata?.systemNotice) nextMessage.systemNotice = metadata.systemNotice;
+          return nextMessage;
+        }),
         revisions: session.revisions?.map(revision => revision.id === revisionId ? { ...revision, playbackStatus } : revision),
       };
     });
@@ -1806,11 +1825,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const finalizeLastAssistantMessage = useCallback(
-    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure): void => {
+    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure, systemNotice?: SystemNoticeKey): void => {
       const apply = getTurnApply(sessionId);
       apply((s) => {
         const updated = applyFinalizeLastAssistantMessage(
-          s.pendingAgentMessageId ? { ...s, pendingAgentMessageId: undefined } : s, content,
+          s.pendingAgentMessageId ? { ...s, pendingAgentMessageId: undefined } : s, content, systemNotice,
         );
         const message = updated.messages.at(-1);
         if (!message) return updated;

@@ -2,6 +2,7 @@ import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import type { PromptLanguage } from '../prompts/modules/types';
 import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
+import { createReplyLanguageHeaderFilter, stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
 import type { PieceIntent } from './piece-form';
@@ -154,7 +155,9 @@ function decisionFrom(response: RouterResponse): RouterDecision {
   const text = response.content?.trim();
   // A response without a tool call is Router's answer to the user.
   if (response.toolCalls.length === 0 && text) {
-    return { kind: 'reply', text };
+    const cleaned = stripLegacyReplyLanguageHeader(text).trim();
+    if (!cleaned) throw new InvalidRouterResponse('Empty reply');
+    return { kind: 'reply', text: cleaned };
   }
   if (response.toolCalls.length !== 1) throw new InvalidRouterResponse('Expected one answer or delegation');
 
@@ -357,16 +360,22 @@ export async function answerWithSessionResult(
   const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
+    const streamFilter = onTextDelta
+      ? createReplyLanguageHeaderFilter(delta => {
+          if (!requestSignal.aborted) onTextDelta(delta);
+        })
+      : undefined;
     const response = await llm.chatWithTools([
       { role: 'system', content: withVoice(ROUTER_RESULT_PROMPT[locale], voice, locale) },
       ...history,
       { role: 'user', content: JSON.stringify({ message: userContent, sessionResult: result, uiLanguage }) },
-    ], [], onTextDelta && (delta => {
-      if (!requestSignal.aborted) onTextDelta(delta);
+    ], [], streamFilter && (delta => {
+      if (!requestSignal.aborted) streamFilter.push(delta);
     }), undefined, requestSignal, false);
     signal?.throwIfAborted();
     if (deadline.aborted) throw new Error('Router answer timed out');
-    const text = response.content?.trim();
+    streamFilter?.flush();
+    const text = stripLegacyReplyLanguageHeader(response.content?.trim() ?? '').trim();
     if (!text || response.toolCalls.length) throw new InvalidRouterResponse('Expected a final answer');
     return text;
   } catch (error) {
