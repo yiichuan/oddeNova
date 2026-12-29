@@ -563,6 +563,7 @@ describe('runAgentTurn', () => {
     ['429 rate limit', Object.assign(new Error('Too Many Requests'), { status: 429 }), 'agentRateLimited', '请求过于频繁，请稍后再试。'],
     ['429 per-minute token limit', Object.assign(new Error('Per-minute token limit exceeded. Please retry in 30 seconds.'), { status: 429 }), 'agentRateLimited', '请求过于频繁，请稍后再试。'],
     ['context too long', Object.assign(new Error('maximum context length exceeded'), { status: 400 }), 'agentContextTooLong', '当前对话内容过长，请新建会话后继续。'],
+    ['context too long with TPM remaining metadata', Object.assign(new Error('Maximum context length exceeded. TPM remaining: 50000.'), { status: 400, error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded. TPM remaining: 50000.' } }), 'agentContextTooLong', '当前对话内容过长，请新建会话后继续。'],
     ['timeout', Object.assign(new Error('Gateway Timeout'), { status: 504 }), 'agentTimeout', '响应超时，请稍后重试。'],
     ['network', Object.assign(new Error('Connection closed'), { name: 'APIConnectionError' }), 'agentNetworkError', '网络连接失败，请检查网络后重试。'],
   ] as const)('classifies %s failures into specific SystemNoticeKey values', async (_label, err, expectedKey, expectedZh) => {

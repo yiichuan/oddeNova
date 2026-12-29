@@ -76,14 +76,16 @@ describe('request retry delay', () => {
 });
 
 describe('classifyAgentResponseError', () => {
-  it('classifies HTTP 401 and AuthenticationError as agentAuthRequired', () => {
+  it('classifies HTTP 401, AuthenticationError, and auth codes as agentAuthRequired', () => {
     expect(classifyAgentResponseError(Object.assign(new Error('Unauthorized'), { status: 401 }))).toBe('agentAuthRequired');
     expect(classifyAgentResponseError(Object.assign(new Error('bad token'), { name: 'AuthenticationError' }))).toBe('agentAuthRequired');
+    expect(classifyAgentResponseError({ error: { code: 'invalid_api_key', message: 'Invalid key' } })).toBe('agentAuthRequired');
   });
 
-  it('classifies HTTP 429, RateLimitError, and per-minute token limits as agentRateLimited before context-too-long', () => {
+  it('classifies HTTP 429, RateLimitError, rate limit codes, and explicit rate-limit text as agentRateLimited', () => {
     expect(classifyAgentResponseError(Object.assign(new Error('Too Many Requests'), { status: 429 }))).toBe('agentRateLimited');
     expect(classifyAgentResponseError(Object.assign(new Error('slow down'), { name: 'RateLimitError' }))).toBe('agentRateLimited');
+    expect(classifyAgentResponseError({ error: { code: 'rate_limit_exceeded', message: 'Slow down' } })).toBe('agentRateLimited');
     expect(
       classifyAgentResponseError(
         Object.assign(new Error('Per-minute token limit exceeded. Please retry in 30 seconds.'), { status: 429 }),
@@ -95,13 +97,36 @@ describe('classifyAgentResponseError', () => {
     expect(
       classifyAgentResponseError(new Error('Rate limit reached for tokens per min (TPM)')),
     ).toBe('agentRateLimited');
+    expect(classifyAgentResponseError(new Error('TPM limit exceeded'))).toBe('agentRateLimited');
+    expect(classifyAgentResponseError(new Error('RPM limit reached'))).toBe('agentRateLimited');
   });
 
-  it('classifies context length exceeded and HTTP 413 as agentContextTooLong', () => {
+  it('classifies context length exceeded and HTTP 413 as agentContextTooLong even when TPM/RPM quota metadata appears in text', () => {
     expect(classifyAgentResponseError(Object.assign(new Error('context_length_exceeded: maximum context length'), { status: 400 }))).toBe('agentContextTooLong');
     expect(classifyAgentResponseError(Object.assign(new Error('Exceeds the maximum token limit for this model'), { status: 400 }))).toBe('agentContextTooLong');
     expect(classifyAgentResponseError(Object.assign(new Error('prompt is too long'), { status: 400 }))).toBe('agentContextTooLong');
     expect(classifyAgentResponseError(Object.assign(new Error('Payload too large'), { status: 413 }))).toBe('agentContextTooLong');
+    expect(
+      classifyAgentResponseError({
+        status: 400,
+        error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded. TPM remaining: 50000.' },
+      }),
+    ).toBe('agentContextTooLong');
+    expect(
+      classifyAgentResponseError({
+        status: 413,
+        error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded. TPM remaining: 50000.' },
+      }),
+    ).toBe('agentContextTooLong');
+    expect(
+      classifyAgentResponseError({
+        status: 400,
+        message: 'Maximum context length exceeded. TPM remaining: 50000.',
+      }),
+    ).toBe('agentContextTooLong');
+    expect(
+      classifyAgentResponseError(new Error('Maximum context length exceeded. RPM remaining: 100, TPM quota: 100000.')),
+    ).toBe('agentContextTooLong');
   });
 
   it('classifies timeouts as agentTimeout', () => {

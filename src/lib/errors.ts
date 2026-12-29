@@ -87,10 +87,44 @@ export function mapTurnSubmissionErrorKey(
   return fallbackKey;
 }
 
-const RATE_LIMIT_PATTERN =
-  /\b(?:rate[_\s-]?limit(?:ed)?|too many requests|requests?\s+per\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)|tokens?\s+per\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)|per-(?:sec(?:ond)?|min(?:ute)?|hour|day)\s+(?:token|request)\s+limit|RPM|TPM)\b/i;
+const AUTH_ERROR_CODES = new Set([
+  'invalid_api_key',
+  'unauthorized',
+  'authentication_error',
+  'auth_required',
+  'invalid_auth',
+  'expired_token',
+]);
 
-const CONTEXT_TOO_LONG_PATTERN =
+const RATE_LIMIT_ERROR_CODES = new Set([
+  'rate_limit_exceeded',
+  'rate_limit_error',
+  'too_many_requests',
+  'rate_limited',
+  'throttling_error',
+]);
+
+const CONTEXT_TOO_LONG_ERROR_CODES = new Set([
+  'context_length_exceeded',
+  'string_above_max_length',
+  'prompt_too_long',
+  'input_too_long',
+  'max_tokens_exceeded',
+]);
+
+const RATE_LIMIT_TEXT_PATTERN = new RegExp(
+  [
+    '\\brate[_\\s-]?limit(?:ed)?\\b',
+    '\\btoo many requests\\b',
+    '\\bper-(?:sec(?:ond)?|min(?:ute)?|hour|day)\\s+(?:token|request)s?\\s+limit\\b',
+    '\\b(?:requests?|tokens?)\\s+per\\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)\\s+(?:limit\\s+)?(?:exceed(?:ed)?|reached|exhausted|throttl(?:ed|ing))\\b',
+    '\\b(?:TPM|RPM)\\s+(?:limit\\s+)?(?:exceed(?:ed)?|reached|exhausted|throttl(?:ed|ing))\\b',
+    '\\b(?:exceed(?:ed)?|reached|exhausted)\\s+(?:(?:the|your|our)\\s+)?(?:TPM|RPM)\\s+limit\\b',
+  ].join('|'),
+  'i',
+);
+
+const CONTEXT_TOO_LONG_TEXT_PATTERN =
   /context_length_exceeded|maximum context length|context window|prompt is too long|input is too long|too many tokens|exceed(?:s|ed)? the maximum (?:context|token|input)|token limit/i;
 
 const TIMEOUT_PATTERN =
@@ -98,6 +132,29 @@ const TIMEOUT_PATTERN =
 
 const NETWORK_PATTERN =
   /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ERR_NETWORK|ERR_INTERNET_DISCONNECTED|network\s+error|failed to fetch|load failed|fetch failed)\b/i;
+
+function structuredErrorCodes(error: unknown): Set<string> {
+  const codes = new Set<string>();
+  if (!error || typeof error !== 'object') return codes;
+  const obj = error as {
+    code?: unknown;
+    type?: unknown;
+    error?: { code?: unknown; type?: unknown };
+  };
+  for (const candidate of [obj.code, obj.type, obj.error?.code, obj.error?.type]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      codes.add(candidate.trim().toLowerCase());
+    }
+  }
+  return codes;
+}
+
+function hasAnyCode(codes: Set<string>, expected: Set<string>): boolean {
+  for (const code of codes) {
+    if (expected.has(code)) return true;
+  }
+  return false;
+}
 
 function nestedErrorDetails(error: unknown): string {
   if (!error || typeof error !== 'object') return '';
@@ -133,19 +190,24 @@ export type AgentResponseErrorNoticeKey = Extract<
 
 /**
  * Classifies an unhandled agent turn failure into a user-facing SystemNoticeKey.
+ *
+ * Layer 1 checks strong structured signals (HTTP status, error class, structured
+ * code/type) before Layer 2 falls back to precise semantic text heuristics.
  */
 export function classifyAgentResponseError(error: unknown): AgentResponseErrorNoticeKey {
   const status = getErrorStatus(error);
   const name = error instanceof Error ? error.name : '';
+  const codes = structuredErrorCodes(error);
   const details = nestedErrorDetails(error);
 
-  if (status === 401 || name === 'AuthenticationError') {
+  // Layer 1: structured strong signals
+  if (status === 401 || name === 'AuthenticationError' || hasAnyCode(codes, AUTH_ERROR_CODES)) {
     return 'agentAuthRequired';
   }
-  if (status === 429 || name === 'RateLimitError' || RATE_LIMIT_PATTERN.test(details)) {
+  if (status === 429 || name === 'RateLimitError' || hasAnyCode(codes, RATE_LIMIT_ERROR_CODES)) {
     return 'agentRateLimited';
   }
-  if (status === 413 || CONTEXT_TOO_LONG_PATTERN.test(details)) {
+  if (status === 413 || hasAnyCode(codes, CONTEXT_TOO_LONG_ERROR_CODES)) {
     return 'agentContextTooLong';
   }
   if (
@@ -153,8 +215,18 @@ export function classifyAgentResponseError(error: unknown): AgentResponseErrorNo
     || status === 504
     || name === 'TimeoutError'
     || name === 'APIConnectionTimeoutError'
-    || TIMEOUT_PATTERN.test(details)
   ) {
+    return 'agentTimeout';
+  }
+
+  // Layer 2: precise semantic text heuristics when no strong structured signal matched
+  if (RATE_LIMIT_TEXT_PATTERN.test(details)) {
+    return 'agentRateLimited';
+  }
+  if (CONTEXT_TOO_LONG_TEXT_PATTERN.test(details)) {
+    return 'agentContextTooLong';
+  }
+  if (TIMEOUT_PATTERN.test(details)) {
     return 'agentTimeout';
   }
   if (status === undefined) {
