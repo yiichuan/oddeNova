@@ -225,7 +225,10 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
           ? bindReadDeadline(
             AbortSignal.any([signal, budget.inFlightCutoffSignal, budget.convergeSignal, readTimeoutAbort.signal]),
             timeoutMs,
-            budget.stopNewReadsSignal,
+            {
+              signal: budget.stopNewReadsSignal,
+              isStopped: () => budget.isStopNewReadsReached() || budget.isInFlightCutOff() || budget.isConvergeReached(),
+            },
           )
           : signal;
         readSignal.throwIfAborted();
@@ -447,20 +450,98 @@ function searchRequest(input: { messages?: { role: string; content: string }[] }
   } catch { return false; }
 }
 
-const NON_IMAGE_UNIT_RE = /^\s*(?:个\s*)?(?:小节|拍|秒|遍|次|行|段|页|线|品|度|分|小时|声部|音轨|和弦|音符|bars?|beats?|seconds?|pages?|lines?|sections?|notes?|s\b|ms\b)/i;
-const IMAGE_REF_GROUP_RE = /(?:#|(?:图片|谱图|照片|图|第)\s*|images?\s*#?)(\d{1,2}(?:\s*(?:[、,，/&+]|和|与|及|跟|以及|\band\b)\s*(?:(?:图片|谱图|照片|图|第|#)\s*)?\d{1,2})*)(?!\d)/gi;
+const NON_IMAGE_UNIT_RE = /^\s*(?:个\s*)?(?:小节|拍|秒|遍|次|行|段|页(?!图)|首|轨|线|品|度|分|小时|声部|音轨|和弦|音符|bars?|beats?|measures?|seconds?|pages?|tracks?|lines?|sections?|notes?|s\b|ms\b)/i;
+const TRAILING_SHARED_NON_IMAGE_UNIT_RE = /^(?:\s*(?:[、/&+\-–—~～]|和|与|及|跟|以及|到|至|\band\b|\bto\b)\s*\d{1,2})*\s*(?:个\s*)?(?:小节|拍|秒|遍|次|行|段|页(?!图)|首|轨|线|品|度|分|小时|声部|音轨|和弦|音符|bars?|beats?|measures?|seconds?|pages?|tracks?|lines?|sections?|notes?|s\b|ms\b)/i;
+const RANGE_NON_IMAGE_UNIT_RE = /^\s*(?:[-–—~～]|到|至|\bto\b)\s*\d{1,2}\s*(?:个\s*)?(?:小节|拍|秒|遍|次|行|段|页(?!图)|首|轨|线|品|度|分|小时|声部|音轨|和弦|音符|bars?|beats?|measures?|seconds?|pages?|tracks?|lines?|sections?|notes?|s\b|ms\b)/i;
+const IMAGE_CLASSIFIER_RE = /^\s*(?:张(?:图|谱|照片)?|幅(?:图|谱)?|页图)/;
+const IMAGE_OPENER_RE = /((?:#|(?:图片|谱图|照片|图)\s*|images?\s*#?)|第\s*)(\d{1,2})(?!\d)/gi;
+const IMAGE_CONNECTOR_RE = /^\s*(?:(?:[、,，]\s*(?:和|与|及|跟|以及|\band\b|&))|[、,，/&+]|和|与|及|跟|以及|\band\b)\s*/i;
+const REPEATED_EXPLICIT_PREFIX_RE = /^(?:(?:图片|谱图|照片|图)\s*|images?\s*#?|#)?(\d{1,2})(?!\d)/i;
+const REPEATED_ORDINAL_PREFIX_RE = /^(?:第\s*)?(\d{1,2})(?!\d)/i;
 
 export function requestedImageNumbers(message: string): number[] {
   const numbers: number[] = [];
-  for (const match of message.matchAll(IMAGE_REF_GROUP_RE)) {
-    const after = message.slice((match.index ?? 0) + match[0].length);
-    if (NON_IMAGE_UNIT_RE.test(after)) continue;
-    for (const token of match[1].match(/\d{1,2}/g) ?? []) {
-      const n = Number(token);
-      if (Number.isInteger(n) && n >= 1 && n <= 10) numbers.push(n);
+  const pushValid = (raw: string) => {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1 && n <= 10) numbers.push(n);
+  };
+  let cursor = 0;
+  IMAGE_OPENER_RE.lastIndex = 0;
+  for (;;) {
+    IMAGE_OPENER_RE.lastIndex = cursor;
+    const match = IMAGE_OPENER_RE.exec(message);
+    if (!match) break;
+    const opener = match[1];
+    const firstNum = match[2];
+    const isOrdinal = opener.trim().startsWith('第');
+    let pos = match.index + match[0].length;
+
+    if (isOrdinal) {
+      // Ordinal phrases ("第1、2张") only refer to images when closed by an explicit image classifier.
+      const groupNums = [firstNum];
+      for (;;) {
+        const rest = message.slice(pos);
+        const conn = IMAGE_CONNECTOR_RE.exec(rest);
+        if (!conn) break;
+        const afterConn = rest.slice(conn[0].length);
+        const next = REPEATED_ORDINAL_PREFIX_RE.exec(afterConn);
+        if (!next) break;
+        groupNums.push(next[1]);
+        pos += conn[0].length + next[0].length;
+      }
+      if (IMAGE_CLASSIFIER_RE.test(message.slice(pos))) {
+        for (const num of groupNums) pushValid(num);
+      }
+      cursor = pos;
+      continue;
     }
+
+    // Explicit image opener (#, 图, 图片, 谱图, 照片, image, images):
+    // Evaluate each number's trailing unit individually so a later musical/page clause
+    // (e.g. "图1、2，第3小节" or "图2，第1、3拍") can NEVER erase earlier valid image numbers.
+    if (!NON_IMAGE_UNIT_RE.test(message.slice(pos))) {
+      pushValid(firstNum);
+    }
+    for (;;) {
+      const rest = message.slice(pos);
+      const conn = IMAGE_CONNECTOR_RE.exec(rest);
+      if (!conn) break;
+      const afterConn = rest.slice(conn[0].length);
+      // Do not swallow a new ordinal clause ("，第3小节", "，第1、3拍", "，第2张") into this group;
+      // let the outer loop evaluate the ordinal clause on its own.
+      if (/^第\s*\d/.test(afterConn)) break;
+      const next = REPEATED_EXPLICIT_PREFIX_RE.exec(afterConn);
+      if (!next) break;
+      const nextEnd = pos + conn[0].length + next[0].length;
+      const afterNext = message.slice(nextEnd);
+      const commaPause = /[,，]/.test(conn[0]) && !/^(?:图片|谱图|照片|图|images?|#)/i.test(afterConn);
+      if (
+        NON_IMAGE_UNIT_RE.test(afterNext)
+        || RANGE_NON_IMAGE_UNIT_RE.test(afterNext)
+        || (commaPause && TRAILING_SHARED_NON_IMAGE_UNIT_RE.test(afterNext))
+      ) {
+        // Only exclude this non-image unit item and stop scanning this continuation.
+        break;
+      }
+      pushValid(next[1]);
+      pos = nextEnd;
+    }
+    cursor = pos;
   }
   return [...new Set(numbers)];
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const FILENAME_BOUNDARY_BEFORE = '(?:^|[\\s/\\\\·•:：;,，、(\\[{"\'«《|=])';
+const FILENAME_BOUNDARY_AFTER = '(?=$|[\\s/\\\\?#·•:：;,，、)\\]}"\'»》|&。!！])';
+
+function matchesExactToken(title: string, token: string): boolean {
+  if (!token) return false;
+  const re = new RegExp(`${FILENAME_BOUNDARY_BEFORE}${escapeRegExp(token)}${FILENAME_BOUNDARY_AFTER}`, 'i');
+  return re.test(title);
 }
 
 const MAX_CORRECTIONS = 3;
@@ -503,7 +584,7 @@ async function generate(
   const last = input?.messages?.findLast(m => m.role === 'user');
   let user = '';
   let hasImage = false;
-  let sessionImages: Array<{ number?: unknown; from?: unknown; name?: unknown }> = [];
+  let sessionImages: Array<{ number?: unknown; from?: unknown; name?: unknown; id?: unknown; url?: unknown; ref?: unknown }> = [];
   try {
     const { message, session } = JSON.parse(last?.content ?? '{}');
     user = message ?? '';
@@ -528,13 +609,23 @@ async function generate(
     : parsedRequestedNumbers;
   const coveredTargetImageNumbers = new Set<number>();
   const failedTargetImageNumbers = new Set<number>();
-  const targetImageMeta = new Map<number, { nameLower?: string }>();
+  const imageNameCounts = new Map<string, number>();
+  const imageUniqueTokenCounts = new Map<string, number>();
+  const normText = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : undefined;
+  for (const item of sessionImages) {
+    const nameLower = normText(item?.name);
+    if (nameLower) imageNameCounts.set(nameLower, (imageNameCounts.get(nameLower) ?? 0) + 1);
+    for (const token of [normText(item?.id), normText(item?.url), normText(item?.ref)]) {
+      if (token) imageUniqueTokenCounts.set(token, (imageUniqueTokenCounts.get(token) ?? 0) + 1);
+    }
+  }
+  const targetImageMeta = new Map<number, { nameLower?: string; uniqueTokens: string[] }>();
   for (const n of targetImageNumbers) {
     const meta = sessionImages.find(item => item?.number === n);
-    const nameLower = typeof meta?.name === 'string' && meta.name.trim()
-      ? meta.name.trim().toLowerCase()
-      : undefined;
-    targetImageMeta.set(n, { nameLower });
+    const nameLower = normText(meta?.name);
+    const uniqueTokens = [normText(meta?.id), normText(meta?.url), normText(meta?.ref)]
+      .filter((token): token is string => Boolean(token && imageUniqueTokenCounts.get(token) === 1));
+    targetImageMeta.set(n, { nameLower, uniqueTokens });
   }
   const syncTargetImageRequiredState = () => {
     if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n))) {
@@ -614,15 +705,42 @@ async function generate(
               if (!targetImageNumbers.length) {
                 budget?.markRequiredRead('readImage', 'succeeded');
               } else {
-                const titleLower = item.title.toLowerCase();
+                // Match strictly by unique identity:
+                // 1) unique image id/url/ref; 2) explicit image number; 3) exact filename when unique across session.images.
+                // Never use substring matching (BA.png must never match A.png) and never let an ambiguous
+                // duplicate filename or a single-image reading satisfy more than one target image.
+                const byUniqueId: number[] = [];
+                const byExplicitNum: number[] = [];
+                const byExactUniqueName: number[] = [];
                 for (const [num, meta] of targetImageMeta) {
-                  const matchesName = !!meta.nameLower && titleLower.includes(meta.nameLower);
-                  const matchesNum = new RegExp(`(?:#|(?:图片|谱图|照片|图|image)\\s*#?)${num}(?!\\d)`, 'i').test(item.title);
-                  if (matchesName || matchesNum) {
-                    coveredTargetImageNumbers.add(num);
+                  if (meta.uniqueTokens.some(token =>
+                    item.id.toLowerCase() === token
+                    || matchesExactToken(item.title, token)
+                  )) {
+                    byUniqueId.push(num);
+                    continue;
+                  }
+                  const explicitNumRe = new RegExp(
+                    `${FILENAME_BOUNDARY_BEFORE}(?:#|(?:图片|谱图|照片|图|image)\\s*#?)${num}${FILENAME_BOUNDARY_AFTER}`,
+                    'i',
+                  );
+                  if (explicitNumRe.test(item.title)) {
+                    byExplicitNum.push(num);
+                    continue;
+                  }
+                  if (meta.nameLower && imageNameCounts.get(meta.nameLower) === 1 && matchesExactToken(item.title, meta.nameLower)) {
+                    byExactUniqueName.push(num);
                   }
                 }
-                syncTargetImageRequiredState();
+                const matched = byUniqueId.length
+                  ? byUniqueId
+                  : byExplicitNum.length
+                    ? byExplicitNum
+                    : byExactUniqueName;
+                if (matched.length === 1) {
+                  coveredTargetImageNumbers.add(matched[0]);
+                  syncTargetImageRequiredState();
+                }
               }
             }
           }

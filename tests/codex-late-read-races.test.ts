@@ -15,6 +15,8 @@ import { CodexResearch } from '../src/services/codex-research';
 import { routeConversation } from '../src/agent/router';
 import { conductConversation } from '../src/services/conversation';
 import type { ConversationRequest } from '../src/services/conversation';
+import { bindReadDeadline, isNewReadStopped, remainingReadTimeoutMs } from '../shared/codex-decision';
+import { DecisionBudget } from '../server/codex/decision-budget';
 import type { RunFrame, RunInput } from '../shared/codex-run';
 
 const roots: string[] = [];
@@ -516,6 +518,173 @@ describe('Late read receipt cancellation races & dual-entry regression (/router,
     } finally {
       keepOpen.resolve();
       await api.close();
+    }
+  });
+
+  it('service /run path: blocks page and image assist synchronously via monotonic clock when fake clock crosses 120_001ms without timer callback firing (QA #6)', async () => {
+    const root = await makeTempRoot();
+    const project = new Project(root, '["user:a","s"]');
+    await project.load(true);
+    const research = await Research.open(project, 'user:a', 'w-fake-120', { web: true, refresh: false, refs: [] });
+
+    let fakeNow = 0;
+    const budget = new DecisionBudget({ locale: 'zh', now: () => fakeNow });
+    // Advance the monotonic clock past 120_000ms WITHOUT firing stopNewReadsTimer!
+    const origLookup = research.lookup.bind(research);
+    vi.spyOn(research, 'lookup').mockImplementation(async (key: string) => {
+      fakeNow = 120_001;
+      return origLookup(key);
+    });
+
+    const frames: RunFrame[] = [];
+    const controller = new AbortController();
+    const record: RecordOfRun = { messageId: 'm-f120', fingerprint: 'fp', state: { phase: 'running' } };
+    const channel = new RunChannel(
+      { sessionId: '["user:a","s"]', messageId: 'm-f120', webTurnId: 'w-fake-120' },
+      controller.signal,
+      record,
+      f => frames.push(f),
+    );
+    const input: RunInput = {
+      sessionId: '["user:a","s"]',
+      messageId: 'm-f120',
+      webTurnId: 'w-fake-120',
+      revisionId: null,
+      revisionIds: [],
+      researchScope: research.scope,
+      voices: { zh: { name: 'v', block: '' }, en: { name: 'v', block: '' } },
+      context: { text: '查谱子并识图', uiLanguage: 'zh', current: { code: '' } },
+    };
+
+    const readResults: Array<{ tool: string; success: boolean }> = [];
+    const host = {
+      receiptTimeout: 5000,
+      finishHumming: vi.fn(),
+      compose: vi.fn(),
+      wakeRouter: vi.fn(async (wake: Wake) => {
+        if (wake.phase === 'decision') {
+          expect(budget.stopNewReadsSignal.aborted).toBe(false);
+          const pageAbort = bindReadDeadline(new AbortController().signal, 25_000, budget.stopNewReadsSignal);
+          const p1 = await wake.read!('readWebPage', { url: 'https://example.com/score-page' }, pageAbort, 25_000);
+          readResults.push({ tool: 'readWebPage', success: p1.success });
+
+          // Reset fakeNow before image lookup, then lookup jumps to 120_001ms again with timer still un-fired!
+          fakeNow = 119_999;
+          expect(budget.stopNewReadsSignal.aborted).toBe(false);
+          const imgAbort = bindReadDeadline(new AbortController().signal, 25_000, budget.stopNewReadsSignal);
+          const p2 = await wake.read!(
+            'readImage',
+            { url: 'https://example.com/score.png', focus: 'transcribe' },
+            imgAbort,
+            25_000,
+          );
+          readResults.push({ tool: 'readImage', success: p2.success });
+          return JSON.stringify({ reply: '完成' });
+        }
+        return '完成';
+      }),
+    };
+
+    try {
+      await conductRun(host, channel, input, 'a', research, 'key');
+      expect(budget.isStopNewReadsReached()).toBe(true);
+      expect(budget.stopNewReadsSignal.aborted).toBe(false);
+      const probeSig = bindReadDeadline(new AbortController().signal, 25_000, budget.stopNewReadsSignal);
+      expect(isNewReadStopped(probeSig)).toBe(true);
+      expect(remainingReadTimeoutMs(probeSig)).toBe(0);
+      expect(readResults).toEqual([
+        { tool: 'readWebPage', success: false },
+        { tool: 'readImage', success: false },
+      ]);
+      // ZERO assist frames emitted for both page and image!
+      expect(frames.filter(f => f.event.type === 'assist')).toHaveLength(0);
+      expect(research.list()).toEqual([]);
+    } finally {
+      budget.close();
+    }
+  });
+
+  it('service /run path: blocks page and image assist on real clock when event loop is busy-blocked past 60ms stopNewReadsMs during Research.lookup (QA #6)', async () => {
+    const root = await makeTempRoot();
+    const project = new Project(root, '["user:a","s"]');
+    await project.load(true);
+    const research = await Research.open(project, 'user:a', 'w-busy-60', { web: true, refresh: false, refs: [] });
+
+    const budget = new DecisionBudget({
+      locale: 'zh',
+      limits: { stopNewReadsMs: 60, inFlightCutoffMs: 140, convergeDeadlineMs: 180, serverHardDeadlineMs: 210 },
+    });
+    const startedAt = performance.now();
+    const origLookup = research.lookup.bind(research);
+    vi.spyOn(research, 'lookup').mockImplementation(async (key: string) => {
+      const value = await origLookup(key);
+      // Synchronously block the event loop past 75ms so stopNewReadsTimer callback CANNOT fire before lookup returns!
+      while (performance.now() - startedAt < 75) {
+        // intentional busy-wait reproducing QA event-loop stall probe
+      }
+      return value;
+    });
+
+    const frames: RunFrame[] = [];
+    const controller = new AbortController();
+    const record: RecordOfRun = { messageId: 'm-b60', fingerprint: 'fp', state: { phase: 'running' } };
+    const channel = new RunChannel(
+      { sessionId: '["user:a","s"]', messageId: 'm-b60', webTurnId: 'w-busy-60' },
+      controller.signal,
+      record,
+      f => frames.push(f),
+    );
+    const input: RunInput = {
+      sessionId: '["user:a","s"]',
+      messageId: 'm-b60',
+      webTurnId: 'w-busy-60',
+      revisionId: null,
+      revisionIds: [],
+      researchScope: research.scope,
+      voices: { zh: { name: 'v', block: '' }, en: { name: 'v', block: '' } },
+      context: { text: '查谱子并识图', uiLanguage: 'zh', current: { code: '' } },
+    };
+
+    const readResults: Array<{ tool: string; success: boolean }> = [];
+    let abortedBeforePage = true;
+    const host = {
+      receiptTimeout: 5000,
+      finishHumming: vi.fn(),
+      compose: vi.fn(),
+      wakeRouter: vi.fn(async (wake: Wake) => {
+        if (wake.phase === 'decision') {
+          abortedBeforePage = budget.stopNewReadsSignal.aborted;
+          const pageAbort = bindReadDeadline(new AbortController().signal, 80, budget.stopNewReadsSignal);
+          const p1 = await wake.read!('readWebPage', { url: 'https://example.com/busy-page' }, pageAbort, 80);
+          readResults.push({ tool: 'readWebPage', success: p1.success });
+
+          const imgAbort = bindReadDeadline(new AbortController().signal, 80, budget.stopNewReadsSignal);
+          const p2 = await wake.read!(
+            'readImage',
+            { url: 'https://example.com/busy.png', focus: 'transcribe' },
+            imgAbort,
+            80,
+          );
+          readResults.push({ tool: 'readImage', success: p2.success });
+          return JSON.stringify({ reply: '完成' });
+        }
+        return '完成';
+      }),
+    };
+
+    try {
+      await conductRun(host, channel, input, 'a', research, 'key');
+      expect(abortedBeforePage).toBe(false);
+      expect(budget.isStopNewReadsReached()).toBe(true);
+      expect(readResults).toEqual([
+        { tool: 'readWebPage', success: false },
+        { tool: 'readImage', success: false },
+      ]);
+      // ZERO assist frames emitted for both page and image!
+      expect(frames.filter(f => f.event.type === 'assist')).toHaveLength(0);
+      expect(research.list()).toEqual([]);
+    } finally {
+      budget.close();
     }
   });
 });

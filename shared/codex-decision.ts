@@ -26,15 +26,54 @@ export type RouterRead = {
 
 // Track per-read deadlines by AbortSignal so both browser and server paths can
 // propagate remaining time through shared readers without changing public signatures.
-const readDeadlines = new WeakMap<AbortSignal, number>();
-const readStartCutoffs = new WeakMap<AbortSignal, AbortSignal>();
+type ReadStartCutoff = {
+  signal?: AbortSignal;
+  isStopped?: () => boolean;
+};
 
-export function bindReadDeadline(signal: AbortSignal, timeoutMs?: number, stopNewReadsSignal?: AbortSignal): AbortSignal {
-  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
-    readDeadlines.set(signal, performance.now() + Math.max(0, timeoutMs));
+const readDeadlines = new WeakMap<AbortSignal, number>();
+const readStartCutoffs = new WeakMap<AbortSignal, ReadStartCutoff>();
+const signalMonotonicStopChecks = new WeakMap<AbortSignal, () => boolean>();
+
+export function registerStopNewReadsCheck(signal: AbortSignal, isStopped: () => boolean) {
+  signalMonotonicStopChecks.set(signal, isStopped);
+}
+
+function normalizeCutoff(stopNewReads: AbortSignal | ReadStartCutoff): ReadStartCutoff {
+  if (stopNewReads instanceof AbortSignal) {
+    const check = signalMonotonicStopChecks.get(stopNewReads);
+    return { signal: stopNewReads, ...(check && { isStopped: check }) };
   }
-  if (stopNewReadsSignal) {
-    readStartCutoffs.set(signal, stopNewReadsSignal);
+  const registered = stopNewReads.signal ? signalMonotonicStopChecks.get(stopNewReads.signal) : undefined;
+  const combinedCheck = stopNewReads.isStopped && registered
+    ? () => stopNewReads.isStopped!() || registered()
+    : stopNewReads.isStopped ?? registered;
+  return { signal: stopNewReads.signal, ...(combinedCheck && { isStopped: combinedCheck }) };
+}
+
+function mergeCutoffs(a?: ReadStartCutoff, b?: ReadStartCutoff): ReadStartCutoff | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const signal = b.signal ?? a.signal;
+  const isStopped = a.isStopped && b.isStopped
+    ? () => a.isStopped!() || b.isStopped!()
+    : b.isStopped ?? a.isStopped;
+  return { signal, ...(isStopped && { isStopped }) };
+}
+
+export function bindReadDeadline(
+  signal: AbortSignal,
+  timeoutMs?: number,
+  stopNewReads?: AbortSignal | ReadStartCutoff,
+): AbortSignal {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
+    const next = performance.now() + Math.max(0, timeoutMs);
+    const existing = readDeadlines.get(signal);
+    readDeadlines.set(signal, existing !== undefined ? Math.min(existing, next) : next);
+  }
+  if (stopNewReads) {
+    const merged = mergeCutoffs(readStartCutoffs.get(signal), normalizeCutoff(stopNewReads));
+    if (merged) readStartCutoffs.set(signal, merged);
   }
   return signal;
 }
@@ -48,18 +87,26 @@ export function combineReadSignal(parent: AbortSignal, child?: AbortSignal): Abo
     ? Math.min(parentDeadline, childDeadline)
     : childDeadline ?? parentDeadline;
   if (earliest !== undefined) readDeadlines.set(combined, earliest);
-  const cutoff = readStartCutoffs.get(child) ?? readStartCutoffs.get(parent);
-  if (cutoff) readStartCutoffs.set(combined, cutoff);
+  const merged = mergeCutoffs(readStartCutoffs.get(parent), readStartCutoffs.get(child));
+  if (merged) readStartCutoffs.set(combined, merged);
   return combined;
 }
 
 export function isNewReadStopped(signal?: AbortSignal): boolean {
-  const cutoff = signal ? readStartCutoffs.get(signal) : undefined;
-  return Boolean(cutoff?.aborted);
+  if (!signal) return false;
+  if (signal.aborted) return true;
+  const deadline = readDeadlines.get(signal);
+  if (deadline !== undefined && performance.now() >= deadline) return true;
+  const cutoff = readStartCutoffs.get(signal);
+  if (!cutoff) return false;
+  const registered = cutoff.signal ? signalMonotonicStopChecks.get(cutoff.signal) : undefined;
+  return Boolean(cutoff.signal?.aborted || cutoff.isStopped?.() || registered?.());
 }
 
 export function remainingReadTimeoutMs(signal?: AbortSignal): number | undefined {
-  const deadline = signal ? readDeadlines.get(signal) : undefined;
+  if (!signal) return undefined;
+  const deadline = readDeadlines.get(signal);
+  if (isNewReadStopped(signal)) return deadline !== undefined || readStartCutoffs.has(signal) ? 0 : undefined;
   if (deadline === undefined) return undefined;
   return Math.max(0, Math.ceil(deadline - performance.now()));
 }

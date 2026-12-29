@@ -49,6 +49,7 @@ function researchReaders(research: Research, channel: RunChannel): NonNullable<C
         effective.throwIfAborted();
         if (isNewReadStopped(effective)) throw new DOMException('Stop new reads deadline', 'TimeoutError');
         const timeoutMs = remainingReadTimeoutMs(effective);
+        if (timeoutMs !== undefined && timeoutMs <= 0) throw new DOMException('In-flight read deadline', 'TimeoutError');
         const page = await channel.assist<WebPage>(
           { kind: 'page', url },
           { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
@@ -67,6 +68,7 @@ function researchReaders(research: Research, channel: RunChannel): NonNullable<C
         effective.throwIfAborted();
         if (isNewReadStopped(effective)) throw new DOMException('Stop new reads deadline', 'TimeoutError');
         const timeoutMs = remainingReadTimeoutMs(effective);
+        if (timeoutMs !== undefined && timeoutMs <= 0) throw new DOMException('In-flight read deadline', 'TimeoutError');
         const { image, observation } = await channel.assist<{ image?: string; observation: string }>(
           { kind: 'image', url, focus, page },
           { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
@@ -224,7 +226,10 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     demo: false, remote: true, voice: lang => input.voices[lang],
     describeImages: (items, focus, readSignal) => {
       const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      if (isNewReadStopped(effective)) return Promise.reject(new DOMException('Stop new reads deadline', 'TimeoutError'));
       const timeoutMs = remainingReadTimeoutMs(effective);
+      if (timeoutMs !== undefined && timeoutMs <= 0) return Promise.reject(new DOMException('In-flight read deadline', 'TimeoutError'));
       return channel.assist(
         { kind: 'images', ids: items.map(item => item.id), focus },
         { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
@@ -233,7 +238,10 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     readHummingTake: async (take, _owner, readSignal) => {
       if (isTranscribedHumming(take)) return take;
       const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      if (isNewReadStopped(effective)) throw new DOMException('Stop new reads deadline', 'TimeoutError');
       const timeoutMs = remainingReadTimeoutMs(effective);
+      if (timeoutMs !== undefined && timeoutMs <= 0) throw new DOMException('In-flight read deadline', 'TimeoutError');
       return channel.assist(
         { kind: 'take', id: take.id },
         { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
@@ -241,7 +249,10 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     },
     soundingEvents: (_code, _bars, readSignal) => {
       const effective = combineReadSignal(signal, readSignal);
+      effective.throwIfAborted();
+      if (isNewReadStopped(effective)) return Promise.reject(new DOMException('Stop new reads deadline', 'TimeoutError'));
       const timeoutMs = remainingReadTimeoutMs(effective);
+      if (timeoutMs !== undefined && timeoutMs <= 0) return Promise.reject(new DOMException('In-flight read deadline', 'TimeoutError'));
       return channel.assist(
         { kind: 'piece' },
         { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },

@@ -1,4 +1,4 @@
-import { HummingFanoutLimiter } from '../../shared/codex-decision';
+import { HummingFanoutLimiter, registerStopNewReadsCheck } from '../../shared/codex-decision';
 import { normalizeWebUrl } from '../../shared/web-reader';
 
 export const DECISION_BUDGET_LIMITS = {
@@ -235,6 +235,11 @@ export class DecisionBudget {
       this.limits.maxHummingConcurrency,
     );
     this.startedAt = this.now();
+
+    registerStopNewReadsCheck(
+      this.stopNewReadsController.signal,
+      () => this.isStopNewReadsReached() || this.isInFlightCutOff() || this.isConvergeReached(),
+    );
 
     this.stopNewReadsTimer = setTimeout(() => {
       if (this.closed) return;
