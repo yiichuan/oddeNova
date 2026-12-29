@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { withSessionTurnLock } from '../session-turn-lock';
-import { t } from '../i18n';
+import { mapTurnSubmissionErrorKey, TurnSubmissionError } from '../errors';
 import type { Session } from '../../hooks/useSessions';
 
 const session: Session = {
@@ -30,11 +30,16 @@ describe('routed session turn lock', () => {
     const read = async () => session;
     const first = withSessionTurnLock('guest', session, read, () => running, locks);
     const sendFromOtherTab = vi.fn(async () => undefined);
-    await expect(withSessionTurnLock('guest', session, read, sendFromOtherTab, locks))
-      .rejects.toThrow(t('agentTurnBusyInAnotherTab'));
-    expect(sendFromOtherTab).not.toHaveBeenCalled();
-    finish();
-    await first;
+    try {
+      const rejection = await withSessionTurnLock('guest', session, read, sendFromOtherTab, locks).catch((err) => err);
+      expect(rejection).toBeInstanceOf(TurnSubmissionError);
+      expect((rejection as TurnSubmissionError).code).toBe('busy_in_another_tab');
+      expect(mapTurnSubmissionErrorKey(rejection)).toBe('agentTurnBusyInAnotherTab');
+      expect(sendFromOtherTab).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await first;
+    }
     await withSessionTurnLock('guest', session, read, sendFromOtherTab, locks);
     expect(sendFromOtherTab).toHaveBeenCalledOnce();
   });
@@ -42,8 +47,10 @@ describe('routed session turn lock', () => {
   it('rejects a stale tab after a different tab finishes', async () => {
     const latest = { ...session, code: 's("hh")' };
     const submit = vi.fn(async () => undefined);
-    await expect(withSessionTurnLock('guest', session, async () => latest, submit, mockLocks()))
-      .rejects.toThrow(t('agentTurnChangedInAnotherTab'));
+    const rejection = await withSessionTurnLock('guest', session, async () => latest, submit, mockLocks()).catch((err) => err);
+    expect(rejection).toBeInstanceOf(TurnSubmissionError);
+    expect((rejection as TurnSubmissionError).code).toBe('changed_in_another_tab');
+    expect(mapTurnSubmissionErrorKey(rejection)).toBe('agentTurnChangedInAnotherTab');
     expect(submit).not.toHaveBeenCalled();
   });
 
@@ -52,10 +59,13 @@ describe('routed session turn lock', () => {
     let finish!: () => void;
     const running = new Promise<void>(resolve => { finish = resolve; });
     const first = withSessionTurnLock('guest', session, async () => session, () => running, locks);
-    await expect(withSessionTurnLock('guest', { ...session, id: 'two' }, async () => null, async () => 'ready', locks))
-      .resolves.toBe('ready');
-    finish();
-    await first;
+    try {
+      await expect(withSessionTurnLock('guest', { ...session, id: 'two' }, async () => null, async () => 'ready', locks))
+        .resolves.toBe('ready');
+    } finally {
+      finish();
+      await first;
+    }
   });
 });
 
@@ -67,12 +77,16 @@ it('keeps the same-page gate from preflight through checkpoint without Web Locks
   const read = async () => session;
   const retry = vi.fn(async () => {});
   const send = withSessionTurnLock('guest', session, read, async () => { await preflight; await completed; });
-  await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toThrow();
-  release();
-  await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toThrow();
-  expect(retry).not.toHaveBeenCalled();
-  checkpoint();
-  await send;
+  try {
+    await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toBeInstanceOf(TurnSubmissionError);
+    release();
+    await expect(withSessionTurnLock('guest', session, read, retry)).rejects.toBeInstanceOf(TurnSubmissionError);
+    expect(retry).not.toHaveBeenCalled();
+  } finally {
+    release();
+    checkpoint();
+    await send;
+  }
   await withSessionTurnLock('guest', session, read, retry);
   expect(retry).toHaveBeenCalledOnce();
 });

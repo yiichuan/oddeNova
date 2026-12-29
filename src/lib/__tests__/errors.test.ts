@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  classifyAgentResponseError,
   getErrorStatus,
   getRetryDelayMs,
   isAbortError,
   isRetryableRequestError,
+  mapTurnSubmissionErrorKey,
+  TurnSubmissionError,
   waitForRetryDelay,
 } from '../errors';
+import { ImageAttachmentError } from '../image-attachments';
 
 describe('request retry errors', () => {
   it.each([408, 429, 500, 503])('retries HTTP %s', (status) => {
@@ -68,5 +72,52 @@ describe('request retry delay', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('classifyAgentResponseError', () => {
+  it('classifies HTTP 401 and AuthenticationError as agentAuthRequired', () => {
+    expect(classifyAgentResponseError(Object.assign(new Error('Unauthorized'), { status: 401 }))).toBe('agentAuthRequired');
+    expect(classifyAgentResponseError(Object.assign(new Error('bad token'), { name: 'AuthenticationError' }))).toBe('agentAuthRequired');
+  });
+
+  it('classifies HTTP 429 and RateLimitError as agentRateLimited', () => {
+    expect(classifyAgentResponseError(Object.assign(new Error('Too Many Requests'), { status: 429 }))).toBe('agentRateLimited');
+    expect(classifyAgentResponseError(Object.assign(new Error('slow down'), { name: 'RateLimitError' }))).toBe('agentRateLimited');
+  });
+
+  it('classifies context length exceeded and HTTP 413 as agentContextTooLong', () => {
+    expect(classifyAgentResponseError(Object.assign(new Error('context_length_exceeded: maximum context length'), { status: 400 }))).toBe('agentContextTooLong');
+    expect(classifyAgentResponseError(Object.assign(new Error('prompt is too long'), { status: 400 }))).toBe('agentContextTooLong');
+    expect(classifyAgentResponseError(Object.assign(new Error('Payload too large'), { status: 413 }))).toBe('agentContextTooLong');
+  });
+
+  it('classifies timeouts as agentTimeout', () => {
+    expect(classifyAgentResponseError(Object.assign(new Error('Request Timeout'), { status: 408 }))).toBe('agentTimeout');
+    expect(classifyAgentResponseError(Object.assign(new Error('Gateway Timeout'), { status: 504 }))).toBe('agentTimeout');
+    expect(classifyAgentResponseError(new DOMException('timed out', 'TimeoutError'))).toBe('agentTimeout');
+    expect(classifyAgentResponseError(new Error('Router request timed out'))).toBe('agentTimeout');
+  });
+
+  it('classifies connection failures as agentNetworkError and generic failures as agentResponseFailed', () => {
+    expect(classifyAgentResponseError(Object.assign(new Error('Connection closed'), { name: 'APIConnectionError' }))).toBe('agentNetworkError');
+    expect(classifyAgentResponseError(new TypeError('Failed to fetch'))).toBe('agentNetworkError');
+    expect(classifyAgentResponseError(Object.assign(new Error('Internal Server Error'), { status: 500 }))).toBe('agentResponseFailed');
+    expect(classifyAgentResponseError(new Error('HTTP 400'))).toBe('agentResponseFailed');
+  });
+});
+
+describe('mapTurnSubmissionErrorKey', () => {
+  it('maps structured submission, image, and quota errors without leaking raw strings', () => {
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('busy_in_another_tab'))).toBe('agentTurnBusyInAnotherTab');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('changed_in_another_tab'))).toBe('agentTurnChangedInAnotherTab');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('session_switched'))).toBe('chatSessionSwitched');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('bridge_image_unsupported'))).toBe('bridgeImageUnsupported');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('invalid_turn'))).toBe('chatStorageUnavailable');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('draft_changed'))).toBe('agentTurnChangedInAnotherTab');
+    expect(mapTurnSubmissionErrorKey(new TurnSubmissionError('recording_unavailable'))).toBe('hummingAudioUnavailable');
+    expect(mapTurnSubmissionErrorKey(new ImageAttachmentError('sign_in_required'))).toBe('chatImageSignInRequired');
+    expect(mapTurnSubmissionErrorKey(new DOMException('Quota exceeded', 'QuotaExceededError'))).toBe('chatStorageUnavailable');
+    expect(mapTurnSubmissionErrorKey(new Error('raw internal stack'), 'chatStorageUnavailable')).toBe('chatStorageUnavailable');
   });
 });

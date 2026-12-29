@@ -227,7 +227,8 @@ describe('WelcomeModal', () => {
     });
 
     expect(findButton(container, 'Continue with Google')).toBeUndefined();
-    expect(container.textContent).toContain('Supabase is not configured');
+    expect(container.textContent).toContain('Account sign-in is unavailable right now.');
+    expect(container.textContent).not.toContain('Supabase');
   });
 });
 

@@ -1,5 +1,5 @@
 import type { Session } from '../hooks/useSessions';
-import { t } from './i18n';
+import { TurnSubmissionError } from './errors';
 
 function conversationHead(session: Session): string | undefined {
   return session.messages.findLast(message =>
@@ -18,19 +18,19 @@ export async function withSessionTurnLock<T>(
 ): Promise<T> {
   if (!session) return run();
   const name = `oddenova:agent-turn:${JSON.stringify([ownerKey, session.id])}`;
-  if (active.has(name)) throw new Error(t(locks ? 'agentTurnBusyInAnotherTab' : 'chatSendInProgress'));
+  if (active.has(name)) throw new TurnSubmissionError(locks ? 'busy_in_another_tab' : 'send_in_progress');
   active.add(name);
   try {
     if (!locks) return await run();
     return await locks.request(name, { ifAvailable: true }, async lock => {
-      if (!lock) throw new Error(t('agentTurnBusyInAnotherTab'));
+      if (!lock) throw new TurnSubmissionError('busy_in_another_tab');
       const stored = await readStored(session.id);
       if (stored && (
         stored.localTurnId !== session.localTurnId
         || stored.code !== session.code
         || conversationHead(stored) !== conversationHead(session)
         || stored.revisions?.at(-1)?.id !== session.revisions?.at(-1)?.id
-      )) throw new Error(t('agentTurnChangedInAnotherTab'));
+      )) throw new TurnSubmissionError('changed_in_another_tab');
       return run();
     });
   } finally {

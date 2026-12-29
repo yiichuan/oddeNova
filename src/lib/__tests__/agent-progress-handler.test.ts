@@ -130,6 +130,19 @@ describe('createAgentProgressHandler', () => {
     expect(sessions.finalizeAgentAttempt).toHaveBeenCalledWith('attempt-2', 'S1');
   });
 
+  it('logs internal warn events to console without pushing them into conversation progress', () => {
+    const sessions = makeSessions();
+    const handle = createAgentProgressHandler(sessions, 'S1');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      handle({ kind: 'warn', message: 'agent 未显式调用 commit，自动提交' });
+      expect(sessions.addProgress).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('[agent] warning:', 'agent 未显式调用 commit，自动提交');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('clears pending delta timers on dispose or when publishing is disabled and delivers static stage updates immediately', () => {
     vi.useFakeTimers();
     try {

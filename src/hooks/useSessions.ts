@@ -53,6 +53,7 @@ import {
 } from '../lib/session-sync-storage';
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
 import { acceptTurn as storeTurn, sameTurnBase, type Acceptance } from '../lib/turn-storage';
+import { TurnSubmissionError } from '../lib/errors';
 import type { HummingInputController } from './useHummingInput';
 import { deleteHummingDataForSession } from '../lib/humming-storage';
 import { draftBaseCode } from '../lib/draft-diff';
@@ -1462,8 +1463,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
     const id = base.id;
     const current = () => ownerLoaded && !isLoading && ownerKeyRef.current === ownerKey
       && currentIdRef.current === id && sessionsRef.current.some(s => sameTurnBase(s, base));
-    if (replacing.ids.has(id)) throw new Error(t('chatSendInProgress'));
-    if (!current() || writeBarriers.has(id)) throw new Error(t('agentTurnChangedInAnotherTab'));
+    if (replacing.ids.has(id)) throw new TurnSubmissionError('send_in_progress');
+    if (!current() || writeBarriers.has(id)) throw new TurnSubmissionError('changed_in_another_tab');
     const messageId = retryId ?? newMessageId();
     const { codeAtSend, ...attachments } = options;
     const first = !retryId && !manuallyNamed.current.has(id) && isNewSessionTitle(base.title) && !base.messages.some(m => m.role === 'user');
@@ -1480,7 +1481,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ...(manualBase !== null && manualBase !== codeAtSend ? { manualEditCode: codeAtSend } : {}),
       ...attachments,
     };
-    if (retryId && !base.messages.some(m => m.id === retryId && m.role === 'user')) throw new Error('invalid_target');
+    if (retryId && !base.messages.some(m => m.id === retryId && m.role === 'user')) throw new TurnSubmissionError('invalid_target');
     const prepared = retryId ? applyTruncateAndEdit(base, retryId, text)
       : { ...snapshot, messages: [...snapshot.messages, user] };
     const messages = replacements?.size ? prepared.messages.map(message => message.images

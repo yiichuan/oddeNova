@@ -180,6 +180,6 @@ export default function HummingNotePlayback({ draft, analysis, disabled }: {
         </tbody>
       </table>
     </div>
-    {error && <span role="alert">{zh ? '片段播放失败' : 'Unable to play segment'}</span>}
+    {error && <span role="alert">{t('hummingSegmentPlayFailed')}</span>}
   </div>;
 }

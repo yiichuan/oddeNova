@@ -14,7 +14,6 @@ export interface ShareDialogProps {
   onClose: () => void;
 }
 const buttonClass = 'rounded-lg border border-border px-3 py-2 text-xs transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary disabled:cursor-not-allowed disabled:opacity-40';
-const say = (cn: string, en: string) => zh ? cn : en;
 // Event previews share creations through the production site.
 const SHARE_ORIGIN = 'https://oddenova.com';
 
@@ -83,7 +82,7 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
   const renderReceipt = useCallback(async (number: number) => {
     const result = await renderShareReceipt(
       url,
-      say('扫描二维码收听', 'SCAN QR TO LISTEN'),
+      t('shareScanQrToListen'),
       { ...receiptDetails, title: receiptTitle, number },
     );
     return { ...result, number, title: receiptTitle };
@@ -144,7 +143,7 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
             setCopied(false);
           }, 2000);
         } else {
-          setNotice(result === 'shared' ? t('shared') : say('请复制弹窗中的链接', 'Copy the link from the prompt'));
+          setNotice(result === 'shared' ? t('shared') : t('shareCopyPromptNotice'));
         }
       }
     } catch { if (alive.current) setNotice(t('shareFailedRetry')); }
@@ -154,32 +153,28 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
     }
   }
 
-  const noProtocolNotice = () => say(
-    'P1 没有回应当前支持的 Paperang 打印协议，因此网页没有发送打印数据。请确认选择的是 P1，并检查蓝牙连接后重试。',
-    'The P1 did not answer a supported Paperang print protocol, so the page did not send print data. Confirm that you selected a P1, check the Bluetooth connection, and try again.');
   async function connect() {
     setNotice('');
     try {
       await paperangPrinter.connect();
-      if (alive.current && paperangPrinter.getProtocol() === 'unknown') setNotice(noProtocolNotice());
+      if (alive.current && paperangPrinter.getProtocol() === 'unknown') setNotice(t('sharePrinterProtocolUnsupported'));
     }
     catch (error) {
       const stage = error instanceof PrinterConnectionError ? error.stage : 'connection';
-      const stages = { selection: say('选择设备', 'device selection'), connection: say('蓝牙连接', 'Bluetooth connection'), service: say('发现 P1 服务', 'P1 service discovery'), characteristic: say('发现打印通道', 'print characteristic discovery') };
       const cause = error instanceof PrinterConnectionError ? error.cause : error;
       const browserError = cause instanceof Error ? cause : undefined;
-      let hint = say('请确认打印机已开机、未被其他应用连接，并允许 Chrome 使用蓝牙。', 'Turn on the printer, disconnect other apps, and allow Chrome Bluetooth access.');
+      console.warn('[share-print] printer connection failed', { stage, name: browserError?.name, message: browserError?.message, error });
+      let noticeKey = 'sharePrinterConnectFailed';
       if (stage === 'connection' && browserError?.name === 'NetworkError' && browserError.message === 'Unsupported device.') {
-        hint = say('浏览器无法通过网页蓝牙连接所选设备。请确认选择的是 P1，并检查浏览器对该设备的蓝牙支持。', 'The browser cannot connect to this device over Web Bluetooth. Confirm that you selected a P1 and check browser Bluetooth support for the device.');
+        noticeKey = 'sharePrinterUnsupportedDevice';
       } else if (browserError?.name === 'NotFoundError' && stage === 'service') {
-        hint = say('蓝牙已连接，但所选设备未提供当前支持的 P1 打印服务。请确认打印机型号；若确为 P1，请提供下方浏览器详情以核对协议。', 'Bluetooth connected, but the selected device does not expose the supported P1 print service. Check the printer model; if it is a P1, provide the browser details below so we can check its protocol.');
+        noticeKey = 'sharePrinterServiceMissing';
       } else if (browserError?.name === 'NotFoundError' && stage === 'characteristic') {
-        hint = say('已找到 P1 服务，但缺少当前支持的打印通道。请提供下方浏览器详情以核对硬件或固件版本。', 'The P1 service was found, but the supported print channel is missing. Provide the browser details below so we can check the hardware or firmware version.');
+        noticeKey = 'sharePrinterChannelMissing';
       } else if (browserError?.name === 'SecurityError' || browserError?.name === 'NotAllowedError') {
-        hint = say('浏览器拒绝了蓝牙访问。请重新选择设备并允许页面访问蓝牙服务。', 'The browser denied Bluetooth access. Select the device again and allow this page to access its Bluetooth services.');
+        noticeKey = 'sharePrinterPermissionDenied';
       }
-      const details = browserError ? ` ${say('浏览器详情', 'Browser details')}: ${browserError.name}: ${browserError.message}` : '';
-      if (alive.current) setNotice(`${say('连接失败', 'Connection failed')} (${stages[stage]})。${hint}${details}`);
+      if (alive.current) setNotice(t(noticeKey));
     }
   }
   async function print() {
@@ -207,17 +202,18 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
       recordReceiptPrinted(job.number);
       if (alive.current) setReceiptNumber(nextReceiptNumber());
       if (result === 'sent') trackSharePrintFinished({ outcome: 'sent' });
-      if (alive.current) setNotice(result === 'unconfirmed'
-        ? say('打印数据已发送，但打印机没有确认任务完成。如未出纸，请提供设备回包信息。', 'The print data was sent, but the printer did not confirm the job. If no paper comes out, share the device reply.') + ` ${say('设备回包', 'Device reply')}: ${paperangPrinter.getLastDeviceReply() || say('无', 'none')}`
-        : say('已发送至打印机', 'Sent to printer'));
+      if (result === 'unconfirmed') {
+        console.warn('[share-print] printer did not confirm job', { reply: paperangPrinter.getLastDeviceReply() });
+      }
+      if (alive.current) setNotice(t(result === 'unconfirmed' ? 'sharePrinterUnconfirmed' : 'sharePrinterSent'));
     } catch (error) {
       if (error instanceof PrinterProtocolError) {
-        if (alive.current) setNotice(noProtocolNotice());
+        if (alive.current) setNotice(t('sharePrinterProtocolUnsupported'));
         return;
       }
+      console.warn('[share-print] print transmission interrupted', error);
       trackSharePrintFinished({ outcome: 'failed' });
-      const details = error instanceof Error ? ` ${say('发送详情', 'Sending details')}: ${error.message}` : '';
-      if (alive.current) setNotice(say('发送中断，可能已部分出纸。请检查纸条后重连并手动补打。', 'Sending interrupted; some paper may have printed. Check the receipt, reconnect and reprint manually.') + details);
+      if (alive.current) setNotice(t('sharePrinterInterrupted'));
     }
   }
 
@@ -236,20 +232,20 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
           else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first?.focus(); }
         }}>
         <div className="flex shrink-0 items-center justify-between gap-3">
-          <h2 id="share-dialog-title" className="text-base font-medium">{say('分享作品', 'Share creation')}</h2>
+          <h2 id="share-dialog-title" className="text-base font-medium">{t('shareDialogTitle')}</h2>
           <div className="flex items-center">
-            <button type="button" aria-label={say('关闭分享', 'Close sharing')} className="-mr-2 grid size-9 shrink-0 place-items-center rounded-full text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary" onClick={onClose}><XIcon size={18} /></button>
+            <button type="button" aria-label={t('shareDialogClose')} className="-mr-2 grid size-9 shrink-0 place-items-center rounded-full text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary" onClick={onClose}><XIcon size={18} /></button>
           </div>
         </div>
         {uploading ? <p role="status" className="my-6 text-sm">{t('sharing')}</p> : uploadError ? (
-          <div className="my-6"><p role="alert">{t('shareFailedRetry')}</p><button className={buttonClass} onClick={() => void retryUpload()}>{say('重试生成链接', 'Retry creating link')}</button></div>
+          <div className="my-6"><p role="alert">{t('shareFailedRetry')}</p><button className={buttonClass} onClick={() => void retryUpload()}>{t('shareRetryLink')}</button></div>
         ) : (
           <>
             <div className="mt-4 min-h-0 max-h-[50dvh] overflow-y-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               <figure>
                 {receipt ? <div className="relative mx-auto w-48 max-w-full [container-type:inline-size]">
-                    <img src={receipt.preview} width={384} alt={say('作品二维码打印预览', 'Share QR receipt preview')} className="block h-auto w-full bg-white" />
-                    <input type="text" aria-label={say('小票标题', 'Receipt title')} value={cardTitle}
+                    <img src={receipt.preview} width={384} alt={t('shareQrPreviewAlt')} className="block h-auto w-full bg-white" />
+                    <input type="text" aria-label={t('shareReceiptTitleLabel')} value={cardTitle}
                       className="absolute left-[3.645833%] w-[92.708334%] truncate rounded border border-[#d1d1d6] bg-white px-1 py-[2.083333cqw] text-center font-semibold text-black outline-none focus:border-[#777] focus:text-clip focus:ring-1 focus:ring-[#777]"
                       style={{ top: `${receipt.titleField.top}%`, height: `${receipt.titleField.height}%`, fontFamily: '"PingFang SC", sans-serif', fontSize: '6.25cqw', lineHeight: '7.8125cqw' }}
                       onChange={event => { setCardTitle(event.target.value); setRenderError(false); }}
@@ -259,28 +255,28 @@ export default function ShareDialog({ snapshot, onClose }: ShareDialogProps) {
                       }} />
                   </div>
                   : !renderError && <div className="py-6 text-center">
-                    <p role="status" className="text-sm text-text-secondary">{say('正在生成打印预览…', 'Generating print preview…')}</p>
+                    <p role="status" className="text-sm text-text-secondary">{t('shareGeneratingPreview')}</p>
                   </div>}
                 {renderError && <div className="py-6 text-center">
-                    <p role="alert" className="text-sm text-text-secondary">{say('打印预览生成失败', 'Could not generate print preview')}</p>
-                    <button className={`${buttonClass} mt-3`} onClick={() => { setRenderError(false); setRenderAttempt(value => value + 1); }}>{say('重试生成预览', 'Retry print preview')}</button>
+                    <p role="alert" className="text-sm text-text-secondary">{t('sharePreviewFailed')}</p>
+                    <button className={`${buttonClass} mt-3`} onClick={() => { setRenderError(false); setRenderAttempt(value => value + 1); }}>{t('shareRetryPreview')}</button>
                   </div>}
-                <figcaption className="mt-2 text-center text-xs text-text-muted">{say('分享小票预览', 'Share receipt preview')}</figcaption>
+                <figcaption className="mt-2 text-center text-xs text-text-muted">{t('shareReceiptCaption')}</figcaption>
               </figure>
             </div>
             <div className="mt-5 grid shrink-0 grid-cols-3 gap-2">
-              <button className={`${buttonClass} min-w-0 border-transparent bg-text-primary font-medium text-bg-primary hover:bg-text-primary hover:opacity-80`} disabled={sharing} onClick={() => void share()}><span aria-live="polite">{sharing ? t('sharing') : copied ? say('✓ 已复制', '✓ Copied') : say('复制链接', 'Copy link')}</span></button>
-              <button className={buttonClass} disabled={!receiptReady} onClick={saveImage}>{say('保存图片', 'Save image')}</button>
-              <button className={buttonClass} aria-expanded={printOpen} aria-controls="share-printer" onClick={() => setPrintOpen(value => !value)}>{say('打印小票', 'Print receipt')}</button>
+              <button className={`${buttonClass} min-w-0 border-transparent bg-text-primary font-medium text-bg-primary hover:bg-text-primary hover:opacity-80`} disabled={sharing} onClick={() => void share()}><span aria-live="polite">{sharing ? t('sharing') : copied ? t('shareCopiedCheck') : t('shareCopyLink')}</span></button>
+              <button className={buttonClass} disabled={!receiptReady} onClick={saveImage}>{t('shareSaveImage')}</button>
+              <button className={buttonClass} aria-expanded={printOpen} aria-controls="share-printer" onClick={() => setPrintOpen(value => !value)}>{t('sharePrintReceipt')}</button>
             </div>
             {printOpen && <div id="share-printer" className="mt-4 shrink-0 space-y-3 border-t border-border pt-4">
-              <p role="status" className="text-xs text-text-muted [overflow-wrap:anywhere]">{paperangPrinter.getDeviceName() || say('打印机', 'Printer')} · {state === 'disconnected' ? say('未连接', 'Disconnected') : state === 'connecting' ? say('正在连接', 'Connecting') : state === 'printing' ? say('正在发送', 'Sending') : say('已连接', 'Connected')}</p>
-              {!supported ? <p className="w-full text-xs leading-relaxed text-text-secondary">{say('蓝牙打印需要在 macOS Chrome 中通过 HTTPS 打开，并允许蓝牙权限。', 'Bluetooth printing requires macOS Chrome over HTTPS with Bluetooth permission.')}</p>
+              <p role="status" className="text-xs text-text-muted [overflow-wrap:anywhere]">{paperangPrinter.getDeviceName() || t('sharePrinterGeneric')} · {state === 'disconnected' ? t('sharePrinterDisconnected') : state === 'connecting' ? t('sharePrinterConnecting') : state === 'printing' ? t('sharePrinterSending') : t('sharePrinterConnected')}</p>
+              {!supported ? <p className="w-full text-xs leading-relaxed text-text-secondary">{t('sharePrinterUnsupported')}</p>
                 : state === 'disconnected' || state === 'connecting' ? <>
-                  <button className={`${buttonClass} w-full`} disabled={state === 'connecting'} onClick={() => void connect()}>{say('连接', 'Connect')}</button>
+                  <button className={`${buttonClass} w-full`} disabled={state === 'connecting'} onClick={() => void connect()}>{t('sharePrinterConnect')}</button>
                 </> : <div className="grid grid-cols-2 gap-2">
-                  <button className={buttonClass} disabled={!receiptReady || state === 'printing'} onClick={() => void print()}>{state === 'printing' ? say('正在发送…', 'Sending…') : say('打印小票', 'Print receipt')}</button>
-                  <button className={buttonClass} disabled={state === 'printing'} onClick={() => paperangPrinter.disconnect()}>{say('断开连接', 'Disconnect')}</button>
+                  <button className={buttonClass} disabled={!receiptReady || state === 'printing'} onClick={() => void print()}>{state === 'printing' ? t('sharePrinterSendingEllipsis') : t('sharePrintReceipt')}</button>
+                  <button className={buttonClass} disabled={state === 'printing'} onClick={() => paperangPrinter.disconnect()}>{t('sharePrinterDisconnect')}</button>
                 </div>}
             </div>}
           </>

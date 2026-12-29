@@ -79,7 +79,8 @@ export function createAgentProgressHandler(
       return;
     }
     if (event.kind === 'warn') {
-      sessions.addProgress('warn', event.message, { sessionId });
+      // Internal loop warnings (commit fallback, validation detail, timeouts) are diagnostics only.
+      console.warn('[agent] warning:', event.message);
       return;
     }
     if (event.kind === 'reasoning_delta') {

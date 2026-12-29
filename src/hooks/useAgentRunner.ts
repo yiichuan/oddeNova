@@ -25,12 +25,13 @@ import {
   type AgentTurnOutcome,
 } from '../lib/analytics';
 import { t } from '../lib/i18n';
+import { turnStatus } from '../lib/turn-status';
 import { getLanguageSnapshot, type InterfaceLanguage } from '../lib/language-preferences';
 import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import { summarizeHummingTake } from '../lib/humming-context';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
-import { isAbortError } from '../lib/errors';
+import { classifyAgentResponseError, isAbortError, TurnSubmissionError } from '../lib/errors';
 import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
 import { isTranscribedHumming, type HummingAttachment } from '../types/humming';
 import type { Submission } from '../lib/turn-storage';
@@ -404,7 +405,8 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           id: recorded.revisionId, beforeCode: lastTake!, afterCode: editorCode, playbackStatus: 'not_attempted', createdAt: now,
         }],
         messages: [...snapshot.messages, {
-          id: recorded.messageId, role: 'assistant', content: t('manualEditReceipt'), code: editorCode,
+          id: recorded.messageId, role: 'assistant', content: turnStatus('manualEditSaved', submissionUiLanguage),
+          systemNotice: 'manualEditSaved', code: editorCode,
           revisionId: recorded.revisionId, manualEdit: true, timestamp: now,
         }],
       };
@@ -433,7 +435,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   let insertion;
   try {
     submission?.signal?.throwIfAborted();
-    if (input.skipAddMessage && !input.messageId) throw new Error('invalid_target');
+    if (input.skipAddMessage && !input.messageId) throw new TurnSubmissionError('invalid_target');
     const draft = await submission?.prepare?.(signal);
     signal.throwIfAborted();
     insertion = await deps.acceptTurn(input.text, {
@@ -670,13 +672,14 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       terminationReason = 'exception';
       failure = { failure_stage: stage, ...analyticsError(e) };
       const errMsg = e instanceof Error ? e.message : t('requestFailed');
+      const noticeKey = classifyAgentResponseError(e);
       console.error('[agent] Request failed', {
         provider,
         model,
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      deps.finalizeLastAssistantMessage(turnMessage('agentResponseFailed', liveUiLanguage()), sessionId, context.turn_id, undefined, {
+      deps.finalizeLastAssistantMessage(turnMessage(noticeKey, liveUiLanguage()), sessionId, context.turn_id, undefined, {
         kind: 'agent',
         stage,
         errorCode: failure.error_code,
@@ -687,7 +690,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         turnId: context.turn_id,
         sessionId,
         at: Date.now(),
-      }, 'agentResponseFailed');
+      }, noticeKey);
     }
   } finally {
     signal.removeEventListener('abort', onAbortProgress);

@@ -269,14 +269,14 @@ describe('useOddeNovaBridge', () => {
     act(() => root.render(<Probe />));
 
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-    expect(status).toEqual({ status: 'error', message: '本机连接中断，正在重试。' });
+    expect(status).toEqual({ status: 'error', reason: 'reconnecting' });
 
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_100)); });
     expect(status).toEqual({ status: 'connected' });
   });
 
   it.each([
-    [401, { status: 'error', message: '本机连接凭据已失效，请从 skill 显式重新打开。' }],
+    [401, { status: 'error', reason: 'credentials_expired' }],
     [409, { status: 'occupied' }],
   ] as const)('keeps the terminal %s response from retrying into a connected state', async (httpStatus, expectedStatus) => {
     storeConnection();
@@ -355,7 +355,7 @@ describe('useOddeNovaBridge', () => {
 
     expect(hook.getStatus()).toEqual({
       status: 'recovery-required',
-      message: '当前浏览器不支持安全的跨标签页接收锁，已停止本机同步。',
+      reason: 'browser_lock_unsupported',
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -394,7 +394,7 @@ describe('useOddeNovaBridge', () => {
     act(() => root.render(<Probe />));
     await act(async () => { await Promise.resolve(); });
 
-    expect(status).toEqual({ status: 'recovery-required', message: '当前作品存在多个候选会话，已停止同步，请显式重新配对。' });
+    expect(status).toEqual({ status: 'recovery-required', reason: 'ambiguous_session' });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1760,7 +1760,7 @@ describe('useOddeNovaBridge', () => {
     act(() => root.render(<Probe />));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
 
-    expect(status).toEqual({ status: 'error', message: '本机连接中断，正在重试。' });
+    expect(status).toEqual({ status: 'error', reason: 'reconnecting' });
     // The pending message and its outbox entry are both still there, and no
     // ack claimed a revision that was never applied.
     const storage = await import('../../lib/session-storage');

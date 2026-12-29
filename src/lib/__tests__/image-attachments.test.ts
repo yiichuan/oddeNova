@@ -1,7 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 const signed = vi.hoisted(() => vi.fn().mockResolvedValue({ data: { signedUrl: 'https://storage.test/signed' }, error: null }));
-vi.mock('../../services/auth-service', () => ({ requireSupabase: () => ({ storage: { from: () => ({ createSignedUrl: signed }) } }) }));
-import { imageUrl, userContent, type ImageAttachment } from '../image-attachments';
+const getUser = vi.hoisted(() => vi.fn().mockResolvedValue({ data: { user: { id: 'owner-1' } } }));
+const storageUpload = vi.hoisted(() => vi.fn().mockResolvedValue({ error: null }));
+vi.mock('../../services/auth-service', () => ({
+  requireSupabase: () => ({
+    auth: { getUser },
+    storage: { from: () => ({ createSignedUrl: signed, upload: storageUpload }) },
+  }),
+}));
+import {
+  ImageAttachmentError,
+  imageUrl,
+  isImageAttachmentError,
+  mapImageAttachmentErrorKey,
+  uploadImage,
+  userContent,
+  type ImageAttachment,
+} from '../image-attachments';
+import { t } from '../i18n';
 const image: ImageAttachment = { id: 'one', name: 'score.png', path: 'owner/one.jpg', width: 100, height: 100, size: 100, mimeType: 'image/jpeg' };
 describe('image attachments', () => {
   it('preserves text-only requests and serializes pictures as user content blocks', async () => {
@@ -27,5 +43,34 @@ describe('image attachments', () => {
     const error = { message: 'Unauthorized', status: 403 };
     signed.mockResolvedValueOnce({ data: null, error });
     await expect(userContent('continue', [image])).rejects.toEqual(error);
+  });
+
+  it('throws structured ImageAttachmentError codes instead of hardcoded Chinese or raw storage errors', async () => {
+    getUser.mockResolvedValueOnce({ data: { user: null } });
+    const unauth = await uploadImage(new File(['a'], 'a.png', { type: 'image/png' })).catch(err => err);
+    expect(isImageAttachmentError(unauth, 'sign_in_required')).toBe(true);
+    expect(t(mapImageAttachmentErrorKey(unauth), 'en')).toBe('Sign in to attach images.');
+    expect(t(mapImageAttachmentErrorKey(unauth), 'zh')).toBe('请登录后添加图片。');
+
+    const badType = await uploadImage(new File(['a'], 'a.svg', { type: 'image/svg+xml' })).catch(err => err);
+    expect(isImageAttachmentError(badType, 'unsupported_type')).toBe(true);
+    expect(t(mapImageAttachmentErrorKey(badType), 'en')).toBe('Only JPEG, PNG, WebP, and GIF images are supported.');
+
+    const oversized = new File(['x'], 'big.png', { type: 'image/png' });
+    Object.defineProperty(oversized, 'size', { value: 21 * 1024 * 1024 });
+    const tooLarge = await uploadImage(oversized).catch(err => err);
+    expect(isImageAttachmentError(tooLarge, 'file_too_large')).toBe(true);
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'zh')).toContain('20 MB');
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'zh')).not.toContain('MiB');
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'en')).toContain('20 MB');
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'en')).not.toContain('MiB');
+
+    const compressedErr = new ImageAttachmentError('compressed_too_large');
+    expect(t(mapImageAttachmentErrorKey(compressedErr), 'zh')).toContain('2 MB');
+    expect(t(mapImageAttachmentErrorKey(compressedErr), 'en')).toContain('2 MB');
+
+    const unknownErr = new Error('Supabase Storage Bucket Policy Violation');
+    expect(mapImageAttachmentErrorKey(unknownErr)).toBe('chatImageUploadFailed');
+    expect(t(mapImageAttachmentErrorKey(unknownErr), 'en')).toBe('Could not upload the image. Please try again.');
   });
 });

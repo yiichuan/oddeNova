@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { mapTurnSubmissionErrorKey } from '../../lib/errors';
 import { t } from '../../lib/i18n';
 import { stepwiseOptionMessage, stepwiseOptionText } from '../../services/suggestions';
 import { withBarTimes, type BarTiming } from './bar-time-keys';
@@ -26,7 +27,7 @@ export default function StepwiseChoices({ options, isMobile, onSelect, barTiming
         if (await onSelect(stepwiseOptionMessage(options[index])) !== false) return;
         setError(t('requestFailed'));
       } catch (error) {
-        setError(error instanceof Error ? error.message : t('requestFailed'));
+        setError(t(mapTurnSubmissionErrorKey(error, 'requestFailed')));
       } finally {
         sending.current = false;
         setSelected(null);

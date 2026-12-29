@@ -2,11 +2,32 @@ import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetr
 import type { AnalyticsContext } from '../lib/analytics-context';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
-import { getErrorMessage, isAbortError } from '../lib/errors';
+import { isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
-import { strudelService, type StrudelState } from '../services/strudel';
+import { strudelService, type AudioExportErrorCode, type StrudelState } from '../services/strudel';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
 import type { ExportStem } from '../lib/export-tracks';
+
+const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
+  engine_unavailable: 'engineStarting',
+  invalid_cycle: 'cycleError',
+  parse_failed: 'exportParseFailed',
+  track_missing: 'exportTrackMissing',
+};
+
+function mapExportErrorMessage(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && Object.hasOwn(EXPORT_ERROR_CODE_KEYS, code)) {
+      return t(EXPORT_ERROR_CODE_KEYS[code as AudioExportErrorCode]);
+    }
+  }
+  if (error instanceof Error) {
+    if (error.message === t('cycleError')) return t('cycleError');
+    if (error.message === t('exportTrackMissing')) return t('exportTrackMissing');
+  }
+  return t('exportFailed');
+}
 
 const MAX_HISTORY = 50;
 const unavailablePlayback = new PlaybackTelemetry();
@@ -153,8 +174,7 @@ export function useStrudel() {
           return false;
         }
         console.error('[audio export] failed', e);
-        const message = getErrorMessage(e);
-        setExportState({ status: 'error', progress: 0, error: message });
+        setExportState({ status: 'error', progress: 0, error: mapExportErrorMessage(e) });
         return false;
       } finally {
         exportActive.current = false;

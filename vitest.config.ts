@@ -1,4 +1,5 @@
 // vitest.config.ts
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -11,7 +12,7 @@ export default defineConfig({
   // what makes the alias apply.
   resolve: {
     alias: {
-      '@kabelsalat/web': new URL('./node_modules/@kabelsalat/web/dist/index.mjs', import.meta.url).pathname,
+      '@kabelsalat/web': fileURLToPath(new URL('./node_modules/@kabelsalat/web/dist/index.mjs', import.meta.url)),
     },
   },
   test: {

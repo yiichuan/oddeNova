@@ -1343,7 +1343,8 @@ describe('ConversationView chat streaming', () => {
       expect(onSelectChoice).not.toHaveBeenCalled();
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
       expect(onSelectChoice).toHaveBeenCalledTimes(1);
-      expect(container.querySelector('[role="alert"]')?.textContent).toBe('Session changed');
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe('Request failed. Please try again.');
+      expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('Session changed');
       expect(choices[1].disabled).toBe(false);
 
       act(() => choices[1].click());

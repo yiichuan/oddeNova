@@ -4,6 +4,7 @@
 // always renders these notices in the live `uiLanguage`.
 export const SYSTEM_NOTICE_KEYS = [
   'agentRouterExecutionFailed',
+  'agentRouterCreateFailed',
   'agentRouterNoChange',
   'agentRouterCreated',
   'agentRevisionSaved',
@@ -11,7 +12,13 @@ export const SYSTEM_NOTICE_KEYS = [
   'agentRevisionStale',
   'interrupted',
   'agentResponseFailed',
+  'agentAuthRequired',
+  'agentRateLimited',
+  'agentContextTooLong',
+  'agentTimeout',
+  'agentNetworkError',
   'agentTurnRecovered',
+  'manualEditSaved',
 ] as const;
 
 export type SystemNoticeKey = (typeof SYSTEM_NOTICE_KEYS)[number];
