@@ -27,10 +27,14 @@ export type RouterRead = {
 // Track per-read deadlines by AbortSignal so both browser and server paths can
 // propagate remaining time through shared readers without changing public signatures.
 const readDeadlines = new WeakMap<AbortSignal, number>();
+const readStartCutoffs = new WeakMap<AbortSignal, AbortSignal>();
 
-export function bindReadDeadline(signal: AbortSignal, timeoutMs?: number): AbortSignal {
+export function bindReadDeadline(signal: AbortSignal, timeoutMs?: number, stopNewReadsSignal?: AbortSignal): AbortSignal {
   if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
     readDeadlines.set(signal, performance.now() + Math.max(0, timeoutMs));
+  }
+  if (stopNewReadsSignal) {
+    readStartCutoffs.set(signal, stopNewReadsSignal);
   }
   return signal;
 }
@@ -44,7 +48,14 @@ export function combineReadSignal(parent: AbortSignal, child?: AbortSignal): Abo
     ? Math.min(parentDeadline, childDeadline)
     : childDeadline ?? parentDeadline;
   if (earliest !== undefined) readDeadlines.set(combined, earliest);
+  const cutoff = readStartCutoffs.get(child) ?? readStartCutoffs.get(parent);
+  if (cutoff) readStartCutoffs.set(combined, cutoff);
   return combined;
+}
+
+export function isNewReadStopped(signal?: AbortSignal): boolean {
+  const cutoff = signal ? readStartCutoffs.get(signal) : undefined;
+  return Boolean(cutoff?.aborted);
 }
 
 export function remainingReadTimeoutMs(signal?: AbortSignal): number | undefined {

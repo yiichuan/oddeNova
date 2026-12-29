@@ -8,7 +8,8 @@ import { Project } from '../server/codex/project';
 import { defaultRouterSettings, type RouterSettings } from '../shared/codex-agent';
 
 import type { ToolRequest, ToolResponse } from '../server/codex/rpc';
-import { NativeRouter, routerInstructions } from '../server/codex/native-router';
+import { NativeRouter, requestedImageNumbers, routerInstructions } from '../server/codex/native-router';
+import { Research } from '../server/codex/research';
 
 type Call = (request: ToolRequest) => Promise<ToolResponse>;
 let simulate: ((call: Call) => Promise<string>) | undefined;
@@ -294,4 +295,169 @@ it('does not swallow the soft reminder when the 8th dynamic readWebPage fails; d
     expect(responses[8].text).toContain('研究进度提醒');
     expect(responses.filter(r => r.text.includes('研究进度提醒'))).toHaveLength(1);
   } finally { simulate = undefined; await router.drain(); }
+});
+
+it('parses Chinese and English multi-image shorthand enumerations while excluding musical/page units (QA #2a)', () => {
+  expect(requestedImageNumbers('请识谱图1、2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图1, 2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图1，2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图1/2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图1、2、3')).toEqual([1, 2, 3]);
+  expect(requestedImageNumbers('请识谱图1、2和3')).toEqual([1, 2, 3]);
+  expect(requestedImageNumbers('请识谱图1和2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图1和图2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱图片1、2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱谱图1、2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱照片1、2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱第1、2张')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱第1和第2张')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱#1、#2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('请识谱#1, 2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('transcribe images 1, 2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('transcribe images 1 and 2')).toEqual([1, 2]);
+  expect(requestedImageNumbers('transcribe image 1, 2, 3')).toEqual([1, 2, 3]);
+  // Non-image units MUST be excluded!
+  expect(requestedImageNumbers('请识谱第1、2小节')).toEqual([]);
+  expect(requestedImageNumbers('请识谱第2拍')).toEqual([]);
+  expect(requestedImageNumbers('请识谱第1、2段')).toEqual([]);
+  expect(requestedImageNumbers('请识谱第2页')).toEqual([]);
+  expect(requestedImageNumbers('请识谱图1、2的第1、3小节')).toEqual([1, 2]);
+});
+
+it('requires reading BOTH images for shorthand "请识谱图1、2" (reading only image 1 triggers correction) (QA #2a)', async () => {
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  const read = vi.fn(async (_tool: string, args: Record<string, unknown>) => ({
+    success: true,
+    text: `read ${JSON.stringify(args.images)}`,
+  }));
+  const onDecisionFailure = vi.fn();
+  const imageTool = {
+    name: 'readImage',
+    parameters: {
+      type: 'object',
+      required: ['focus'],
+      properties: {
+        focus: { type: 'string' },
+        images: { type: 'array', items: { type: 'integer' } },
+      },
+    },
+  };
+  let turnCount = 0;
+  simulate = async call => {
+    turnCount++;
+    if (turnCount === 1) {
+      await call({ ...page, tool: 'readImage', arguments: { focus: 'transcribe', images: [1] } });
+      return '只读了图1';
+    }
+    await call({ ...page, tool: 'readImage', arguments: { focus: 'transcribe', images: [2] } });
+    return '图1和图2都读完了';
+  };
+  const input = JSON.stringify({
+    functions: [imageTool],
+    instructions: '本轮任务',
+    messages: [{
+      role: 'user',
+      content: JSON.stringify({
+        message: '请识谱图1、2',
+        session: {
+          images: [
+            { number: 1, from: 'this message', name: 'A.png' },
+            { number: 2, from: 'this message', name: 'B.png' },
+          ],
+        },
+      }),
+    }],
+  });
+  try {
+    const result = await router.wake(
+      { ...nativeWake, runId: 'shorthand-1-2', input, read, onDecisionFailure },
+      AbortSignal.timeout(5000),
+      vi.fn(),
+      'dummy',
+    );
+    expect(turnCount).toBe(2);
+    expect(onDecisionFailure).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(result).reply).toBe('图1和图2都读完了');
+  } finally { simulate = undefined; await router.drain(); }
+});
+
+it('tracks readResearch readings per target image so a historical reading for A.png alone does NOT satisfy B.png (QA #2b)', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'router-readings-')));
+  const project = new Project(root, nativeWake.sessionId);
+  await project.load(true);
+  const research = await Research.open(project, 'user:a', 'web', { web: true, refresh: false, refs: [] });
+  const { entry: readingA } = await research.resolve('key-a', async () => ({
+    kind: 'readings',
+    key: 'key-a',
+    title: 'transcribe · A.png',
+    value: JSON.stringify({ observation: 'A melody' }),
+  }));
+  const router = new NativeRouter(async () => ({ engine: 'codex' }));
+  const read = vi.fn(async (tool: string, args: Record<string, unknown>) => ({
+    success: true,
+    text: tool === 'readResearch' ? 'A melody' : `read ${JSON.stringify(args.images)}`,
+  }));
+  const onDecisionFailure = vi.fn();
+  const toolsList = [
+    {
+      name: 'readImage',
+      parameters: {
+        type: 'object',
+        required: ['focus'],
+        properties: { focus: { type: 'string' }, images: { type: 'array', items: { type: 'integer' } } },
+      },
+    },
+    {
+      name: 'readResearch',
+      parameters: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+      },
+    },
+  ];
+  let turnCount = 0;
+  simulate = async call => {
+    turnCount++;
+    if (turnCount === 1) {
+      // Only reads historical reading for A.png -> covers image 1, NOT image 2 (B.png)!
+      const res = await call({ ...page, tool: 'readResearch', arguments: { id: readingA.id } });
+      expect(res.success).toBe(true);
+      return '只用历史记录A回答';
+    }
+    // Correction turn reads image 2 (B.png) -> now BOTH target images are covered!
+    const res = await call({ ...page, tool: 'readImage', arguments: { focus: 'transcribe', images: [2] } });
+    expect(res.success).toBe(true);
+    return 'A和B均已核对完成';
+  };
+  const input = JSON.stringify({
+    functions: toolsList,
+    instructions: '本轮任务',
+    messages: [{
+      role: 'user',
+      content: JSON.stringify({
+        message: '请识谱图1和图2',
+        session: {
+          images: [
+            { number: 1, from: 'this message', name: 'A.png' },
+            { number: 2, from: 'this message', name: 'B.png' },
+          ],
+        },
+      }),
+    }],
+  });
+  try {
+    const result = await router.wake(
+      { ...nativeWake, runId: 'readings-a-not-b', research, input, read, onDecisionFailure },
+      AbortSignal.timeout(5000),
+      vi.fn(),
+      'dummy',
+    );
+    expect(turnCount).toBe(2);
+    expect(onDecisionFailure).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(result).reply).toBe('A和B均已核对完成');
+  } finally {
+    simulate = undefined;
+    await router.drain();
+    await rm(root, { recursive: true, force: true });
+  }
 });

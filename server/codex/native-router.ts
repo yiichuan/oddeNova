@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultRouterSettings, type RouterPhase, type RouterSettings, type CodexAgentConfig } from '../../shared/codex-agent';
-import { DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
+import { bindReadDeadline, DecisionError, routerTimeouts, validateDecision, type DecisionFailure, type RouterFunction } from '../../shared/codex-decision';
 import type { ResearchEvent } from '../../shared/codex-research';
 import { stripLegacyReplyLanguageHeader } from '../../src/lib/legacy-reply-language';
 import { alphaRelay } from './alpha-search';
@@ -222,7 +222,11 @@ const codex: Driver = async (thread, wake, signal, delta, key) => {
           readTimer.unref?.();
         }
         const readSignal = budget
-          ? AbortSignal.any([signal, budget.inFlightCutoffSignal, budget.convergeSignal, readTimeoutAbort.signal])
+          ? bindReadDeadline(
+            AbortSignal.any([signal, budget.inFlightCutoffSignal, budget.convergeSignal, readTimeoutAbort.signal]),
+            timeoutMs,
+            budget.stopNewReadsSignal,
+          )
           : signal;
         readSignal.throwIfAborted();
 
@@ -443,9 +447,20 @@ function searchRequest(input: { messages?: { role: string; content: string }[] }
   } catch { return false; }
 }
 
-function requestedImageNumbers(message: string): number[] {
-  const matches = [...message.matchAll(/(?:#|(?:图片|谱图|照片|图|第)\s*|images?\s*#?)(\d{1,2})(?!\d)(?!\s*(?:小节|拍|秒|遍|次|行|段|线|品|度|分|小时|bars?|beats?|seconds?|s\b|ms\b))/gi)];
-  return [...new Set(matches.map(m => Number(m[1])).filter(n => Number.isInteger(n) && n >= 1 && n <= 10))];
+const NON_IMAGE_UNIT_RE = /^\s*(?:个\s*)?(?:小节|拍|秒|遍|次|行|段|页|线|品|度|分|小时|声部|音轨|和弦|音符|bars?|beats?|seconds?|pages?|lines?|sections?|notes?|s\b|ms\b)/i;
+const IMAGE_REF_GROUP_RE = /(?:#|(?:图片|谱图|照片|图|第)\s*|images?\s*#?)(\d{1,2}(?:\s*(?:[、,，/&+]|和|与|及|跟|以及|\band\b)\s*(?:(?:图片|谱图|照片|图|第|#)\s*)?\d{1,2})*)(?!\d)/gi;
+
+export function requestedImageNumbers(message: string): number[] {
+  const numbers: number[] = [];
+  for (const match of message.matchAll(IMAGE_REF_GROUP_RE)) {
+    const after = message.slice((match.index ?? 0) + match[0].length);
+    if (NON_IMAGE_UNIT_RE.test(after)) continue;
+    for (const token of match[1].match(/\d{1,2}/g) ?? []) {
+      const n = Number(token);
+      if (Number.isInteger(n) && n >= 1 && n <= 10) numbers.push(n);
+    }
+  }
+  return [...new Set(numbers)];
 }
 
 const MAX_CORRECTIONS = 3;
@@ -513,11 +528,21 @@ async function generate(
     : parsedRequestedNumbers;
   const coveredTargetImageNumbers = new Set<number>();
   const failedTargetImageNumbers = new Set<number>();
-  const targetImageNames = new Set(
-    sessionImages
-      .filter(item => typeof item?.number === 'number' && targetImageNumbers.includes(item.number) && typeof item.name === 'string' && item.name.trim())
-      .map(item => (item.name as string).trim().toLowerCase()),
-  );
+  const targetImageMeta = new Map<number, { nameLower?: string }>();
+  for (const n of targetImageNumbers) {
+    const meta = sessionImages.find(item => item?.number === n);
+    const nameLower = typeof meta?.name === 'string' && meta.name.trim()
+      ? meta.name.trim().toLowerCase()
+      : undefined;
+    targetImageMeta.set(n, { nameLower });
+  }
+  const syncTargetImageRequiredState = () => {
+    if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n))) {
+      budget?.markRequiredRead('readImage', 'succeeded');
+    } else if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n) || failedTargetImageNumbers.has(n))) {
+      budget?.markRequiredRead('readImage', 'failed');
+    }
+  };
   const hasReadWebPageTool = !!input?.functions?.some(fn => fn.name === 'readWebPage');
   budget?.setRequiredReads({
     search: !!request,
@@ -578,11 +603,7 @@ async function generate(
                 if (success) coveredTargetImageNumbers.add(n);
                 else failedTargetImageNumbers.add(n);
               }
-              if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n))) {
-                budget?.markRequiredRead('readImage', 'succeeded');
-              } else if (targetImageNumbers.every(n => coveredTargetImageNumbers.has(n) || failedTargetImageNumbers.has(n))) {
-                budget?.markRequiredRead('readImage', 'failed');
-              }
+              syncTargetImageRequiredState();
             }
           } else if (name === 'readWebPage') {
             budget?.markRequiredRead('readWebPage', success ? 'succeeded' : 'failed');
@@ -590,10 +611,19 @@ async function generate(
             // An index alone is never a transcription; only a visible readings entry satisfies readImage.
             const item = success ? wake.research?.list().find(entry => entry.id === id && entry.kind === 'readings') : undefined;
             if (item) {
-              const titleLower = item.title.toLowerCase();
-              const matchesTarget = !targetImageNumbers.length
-                || [...targetImageNames].some(imageName => titleLower.includes(imageName));
-              if (matchesTarget) budget?.markRequiredRead('readImage', 'succeeded');
+              if (!targetImageNumbers.length) {
+                budget?.markRequiredRead('readImage', 'succeeded');
+              } else {
+                const titleLower = item.title.toLowerCase();
+                for (const [num, meta] of targetImageMeta) {
+                  const matchesName = !!meta.nameLower && titleLower.includes(meta.nameLower);
+                  const matchesNum = new RegExp(`(?:#|(?:图片|谱图|照片|图|image)\\s*#?)${num}(?!\\d)`, 'i').test(item.title);
+                  if (matchesName || matchesNum) {
+                    coveredTargetImageNumbers.add(num);
+                  }
+                }
+                syncTargetImageRequiredState();
+              }
             }
           }
           wake.onRead?.(name, success, id, args);
@@ -926,28 +956,34 @@ export class NativeRouter {
         const initSignal = phase === 'decision' && run.budget
           ? AbortSignal.any([deadline, run.budget.convergeSignal])
           : deadline;
+        const cleanupTemp = (dir: string) => {
+          void rm(dir, { recursive: true, force: true }).catch(() => {});
+        };
         try {
           const session = await raceAbort(this.select(sessionId), initSignal);
           initSignal.throwIfAborted();
           const rootPromise = mkdtemp(join(tmpdir(), 'nova-router-'));
           const root = await raceAbort(rootPromise, initSignal).catch(error => {
-            // If mkdtemp finishes after abort, remove the orphaned temp directory.
-            void rootPromise.then(dir => rm(dir, { recursive: true, force: true }).catch(() => {}), () => {});
+            // If mkdtemp finishes after abort, remove the orphaned temp directory asynchronously.
+            void rootPromise.then(dir => cleanupTemp(dir), () => {});
             throw error;
           });
           if (initSignal.aborted) {
-            await rm(root, { recursive: true, force: true }).catch(() => {});
+            cleanupTemp(root);
             initSignal.throwIfAborted();
           }
           const cwd = wake.research?.cwd ?? join(root, 'work');
           if (!wake.research) {
-            await raceAbort(mkdir(cwd, { mode: 0o700 }), initSignal).catch(async error => {
-              await rm(root, { recursive: true, force: true }).catch(() => {});
+            const mkdirPromise = mkdir(cwd, { mode: 0o700 });
+            await raceAbort(mkdirPromise, initSignal).catch(error => {
+              // Never await rm on abort/timeout paths; clean up in background even if mkdir finishes late.
+              cleanupTemp(root);
+              void mkdirPromise.then(() => cleanupTemp(root), () => {});
               throw error;
             });
           }
           if (initSignal.aborted) {
-            await rm(root, { recursive: true, force: true }).catch(() => {});
+            cleanupTemp(root);
             initSignal.throwIfAborted();
           }
           wake.onSession?.(session.provider === 'deepseek');
@@ -998,7 +1034,10 @@ export class NativeRouter {
       deadline.throwIfAborted();
       return generated.text;
     })();
-    run.tail = work.then(() => {}, () => {});
+    // Keep run.tail chained behind priorTail even if this queued wake aborts early,
+    // so later wakes can never run concurrently with an unfinished earlier wake.
+    const settledWork = work.then(() => {}, () => {});
+    run.tail = Promise.all([priorTail, settledWork]).then(() => {});
     try {
       return await work;
     } catch (error) {
@@ -1042,8 +1081,15 @@ export class NativeRouter {
         });
       }
       if (run.sequence === sequence) {
-        if (run.ending) await this.dispose(id, run);
-        else run.timer = setTimeout(() => void this.dispose(id, run), 10 * 60_000).unref();
+        if (run.ending) {
+          if (deadline.aborted || externalSignal.aborted) {
+            void this.dispose(id, run).catch(() => {});
+          } else {
+            await this.dispose(id, run);
+          }
+        } else {
+          run.timer = setTimeout(() => void this.dispose(id, run), 10 * 60_000).unref();
+        }
       }
     }
   }

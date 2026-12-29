@@ -44,6 +44,17 @@ export class AlphaFatalError extends Error {
   }
 }
 
+class AlphaStartBlockedError extends Error {
+  readonly reason: 'read_deadline_reached' | 'search_stalled';
+  readonly notice: string;
+  constructor(reason: 'read_deadline_reached' | 'search_stalled', notice: string) {
+    super(reason);
+    this.name = 'AlphaStartBlockedError';
+    this.reason = reason;
+    this.notice = notice;
+  }
+}
+
 export interface AlphaCommandOptions {
   budget?: DecisionBudget;
   locale?: 'zh' | 'en';
@@ -204,9 +215,17 @@ export async function alphaCommands(
             ])
           : signal;
 
-        subStarted = true;
         const { entry, cached } = await research.resolve(key, async () => {
+          // Re-check 120s stop-new-reads and stall state AFTER async Research.lookup
+          // cache miss and immediately BEFORE launching the upstream HTTP request.
+          if (budget) {
+            const recheck = budget.canStartAfterAcquire(nativeTool);
+            if (!recheck.ok) {
+              throw new AlphaStartBlockedError(recheck.reason, recheck.message);
+            }
+          }
           subSignal?.throwIfAborted();
+          subStarted = true;
           searching?.(true);
           try {
             notify({ type: 'researchStatus', action, phase: 'started' });
@@ -270,6 +289,16 @@ export async function alphaCommands(
         if (signal?.aborted || error instanceof AlphaFatalError || budget.isConvergeReached()) {
           if (subStarted) failure();
           throw error;
+        }
+        // Cache-miss check crossed 120s stop-new-reads or search-stalled right before forward().
+        if (error instanceof AlphaStartBlockedError) {
+          output.push({
+            error: error.reason,
+            ...(action === 'search' ? { query } : { ref_id: query }),
+            message: error.notice,
+          });
+          results.push({ command, status: 'failed' });
+          continue;
         }
         // Queued request hit the 120s stop-new-reads boundary before launching upstream.
         if (!subStarted && budget.isStopNewReadsReached()) {

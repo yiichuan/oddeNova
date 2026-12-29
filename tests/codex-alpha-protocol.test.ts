@@ -315,6 +315,50 @@ describe('alphaRelay & alphaCommands protocol hardening', () => {
     }
   });
 
+  it('aborts before forward() when async Research.lookup cache miss returns after crossing 120_000ms (QA #6)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const store = await openResearch('lookup-crosses-120s');
+    const budget = new DecisionBudget({ locale: 'zh' });
+    const forward = vi.fn(async () => ({
+      output: JSON.stringify([{ query: 'late-after-lookup', results: [{ url: 'https://example.com/late', title: 'Late', snippet: 'no' }] }]),
+      results: [{ command: { q: 'late-after-lookup' }, status: 'success' }],
+    }));
+    const lookupSpy = vi.spyOn(store, 'lookup').mockImplementation(async () => {
+      // Simulate Research.lookup taking 2ms, pushing clock from 119_999ms to 120_001ms before returning cache miss!
+      vi.advanceTimersByTime(2);
+      return undefined;
+    });
+    try {
+      vi.advanceTimersByTime(119_999);
+      expect(budget.elapsedMs()).toBe(119_999);
+
+      const res = await alphaCommands(
+        { commands: { search_query: [{ q: 'late-after-lookup' }] } },
+        store,
+        vi.fn(),
+        forward,
+        { budget, locale: 'zh' },
+      );
+
+      expect(lookupSpy).toHaveBeenCalledOnce();
+      expect(budget.elapsedMs()).toBe(120_001);
+      // MUST NOT invoke forward() after crossing 120s!
+      expect(forward).not.toHaveBeenCalled();
+      const rows = JSON.parse(res.output) as Array<Record<string, unknown>>;
+      expect(rows).toEqual([expect.objectContaining({
+        error: 'read_deadline_reached',
+        query: 'late-after-lookup',
+      })]);
+      expect(res.results).toEqual([{ command: { q: 'late-after-lookup' }, status: 'failed' }]);
+      expect(store.list()).toEqual([]);
+      expect(budget.totalInFlight).toBe(0);
+    } finally {
+      lookupSpy.mockRestore();
+      budget.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('verifies pinned codex-cli 0.177.1 loopback contract: synthesized HTTP 200 reaches next /responses in 1 search call without 5x retry storm', async () => {
     const codexBin = findCachedCodex01771();
     if (!codexBin) {

@@ -1,6 +1,6 @@
 import type { RunDiagnostics } from './diagnostics';
 import { randomUUID } from 'node:crypto';
-import { bindReadDeadline, combineReadSignal, remainingReadTimeoutMs, validateDecision } from '../../shared/codex-decision';
+import { bindReadDeadline, combineReadSignal, isNewReadStopped, remainingReadTimeoutMs, validateDecision } from '../../shared/codex-decision';
 import type { RunInput } from '../../shared/codex-run';
 import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition';
 import type { WebPage } from '../../shared/web-reader';
@@ -45,9 +45,10 @@ function researchReaders(research: Research, channel: RunChannel): NonNullable<C
     async page(url, _allowedUrls, readSignal) {
       const effective = combineReadSignal(channel.signal, readSignal);
       effective.throwIfAborted();
-      const timeoutMs = remainingReadTimeoutMs(effective);
       const { entry } = await research.resolve(digest('page:' + url), async () => {
         effective.throwIfAborted();
+        if (isNewReadStopped(effective)) throw new DOMException('Stop new reads deadline', 'TimeoutError');
+        const timeoutMs = remainingReadTimeoutMs(effective);
         const page = await channel.assist<WebPage>(
           { kind: 'page', url },
           { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },
@@ -62,9 +63,10 @@ function researchReaders(research: Research, channel: RunChannel): NonNullable<C
     async image(url, focus, page, _allowedUrls, readSignal) {
       const effective = combineReadSignal(channel.signal, readSignal);
       effective.throwIfAborted();
-      const timeoutMs = remainingReadTimeoutMs(effective);
       const { entry } = await research.resolve(digest('image:' + JSON.stringify([url, focus, page])), async () => {
         effective.throwIfAborted();
+        if (isNewReadStopped(effective)) throw new DOMException('Stop new reads deadline', 'TimeoutError');
+        const timeoutMs = remainingReadTimeoutMs(effective);
         const { image, observation } = await channel.assist<{ image?: string; observation: string }>(
           { kind: 'image', url, focus, page },
           { signal: effective, timeoutMs, allowLateIgnore: timeoutMs !== undefined },

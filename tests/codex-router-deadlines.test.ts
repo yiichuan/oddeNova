@@ -504,4 +504,56 @@ describe('Stepped deadlines, continuous 35s clock, deterministic fallback, and 4
       await router.drain();
     }
   });
+
+  it('keeps run.tail serialized when queued wakes are cancelled so later wakes never start before an unfinished earlier decision (QA #1b)', async () => {
+    const decision1Started = Promise.withResolvers<void>();
+    const releaseDecision1 = Promise.withResolvers<void>();
+    const events: string[] = [];
+
+    const router = new NativeRouter(async () => ({ engine: 'codex' }), async (_thread, wake) => {
+      events.push(`start:${wake.sequence}`);
+      if (wake.sequence === 1) {
+        decision1Started.resolve();
+        await releaseDecision1.promise;
+        events.push('end:1');
+        return JSON.stringify({ reply: 'd1' });
+      }
+      events.push(`end:${wake.sequence}`);
+      return wake.phase === 'progress' ? '[]' : `done:${wake.sequence}`;
+    });
+
+    try {
+      const p1 = router.wake({ ...baseWake, runId: 'serial-cancel', sequence: 1 }, new AbortController().signal, vi.fn(), 'dummy');
+      await decision1Started.promise;
+
+      // Queue progress 2 and cancel it while decision 1 is still running
+      const stop2 = new AbortController();
+      const p2 = router.wake({ ...baseWake, runId: 'serial-cancel', sequence: 2, phase: 'progress', input: '{}' }, stop2.signal, vi.fn(), 'dummy');
+      stop2.abort(new DOMException('cancel-2', 'AbortError'));
+      await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+
+      // Queue progress 3 -> MUST NOT start while decision 1 is still running!
+      const p3 = router.wake({ ...baseWake, runId: 'serial-cancel', sequence: 3, phase: 'progress', input: '{}' }, new AbortController().signal, vi.fn(), 'dummy');
+      // Also test consecutive cancellations: queue progress 4, cancel it, then queue delivery 5
+      const stop4 = new AbortController();
+      const p4 = router.wake({ ...baseWake, runId: 'serial-cancel', sequence: 4, phase: 'progress', input: '{}' }, stop4.signal, vi.fn(), 'dummy');
+      stop4.abort(new DOMException('cancel-4', 'AbortError'));
+      await expect(p4).rejects.toMatchObject({ name: 'AbortError' });
+      const p5 = router.wake({ ...baseWake, runId: 'serial-cancel', sequence: 5, phase: 'delivery', input: '{}' }, new AbortController().signal, vi.fn(), 'dummy');
+
+      // Flush microtasks/macrotasks while decision 1 is still held open
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(events).toEqual(['start:1']);
+
+      // Release decision 1 -> 3 and 5 now run strictly AFTER decision 1 finishes!
+      releaseDecision1.resolve();
+      expect(JSON.parse(await p1).reply).toBe('d1');
+      expect(await p3).toBe('[]');
+      expect(await p5).toBe('done:5');
+      expect(events).toEqual(['start:1', 'end:1', 'start:3', 'end:3', 'start:5', 'end:5']);
+    } finally {
+      releaseDecision1.resolve();
+      await router.drain();
+    }
+  });
 });
