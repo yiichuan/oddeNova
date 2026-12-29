@@ -56,18 +56,21 @@ describe('image attachments', () => {
     expect(isImageAttachmentError(badType, 'unsupported_type')).toBe(true);
     expect(t(mapImageAttachmentErrorKey(badType), 'en')).toBe('Only JPEG, PNG, WebP, and GIF images are supported.');
 
+    const exactLimit = new File(['x'], 'exact.png', { type: 'image/png' });
+    Object.defineProperty(exactLimit, 'size', { value: 20 * 1024 * 1024 });
+    const atLimitErr = await uploadImage(exactLimit).catch(err => err);
+    expect(isImageAttachmentError(atLimitErr, 'file_too_large')).toBe(false);
+
     const oversized = new File(['x'], 'big.png', { type: 'image/png' });
-    Object.defineProperty(oversized, 'size', { value: 21 * 1024 * 1024 });
+    Object.defineProperty(oversized, 'size', { value: 20 * 1024 * 1024 + 1 });
     const tooLarge = await uploadImage(oversized).catch(err => err);
     expect(isImageAttachmentError(tooLarge, 'file_too_large')).toBe(true);
-    expect(t(mapImageAttachmentErrorKey(tooLarge), 'zh')).toContain('20 MB');
-    expect(t(mapImageAttachmentErrorKey(tooLarge), 'zh')).not.toContain('MiB');
-    expect(t(mapImageAttachmentErrorKey(tooLarge), 'en')).toContain('20 MB');
-    expect(t(mapImageAttachmentErrorKey(tooLarge), 'en')).not.toContain('MiB');
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'zh')).toBe('单张原图不能超过 20 MB。');
+    expect(t(mapImageAttachmentErrorKey(tooLarge), 'en')).toBe('Each image must be 20 MB or less.');
 
     const compressedErr = new ImageAttachmentError('compressed_too_large');
-    expect(t(mapImageAttachmentErrorKey(compressedErr), 'zh')).toContain('2 MB');
-    expect(t(mapImageAttachmentErrorKey(compressedErr), 'en')).toContain('2 MB');
+    expect(t(mapImageAttachmentErrorKey(compressedErr), 'zh')).toBe('压缩后的图片仍超过 2 MB，请先缩小尺寸。');
+    expect(t(mapImageAttachmentErrorKey(compressedErr), 'en')).toBe('The image is still over 2 MB after compression. Try a smaller image.');
 
     const unknownErr = new Error('Supabase Storage Bucket Policy Violation');
     expect(mapImageAttachmentErrorKey(unknownErr)).toBe('chatImageUploadFailed');

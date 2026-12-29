@@ -87,6 +87,9 @@ export function mapTurnSubmissionErrorKey(
   return fallbackKey;
 }
 
+const RATE_LIMIT_PATTERN =
+  /\b(?:rate[_\s-]?limit(?:ed)?|too many requests|requests?\s+per\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)|tokens?\s+per\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)|per-(?:sec(?:ond)?|min(?:ute)?|hour|day)\s+(?:token|request)\s+limit|RPM|TPM)\b/i;
+
 const CONTEXT_TOO_LONG_PATTERN =
   /context_length_exceeded|maximum context length|context window|prompt is too long|input is too long|too many tokens|exceed(?:s|ed)? the maximum (?:context|token|input)|token limit/i;
 
@@ -136,14 +139,14 @@ export function classifyAgentResponseError(error: unknown): AgentResponseErrorNo
   const name = error instanceof Error ? error.name : '';
   const details = nestedErrorDetails(error);
 
-  if (CONTEXT_TOO_LONG_PATTERN.test(details) || status === 413) {
-    return 'agentContextTooLong';
-  }
   if (status === 401 || name === 'AuthenticationError') {
     return 'agentAuthRequired';
   }
-  if (status === 429 || name === 'RateLimitError') {
+  if (status === 429 || name === 'RateLimitError' || RATE_LIMIT_PATTERN.test(details)) {
     return 'agentRateLimited';
+  }
+  if (status === 413 || CONTEXT_TOO_LONG_PATTERN.test(details)) {
+    return 'agentContextTooLong';
   }
   if (
     status === 408

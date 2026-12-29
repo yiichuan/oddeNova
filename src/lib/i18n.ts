@@ -55,7 +55,7 @@ const S: Record<string, readonly [string, string]> = {
   chatImageSignInRequired: ['请登录后添加图片。', 'Sign in to attach images.'],
   chatImageSignInPrompt: ['请 {signIn} 后添加图片', '{signIn} to attach images'],
   chatImageUnsupportedType: ['仅支持 JPEG、PNG、WebP 和 GIF 图片。', 'Only JPEG, PNG, WebP, and GIF images are supported.'],
-  chatImageTooLarge: ['单张原图不能超过 20 MB。', 'Each image must be under 20 MB.'],
+  chatImageTooLarge: ['单张原图不能超过 20 MB。', 'Each image must be 20 MB or less.'],
   chatImageCompressedTooLarge: ['压缩后的图片仍超过 2 MB，请先缩小尺寸。', 'The image is still over 2 MB after compression. Try a smaller image.'],
   chatImageProcessingFailed: ['图片处理失败，请重试。', 'Could not process the image. Please try again.'],
   chatImageUploadFailed: ['图片上传失败，请重试。', 'Could not upload the image. Please try again.'],
