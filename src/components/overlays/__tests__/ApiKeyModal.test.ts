@@ -23,7 +23,10 @@ describe('ApiKeyModal official provider behavior', () => {
     expect(getCommunityInviteText()).toEqual(
       zh
         ? { alt: '欢迎加入 oddeNova 音乐制作社群', title: '欢迎加入我们的音乐制作社群' }
-        : { alt: 'Join us on Discord QR code', title: 'Join us on Discord' },
+        : {
+          alt: 'Join our music community on Discord QR code',
+          title: 'Join our music community on Discord',
+        },
     );
 
     expect(getCommunityInviteText('zh')).toEqual({
@@ -35,12 +38,12 @@ describe('ApiKeyModal official provider behavior', () => {
       title: '欢迎加入我们的音乐制作社群',
     });
     expect(getCommunityInviteText('en')).toEqual({
-      alt: 'Join us on Discord QR code',
-      title: 'Join us on Discord',
+      alt: 'Join our music community on Discord QR code',
+      title: 'Join our music community on Discord',
     });
     expect(getCommunityInviteText('ja-JP')).toEqual({
-      alt: 'Join us on Discord QR code',
-      title: 'Join us on Discord',
+      alt: 'Join our music community on Discord QR code',
+      title: 'Join our music community on Discord',
     });
 
     setLanguagePreference('zh');
@@ -50,8 +53,8 @@ describe('ApiKeyModal official provider behavior', () => {
     });
     setLanguagePreference('en');
     expect(getCommunityInviteText()).toEqual({
-      alt: 'Join us on Discord QR code',
-      title: 'Join us on Discord',
+      alt: 'Join our music community on Discord QR code',
+      title: 'Join our music community on Discord',
     });
   });
 });

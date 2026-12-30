@@ -11,5 +11,8 @@ export function getCommunityInviteText(language?: string): { alt: string; title:
     : zh;
   return isChinese
     ? { alt: '欢迎加入 oddeNova 音乐制作社群', title: '欢迎加入我们的音乐制作社群' }
-    : { alt: 'Join us on Discord QR code', title: 'Join us on Discord' };
+    : {
+      alt: 'Join our music community on Discord QR code',
+      title: 'Join our music community on Discord',
+    };
 }

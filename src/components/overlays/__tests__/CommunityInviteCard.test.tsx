@@ -28,6 +28,8 @@ vi.mock('../../../services/auth-service', () => ({
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const EXPECTED_DISCORD_URL = 'https://discord.gg/JyVK4anEV7';
+const EXPECTED_DISCORD_TITLE = 'Join our music community on Discord';
+const EXPECTED_DISCORD_ALT = 'Join our music community on Discord QR code';
 const OVERRIDE_DISCORD_URL = 'https://discord.example.test/invite/custom';
 
 /**
@@ -133,19 +135,19 @@ describe('CommunityInviteCard', () => {
     expect(img).not.toBeNull();
     expect(img?.getAttribute('alt')).toBe('欢迎加入 oddeNova 音乐制作社群');
     expect(container.textContent).toContain('欢迎加入我们的音乐制作社群');
-    expect(container.textContent).not.toContain('Join us on Discord');
+    expect(container.textContent).not.toContain(EXPECTED_DISCORD_TITLE);
     expect(container.querySelector('a')).toBeNull();
     expect(container.querySelector('svg')).toBeNull();
   });
 
   it.each(['card', 'inline'] as const)(
-    'renders Join us on Discord with a clickable local QR encoding https://discord.gg/JyVK4anEV7 (%s variant)',
+    'renders Join our music community on Discord with a clickable local QR encoding https://discord.gg/JyVK4anEV7 (%s variant)',
     (variant) => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       setLanguagePreference('en');
       const container = mount(<CommunityInviteCard variant={variant} />);
 
-      expect(container.textContent).toContain('Join us on Discord');
+      expect(container.textContent).toBe(EXPECTED_DISCORD_TITLE);
       expect(container.textContent).not.toContain('欢迎加入');
       expect(container.querySelector('img')).toBeNull();
 
@@ -155,9 +157,13 @@ describe('CommunityInviteCard', () => {
       expect(link?.getAttribute('target')).toBe('_blank');
       expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
 
+      const labelEl = link?.querySelector('span, p');
+      expect(labelEl?.className).toContain('whitespace-nowrap');
+      expect(labelEl?.className).not.toContain('truncate');
+
       const svg = link?.querySelector('svg[role="img"]');
       expect(svg).not.toBeNull();
-      expect(svg?.getAttribute('aria-label')).toBe('Join us on Discord QR code');
+      expect(svg?.getAttribute('aria-label')).toBe(EXPECTED_DISCORD_ALT);
       const decoded = decodeRenderedQrSvg(svg as SVGSVGElement);
       expect(decoded).toBe(EXPECTED_DISCORD_URL);
       expect(decoded).toBe(link?.getAttribute('href'));
@@ -178,7 +184,7 @@ describe('CommunityInviteCard', () => {
     });
 
     expect(container.querySelector('img')).toBeNull();
-    expect(container.textContent).toBe('Join us on Discord');
+    expect(container.textContent).toBe(EXPECTED_DISCORD_TITLE);
     const link = container.querySelector('a');
     expect(link?.getAttribute('href')).toBe(EXPECTED_DISCORD_URL);
     const svg = link?.querySelector('svg[role="img"]') as SVGSVGElement;
@@ -201,7 +207,7 @@ describe('CommunityInviteCard', () => {
 
     const link = container.querySelector('a');
     expect(link?.getAttribute('href')).toBe(EXPECTED_DISCORD_URL);
-    expect(container.textContent).toBe('Join us on Discord');
+    expect(container.textContent).toBe(EXPECTED_DISCORD_TITLE);
     expect(container.querySelector('img')).toBeNull();
     const svg = link?.querySelector('svg[role="img"]') as SVGSVGElement;
     expect(decodeRenderedQrSvg(svg)).toBe(EXPECTED_DISCORD_URL);
@@ -245,7 +251,7 @@ describe('CommunityInviteCard', () => {
       const [link] = discordLinks;
       expect(link.getAttribute('target')).toBe('_blank');
       expect(link.getAttribute('rel')).toBe('noopener noreferrer');
-      expect(link.textContent).toContain('Join us on Discord');
+      expect(link.textContent).toContain(EXPECTED_DISCORD_TITLE);
       const svg = link.querySelector('svg[role="img"]') as SVGSVGElement;
       expect(decodeRenderedQrSvg(svg)).toBe(EXPECTED_DISCORD_URL);
       expect(container.querySelector('img')).toBeNull();
@@ -258,7 +264,7 @@ describe('CommunityInviteCard', () => {
     });
     for (const container of modals) {
       expect(container.querySelector(`a[href="${EXPECTED_DISCORD_URL}"]`)).toBeNull();
-      expect(container.textContent).not.toContain('Join us on Discord');
+      expect(container.textContent).not.toContain(EXPECTED_DISCORD_TITLE);
       expect(container.querySelector('img')?.getAttribute('alt')).toBe('欢迎加入 oddeNova 音乐制作社群');
       expect(container.textContent).toContain('欢迎加入我们的音乐制作社群');
     }
