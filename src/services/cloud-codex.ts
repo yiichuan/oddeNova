@@ -76,18 +76,15 @@ export async function cloudPost(
     let res: Response;
     try {
       const fetchSignal = timer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
-      res = await awaitWithSignal(
-        fetch('/api/console?codex=' + action, {
-          method: 'POST', signal: fetchSignal, cache: 'no-store',
-          headers: {
-            Authorization: 'Bearer ' + activeToken,
-            'Content-Type': 'application/json',
-            ...(options?.traceId && { [CODEX_TRACE_ID_HEADER]: options.traceId }),
-          },
-          body: payload,
-        }),
-        fetchSignal,
-      );
+      res = await fetch('/api/console?codex=' + action, {
+        method: 'POST', signal: fetchSignal, cache: 'no-store',
+        headers: {
+          Authorization: 'Bearer ' + activeToken,
+          'Content-Type': 'application/json',
+          ...(options?.traceId && { [CODEX_TRACE_ID_HEADER]: options.traceId }),
+        },
+        body: payload,
+      });
     } catch (error) {
       if (headerTimedOut && !signal.aborted) {
         throw new CodexStreamError('header_timeout', {

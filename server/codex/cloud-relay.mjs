@@ -63,7 +63,7 @@ const response = await fetch(target.url + '/' + route, {
 const headersAtMs = elapsedMs();
 if (meta === true) {
   const headers = {};
-  for (const name of ['content-type', 'cache-control', 'x-accel-buffering', 'x-codex-keepalive-ms', 'x-codex-resume', 'x-codex-trace-id']) {
+  for (const name of ['content-type', 'cache-control', 'x-accel-buffering', 'x-codex-keepalive-ms', 'x-codex-trace-id']) {
     const value = response.headers.get(name);
     if (value) headers[name] = value;
   }

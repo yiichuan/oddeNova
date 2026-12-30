@@ -60,7 +60,7 @@ function runInput(id = 'web', text = scenarios[3].text): RunInput {
 type Settings = {
   cloud?: boolean; deepSeek?: boolean; legacy?: boolean; failPlayback?: boolean; saveUnknown?: boolean; drop?: string;
   afterClaim?: () => Promise<void>;
-  relayMs?: number; graceMs?: number; reject?: number; accepted?: boolean; afterExpiry?: () => Promise<void>; deliveryFailure?: boolean; timeout?: number; pauseProgress?: boolean; read?: 'piece' | 'image' | 'web' | 'take' | 'report';
+  relayMs?: number; reject?: number; accepted?: boolean; afterExpiry?: () => Promise<void>; deliveryFailure?: boolean; timeout?: number; pauseProgress?: boolean; read?: 'piece' | 'image' | 'web' | 'take' | 'report';
   edit?: () => string; beforeCandidate?: () => void; onConfirm?: () => void; beforeWrite?: () => void; onDecision?: () => void; onDelivery?: () => void;
   injectLegacyLanguageFrame?: boolean; dirtyDelivery?: boolean; dirtyRecoveredFinal?: boolean;
 };
@@ -165,7 +165,7 @@ async function harness(settings: Settings = {}) {
   vi.spyOn(service, 'wakeRouter').mockImplementation((wake, signal, delta, key) => router.wake(wake, signal, delta, key ?? 'fixture'));
   cleanups.push(async () => { await router.drain(); await service.drain(); });
   const api = await listen(service, 0, undefined, async () => true,
-    { root: home, latest: () => undefined, settings: async () => { throw Error('unused'); } }, settings.relayMs, undefined, settings.graceMs);
+    { root: home, latest: () => undefined, settings: async () => { throw Error('unused'); } }, settings.relayMs);
   cleanups.push(api.close);
   if (settings.cloud) {
     vi.stubEnv('CODEX_SANDBOX_SNAPSHOT', 'fixture');
@@ -231,15 +231,13 @@ async function harness(settings: Settings = {}) {
     }
     if (route === 'run' && settings.injectLegacyLanguageFrame) {
       const stream = await response.text();
-      const parsed = stream.split('\n').filter(Boolean).map(line => JSON.parse(line) as RunFrame | { type: string });
-      const controls = parsed.filter(item => !('seq' in item));
-      const lines = parsed.filter((item): item is RunFrame => 'seq' in item);
+      const lines = stream.split('\n').filter(Boolean).map(line => JSON.parse(line) as RunFrame);
       const first = lines[0];
       const injected: RunFrame[] = [
         { ...first, seq: 1, event: { type: 'language', language: 'zh' } },
         ...lines.map((frame, index) => ({ ...frame, seq: index + 2 })),
       ];
-      return new Response([...controls, ...injected].map(frame => JSON.stringify(frame)).join('\n') + '\n', { headers: response.headers });
+      return new Response(injected.map(frame => JSON.stringify(frame)).join('\n') + '\n', { headers: response.headers });
     }
     if (route === 'run' && settings.drop === 'inspection-final') {
       const stream = await response.text();
@@ -260,9 +258,7 @@ async function harness(settings: Settings = {}) {
             out.enqueue(chunk);
           },
         })).pipeThrough(new TextEncoderStream());
-      const dropHeaders = new Headers(response.headers);
-      if (settings.drop === 'apply') dropHeaders.delete('x-codex-resume');
-      return new Response(body, { headers: dropHeaders });
+      return new Response(body, { headers: response.headers });
     }
     if (settings.afterClaim && body.control?.action === 'claim') {
       const buffered = await response.text();
@@ -921,7 +917,7 @@ describe('Codex service-owned rounds', () => {
   }, 20000);
 
   it('fences a buffered claim after HTTP disconnect while another writer attempts replacement', async () => {
-    const settings: Settings = { timeout: 3500, graceMs: 50 };
+    const settings: Settings = { timeout: 3500 };
     const h = await studio(settings);
     let attempted = false;
     let locked = false;

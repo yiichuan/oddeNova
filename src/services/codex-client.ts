@@ -236,20 +236,17 @@ export async function post(
         : undefined;
       try {
         const fetchSignal = headerTimer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
-        return await awaitWithSignal(
-          fetch('/api/local/codex/' + route, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Nova-Client': 'studio',
-              [CODEX_TRACE_ID_HEADER]: traceId,
-              ...(activeToken && { Authorization: 'Bearer ' + activeToken }),
-            },
-            body: JSON.stringify(body),
-            signal: fetchSignal,
-          }),
-          fetchSignal,
-        );
+        return await fetch('/api/local/codex/' + route, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Nova-Client': 'studio',
+            [CODEX_TRACE_ID_HEADER]: traceId,
+            ...(activeToken && { Authorization: 'Bearer ' + activeToken }),
+          },
+          body: JSON.stringify(body),
+          signal: fetchSignal,
+        });
       } catch (error) {
         if (options?.userSignal?.aborted) {
           options?.tracker?.markStreamClose('aborted', 'user_abort');

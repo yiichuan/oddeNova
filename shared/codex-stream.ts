@@ -1,16 +1,11 @@
 export const CODEX_TRACE_ID_HEADER = 'X-Codex-Trace-Id';
 export const CODEX_KEEPALIVE_MS_HEADER = 'X-Codex-Keepalive-Ms';
-export const CODEX_RESUME_HEADER = 'X-Codex-Resume';
 
 export const CODEX_SERVER_KEEPALIVE_MS = 10_000;
 export const READER_CANCEL_TIMEOUT_MS = 1_000;
 export const HEADER_TIMEOUT_MS = 35_000;
 export const READ_IDLE_TIMEOUT_MS = 35_000;
 export const RUN_STATUS_PROBE_TIMEOUT_MS = 8_000;
-export const CODEX_CLAIM_TIMEOUT_MS = 12_000;
-export const DISCONNECT_GRACE_MS = 60_000;
-export const REPLAY_BUFFER_MAX_EVENTS = 256;
-export const REPLAY_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
 export const CODEX_TURN_TOTAL_BUDGET_MS = 17 * 60_000;
 export const CODEX_RUN_TOTAL_BUDGET_MS = 17 * 60_000;
 export const DETACHED_DRAIN_MAX_MS = 20 * 60_000;
@@ -206,10 +201,6 @@ export function parseKeepaliveMsHeader(value: string | null | undefined): number
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return undefined;
   return parsed;
-}
-
-export function parseResumeCapabilityHeader(value: string | null | undefined): boolean {
-  return typeof value === 'string' && value.trim() === '1';
 }
 
 export function normalizeStreamRoute(route: unknown): CodexStreamRoute {

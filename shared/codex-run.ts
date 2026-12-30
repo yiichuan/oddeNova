@@ -37,17 +37,9 @@ export type RunReceipt = Pick<ExecutionReceipt, 'revisionId'> & (
   | { status: 'not_applied' | 'save_unknown' | 'no_change'; playback: 'not_attempted' }
 );
 
-export type RunCandidateSummary = {
-  token: string;
-  code: string;
-  changed: boolean;
-  revisionId: string | null;
-};
-
 export type RunState = {
   phase: 'running' | 'candidate' | 'accepted' | 'finished' | 'interrupted';
   confirmed?: boolean;
-  candidate?: RunCandidateSummary;
   route?: 'reply' | 'inspect' | 'execute';
   accepted?: { nativeId: string; revisionId: string | null; changed: boolean };
   receipt?: RunReceipt;
@@ -80,8 +72,3 @@ export type RunEvent =
   | { type: 'error'; error: string; code?: string };
 
 export type RunFrame = RunIds & { seq: number; event: RunEvent };
-
-export type RunStreamControlFrame =
-  | { type: 'resume_init'; resumeToken?: string; generation: number; latestSeq: number }
-  | { ticket: string; handoff?: boolean; afterSeq?: number }
-  | { type: 'replay_gap'; generation: number; oldestBufferedSeq: number; latestSeq: number; state?: RunState };

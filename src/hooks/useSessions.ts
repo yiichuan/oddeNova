@@ -1155,7 +1155,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     activeBarriers.current = writeBarriers;
     return () => { activeBarriers.current = new Map(); };
   }, [writeBarriers]);
-  // Only reopened interrupted turns query/recover the original IDs. In-flight
+  // Only reopened interrupted turns query the original IDs. In-flight
   // sessions in this page and the built-in runner never enter this map.
   useEffect(() => {
     const base = currentIdForOwner && recoveries.get(currentIdForOwner);
@@ -1164,23 +1164,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
     if (!user || user.codexTurnId !== base.localTurnId) return;
     const ids = { sessionId: codexSessionId(ownerKey, base.id), messageId: user.id, webTurnId: base.localTurnId };
     let active = true;
-    const controller = new AbortController();
-    void import('../services/codex-run')
-      .then(api => Object.prototype.hasOwnProperty.call(api, 'recoverCodexSessionRun') && typeof api.recoverCodexSessionRun === 'function'
-        ? api.recoverCodexSessionRun({ ids, ownerKey, detachSignal: controller.signal }).then(res => ('state' in res ? res.state : undefined))
-        : api.queryCodexRun(ids))
-      .catch(() => undefined)
-      .then(state => {
-        if (!active || ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers) return;
-        recoveries.delete(base.id);
-        setSessions(previous => previous.map(session =>
-          sameTurnBase(session, base) && session.messages.at(-1)?.id === base.messages.at(-1)?.id
-            ? recoverCodexResult(session, user, state) : session));
-      });
-    return () => {
-      active = false;
-      controller.abort();
-    };
+    void import('../services/codex-run').then(api => api.queryCodexRun(ids)).catch(() => undefined).then(state => {
+      if (!active || ownerKeyRef.current !== ownerKey || activeBarriers.current !== writeBarriers) return;
+      recoveries.delete(base.id);
+      setSessions(previous => previous.map(session =>
+        sameTurnBase(session, base) && session.messages.at(-1)?.id === base.messages.at(-1)?.id
+          ? recoverCodexResult(session, user, state) : session));
+    });
+    return () => { active = false; };
   }, [currentIdForOwner, ownerKey, recoveries, options.codex, writeBarriers]);
 
   const localWrites = useMemo(
