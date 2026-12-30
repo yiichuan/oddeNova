@@ -72,7 +72,6 @@ oddeNova 是一个【即兴音乐制作的 Agent】。通过与它的对话，�
 - **分布式的创作** — Agent 不会一次生成完整的曲子，而是像自然创作一样，根据想法从简单到复杂地组织音轨
 - **思考过程可见** — 推理过程可见，一眼看明白 Agent 是如何用代码结构出乐段的
 - **编曲辅助建议** — 根据当前上下文自动给出下一步的操作建议
-- **多 LLM 服务商** — 支持 DeepSeek、OpenAI、Claude、GLM（智谱），可在设置中切换
 
 **会话与历史**
 
@@ -91,14 +90,11 @@ oddeNova 是一个【即兴音乐制作的 Agent】。通过与它的对话，�
 
 ## 本地使用快速开始
 
+> 如仅想直接体验，访问 [www.oddenova.com](https://www.oddenova.com) 即可开始创作，无需本地配置或填写个人 API Key。
+
 ### 环境要求
 
-- Node.js >= 18
-- 以下任一 AI 服务商的 API Key（可选）：
-  - [DeepSeek](https://platform.deepseek.com/)
-  - [OpenAI](https://platform.openai.com/)
-  - [Anthropic](https://console.anthropic.com/)（Claude）
-  - [GLM（智谱）](https://open.bigmodel.cn/)
+- Node.js `^20.19.0` 或 `>=22.12.0`
 
 ### 安装与运行
 
@@ -109,7 +105,9 @@ npm install
 npm run dev
 ```
 
-打开浏览器访问 `http://localhost:5173`，首次使用时在弹窗中选择服务商并填写对应的 API Key 即可开始创作。
+启动后打开终端输出的本地地址（默认 `http://localhost:5173`），即可直接编写并播放 Strudel 代码。
+
+如需在本地启用 AI 对话与生成，在项目根目录 `.env.local` 中配置 `OFFICIAL_API_KEY` 后重启 `npm run dev`（切勿提交密钥）。
 
 ### 可用脚本
 
@@ -164,7 +162,7 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 | 样式 | Tailwind CSS v4 |
 | 代码编辑器 | CodeMirror 6 |
 | 音频引擎 | [Strudel](https://strudel.cc/) + superdough（WebAudio API） |
-| AI 模型 | DeepSeek / Kimi / OpenAI / Claude / GLM，可在界面中自由切换 |
+| AI 模型 | 内置官方模型服务 |
 | 数据持久化 | IndexedDB（会话存储） |
 | 测试 | Vitest |
 | 部署 | Vercel（含 Serverless Functions） |
@@ -197,7 +195,7 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 │               │  (WebAudio API) │                   │
 │               └─────────────────┘                   │
 │                                                     │
-│  ── LLM API (DeepSeek / Kimi / OpenAI / Claude) ── │
+│  ── Official AI API ────────────────────────────── │
 │  ── IndexedDB (session + undo history) ─────────── │
 └─────────────────────────────────────────────────────┘
 ```
