@@ -266,7 +266,6 @@ vi.mock('../services/llm', () => ({ resetClient: vi.fn() }));
 vi.mock('../lib/welcome-modal', () => ({
   hasSeenWelcome: () => true,
   markWelcomeSeen: vi.fn(),
-  shouldAutoOpenWelcomeModal: () => false,
 }));
 
 vi.mock('../components/studio/CodePanel', () => ({
@@ -312,7 +311,6 @@ vi.mock('../components/overlays/AccountModal', () => ({
     return <div data-testid="account-modal" />;
   },
 }));
-vi.mock('../components/overlays/WelcomeModal', () => ({ default: () => null }));
 vi.mock('../components/overlays/PersonaModal', () => ({ default: () => null }));
 vi.mock('../components/overlays/OddeNovaImportNotice', () => ({ default: () => null }));
 
