@@ -78,8 +78,92 @@ export function resolveWholeSecondEndMs(endSec: number, totalMs: number): number
 }
 
 /**
+ * Formats a whole-piece or approximate duration in human-friendly whole seconds
+ * (e.g. `70735` -> `"约 1 分 11 秒"` / `"~1m 11s"`, `80000` -> `"1 分 20 秒"` / `"1m 20s"`,
+ * `15000` -> `"15 秒"` / `"15s"`, `15400` -> `"约 15 秒"` / `"~15s"`, `400` -> `"约 1 秒"` / `"~1s"`).
+ */
+export function formatWholePieceDuration(totalMs: number, lang?: string): string {
+  const zhLang = lang ? lang === 'zh' : isZh();
+  const safeMs = Math.max(1, Math.round(totalMs));
+  const approx = safeMs % 1000 !== 0;
+  const roundedSec = Math.max(1, Math.round(safeMs / 1000));
+  if (roundedSec >= 60) {
+    const mins = Math.floor(roundedSec / 60);
+    const secs = roundedSec % 60;
+    if (zhLang) {
+      const prefix = approx ? '约 ' : '';
+      return secs === 0 ? `${prefix}${mins} 分` : `${prefix}${mins} 分 ${secs} 秒`;
+    }
+    const prefix = approx ? '~' : '';
+    return secs === 0 ? `${prefix}${mins}m` : `${prefix}${mins}m ${secs}s`;
+  }
+  if (zhLang) {
+    return `${approx ? '约 ' : ''}${roundedSec} 秒`;
+  }
+  return `${approx ? '~' : ''}${roundedSec}s`;
+}
+
+/** Checks whether a raw end-field string refers to the true track end sentinel (`曲尾` / `End`). */
+export function isTrackEndInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return trimmed === '曲尾' || trimmed.toLowerCase() === 'end';
+}
+
+/**
+ * Exact decimal-to-integer-milliseconds parser without float rounding drift.
+ * Accepts non-negative decimal strings with at most 3 fractional digits.
+ */
+function parseDecimalSecondsToMs(trimmed: string): number {
+  const [intPart = '0', fracPart = ''] = trimmed.split('.');
+  const whole = intPart ? Number(intPart) : 0;
+  const frac = fracPart ? Number(fracPart.padEnd(3, '0')) : 0;
+  return whole * 1000 + frac;
+}
+
+/**
+ * Snaps a raw drag position in milliseconds to either 1s (default) or 0.1s (fine)
+ * increments. For the end handle, reaching the right edge preserves exact `totalMs`.
+ */
+export function snapDragPositionMs(params: {
+  rawMs: number;
+  edge: 'start' | 'end';
+  fine: boolean;
+  totalMs: number;
+  activeStartMs: number;
+  activeEndMs: number;
+}): { ms: number; atTrackEnd: boolean } {
+  const { rawMs, edge, fine, totalMs, activeStartMs, activeEndMs } = params;
+  const stepMs = fine ? 100 : 1000;
+  const clampedRaw = Math.max(0, Math.min(totalMs, rawMs));
+
+  if (edge === 'start') {
+    const snapped = Math.round(clampedRaw / stepMs) * stepMs;
+    const maxStart = activeEndMs > 1 ? Math.floor((activeEndMs - 1) / stepMs) * stepMs : 0;
+    const bounded = Math.max(0, Math.min(maxStart, snapped));
+    return { ms: bounded < activeEndMs ? bounded : 0, atTrackEnd: false };
+  }
+
+  // Right handle: reaching the right edge or rounding to/past totalMs snaps cleanly to true track end.
+  const snapThreshold = Math.min(stepMs * 0.45, totalMs * 0.02);
+  if (clampedRaw >= totalMs - snapThreshold) {
+    return { ms: totalMs, atTrackEnd: true };
+  }
+  const snapped = Math.round(clampedRaw / stepMs) * stepMs;
+  if (snapped >= totalMs) {
+    return { ms: totalMs, atTrackEnd: true };
+  }
+  const minEnd = Math.floor(activeStartMs / stepMs) * stepMs + stepMs;
+  const bounded = Math.max(minEnd, snapped);
+  if (bounded >= totalMs) {
+    return { ms: totalMs, atTrackEnd: true };
+  }
+  return { ms: bounded, atTrackEnd: false };
+}
+
+/**
  * Formats integer milliseconds as compact decimal seconds without rounding
- * loss (e.g. `15000` -> `"15"`, `3333` -> `"3.333"`, `1250` -> `"1.25"`).
+ * loss or trailing zeros (e.g. `15000` -> `"15"`, `12500` -> `"12.5"`, `3333` -> `"3.333"`).
  */
 export function formatSecondsMs(ms: number): string {
   const safe = Math.max(0, Math.round(ms));
@@ -195,13 +279,10 @@ export function validateExportFilename(
 
 export interface RangeValidationResult {
   valid: boolean;
-  startSec: number;
-  endSec: number;
-  displayMaxSec: number;
-  displayDurationSec: number;
   startMs: number;
   endMs: number;
   durationMs: number;
+  endAtTrackEnd: boolean;
   whole: boolean;
   issue: string;
   badField: '' | 'start' | 'end';
@@ -215,12 +296,12 @@ export function validateExportRange(
   lang?: string,
 ): RangeValidationResult {
   const resolvedLang = lang ?? (isZh() ? 'zh' : 'en');
-  const maxDisplaySec = displayTotalSeconds(totalMs);
   let issue = '';
   let badField: '' | 'start' | 'end' = '';
   let incomplete = false;
-  let startSec = 0;
-  let endSec = maxDisplaySec;
+  let startMs = 0;
+  let endMs = totalMs;
+  let endAtTrackEnd = false;
 
   const fields: readonly ['start' | 'end', string, string][] = [
     ['start', t('exportRangeStartLabel', resolvedLang), rawStart],
@@ -232,20 +313,26 @@ export function validateExportRange(
     if (!trimmed) {
       issue = t('exportRangeEmpty', resolvedLang).replace('{field}', label);
       incomplete = true;
+    } else if (key === 'end' && isTrackEndInput(trimmed)) {
+      endMs = totalMs;
+      endAtTrackEnd = true;
+    } else if (/^\d*\.$/.test(trimmed)) {
+      issue = t('exportRangeIncompleteDecimal', resolvedLang);
+      incomplete = true;
     } else if (/^-[\d.]*$/.test(trimmed)) {
       issue = t('exportRangeNegative', resolvedLang).replace('{field}', label);
-    } else if (!/^\d+$/.test(trimmed)) {
+    } else if (!/^(?:\d+(?:\.\d{1,3})?|\.\d{1,3})$/.test(trimmed)) {
       issue = t('exportRangeInvalidNumber', resolvedLang).replace('{field}', label);
     } else {
-      const sec = Number(trimmed);
-      if (!Number.isSafeInteger(sec) || sec > maxDisplaySec) {
+      const ms = parseDecimalSecondsToMs(trimmed);
+      if (ms > totalMs) {
         issue = t('exportRangeExceedsDuration', resolvedLang)
           .replace('{field}', label)
-          .replace('{max}', String(maxDisplaySec));
+          .replace('{max}', formatSecondsMs(totalMs));
       } else if (key === 'start') {
-        startSec = sec;
+        startMs = ms;
       } else {
-        endSec = sec;
+        endMs = ms;
       }
     }
     if (issue) {
@@ -254,26 +341,19 @@ export function validateExportRange(
     }
   }
 
-  if (!issue && startSec >= endSec) {
+  if (!issue && startMs >= endMs) {
     issue = t('exportRangeEndBeforeStart', resolvedLang);
     badField = 'end';
   }
 
   const valid = !issue;
-  const startMs = valid ? startSec * 1000 : 0;
-  const endMs = valid ? resolveWholeSecondEndMs(endSec, totalMs) : totalMs;
-  const durationMs = valid ? Math.max(1, endMs - startMs) : 0;
-  const whole = valid && startSec === 0 && endSec === maxDisplaySec;
   return {
     valid,
-    startSec,
-    endSec,
-    displayMaxSec: maxDisplaySec,
-    displayDurationSec: valid ? Math.max(1, endSec - startSec) : 0,
     startMs,
     endMs,
-    durationMs,
-    whole,
+    durationMs: valid ? endMs - startMs : 0,
+    endAtTrackEnd: valid && endAtTrackEnd,
+    whole: valid && startMs === 0 && endMs === totalMs,
     issue,
     badField,
     incomplete,
@@ -303,12 +383,10 @@ export interface ExportPlan {
   zip: boolean;
   format: ExportFormat;
   sampleRate: ExportSampleRate;
-  startSec: number;
-  endSec: number;
-  displayDurationSec: number;
   startMs: number;
   endMs: number;
   durationMs: number;
+  endAtTrackEnd: boolean;
   whole: boolean;
   stems?: ExportStem[];
   activeTracks?: string[];
@@ -366,7 +444,7 @@ export function buildExportPlan(
   const baseName = evaluation.filename.base;
   if (!baseName) return null;
   const { format, sampleRate, trackAnalysis } = options;
-  const { startSec, endSec, displayDurationSec, startMs, endMs, durationMs, whole } = evaluation.range;
+  const { startMs, endMs, durationMs, endAtTrackEnd, whole } = evaluation.range;
 
   if (kind === 'mix') {
     const downloadName = `${baseName}.${format}`;
@@ -382,12 +460,10 @@ export function buildExportPlan(
       zip: false,
       format,
       sampleRate,
-      startSec,
-      endSec,
-      displayDurationSec,
       startMs,
       endMs,
       durationMs,
+      endAtTrackEnd,
       whole,
       ...(activeTracks && { activeTracks }),
       files: [{ id: 'mix', name: downloadName, durationMs, preserveSilence: false }],
@@ -407,12 +483,10 @@ export function buildExportPlan(
       zip: false,
       format,
       sampleRate,
-      startSec,
-      endSec,
-      displayDurationSec,
       startMs,
       endMs,
       durationMs,
+      endAtTrackEnd,
       whole,
       stems: [{ name: only.name, tracks: [only.name], filename: stemBase }],
       files: [{ id: only.id, name: downloadName, durationMs, preserveSilence: true }],
@@ -432,12 +506,10 @@ export function buildExportPlan(
     zip: true,
     format,
     sampleRate,
-    startSec,
-    endSec,
-    displayDurationSec,
     startMs,
     endMs,
     durationMs,
+    endAtTrackEnd,
     whole,
     stems,
     files: chosen.map((track, i) => ({

@@ -585,7 +585,7 @@ stack(
 
     const text = container.textContent ?? '';
     expect(text).toContain('Full piece');
-    expect(text).toContain('15 s');
+    expect(text).toContain('15s');
     expect(text.toLowerCase()).not.toContain('cycle');
     expect(text.toLowerCase()).not.toContain('repeat');
     expect(text.toLowerCase()).not.toContain('auto-loop');
@@ -663,7 +663,7 @@ stack(
     }));
   });
 
-  it('expands trim on demand, uses whole seconds with shared range across preview/mix/stems, validates errors, and restores full', async () => {
+  it('expands trim on demand, accepts up to 3 decimals (12.5–27.5 & 3.333) without trailing zeros or rounding, shares range across preview/mix/stems, validates errors, and restores full', async () => {
     const onExport = vi.fn().mockResolvedValue(true);
     const { container, onPreviewRange } = renderPopover(PIANO_15S, { onExport });
 
@@ -679,19 +679,23 @@ stack(
 
     const startInput = container.querySelector<HTMLInputElement>('#export-start-sec')!;
     const endInput = container.querySelector<HTMLInputElement>('#export-end-sec')!;
-    changeInput(startInput, '3');
+    expect(startInput.value).toBe('0');
+    expect(endInput.value).toBe('End');
+
+    // Manual 3-decimal input preserved verbatim without trailing zeros or forced rounding
+    changeInput(startInput, '3.333');
     changeInput(endInput, '10');
-    expect(startInput.value).toBe('3');
+    expect(startInput.value).toBe('3.333');
     expect(endInput.value).toBe('10');
 
-    // Preview, mix, and stems share exact same 3000..10000 ms range
+    // Preview, mix, and stems share exact same 3333..10000 ms range
     await act(async () => { getTestId<HTMLButtonElement>(container, 'export-preview-button').click(); });
-    expect(onPreviewRange).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 3000, endMs: 10000 }));
+    expect(onPreviewRange).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 3333, endMs: 10000 }));
     await act(async () => { getTestId<HTMLButtonElement>(container, 'export-mix-button').click(); });
-    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 3000, endMs: 10000 }));
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 3333, endMs: 10000 }));
     await act(async () => { getTestId<HTMLButtonElement>(container, 'export-stems-button').click(); });
     expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
-      startMs: 3000,
+      startMs: 3333,
       endMs: 10000,
       stems: [
         { name: 'RH', tracks: ['RH'], filename: '01_RH' },
@@ -699,9 +703,9 @@ stack(
       ],
     }));
 
-    // Decimal input rejected and disables preview, mix, and stems
-    changeInput(startInput, '3.333');
-    expect(container.querySelector('#export-range-issue')?.textContent).toContain('whole seconds');
+    // >3 decimals rejected and disables preview, mix, and stems
+    changeInput(startInput, '3.3334');
+    expect(container.querySelector('#export-range-issue')?.textContent).toContain('3 decimal');
     expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
     expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
     expect(getTestId<HTMLButtonElement>(container, 'export-preview-button').disabled).toBe(true);
@@ -725,7 +729,7 @@ stack(
     expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
     expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
 
-    // Restore full resets range to 0..15 and collapses trim
+    // Restore full resets range to 0..End and collapses trim
     click(getButton(container, 'Restore full'));
     expect(container.querySelector('#export-trim-region')).toBeNull();
     expect(getTestId(container, 'export-range-summary').textContent).toContain('Full piece');
@@ -733,8 +737,8 @@ stack(
     expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(false);
   });
 
-  it('displays whole seconds for non-integer (70.735s) and short (0.4s, 1.5s, 3.2s) pieces while strictly preserving true audio tail', async () => {
-    // 70.735s piece: 1 cycle at cps = 1 / 70.735 => totalMs = 70735, displays as 71 s
+  it('shows approximate whole-piece summary + End sentinel for 70.735s, supports 1s drag, 0.1s fine-tune, manual 12.5–27.5, and short clips without truncating or padding', async () => {
+    // 70.735s piece: 1 cycle at cps = 1 / 70.735 => totalMs = 70735
     const PIECE_70_735 = `setcps(${1 / 70.735})
 stack(
   /* @layer RH */
@@ -744,46 +748,91 @@ stack(
 )`;
     const onExport71 = vi.fn().mockResolvedValue(true);
     const r71 = renderPopover(PIECE_70_735, { onExport: onExport71 });
-    expect(getTestId(r71.container, 'export-range-summary').textContent).toContain('71 s');
+    // Default summary: Full piece · ~1m 11s
+    expect(getTestId(r71.container, 'export-range-summary').textContent).toContain('~1m 11s');
+
     click(r71.container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
-    expect(r71.container.querySelector<HTMLInputElement>('#export-start-sec')!.value).toBe('0');
-    expect(r71.container.querySelector<HTMLInputElement>('#export-end-sec')!.value).toBe('71');
+    const startInput = r71.container.querySelector<HTMLInputElement>('#export-start-sec')!;
+    const endInput = r71.container.querySelector<HTMLInputElement>('#export-end-sec')!;
+    expect(startInput.value).toBe('0');
+    expect(endInput.value).toBe('End');
     expect([...getTestId(r71.container, 'export-waveform-ruler').querySelectorAll('span')].map((s) => s.textContent)).toEqual([
       '0', '18', '36', '53', '71 s',
     ]);
 
-    // Move start to 10s, keep end at 71s -> preview, mix, and stems MUST preserve exact tail 70735ms!
-    changeInput(r71.container.querySelector<HTMLInputElement>('#export-start-sec')!, '10');
+    // Whole-piece preview, mix, and stems MUST preserve exact true tail 70735ms!
     await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-preview-button').click(); });
-    expect(r71.onPreviewRange).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 10000, endMs: 70735 }));
+    expect(r71.onPreviewRange).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 0, endMs: 70735 }));
     await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-mix-button').click(); });
-    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 10000, endMs: 70735 }));
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 0, endMs: 70735 }));
     await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-stems-button').click(); });
-    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 10000, endMs: 70735 }));
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 0, endMs: 70735 }));
 
-    // Keyboard stepping on right handle: ArrowLeft steps 71 -> 70 (70000ms), End returns to 71 (70735ms)
+    // Keyboard stepping on right handle: default ArrowLeft snaps 1s (70), Shift+ArrowLeft fine-tunes 0.1s (69.9), End returns to End (70735ms)
     const endHandle = r71.container.querySelector<HTMLButtonElement>('button[data-edge="end"]')!;
     act(() => { endHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
-    expect(r71.container.querySelector<HTMLInputElement>('#export-end-sec')!.value).toBe('70');
+    expect(endInput.value).toBe('70');
+    act(() => { endHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true })); });
+    expect(endInput.value).toBe('69.9');
+    expect(endHandle.getAttribute('aria-valuetext')).toBe('69.9 s');
     await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-mix-button').click(); });
-    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 10000, endMs: 70000 }));
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 0, endMs: 69900 }));
     act(() => { endHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true })); });
-    expect(r71.container.querySelector<HTMLInputElement>('#export-end-sec')!.value).toBe('71');
+    expect(endInput.value).toBe('End');
+    expect(endHandle.getAttribute('aria-valuetext')).toBe('End');
     await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-mix-button').click(); });
-    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 10000, endMs: 70735 }));
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 0, endMs: 70735 }));
 
-    // Short clips: 0.4s (400ms -> 1s), 1.5s (1500ms -> 2s), 3.2s (3200ms -> 3s)
-    for (const [sec, expectedMs, expectedMaxSec, expectedTicks] of [
-      [0.4, 400, 1, ['0', '1 s']],
-      [1.5, 1500, 2, ['0', '1', '2 s']],
-      [3.2, 3200, 3, ['0', '1', '2', '3 s']],
+    // Pointer drag: default snaps to whole seconds; Shift+drag fine-tunes to 0.1s and updates live drag tip
+    const wave = getTestId(r71.container, 'export-waveform');
+    vi.spyOn(wave, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, right: 400, bottom: 50, width: 400, height: 50, x: 0, y: 0, toJSON: () => ({}),
+    });
+    const startHandle = r71.container.querySelector<HTMLButtonElement>('button[data-edge="start"]')!;
+    act(() => {
+      startHandle.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 0, bubbles: true }));
+    });
+    // 70.735 * (70/400) = 12.378s -> default snaps to 12s (whole second!)
+    act(() => {
+      wave.dispatchEvent(new PointerEvent('pointermove', { clientX: 70, bubbles: true }));
+    });
+    expect(startInput.value).toBe('12');
+    expect(getTestId(r71.container, 'export-wave-drag-tip').textContent).toBe('12 s');
+    // Holding Shift fine-tunes to 0.1s (12.4s, no trailing zero!)
+    act(() => {
+      wave.dispatchEvent(new PointerEvent('pointermove', { clientX: 70, shiftKey: true, bubbles: true }));
+    });
+    expect(startInput.value).toBe('12.4');
+    expect(getTestId(r71.container, 'export-wave-drag-tip').textContent).toBe('12.4 s');
+    act(() => {
+      wave.dispatchEvent(new PointerEvent('pointerup', { clientX: 70, bubbles: true }));
+    });
+
+    // Manual 12.5–27.5 input stays exact without trailing zeros or rounding and is shared by preview/mix/stems
+    changeInput(startInput, '12.5');
+    changeInput(endInput, '27.5');
+    expect(startInput.value).toBe('12.5');
+    expect(endInput.value).toBe('27.5');
+    await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-preview-button').click(); });
+    expect(r71.onPreviewRange).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 12500, endMs: 27500 }));
+    await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-mix-button').click(); });
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 12500, endMs: 27500 }));
+    await act(async () => { getTestId<HTMLButtonElement>(r71.container, 'export-stems-button').click(); });
+    expect(onExport71).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 12500, endMs: 27500 }));
+
+    // Short clips: 0.4s (400ms), 1.5s (1500ms), 3.2s (3200ms) -> End sentinel preserves exact ms without 0–0 deadlock
+    for (const [sec, expectedMs, expectedSummary, expectedTicks] of [
+      [0.4, 400, '~1s', ['0', '1 s']],
+      [1.5, 1500, '~2s', ['0', '1', '2 s']],
+      [3.2, 3200, '~3s', ['0', '1', '2', '3 s']],
     ] as const) {
       const shortCode = `setcps(${1 / sec})\nstack(\n  /* @layer A */\n  note("c4").s("piano"),\n  /* @layer B */\n  note("e4").s("piano")\n)`;
       const onExportShort = vi.fn().mockResolvedValue(true);
       const rs = renderPopover(shortCode, { onExport: onExportShort });
+      expect(getTestId(rs.container, 'export-range-summary').textContent).toContain(expectedSummary);
       click(rs.container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
       expect(rs.container.querySelector<HTMLInputElement>('#export-start-sec')!.value).toBe('0');
-      expect(rs.container.querySelector<HTMLInputElement>('#export-end-sec')!.value).toBe(String(expectedMaxSec));
+      expect(rs.container.querySelector<HTMLInputElement>('#export-end-sec')!.value).toBe('End');
       expect([...getTestId(rs.container, 'export-waveform-ruler').querySelectorAll('span')].map((s) => s.textContent)).toEqual(expectedTicks);
       expect(getTestId<HTMLButtonElement>(rs.container, 'export-mix-button').disabled).toBe(false);
       expect(getTestId<HTMLButtonElement>(rs.container, 'export-stems-button').disabled).toBe(false);

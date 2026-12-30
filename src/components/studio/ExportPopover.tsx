@@ -12,14 +12,15 @@ import {
   computeWaveformBars,
   DEFAULT_EXPORT_FORMAT,
   DEFAULT_EXPORT_SAMPLE_RATE,
-  displayTotalSeconds,
   evaluateExportState,
   extractPcmWaveformBars,
-  formatDurationSeconds,
   formatSampleRate,
+  formatSecondsMs,
+  formatWholePieceDuration,
+  isTrackEndInput,
   resolveInitialExportFilename,
   resolvePieceExportTiming,
-  resolveWholeSecondEndMs,
+  snapDragPositionMs,
   type ExportFormat,
   type ExportPlan,
   type ExportSampleRate,
@@ -81,7 +82,7 @@ interface TitleFormState {
 
 interface WaveDragState {
   edge: '' | 'start' | 'end';
-  anchorSec: number;
+  anchorMs: number;
   startX: number;
   moved: boolean;
 }
@@ -134,7 +135,7 @@ export function ExportPopover({
   const lang = zhLang ? 'zh' : 'en';
 
   const timing = useMemo(() => resolvePieceExportTiming(code, bpm), [code, bpm]);
-  const maxDisplaySec = useMemo(() => displayTotalSeconds(timing.totalMs), [timing.totalMs]);
+  const trackEndLabel = t('exportTrackEnd');
   const rulerTicks = useMemo(() => buildWaveformRulerTicks(timing.totalMs), [timing.totalMs]);
   const trackAnalysis = useMemo(
     () => inspectExportTracks(code, { mutedTracks, soloTracks }),
@@ -160,13 +161,13 @@ export function ExportPopover({
   const [expanded, setExpanded] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [rawStart, setRawStart] = useState('0');
-  const [rawEnd, setRawEnd] = useState(() => String(maxDisplaySec));
+  const [rawEnd, setRawEnd] = useState(() => trackEndLabel);
   const [lastValidRange, setLastValidRange] = useState(() => ({
-    startSec: 0,
-    endSec: maxDisplaySec,
     startMs: 0,
     endMs: timing.totalMs,
+    endAtTrackEnd: true,
   }));
+  const [dragReadout, setDragReadout] = useState<{ edge: 'start' | 'end'; label: string } | null>(null);
   const [focusedField, setFocusedField] = useState<'' | 'start' | 'end'>('');
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>(() =>
     trackAnalysis.available.map((track) => track.id),
@@ -223,8 +224,9 @@ export function ExportPopover({
       setExpanded(false);
       setPrefsOpen(false);
       setRawStart('0');
-      setRawEnd(String(maxDisplaySec));
-      setLastValidRange({ startSec: 0, endSec: maxDisplaySec, startMs: 0, endMs: timing.totalMs });
+      setRawEnd(trackEndLabel);
+      setLastValidRange({ startMs: 0, endMs: timing.totalMs, endAtTrackEnd: true });
+      setDragReadout(null);
       setFocusedField('');
       setSelectedTrackIds(trackAnalysis.available.map((track) => track.id));
       setPrevTrackSignature(availableKey);
@@ -320,25 +322,22 @@ export function ExportPopover({
   );
 
   // Remember the latest valid range so waveform handles stay positioned smoothly during edits.
-  const activeStartSec = evaluation.range.valid ? evaluation.range.startSec : lastValidRange.startSec;
-  const activeEndSec = evaluation.range.valid ? evaluation.range.endSec : lastValidRange.endSec;
   const activeStartMs = evaluation.range.valid ? evaluation.range.startMs : lastValidRange.startMs;
   const activeEndMs = evaluation.range.valid ? evaluation.range.endMs : lastValidRange.endMs;
+  const activeEndAtTrackEnd = evaluation.range.valid ? evaluation.range.endAtTrackEnd : lastValidRange.endAtTrackEnd;
   useEffect(() => {
     if (evaluation.range.valid) {
       setLastValidRange({
-        startSec: evaluation.range.startSec,
-        endSec: evaluation.range.endSec,
         startMs: evaluation.range.startMs,
         endMs: evaluation.range.endMs,
+        endAtTrackEnd: evaluation.range.endAtTrackEnd,
       });
     }
   }, [
     evaluation.range.valid,
-    evaluation.range.startSec,
-    evaluation.range.endSec,
     evaluation.range.startMs,
     evaluation.range.endMs,
+    evaluation.range.endAtTrackEnd,
   ]);
 
   const isExporting = exportState.status === 'exporting' || pendingKind !== null;
@@ -379,32 +378,36 @@ export function ExportPopover({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, handleCloseSafe]);
 
-  const setEdgeSec = useCallback((edge: 'start' | 'end', nextSec: number) => {
+  const formatHandleReadout = useCallback((ms: number, atTrackEnd: boolean) => (
+    atTrackEnd ? trackEndLabel : `${formatSecondsMs(ms)} ${t('exportSecondsUnit')}`
+  ), [trackEndLabel]);
+
+  const applyEdgeMs = useCallback((edge: 'start' | 'end', nextMs: number, atTrackEnd = false) => {
     invalidatePreview(false);
     setReceipt(null);
     setManifestOpen(false);
-    const bounded = edge === 'start'
-      ? clamp(Math.round(nextSec), 0, Math.max(0, activeEndSec - 1))
-      : clamp(Math.round(nextSec), Math.min(maxDisplaySec, activeStartSec + 1), maxDisplaySec);
     if (edge === 'start') {
-      setRawStart(String(bounded));
+      const bounded = clamp(Math.round(nextMs), 0, Math.max(0, activeEndMs - 1));
+      setRawStart(formatSecondsMs(bounded));
       setLastValidRange({
-        startSec: bounded,
-        endSec: activeEndSec,
-        startMs: bounded * 1000,
+        startMs: bounded,
         endMs: activeEndMs,
+        endAtTrackEnd: activeEndAtTrackEnd,
       });
-    } else {
-      const resolvedEndMs = resolveWholeSecondEndMs(bounded, timing.totalMs);
-      setRawEnd(String(bounded));
-      setLastValidRange({
-        startSec: activeStartSec,
-        endSec: bounded,
-        startMs: activeStartMs,
-        endMs: resolvedEndMs,
-      });
+      return formatHandleReadout(bounded, false);
     }
-  }, [activeEndMs, activeEndSec, activeStartMs, activeStartSec, invalidatePreview, maxDisplaySec, timing.totalMs]);
+    const resolvedAtEnd = atTrackEnd || nextMs >= timing.totalMs;
+    const bounded = resolvedAtEnd
+      ? timing.totalMs
+      : clamp(Math.round(nextMs), Math.min(timing.totalMs, activeStartMs + 1), timing.totalMs);
+    setRawEnd(resolvedAtEnd ? trackEndLabel : formatSecondsMs(bounded));
+    setLastValidRange({
+      startMs: activeStartMs,
+      endMs: bounded,
+      endAtTrackEnd: resolvedAtEnd,
+    });
+    return formatHandleReadout(bounded, resolvedAtEnd);
+  }, [activeEndAtTrackEnd, activeEndMs, activeStartMs, formatHandleReadout, invalidatePreview, timing.totalMs, trackEndLabel]);
 
   const pointerToMs = useCallback((clientX: number): number => {
     const rect = waveRef.current?.getBoundingClientRect();
@@ -412,57 +415,71 @@ export function ExportPopover({
     return clamp(Math.round(((clientX - rect.left) / rect.width) * timing.totalMs), 0, timing.totalMs);
   }, [timing.totalMs]);
 
-  const pointerToSec = useCallback((clientX: number): number => {
-    const rect = waveRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return 0;
-    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
-    return Math.round(ratio * maxDisplaySec);
-  }, [maxDisplaySec]);
-
   const handleWavePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || isExporting) return;
     const target = event.target as HTMLElement | null;
     const edge = (target?.closest('[data-edge]')?.getAttribute('data-edge') ?? '') as '' | 'start' | 'end';
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
+    const anchorMs = pointerToMs(event.clientX);
     dragRef.current = {
       edge,
-      anchorSec: pointerToSec(event.clientX),
+      anchorMs,
       startX: event.clientX,
       moved: false,
     };
-  }, [isExporting, pointerToSec]);
+    if (edge) {
+      setDragReadout({
+        edge,
+        label: formatHandleReadout(
+          edge === 'start' ? activeStartMs : activeEndMs,
+          edge === 'end' && activeEndAtTrackEnd,
+        ),
+      });
+    }
+  }, [activeEndAtTrackEnd, activeEndMs, activeStartMs, formatHandleReadout, isExporting, pointerToMs]);
 
   const handleWavePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
     if (!drag.moved && Math.abs(event.clientX - drag.startX) < 3) return;
     drag.moved = true;
-    const posSec = pointerToSec(event.clientX);
+    const fine = event.shiftKey || event.altKey;
+    const posMs = pointerToMs(event.clientX);
     if (drag.edge) {
-      setEdgeSec(drag.edge, posSec);
+      const snapped = snapDragPositionMs({
+        rawMs: posMs,
+        edge: drag.edge,
+        fine,
+        totalMs: timing.totalMs,
+        activeStartMs,
+        activeEndMs,
+      });
+      const label = applyEdgeMs(drag.edge, snapped.ms, snapped.atTrackEnd);
+      setDragReadout({ edge: drag.edge, label });
     } else {
       invalidatePreview(false);
       setReceipt(null);
       setManifestOpen(false);
-      const low = Math.min(drag.anchorSec, posSec);
-      const high = Math.max(low + 1, Math.max(drag.anchorSec, posSec));
-      const clampedHigh = Math.min(maxDisplaySec, high);
-      const clampedLow = Math.min(low, Math.max(0, clampedHigh - 1));
-      setRawStart(String(clampedLow));
-      setRawEnd(String(clampedHigh));
-      setLastValidRange({
-        startSec: clampedLow,
-        endSec: clampedHigh,
-        startMs: clampedLow * 1000,
-        endMs: resolveWholeSecondEndMs(clampedHigh, timing.totalMs),
-      });
+      const stepMs = fine ? 100 : 1000;
+      const aSnap = Math.round(drag.anchorMs / stepMs) * stepMs;
+      const bSnap = Math.round(posMs / stepMs) * stepMs;
+      const lowRaw = Math.min(aSnap, bSnap);
+      const highRaw = Math.max(lowRaw + stepMs, Math.max(aSnap, bSnap));
+      const atEnd = highRaw >= timing.totalMs;
+      const clampedHigh = atEnd ? timing.totalMs : highRaw;
+      const clampedLow = Math.max(0, Math.min(lowRaw, Math.max(0, clampedHigh - stepMs)));
+      setRawStart(formatSecondsMs(clampedLow));
+      setRawEnd(atEnd ? trackEndLabel : formatSecondsMs(clampedHigh));
+      setLastValidRange({ startMs: clampedLow, endMs: clampedHigh, endAtTrackEnd: atEnd });
+      setDragReadout({ edge: 'end', label: formatHandleReadout(clampedHigh, atEnd) });
     }
-  }, [invalidatePreview, maxDisplaySec, pointerToSec, setEdgeSec, timing.totalMs]);
+  }, [activeEndMs, activeStartMs, applyEdgeMs, formatHandleReadout, invalidatePreview, pointerToMs, timing.totalMs, trackEndLabel]);
 
   const handleWavePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     dragRef.current = null;
+    setDragReadout(null);
     if (!drag || drag.edge || drag.moved || !evaluation.range.valid) return;
     const clicked = pointerToMs(event.clientX);
     const nextPos = clamp(clicked - evaluation.range.startMs, 0, Math.max(0, evaluation.range.durationMs - 1));
@@ -474,15 +491,32 @@ export function ExportPopover({
     if (isExporting) return;
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
-    const step = event.shiftKey ? 5 : 1;
-    const current = edge === 'start' ? activeStartSec : activeEndSec;
-    const next = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? maxDisplaySec
-        : current + (event.key === 'ArrowRight' ? step : -step);
-    setEdgeSec(edge, next);
-  }, [activeEndSec, activeStartSec, isExporting, maxDisplaySec, setEdgeSec]);
+    const stepMs = event.shiftKey || event.altKey ? 100 : 1000;
+    if (edge === 'start') {
+      const maxStart = activeEndMs > 1 ? Math.floor((activeEndMs - 1) / stepMs) * stepMs : 0;
+      const nextMs = event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? maxStart
+          : event.key === 'ArrowRight'
+            ? Math.min(maxStart, Math.floor(activeStartMs / stepMs) * stepMs + stepMs)
+            : Math.max(0, Math.ceil(activeStartMs / stepMs) * stepMs - stepMs);
+      applyEdgeMs('start', nextMs, false);
+    } else {
+      const minEnd = Math.floor(activeStartMs / stepMs) * stepMs + stepMs;
+      if (event.key === 'End') {
+        applyEdgeMs('end', timing.totalMs, true);
+      } else if (event.key === 'Home') {
+        applyEdgeMs('end', Math.min(timing.totalMs, minEnd), minEnd >= timing.totalMs);
+      } else if (event.key === 'ArrowRight') {
+        const nextMs = Math.floor(activeEndMs / stepMs) * stepMs + stepMs;
+        applyEdgeMs('end', nextMs, nextMs >= timing.totalMs);
+      } else {
+        const nextMs = Math.max(minEnd, Math.floor((activeEndMs - 1) / stepMs) * stepMs);
+        applyEdgeMs('end', nextMs, nextMs >= timing.totalMs);
+      }
+    }
+  }, [activeEndMs, activeStartMs, applyEdgeMs, isExporting, timing.totalMs]);
 
   const handleTogglePreview = useCallback(async () => {
     if (isExporting || !evaluation.range.valid || trackAnalysis.mode === 'silent') return;
@@ -697,9 +731,10 @@ export function ExportPopover({
     setManifestOpen(false);
     setExpanded(false);
     setRawStart('0');
-    setRawEnd(String(maxDisplaySec));
-    setLastValidRange({ startSec: 0, endSec: maxDisplaySec, startMs: 0, endMs: timing.totalMs });
-  }, [invalidatePreview, maxDisplaySec, timing.totalMs]);
+    setRawEnd(trackEndLabel);
+    setLastValidRange({ startMs: 0, endMs: timing.totalMs, endAtTrackEnd: true });
+    setDragReadout(null);
+  }, [invalidatePreview, timing.totalMs, trackEndLabel]);
 
   const handleToggleTrack = useCallback((trackId: string) => {
     setSelectedTrackIds((current) => (
@@ -789,26 +824,38 @@ export function ExportPopover({
 
   const showNeedle = previewStatus === 'playing' || previewStatus === 'paused' || regionPosMs > 0;
   const playheadMs = activeStartMs + regionPosMs;
+  const wholeDurationLabel = formatWholePieceDuration(timing.totalMs, lang);
+  const endInputIsTrackEnd = isTrackEndInput(rawEnd);
   const rangeSummary = isEditingIncomplete
     ? <span className="text-text-muted font-normal">{t('exportTotalDurationPending')}</span>
     : !evaluation.range.valid
       ? <span className="text-error font-normal">{t('exportCheckTime')}</span>
-      : expanded
-        ? <span>{t('exportTotalDuration').replace('{duration}', String(evaluation.range.displayDurationSec))}</span>
-        : evaluation.range.whole
+      : evaluation.range.whole
+        ? (
+          <span>
+            {t('exportFullPiece')}{' '}
+            <span className="text-text-muted font-normal">
+              · {wholeDurationLabel}
+            </span>
+          </span>
+        )
+        : expanded
           ? (
             <span>
-              {t('exportFullPiece')}{' '}
-              <span className="text-text-muted font-normal">
-                · {maxDisplaySec} {t('exportSecondsUnit')}
-              </span>
+              {evaluation.range.endAtTrackEnd
+                ? formatWholePieceDuration(evaluation.range.durationMs, lang)
+                : t('exportTotalDuration').replace('{duration}', formatSecondsMs(evaluation.range.durationMs))}
             </span>
           )
           : (
             <span>
-              {evaluation.range.startSec}–{evaluation.range.endSec} {t('exportSecondsUnit')}{' '}
+              {evaluation.range.endAtTrackEnd
+                ? `${formatSecondsMs(evaluation.range.startMs)}–${trackEndLabel}`
+                : `${formatSecondsMs(evaluation.range.startMs)}–${formatSecondsMs(evaluation.range.endMs)} ${t('exportSecondsUnit')}`}{' '}
               <span className="text-text-muted font-normal">
-                · {t('exportTotalDuration').replace('{duration}', String(evaluation.range.displayDurationSec))}
+                · {evaluation.range.endAtTrackEnd
+                  ? formatWholePieceDuration(evaluation.range.durationMs, lang)
+                  : t('exportTotalDuration').replace('{duration}', formatSecondsMs(evaluation.range.durationMs))}
               </span>
             </span>
           );
@@ -990,10 +1037,10 @@ export function ExportPopover({
                   ref={startInputRef}
                   id="export-start-sec"
                   type="text"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   autoComplete="off"
                   spellCheck={false}
-                  maxLength={10}
+                  maxLength={18}
                   value={rawStart}
                   disabled={isExporting}
                   aria-label={t('exportRangeStartLabel')}
@@ -1024,16 +1071,21 @@ export function ExportPopover({
                   ref={endInputRef}
                   id="export-end-sec"
                   type="text"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   autoComplete="off"
                   spellCheck={false}
-                  maxLength={10}
+                  maxLength={18}
                   value={rawEnd}
                   disabled={isExporting}
                   aria-label={t('exportRangeEndLabel')}
                   aria-invalid={!evaluation.range.valid && !isEditingIncomplete && evaluation.range.badField === 'end'}
                   aria-describedby="export-range-issue"
-                  onFocus={() => setFocusedField('end')}
+                  onFocus={(event) => {
+                    setFocusedField('end');
+                    if (isTrackEndInput(event.currentTarget.value)) {
+                      event.currentTarget.select();
+                    }
+                  }}
                   onBlur={() => setFocusedField((current) => (current === 'end' ? '' : current))}
                   onChange={(event) => {
                     invalidatePreview(false);
@@ -1043,7 +1095,9 @@ export function ExportPopover({
                   }}
                   className="h-full min-w-[28px] flex-1 bg-transparent text-right font-mono text-[13px] tabular-nums text-text-primary outline-none disabled:opacity-60"
                 />
-                <span className="shrink-0 text-[12px] text-text-secondary">{t('exportSecondsUnit')}</span>
+                {!endInputIsTrackEnd && (
+                  <span className="shrink-0 text-[12px] text-text-secondary">{t('exportSecondsUnit')}</span>
+                )}
               </label>
 
               <button
@@ -1074,9 +1128,22 @@ export function ExportPopover({
                 onPointerDown={handleWavePointerDown}
                 onPointerMove={handleWavePointerMove}
                 onPointerUp={handleWavePointerUp}
-                onPointerCancel={() => { dragRef.current = null; }}
+                onPointerCancel={() => {
+                  dragRef.current = null;
+                  setDragReadout(null);
+                }}
                 className="relative h-[50px] cursor-crosshair touch-none rounded-[5px] bg-[var(--color-export-wave-bg)]"
               >
+                {/* Live drag readout pill showing snapped whole second, 0.1s fine value, or track end */}
+                {dragReadout && (
+                  <div
+                    data-testid="export-wave-drag-tip"
+                    style={{ left: dragReadout.edge === 'start' ? 'var(--l)' : 'var(--r)' }}
+                    className="pointer-events-none absolute -top-7 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-popover-surface px-2 py-0.5 text-[11px] font-medium tabular-nums text-text-primary shadow-sm ring-1 ring-border"
+                  >
+                    {dragReadout.label}
+                  </div>
+                )}
                 {/* Active selection highlight (light grey — blue reserved exclusively for the two drag handles) */}
                 <div
                   className={`pointer-events-none absolute inset-y-0 bg-[var(--color-export-wave-selection)] ${
@@ -1125,8 +1192,10 @@ export function ExportPopover({
                 )}
                 {/* Draggable start / end handles (blue accent reserved solely here) */}
                 {(['start', 'end'] as const).map((edge) => {
-                  const valSec = edge === 'start' ? activeStartSec : activeEndSec;
+                  const valMs = edge === 'start' ? activeStartMs : activeEndMs;
+                  const atTrackEnd = edge === 'end' && activeEndAtTrackEnd;
                   const label = edge === 'start' ? t('exportWaveStartHandle') : t('exportWaveEndHandle');
+                  const valueText = formatHandleReadout(valMs, atTrackEnd);
                   return (
                     <button
                       key={edge}
@@ -1136,10 +1205,10 @@ export function ExportPopover({
                       disabled={isExporting}
                       aria-label={label}
                       aria-valuemin={0}
-                      aria-valuemax={maxDisplaySec}
-                      aria-valuenow={valSec}
-                      aria-valuetext={`${valSec} ${t('exportSecondsUnit')}`}
-                      title={t('exportWaveHandleTip')}
+                      aria-valuemax={Number(formatSecondsMs(timing.totalMs))}
+                      aria-valuenow={Number(formatSecondsMs(valMs))}
+                      aria-valuetext={valueText}
+                      title={`${valueText} · ${t('exportWaveHandleTip')}`}
                       onKeyDown={(event) => handleHandleKeyDown(edge, event)}
                       style={{ left: edge === 'start' ? 'var(--l)' : 'var(--r)' }}
                       className={`absolute inset-y-0 z-20 flex w-3.5 -translate-x-1/2 cursor-ew-resize items-center justify-center focus-visible:outline-2 focus-visible:outline-[var(--color-export-handle)] ${
@@ -1394,17 +1463,19 @@ export function ExportPopover({
                 <p className="mt-0.5 text-text-secondary">
                   {(receipt.whole
                     ? t('exportFullPiece')
-                    : `${receipt.startSec}–${receipt.endSec} ${t('exportSecondsUnit')}`)}
+                    : receipt.endAtTrackEnd
+                      ? `${formatSecondsMs(receipt.startMs)}–${trackEndLabel}`
+                      : `${formatSecondsMs(receipt.startMs)}–${formatSecondsMs(receipt.endMs)} ${t('exportSecondsUnit')}`)}
                   {' · '}
                   {receipt.zip
                     ? t('exportReceiptZip')
                       .replace('{count}', String(receipt.files.length))
-                      .replace('{duration}', String(receipt.displayDurationSec))
+                      .replace('{duration}', formatSecondsMs(receipt.durationMs))
                     : receipt.kind === 'mix'
-                      ? t('exportReceiptMix').replace('{duration}', String(receipt.displayDurationSec))
+                      ? t('exportReceiptMix').replace('{duration}', formatSecondsMs(receipt.durationMs))
                       : t('exportReceiptSingleStem')
                         .replace('{name}', receipt.files[0].id)
-                        .replace('{duration}', String(receipt.displayDurationSec))}
+                        .replace('{duration}', formatSecondsMs(receipt.durationMs))}
                   {' · '}
                   {receipt.format.toUpperCase()}
                   {' · '}
@@ -1429,7 +1500,7 @@ export function ExportPopover({
                   <div key={file.name} className="flex items-center justify-between gap-2 py-0.5">
                     <code className="truncate font-mono text-text-primary">{file.name}</code>
                     <span className="shrink-0 tabular-nums">
-                      {formatDurationSeconds(file.durationMs)} {t('exportSecondsUnit')}
+                      {formatSecondsMs(file.durationMs)} {t('exportSecondsUnit')}
                     </span>
                   </div>
                 ))}
@@ -1449,7 +1520,7 @@ export function ExportPopover({
             disabled={!evaluation.mixOK || isExporting}
             title={
               mixPlan
-                ? `${mixPlan.downloadName} · ${mixPlan.displayDurationSec} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
+                ? `${mixPlan.downloadName} · ${formatSecondsMs(mixPlan.durationMs)} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
                 : evaluation.filename.error || evaluation.range.issue || warningNotices.at(-1) || ''
             }
             onClick={() => void handleDownload('mix')}
@@ -1477,7 +1548,7 @@ export function ExportPopover({
             disabled={!evaluation.stemOK || isExporting}
             title={
               stemsPlan
-                ? `${stemsPlan.downloadName} · ${stemsPlan.displayDurationSec} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
+                ? `${stemsPlan.downloadName} · ${formatSecondsMs(stemsPlan.durationMs)} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
                 : evaluation.filename.error || evaluation.range.issue || warningNotices.at(-1) || ''
             }
             onClick={() => void handleDownload('stems')}
