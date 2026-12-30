@@ -627,7 +627,7 @@ export default function CodePanel({
   const lastNonzeroVolumeRef = useRef(volume > 0 ? volume : 1);
   const [volumeOpen, setVolumeOpen] = useState(false);
   const [volumeAnchor, setVolumeAnchor] = useState<{ right: number; bottom: number } | null>(null);
-  const [exportAnchor, setExportAnchor] = useState<{ right: number; top: number } | null>(null);
+  const [exportAnchor, setExportAnchor] = useState<{ right: number; top?: number; bottom?: number } | null>(null);
   const [exportHoverAnchor, setExportHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
   const [updateHoverAnchor, setUpdateHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
   const [vizHoverAnchor, setVizHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
@@ -1222,13 +1222,26 @@ export default function CodePanel({
               >
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(event) => {
                     const rect = panelRef.current?.getBoundingClientRect();
+                    const buttonRect = event.currentTarget.getBoundingClientRect();
                     if (!rect) return;
-                    setExportAnchor({
-                      right: window.innerWidth - rect.right,
-                      top: rect.top,
-                    });
+                    const right = Math.max(0, window.innerWidth - rect.right);
+                    // Anchor above the download button when the player sits near the
+                    // bottom of the viewport (e.g. visualizer collapsed); otherwise align
+                    // to the top-right of CodePanel so expanded trim/track sections never
+                    // clip past the top edge of the viewport.
+                    if (buttonRect.top >= 540) {
+                      setExportAnchor({
+                        right,
+                        bottom: Math.max(12, window.innerHeight - buttonRect.top + 10),
+                      });
+                    } else {
+                      setExportAnchor({
+                        right,
+                        top: rect.top,
+                      });
+                    }
                     setExportOpen((open) => !open);
                   }}
                   disabled={actionDisabled}

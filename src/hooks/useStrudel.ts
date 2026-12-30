@@ -4,9 +4,14 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
-import { strudelService, type AudioExportErrorCode, type StrudelState } from '../services/strudel';
+import {
+  strudelService,
+  type AudioExportErrorCode,
+  type ExportRangePreviewParams,
+  type StrudelState,
+} from '../services/strudel';
+import type { ExportParams } from './useExportPopoverController';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
-import type { ExportStem } from '../lib/export-tracks';
 
 const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
   engine_unavailable: 'engineStarting',
@@ -154,7 +159,7 @@ export function useStrudel() {
   // master volume / LPF are at their defaults. The caller (CodePanel) must re-apply the
   // current UI values via strudelService.setMasterVolume / setMasterLPF.
   const exportAudio = useCallback(
-    async (params: { filename: string; beginCycle: number; endCycle: number; sampleRate: number; format?: 'wav' | 'mp3' | 'm4a'; stems?: ExportStem[]; signal?: AbortSignal }): Promise<boolean> => {
+    async (params: ExportParams): Promise<boolean> => {
       if (exportActive.current) return false;
       exportActive.current = true;
       setExportState({ status: 'exporting', progress: 0 });
@@ -182,6 +187,15 @@ export function useStrudel() {
     },
     [],
   );
+
+  const playRangePreview = useCallback(
+    (params: ExportRangePreviewParams) => strudelService.playRangePreview(params),
+    [],
+  );
+
+  const stopRangePreview = useCallback(() => {
+    strudelService.stopRangePreview();
+  }, []);
 
   const previewSound = useCallback(
     (name: string, options?: SoundPreviewOptions) => strudelService.previewSound(name, options),
@@ -232,6 +246,8 @@ export function useStrudel() {
     exportState,
     exportAudio,
     resetExportState,
+    playRangePreview,
+    stopRangePreview,
     previewSound,
     previewChord,
     describeSounds,

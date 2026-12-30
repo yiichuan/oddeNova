@@ -4,7 +4,14 @@ import { emitTelemetry, markTelemetryError } from '../lib/telemetry';
 import { renderOfflineAudio } from '../lib/offline-render';
 import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors';
 import { encodeWav16 } from '../lib/wav';
-import { isolateTracks, stemFilenames, type ExportStem } from '../lib/export-tracks';
+import {
+  isolateTracks,
+  sanitizeFilenameSegment,
+  stemFilenames,
+  stripExportExtensions,
+  type ExportStem,
+} from '../lib/export-tracks';
+import { computeExportFrameCount } from '../lib/export-v2';
 import { zipFiles } from '../lib/zip';
 import { t } from '../lib/i18n';
 import { getStrudelLoopCycles } from '../lib/strudel-timing';
@@ -123,6 +130,34 @@ interface ExportMeasurements {
   render_ms?: number;
   encode_ms?: number;
   recovery_outcome: 'not_required' | 'success' | 'failed';
+}
+
+export interface ExportRangePreviewParams {
+  startMs: number;
+  endMs: number;
+  sampleRate: number;
+  offsetMs?: number;
+  activeTracks?: string[];
+  signal?: AbortSignal;
+  onProgress?: (positionMs: number) => void;
+  onEnded?: () => void;
+}
+
+export interface ExportRangePreviewResult {
+  sampleRate: number;
+  frameCount: number;
+  fullChannels: Float32Array[];
+  channels: Float32Array[];
+}
+
+interface CachedMixRender {
+  key: string;
+  startMs: number;
+  endMs: number;
+  sampleRate: number;
+  channels: Float32Array[];
+  fullChannels: Float32Array[];
+  frameCount: number;
 }
 
 export type AudioExportErrorCode =
@@ -401,6 +436,13 @@ export class StrudelService {
   // OfflineAudioContext (the live masterLpfNode lives on the closed ctx after export).
   private currentMasterVolume = 1;
   private currentMasterLpfHz = 20000;
+  private cachedMixRender: CachedMixRender | null = null;
+  private activeOfflineTask: Promise<void> = Promise.resolve();
+  private activePreviewAbort: AbortController | null = null;
+  private activePreviewSource: AudioBufferSourceNode | null = null;
+  private activePreviewTimer: ReturnType<typeof setInterval> | null = null;
+  private activePreviewRaf: number | null = null;
+  private previewPlaybackGeneration = 0;
   private pendingSeekCycle: number | null = null;
   /* Set when the pending seek was asked for by name (`seekToCycle`), so the
      progress bar hears about it once it lands; a rewind or a resume does not. */
@@ -1759,13 +1801,490 @@ export class StrudelService {
     scrollDOM.addEventListener('animationend', onEnd);
   };
 
+  private mixRenderCacheKey(
+    code: string,
+    startMs: number,
+    endMs: number,
+    sampleRate: number,
+    activeTracks?: readonly string[],
+  ): string {
+    return JSON.stringify({
+      code,
+      startMs,
+      endMs,
+      sampleRate,
+      activeTracks: activeTracks?.length ? [...activeTracks] : null,
+      masterVolume: this.currentMasterVolume,
+      masterLpfHz: this.currentMasterLpfHz,
+    });
+  }
+
+  getCachedMixWaveform = (params: {
+    code: string;
+    startMs: number;
+    endMs: number;
+    sampleRate: number;
+    activeTracks?: readonly string[];
+  }): { fullChannels: Float32Array[]; sampleRate: number } | null => {
+    const key = this.mixRenderCacheKey(
+      params.code,
+      params.startMs,
+      params.endMs,
+      params.sampleRate,
+      params.activeTracks,
+    );
+    if (this.cachedMixRender?.key === key) {
+      return {
+        fullChannels: this.cachedMixRender.fullChannels,
+        sampleRate: this.cachedMixRender.sampleRate,
+      };
+    }
+    return null;
+  };
+
+  private stopPreviewPlaybackNodes(): void {
+    if (this.activePreviewRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.activePreviewRaf);
+      this.activePreviewRaf = null;
+    }
+    if (this.activePreviewTimer !== null) {
+      clearInterval(this.activePreviewTimer);
+      this.activePreviewTimer = null;
+    }
+    if (this.activePreviewSource) {
+      const source = this.activePreviewSource;
+      this.activePreviewSource = null;
+      source.onended = null;
+      try { source.stop(); } catch { /* already stopped */ }
+      try { source.disconnect(); } catch { /* already disconnected */ }
+    }
+  }
+
+  stopRangePreview = (): void => {
+    this.previewPlaybackGeneration += 1;
+    this.activePreviewAbort?.abort();
+    this.activePreviewAbort = null;
+    this.stopPreviewPlaybackNodes();
+  };
+
+  playRangePreview = async (params: ExportRangePreviewParams): Promise<ExportRangePreviewResult | null> => {
+    const { startMs, endMs, sampleRate, offsetMs = 0, activeTracks, signal, onProgress, onEnded } = params;
+    signal?.throwIfAborted();
+    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
+      throw new AudioExportError('invalid_cycle', t('cycleError'));
+    }
+
+    const generation = ++this.previewPlaybackGeneration;
+    this.activePreviewAbort?.abort();
+    this.activePreviewAbort = null;
+    this.stopPreviewPlaybackNodes();
+
+    const previewAbort = new AbortController();
+    this.activePreviewAbort = previewAbort;
+    const onExternalAbort = () => previewAbort.abort(signal?.reason);
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const isStale = () => previewAbort.signal.aborted || Boolean(signal?.aborted) || generation !== this.previewPlaybackGeneration;
+
+    try {
+      await this.activeOfflineTask.catch(() => {});
+      if (isStale()) return null;
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const code: string = (this.editorInstance as any).code ?? this._state.code;
+      const key = this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks);
+      let rendered = this.cachedMixRender?.key === key ? this.cachedMixRender : null;
+
+      if (!rendered) {
+        const measurements: ExportMeasurements = { stage: 'prepare', recovery_outcome: 'not_required' };
+        const renderedJobs = await this.runSerializedOfflineTask(() => this.renderOfflineJobs({
+          startMs,
+          endMs,
+          sampleRate,
+          activeTracks,
+          signal: previewAbort.signal,
+        }, measurements));
+        if (isStale()) return null;
+        const mixJob = renderedJobs[0];
+        rendered = {
+          key,
+          startMs,
+          endMs,
+          sampleRate,
+          channels: mixJob.channels,
+          fullChannels: mixJob.fullChannels,
+          frameCount: mixJob.frameCount,
+        };
+        this.cachedMixRender = rendered;
+      }
+
+      if (isStale()) return null;
+
+      // Stop studio transport before playing rendered clip audio so both never overlap.
+      this.editorInstance?.repl.stop();
+
+      const { getAudioContext } = await import('superdough');
+      if (isStale()) return null;
+      const liveCtx = getAudioContext() as AudioContext;
+      if (!isOfflineAudioContext(liveCtx) && liveCtx.state !== 'running' && typeof liveCtx.resume === 'function') {
+        await liveCtx.resume();
+      }
+      if (isStale()) return null;
+
+      const durationMs = endMs - startMs;
+      const clampedOffsetMs = Math.max(0, Math.min(durationMs, offsetMs));
+      const offsetSec = clampedOffsetMs / 1000;
+      const durationSec = rendered.frameCount / rendered.sampleRate;
+      const remainingSec = Math.max(0, durationSec - offsetSec);
+
+      if (typeof liveCtx.createBuffer === 'function' && typeof liveCtx.createBufferSource === 'function') {
+        const audioBuffer = liveCtx.createBuffer(rendered.channels.length, rendered.frameCount, rendered.sampleRate);
+        for (let i = 0; i < rendered.channels.length; i += 1) {
+          audioBuffer.getChannelData(i).set(rendered.channels[i]);
+        }
+        const source = liveCtx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(liveCtx.destination);
+        this.activePreviewSource = source;
+
+        const startedAt = liveCtx.currentTime;
+        const tick = () => {
+          if (generation !== this.previewPlaybackGeneration || this.activePreviewSource !== source) return;
+          const elapsedMs = Math.max(0, (liveCtx.currentTime - startedAt) * 1000);
+          onProgress?.(Math.min(durationMs, clampedOffsetMs + elapsedMs));
+          if (typeof requestAnimationFrame === 'function') {
+            this.activePreviewRaf = requestAnimationFrame(tick);
+          }
+        };
+
+        source.onended = () => {
+          if (generation !== this.previewPlaybackGeneration || this.activePreviewSource !== source) return;
+          this.stopPreviewPlaybackNodes();
+          onProgress?.(durationMs);
+          onEnded?.();
+        };
+
+        source.start(0, offsetSec, remainingSec);
+        if (typeof requestAnimationFrame === 'function') {
+          this.activePreviewRaf = requestAnimationFrame(tick);
+        } else {
+          this.activePreviewTimer = setInterval(tick, 30);
+        }
+      }
+
+      return {
+        sampleRate: rendered.sampleRate,
+        frameCount: rendered.frameCount,
+        fullChannels: rendered.fullChannels,
+        channels: rendered.channels,
+      };
+    } catch (error) {
+      if (isAbortError(error, previewAbort.signal) || isAbortError(error, signal)) {
+        return null;
+      }
+      throw error;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activePreviewAbort === previewAbort) this.activePreviewAbort = null;
+    }
+  };
+
+  private runSerializedOfflineTask<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.activeOfflineTask.catch(() => {}).then(task);
+    this.activeOfflineTask = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private renderOfflineJobs = async (params: {
+    startMs?: number;
+    endMs?: number;
+    beginCycle?: number;
+    endCycle?: number;
+    sampleRate: number;
+    stems?: ExportStem[];
+    activeTracks?: string[];
+    format?: 'wav' | 'mp3' | 'm4a';
+    onJobProgress?: (jobIndex: number, jobCount: number, progress: number) => void;
+    signal?: AbortSignal;
+  }, measurements: ExportMeasurements): Promise<{
+    channels: Float32Array[];
+    fullChannels: Float32Array[];
+    frameCount: number;
+    sampleRate: number;
+  }[]> => {
+    const {
+      startMs,
+      endMs,
+      beginCycle: rawBeginCycle,
+      endCycle: rawEndCycle,
+      sampleRate,
+      stems,
+      activeTracks,
+      format = 'wav',
+      onJobProgress,
+      signal,
+    } = params;
+    const useMsRange = startMs !== undefined && endMs !== undefined;
+    signal?.throwIfAborted();
+    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
+    if (useMsRange) {
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
+        throw new AudioExportError('invalid_cycle', t('cycleError'));
+      }
+    } else if (rawBeginCycle === undefined || rawEndCycle === undefined || rawEndCycle <= rawBeginCycle) {
+      throw new AudioExportError('invalid_cycle', t('cycleError'));
+    }
+
+    this.editorInstance.repl.stop();
+    // evaluate() defaults to autostart=true which kicks the scheduler back on
+    // (the user sees playback resume the moment they click Export). We just
+    // need the pattern compiled, not played — pass false.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (this.editorInstance as any).evaluate(false);
+    signal?.throwIfAborted();
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const replAny = this.editorInstance.repl as any;
+    const pattern = replAny.scheduler?.pattern;
+    const cps = replAny.scheduler?.cps ?? 0.5;
+    if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+
+    const startFrame = useMsRange ? Math.round((startMs * sampleRate) / 1000) : 0;
+    const endFrame = useMsRange ? Math.round((endMs * sampleRate) / 1000) : 0;
+    const targetFrames = useMsRange
+      ? computeExportFrameCount(startMs, endMs, sampleRate)
+      : Math.max(1, Math.round(((rawEndCycle! - rawBeginCycle!) / cps) * sampleRate));
+    // For non-zero millisecond trims, render continuously from 0 to endFrame
+    // so notes and reverb/delay tails starting before startMs carry across the
+    // cut point, then slice [startFrame, endFrame) with exact frame alignment.
+    const renderBeginCycle = useMsRange ? 0 : rawBeginCycle!;
+    const renderEndCycle = useMsRange ? (endMs / 1000) * cps : rawEndCycle!;
+    const renderFrames = useMsRange ? Math.max(1, endFrame) : targetFrames;
+
+    // What to render, one file each: the whole piece (or active subset), or every chosen stem.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const code: string = (this.editorInstance as any).code ?? this._state.code;
+    const jobs: { isStem: boolean; pattern: QueryablePattern }[] = [];
+    if (stems?.length) {
+      for (const stem of stems) {
+        jobs.push({ isStem: true, pattern: await compileTracks(code, stem.tracks) });
+        signal?.throwIfAborted();
+      }
+    } else if (activeTracks?.length) {
+      jobs.push({ isStem: true, pattern: await compileTracks(code, activeTracks) });
+      signal?.throwIfAborted();
+    } else {
+      jobs.push({ isStem: false, pattern });
+    }
+
+    let jobIndex = 0;
+
+    // We inline the offline render (rather than calling @strudel/webaudio's
+    // renderPatternAudio) so we can splice the same master Gain + LPF chain that
+    // the live path uses — keeping exported audio audibly identical to playback.
+    // IMPORTANT: import everything from the bundled `superdough` entry only.
+    const {
+      superdough,
+      getAudioContext,
+      setAudioContext,
+      setSuperdoughAudioController,
+      getSuperdoughAudioController,
+      initAudio,
+      resetGlobalEffects,
+      errorLogger,
+      clearNodePools,
+    } = await import('superdough');
+    signal?.throwIfAborted();
+
+    let renderingCtx: OfflineAudioContext | null = null;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    if (onJobProgress) {
+      progressTimer = setInterval(() => {
+        try {
+          const ctx = renderingCtx;
+          if (ctx) {
+            const total = ctx.length / ctx.sampleRate;
+            const p = total > 0 ? ctx.currentTime / total : 0;
+            try {
+              onJobProgress(jobIndex, jobs.length, Math.max(0, Math.min(1, p)) * (format === 'wav' ? 1 : 0.85));
+            } catch { /* user callback must not crash polling */ }
+          }
+        } catch { /* ignore polling errors */ }
+      }, 100);
+    }
+
+    try {
+      const liveCtx = getAudioContext();
+      if (!isOfflineAudioContext(liveCtx) && liveCtx.state !== 'closed') {
+        try {
+          await liveCtx.close();
+        } catch (error) {
+          if (!(error instanceof DOMException && error.name === 'InvalidStateError'
+            && /closed/i.test(error.message))) throw error;
+        }
+      }
+      signal?.throwIfAborted();
+
+      const results: {
+        channels: Float32Array[];
+        fullChannels: Float32Array[];
+        frameCount: number;
+        sampleRate: number;
+      }[] = [];
+
+      for (; jobIndex < jobs.length; jobIndex += 1) {
+        const job = jobs[jobIndex];
+        signal?.throwIfAborted();
+        clearNodePools();
+
+        const offlineCtx = new OfflineAudioContext(2, renderFrames, sampleRate);
+        renderingCtx = offlineCtx;
+        setAudioContext(offlineCtx);
+        setSuperdoughAudioController(null);
+        await initAudio({ maxPolyphony: 1024, multiChannelOrbits: false });
+        signal?.throwIfAborted();
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const controller = getSuperdoughAudioController() as any;
+        const destGain: GainNode | undefined = controller?.output?.destinationGain;
+        if (destGain) {
+          safeDisconnect(destGain, offlineCtx.destination);
+          const masterGain = offlineCtx.createGain();
+          masterGain.gain.value = this.currentMasterVolume;
+          const lpf = offlineCtx.createBiquadFilter();
+          lpf.type = 'lowpass';
+          lpf.frequency.value = this.currentMasterLpfHz;
+          destGain.connect(masterGain);
+          masterGain.connect(lpf);
+          lpf.connect(offlineCtx.destination);
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const controllerForWait = getSuperdoughAudioController() as any;
+        const waitForReverbReady = async (): Promise<void> => {
+          const deadline = Date.now() + 5000;
+          while (true) {
+            signal?.throwIfAborted();
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const orbits: Record<string, any> = controllerForWait?.nodes ?? {};
+            const reverbs = Object.values(orbits)
+              .map((o) => o?.reverbNode)
+              .filter(Boolean);
+            if (reverbs.length === 0) return;
+            const status = reverbs.map((n) => ({
+              hasBuffer: !!n.buffer,
+              len: n.buffer?.length ?? 0,
+              channels: n.buffer?.numberOfChannels ?? 0,
+              duration: n.duration,
+            }));
+            const ready = reverbs.every((n) => n.buffer && n.buffer.length > 0);
+            if (ready) return;
+            if (Date.now() > deadline) {
+              console.warn('[exportAudio] reverb wait timed out, rendering anyway:', status);
+              return;
+            }
+            await waitForRetryDelay(20, signal);
+          }
+        };
+
+        const scheduleDucking = (from: number, to: number) => {
+          for (const hap of pattern.queryArc(from, to, { _cps: cps })) {
+            const value = hap.value;
+            if (!hap.hasOnset() || value?.duckorbit == null) continue;
+            const onsetCycle = hap.whole.begin.valueOf();
+            if (useMsRange && onsetCycle >= renderEndCycle - 1e-9) continue;
+            const targets = [value.duckorbit].flat();
+            if (!targets.some((orbit) => controllerForWait?.nodes?.[orbit])) continue;
+            try {
+              controllerForWait.duck(
+                value.duckorbit,
+                (onsetCycle - renderBeginCycle) / cps,
+                value.duckonset,
+                value.duckattack,
+                value.duckdepth,
+              );
+            } catch (err) {
+              errorLogger(err, 'webaudio');
+            }
+          }
+        };
+
+        let scheduled = 0;
+        const schedule = async (from: number, to: number) => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const haps = (job.pattern as any)
+            .queryArc(from, to, { _cps: cps })
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            .sort((a: any, b: any) => a.whole.begin.valueOf() - b.whole.begin.valueOf());
+          for (const hap of haps) {
+            if (++scheduled % 64 === 0) await waitForRetryDelay(0, signal);
+            signal?.throwIfAborted();
+            if (hap.hasOnset()) {
+              const onsetCycle = hap.whole.begin.valueOf();
+              // Strict end cut: never trigger a new onset at or past the end boundary.
+              if (useMsRange && onsetCycle >= renderEndCycle - 1e-9) continue;
+              try {
+                hap.ensureObjectValue();
+                const onsetSec = (onsetCycle - renderBeginCycle) / cps;
+                await superdough(
+                  job.isStem ? { ...hap.value, duckorbit: undefined } : hap.value,
+                  onsetSec,
+                  hap.duration / cps,
+                  cps,
+                  onsetSec,
+                );
+              } catch (err) {
+                errorLogger(err, 'webaudio');
+              }
+            }
+          }
+          if (job.isStem) scheduleDucking(from, to);
+          await waitForReverbReady();
+        };
+
+        measurements.stage = 'render';
+        const renderStarted = performance.now();
+        const renderedBuffer = await renderOfflineAudio(
+          offlineCtx,
+          { beginCycle: renderBeginCycle, endCycle: renderEndCycle, cps, schedule },
+          signal,
+        );
+        signal?.throwIfAborted();
+        renderingCtx = null;
+        measurements.render_ms = (measurements.render_ms ?? 0) + Math.round(performance.now() - renderStarted);
+        const sliced = sliceAudioBufferChannels(renderedBuffer, startFrame, endFrame, useMsRange);
+        results.push({ ...sliced, sampleRate: renderedBuffer.sampleRate || sampleRate });
+      }
+      return results;
+    } finally {
+      if (progressTimer !== null) clearInterval(progressTimer);
+      try {
+        setAudioContext(null);
+        setSuperdoughAudioController(null);
+        resetGlobalEffects();
+        clearNodePools();
+        await this.rebuildMasterChain();
+        registerSoundfonts();
+        (window as unknown as Record<string, unknown>).getAudioContext = getAudioContext;
+        (window as unknown as Record<string, unknown>).getSuperdoughAudioController = getSuperdoughAudioController;
+        measurements.recovery_outcome = 'success';
+      } catch {
+        measurements.recovery_outcome = 'failed';
+      }
+    }
+  };
+
   exportAudio = async (params: Parameters<StrudelService['renderExport']>[0]): Promise<void> => {
     const context = analyticsContext(undefined, undefined, this.code);
+    const cycleLength = params.startMs !== undefined && params.endMs !== undefined
+      ? (params.endMs - params.startMs) / 1000
+      : (params.endCycle ?? 0) - (params.beginCycle ?? 0);
     const base = {
       operation_id: analyticsId(),
       format: params.format ?? 'wav',
       sample_rate: params.sampleRate,
-      cycle_length: params.endCycle - params.beginCycle,
+      cycle_length: cycleLength,
     };
     const started = performance.now();
     const measurements: ExportMeasurements = { stage: 'prepare', recovery_outcome: 'not_required' };
@@ -1792,289 +2311,129 @@ export class StrudelService {
 
   private renderExport = async (params: {
     filename: string;
-    beginCycle: number;
-    endCycle: number;
+    startMs?: number;
+    endMs?: number;
+    beginCycle?: number;
+    endCycle?: number;
     sampleRate: number;
     format?: 'wav' | 'mp3' | 'm4a';
     /** Export these parts of the piece, one file each, instead of the whole. */
     stems?: ExportStem[];
+    /** Optional active-track subset for mix export (e.g. solo/mute overrides). */
+    activeTracks?: string[];
     onProgress?: (progress: number) => void;
     signal?: AbortSignal;
   }, measurements: ExportMeasurements): Promise<void> => {
-    const { filename, beginCycle, endCycle, sampleRate, format = 'wav', stems, onProgress, signal } = params;
+    const {
+      filename,
+      startMs,
+      endMs,
+      beginCycle,
+      endCycle,
+      sampleRate,
+      format = 'wav',
+      stems,
+      activeTracks,
+      onProgress,
+      signal,
+    } = params;
+    const useMsRange = startMs !== undefined && endMs !== undefined;
     signal?.throwIfAborted();
     if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
-    if (endCycle <= beginCycle) throw new AudioExportError('invalid_cycle', t('cycleError'));
+    if (useMsRange) {
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
+        throw new AudioExportError('invalid_cycle', t('cycleError'));
+      }
+    } else if (beginCycle === undefined || endCycle === undefined || endCycle <= beginCycle) {
+      throw new AudioExportError('invalid_cycle', t('cycleError'));
+    }
 
-    this.editorInstance.repl.stop();
-    // evaluate() defaults to autostart=true which kicks the scheduler back on
-    // (the user sees playback resume the moment they click Export). We just
-    // need the pattern compiled, not played — pass false.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (this.editorInstance as any).evaluate(false);
+    // Stop any running preview audio/render and wait for any in-flight offline context recovery.
+    this.stopRangePreview();
+    await this.activeOfflineTask.catch(() => {});
     signal?.throwIfAborted();
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const replAny = this.editorInstance.repl as any;
-    const pattern = replAny.scheduler?.pattern;
-    const cps = replAny.scheduler?.cps ?? 0.5;
-    if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
-
-    // What to render, one file each: the whole piece, or every chosen stem.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const code: string = (this.editorInstance as any).code ?? this._state.code;
-    const jobs: { isStem: boolean; pattern: QueryablePattern }[] = stems?.length ? [] : [{ isStem: false, pattern }];
-    for (const stem of stems ?? []) {
-      jobs.push({ isStem: true, pattern: await compileTracks(code, stem.tracks) });
+    const encode = async (
+      channels: Float32Array[],
+      bufferSampleRate: number,
+      jobIndex: number,
+      jobCount: number,
+    ): Promise<Blob> => {
+      measurements.stage = 'encode';
+      const encodeStarted = performance.now();
+      const bufferLike = channelsToAudioBufferLike(channels, bufferSampleRate);
+      const onEncodeProgress = (p: number) => onProgress?.((jobIndex + 0.85 + p * 0.15) / jobCount);
+      let blob: Blob;
+      if (format === 'm4a') {
+        const { audioBufferToM4a } = await import('../lib/m4a-export');
+        signal?.throwIfAborted();
+        blob = await audioBufferToM4a(bufferLike, onEncodeProgress, signal);
+      } else if (format === 'mp3') {
+        const { audioBufferToMp3 } = await import('../lib/mp3-export');
+        signal?.throwIfAborted();
+        blob = await audioBufferToMp3(bufferLike, onEncodeProgress, signal);
+      } else {
+        blob = new Blob([encodeWav16(channels, bufferSampleRate)], { type: 'audio/wav' });
+      }
       signal?.throwIfAborted();
-    }
-    let jobIndex = 0;
-    const reportProgress = (progress: number) => onProgress?.((jobIndex + progress) / jobs.length);
-
-    // We inline the offline render (rather than calling @strudel/webaudio's
-    // renderPatternAudio) so we can splice the same master Gain + LPF chain that
-    // the live path uses — keeping exported audio audibly identical to playback.
-    // IMPORTANT: import everything from the bundled `superdough` entry only.
-    // The npm package ships `dist/index.mjs` as its `main`, but its source
-    // files (e.g. `superdough/superdoughoutput.mjs`, `superdough/nodePools.mjs`)
-    // re-import their own copy of `./helpers.mjs` -> `./audioContext.mjs`.
-    // Importing from a source path therefore yields a *second* module graph
-    // with its own `audioContext` module-level variable that the bundled
-    // `setAudioContext()` never touches. When code in that second graph runs
-    // (e.g. `effectSend` -> `gainNode(wet)` inside `Orbit.sendDelay`), it
-    // calls its own `getAudioContext()`, which falls back to `new AudioContext()`
-    // — a fresh live ctx — and then tries to connect that send gain to nodes
-    // living on the OfflineAudioContext, throwing InvalidAccessError. The user-
-    // visible symptom is that all `delay()` / `room()` sends silently fail
-    // during export, so the exported WAV is missing delay/reverb tails.
-    const {
-      superdough,
-      getAudioContext,
-      setAudioContext,
-      setSuperdoughAudioController,
-      getSuperdoughAudioController,
-      initAudio,
-      resetGlobalEffects,
-      errorLogger,
-      clearNodePools,
-    } = await import('superdough');
-    signal?.throwIfAborted();
-
-    // The context being rendered; null between renders, when a finished
-    // context would report the next file as already complete.
-    let renderingCtx: OfflineAudioContext | null = null;
-    let progressTimer: ReturnType<typeof setInterval> | null = null;
-    if (onProgress) {
-      progressTimer = setInterval(() => {
-        try {
-          const ctx = renderingCtx;
-          if (ctx) {
-            const total = ctx.length / ctx.sampleRate;
-            const p = total > 0 ? ctx.currentTime / total : 0;
-            try { reportProgress(Math.max(0, Math.min(1, p)) * (format === 'wav' ? 1 : 0.85)); } catch { /* user callback must not crash polling */ }
-          }
-        } catch { /* ignore polling errors */ }
-      }, 100);
-    }
+      measurements.encode_ms = (measurements.encode_ms ?? 0) + Math.round(performance.now() - encodeStarted);
+      return blob;
+    };
 
     try {
-      const liveCtx = getAudioContext();
-      // A previous export or device interruption may have already closed it.
-      // Offline contexts also have no close(); both can be replaced directly.
-      if (!isOfflineAudioContext(liveCtx) && liveCtx.state !== 'closed') {
-        try {
-          await liveCtx.close();
-        } catch (error) {
-          // close() can already be pending while the public state still reads
-          // running/suspended. Only tolerate the explicit already-closed error;
-          // other failures (e.g. an inactive document) must still surface.
-          if (!(error instanceof DOMException && error.name === 'InvalidStateError'
-            && /closed/i.test(error.message))) throw error;
-        }
-      }
-      signal?.throwIfAborted();
-
-      const renderJob = async (job: typeof jobs[number]): Promise<AudioBuffer> => {
-        // Drop every cached audio node before switching to the offline ctx.
-        // `getNodeFromPool` would otherwise hand back nodes bound to the now-
-        // closed live ctx (compressor / filter / etc. cached during a prior
-        // Play), and connecting those to the offline graph throws
-        // InvalidAccessError. The dist filter for `state !== 'closed'` is a
-        // belt-and-suspenders fallback; clearing here is the primary defense
-        // and also covers future offline→live transitions where the prior ctx
-        // never enters the 'closed' state.
-        signal?.throwIfAborted();
-        clearNodePools();
-
-        const offlineCtx = new OfflineAudioContext(
-          2,
-          ((endCycle - beginCycle) / cps) * sampleRate,
-          sampleRate,
-        );
-        renderingCtx = offlineCtx;
-        setAudioContext(offlineCtx);
-        // Drop the existing controller so getSuperdoughAudioController() lazily
-        // rebuilds a fresh one bound to the offline ctx, using the bundled
-        // SuperdoughAudioController class (which shares the bundled helpers /
-        // audioContext module state — see the comment on the import above).
-        setSuperdoughAudioController(null);
-        await initAudio({ maxPolyphony: 1024, multiChannelOrbits: false });
-        signal?.throwIfAborted();
-
-        // Splice master Gain + LPF between destinationGain and ctx.destination,
-        // mirroring setupMasterChain() on the live ctx so UI master controls
-        // affect the exported audio.
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const controller = getSuperdoughAudioController() as any;
-        const destGain: GainNode | undefined = controller?.output?.destinationGain;
-        if (destGain) {
-          safeDisconnect(destGain, offlineCtx.destination);
-          const masterGain = offlineCtx.createGain();
-          masterGain.gain.value = this.currentMasterVolume;
-          const lpf = offlineCtx.createBiquadFilter();
-          lpf.type = 'lowpass';
-          lpf.frequency.value = this.currentMasterLpfHz;
-          destGain.connect(masterGain);
-          masterGain.connect(lpf);
-          lpf.connect(offlineCtx.destination);
-        }
-
-        // Wait for any pending reverb IR generation to finish. Superdough builds
-        // its reverb convolver IR via a *nested* OfflineAudioContext whose
-        // `oncomplete` callback installs `convolver.buffer` (see
-        // strudel/packages/superdough/reverbGen.mjs -> applyGradualLowpass).
-        // If we call startRendering() before that callback fires, the convolver
-        // has an empty buffer and `room()` produces silence — which is exactly
-        // what caused the exported audio to be 12-14 dB quieter in the 500-8kHz
-        // band and to come out mono (no decorrelated reverb tail).
-        //
-        // Poll the controller's per-orbit reverb nodes until their `.buffer` is
-        // populated. Reverb nodes live on `controller.nodes[orbitNum].reverbNode`
-        // (see strudel/packages/superdough/superdoughoutput.mjs: SuperdoughAudioController).
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const controllerForWait = getSuperdoughAudioController() as any;
-        const waitForReverbReady = async (): Promise<void> => {
-          const deadline = Date.now() + 5000; // hard cap so we never hang
-          while (true) {
-            signal?.throwIfAborted();
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const orbits: Record<string, any> = controllerForWait?.nodes ?? {};
-            const reverbs = Object.values(orbits)
-              .map((o) => o?.reverbNode)
-              .filter(Boolean);
-            if (reverbs.length === 0) {
-              return; // no reverb in this pattern
-            }
-            const status = reverbs.map((n) => ({
-              hasBuffer: !!n.buffer,
-              len: n.buffer?.length ?? 0,
-              channels: n.buffer?.numberOfChannels ?? 0,
-              duration: n.duration,
-            }));
-            const ready = reverbs.every((n) => n.buffer && n.buffer.length > 0);
-            if (ready) {
-              return;
-            }
-            if (Date.now() > deadline) {
-              console.warn('[exportAudio] reverb wait timed out, rendering anyway:', status);
-              return;
-            }
-            await waitForRetryDelay(20, signal);
-          }
-        };
-        // Sidechaining is part of how a track sounds in the mix, but the event
-        // that triggers it usually belongs to another track (a kick ducking the
-        // bass). Take the triggers from the whole piece, without their sound.
-        const scheduleDucking = (from: number, to: number) => {
-          for (const hap of pattern.queryArc(from, to, { _cps: cps })) {
-            const value = hap.value;
-            if (!hap.hasOnset() || value?.duckorbit == null) continue;
-            const targets = [value.duckorbit].flat();
-            // Orbits this stem does not use do not exist here.
-            if (!targets.some((orbit) => controllerForWait?.nodes?.[orbit])) continue;
-            try {
-              controllerForWait.duck(
-                value.duckorbit,
-                (hap.whole.begin.valueOf() - beginCycle) / cps,
-                value.duckonset,
-                value.duckattack,
-                value.duckdepth,
-              );
-            } catch (err) {
-              errorLogger(err, 'webaudio');
-            }
-          }
-        };
-        let scheduled = 0;
-        const schedule = async (from: number, to: number) => {
-          // Sort by onset so controls like `cut` see events in playback order.
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const haps = (job.pattern as any)
-            .queryArc(from, to, { _cps: cps })
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            .sort((a: any, b: any) => a.whole.begin.valueOf() - b.whole.begin.valueOf());
-          for (const hap of haps) {
-            // Cached instruments may resolve entirely in microtasks. Yield to the
-            // browser periodically so a Cancel click can interrupt long schedules.
-            if (++scheduled % 64 === 0) await waitForRetryDelay(0, signal);
-            signal?.throwIfAborted();
-            if (hap.hasOnset()) {
-              try {
-                hap.ensureObjectValue();
-                await superdough(
-                  // A stem's ducking is scheduled below, with everyone else's.
-                  job.isStem ? { ...hap.value, duckorbit: undefined } : hap.value,
-                  (hap.whole.begin.valueOf() - beginCycle) / cps,
-                  hap.duration / cps,
-                  cps,
-                  (hap.whole.begin.valueOf() - beginCycle) / cps,
-                );
-              } catch (err) {
-                errorLogger(err, 'webaudio');
-              }
-            }
-          }
-          if (job.isStem) scheduleDucking(from, to);
-          await waitForReverbReady();
-        };
-
-        measurements.stage = 'render';
-        const renderStarted = performance.now();
-        const renderedBuffer = await renderOfflineAudio(offlineCtx, { beginCycle, endCycle, cps, schedule }, signal);
-        signal?.throwIfAborted();
-        renderingCtx = null;
-        measurements.render_ms = (measurements.render_ms ?? 0) + Math.round(performance.now() - renderStarted);
-        return renderedBuffer;
-      };
-
-      const encode = async (buffer: AudioBuffer): Promise<Blob> => {
-        measurements.stage = 'encode';
-        const encodeStarted = performance.now();
-        const onEncodeProgress = (p: number) => reportProgress(0.85 + p * 0.15);
-        let blob: Blob;
-        if (format === 'm4a') {
-          const { audioBufferToM4a } = await import('../lib/m4a-export');
-          signal?.throwIfAborted();
-          blob = await audioBufferToM4a(buffer, onEncodeProgress, signal);
-        } else if (format === 'mp3') {
-          const { audioBufferToMp3 } = await import('../lib/mp3-export');
-          signal?.throwIfAborted();
-          blob = await audioBufferToMp3(buffer, onEncodeProgress, signal);
-        } else {
-          blob = new Blob([audioBufferToWav16(buffer)], { type: 'audio/wav' });
-        }
-        signal?.throwIfAborted();
-        measurements.encode_ms = (measurements.encode_ms ?? 0) + Math.round(performance.now() - encodeStarted);
-        return blob;
-      };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const code: string = (this.editorInstance as any).code ?? this._state.code;
+      const isMix = !stems?.length;
+      const cacheKey = useMsRange && isMix
+        ? this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks)
+        : null;
 
       const blobs: Blob[] = [];
-      for (; jobIndex < jobs.length; jobIndex += 1) {
-        blobs.push(await encode(await renderJob(jobs[jobIndex])));
+      if (cacheKey && this.cachedMixRender?.key === cacheKey) {
+        const cached = this.cachedMixRender;
+        onProgress?.(format === 'wav' ? 0.5 : 0.85);
+        blobs.push(await encode(cached.channels, cached.sampleRate, 0, 1));
+      } else {
+        const renderedJobs = await this.runSerializedOfflineTask(() => this.renderOfflineJobs({
+          startMs,
+          endMs,
+          beginCycle,
+          endCycle,
+          sampleRate,
+          stems,
+          activeTracks,
+          format,
+          onJobProgress: onProgress
+            ? (idx, total, p) => onProgress((idx + p) / total)
+            : undefined,
+          signal,
+        }, measurements));
+
+        if (cacheKey && renderedJobs.length === 1) {
+          this.cachedMixRender = {
+            key: cacheKey,
+            startMs: startMs!,
+            endMs: endMs!,
+            sampleRate: renderedJobs[0].sampleRate,
+            channels: renderedJobs[0].channels,
+            fullChannels: renderedJobs[0].fullChannels,
+            frameCount: renderedJobs[0].frameCount,
+          };
+        }
+
+        for (let i = 0; i < renderedJobs.length; i += 1) {
+          blobs.push(await encode(renderedJobs[i].channels, renderedJobs[i].sampleRate, i, renderedJobs.length));
+        }
       }
 
-      const baseName = filename.replace(AUDIO_EXTENSION, '');
-      const names = stems?.length ? stemFilenames(baseName, stems.map(({ name }) => name)) : [baseName];
+      const baseName = sanitizeFilenameSegment(stripExportExtensions(filename)) || 'oddeNova';
+      const hasExplicitStemNames = Boolean(stems?.length && stems.every(stem => Boolean(stem.filename)));
+      const names = stems?.length
+        ? hasExplicitStemNames
+          ? stems.map(stem => sanitizeFilenameSegment(stem.filename!) || stem.name)
+          : stemFilenames(baseName, stems.map(({ name }) => name))
+        : [baseName];
+
       if (blobs.length === 1) {
         measurements.stage = 'download';
         downloadBlob(blobs[0], `${names[0]}.${format}`);
@@ -2086,25 +2445,7 @@ export class StrudelService {
       }
       if (format === 'wav') trackWavExportCompleted();
     } finally {
-      if (progressTimer !== null) clearInterval(progressTimer);
       try { if (!signal?.aborted) onProgress?.(1); } catch { /* user callback must not crash recovery */ }
-      try {
-        // Always detach the export context, including after rendering/encoding
-        // errors. Rebuilding against a closed/offline singleton cannot restore
-        // playback and leaves the next export trying to close it again.
-        setAudioContext(null);
-        setSuperdoughAudioController(null);
-        resetGlobalEffects();
-        // Drop any nodes cached against the offline ctx before rebuilding the
-        // live chain, so the next Play doesn't reuse offline-bound nodes.
-        clearNodePools();
-        await this.rebuildMasterChain();
-        // registerSoundfonts is synchronous (returns void) — no await needed.
-        registerSoundfonts();
-        (window as unknown as Record<string, unknown>).getAudioContext = getAudioContext;
-        (window as unknown as Record<string, unknown>).getSuperdoughAudioController = getSuperdoughAudioController;
-        measurements.recovery_outcome = 'success';
-      } catch { measurements.recovery_outcome = 'failed'; }
     }
     // Note: master volume / LPF are reset to defaults after rebuildMasterChain; the calling hook is responsible for re-applying current UI values.
   };
@@ -2178,6 +2519,8 @@ export class StrudelService {
   };
 
   reinit = async (): Promise<void> => {
+    this.stopRangePreview();
+    this.cachedMixRender = null;
     this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'reinitialize' };
     if (!this.containerElement) return;
     this.isAudioInitialized = false;
@@ -2194,12 +2537,48 @@ export class StrudelService {
 export const strudelService = StrudelService.instance();
 
 
-function audioBufferToWav16(buffer: AudioBuffer): ArrayBuffer {
-  const channels: Float32Array[] = [];
-  for (let i = 0; i < buffer.numberOfChannels; i++) {
-    channels.push(buffer.getChannelData(i));
+function sliceAudioBufferChannels(
+  buffer: AudioBuffer,
+  startFrame: number,
+  endFrame: number,
+  exactLength: boolean,
+): { fullChannels: Float32Array[]; channels: Float32Array[]; frameCount: number } {
+  const fullChannels: Float32Array[] = [];
+  for (let i = 0; i < buffer.numberOfChannels; i += 1) {
+    fullChannels.push(buffer.getChannelData(i));
   }
-  return encodeWav16(channels, buffer.sampleRate);
+  if (!exactLength) {
+    return { fullChannels, channels: fullChannels, frameCount: fullChannels[0]?.length ?? 0 };
+  }
+  const targetFrames = Math.max(1, endFrame - startFrame);
+  const channels = fullChannels.map((ch) => {
+    if (startFrame === 0 && ch.length === targetFrames) {
+      return ch.slice();
+    }
+    if (ch.length >= endFrame) {
+      return ch.slice(startFrame, endFrame);
+    }
+    const out = new Float32Array(targetFrames);
+    if (startFrame < ch.length) {
+      const available = Math.min(targetFrames, ch.length - startFrame);
+      out.set(ch.subarray(startFrame, startFrame + available), 0);
+    }
+    return out;
+  });
+  return {
+    fullChannels: fullChannels.map((ch) => ch.slice()),
+    channels,
+    frameCount: targetFrames,
+  };
+}
+
+function channelsToAudioBufferLike(channels: Float32Array[], sampleRate: number): AudioBuffer {
+  return {
+    numberOfChannels: channels.length,
+    sampleRate,
+    length: channels[0]?.length ?? 0,
+    getChannelData: (index: number) => channels[index],
+  } as unknown as AudioBuffer;
 }
 
 function downloadWav(ab: ArrayBuffer, filename: string): void {

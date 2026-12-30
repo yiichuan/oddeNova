@@ -8,7 +8,6 @@ import type { Session } from '../../../hooks/useSessions';
 import { t } from '../../../lib/i18n';
 import TopActionBar, { ExportPopover, ShareButton } from '../TopActionBar';
 import '../../overlays/ShareDialog';
-import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../../lib/strudel-timing';
 
 const uploadShareMock = vi.hoisted(() => vi.fn());
 const shareUrlMock = vi.hoisted(() => vi.fn());
@@ -298,18 +297,17 @@ function getButton(container: HTMLElement, label: string): HTMLButtonElement {
   return button;
 }
 
-function getLastButton(container: HTMLElement, label: string): HTMLButtonElement {
-  const buttons = [...container.querySelectorAll('button')]
-    .filter((el) => el.textContent === label || el.getAttribute('aria-label') === label);
-  const button = buttons.at(-1);
-  if (!(button instanceof HTMLButtonElement)) throw new Error(`button not found: ${label}`);
-  return button;
-}
-
 function getFilenameInput(container: HTMLElement): HTMLInputElement {
-  const input = container.querySelector<HTMLInputElement>('input[type="text"]');
+  const input = container.querySelector<HTMLInputElement>('#export-filename')
+    ?? container.querySelector<HTMLInputElement>('input[type="text"]');
   if (!input) throw new Error('filename input not found');
   return input;
+}
+
+function getTestId<T extends HTMLElement = HTMLElement>(scope: ParentNode, id: string): T {
+  const el = scope.querySelector<T>(`[data-testid="${id}"]`);
+  if (!el) throw new Error(`element not found: data-testid="${id}"`);
+  return el;
 }
 
 function changeInput(input: HTMLInputElement, value: string) {
@@ -347,15 +345,20 @@ describe('TopActionBar export title generation', () => {
     document.body.innerHTML = '';
   });
 
-  it('renders a square generate-title button next to the filename input', () => {
+  it('prefills current work title, edits export filename only without mutating session title, and renders generate-title button', () => {
     const { container, root } = renderTopActionBar();
     roots.push(root);
 
     const filename = getFilenameInput(container);
     const button = getButton(container, 'Generate song title');
 
-    expect(filename).toBeTruthy();
+    expect(filename.value).toBe('Morning sketch');
     expect(button.className).toContain('w-7');
+
+    changeInput(filename, 'Morning sketch (v2)');
+    expect(filename.value).toBe('Morning sketch (v2)');
+    expect(session.title).toBe('Morning sketch');
+    expect(container.textContent).toContain('Only changes the download filename');
   });
 
   it('click fills filename with generated title and calls onGenerateTitle with export context', async () => {
@@ -396,36 +399,44 @@ describe('TopActionBar export title generation', () => {
     });
     changeInput(getFilenameInput(container), 'manual-title');
     await act(async () => {
-      getLastButton(container, 'Download').click();
+      getTestId<HTMLButtonElement>(container, 'export-mix-button').click();
     });
 
-    // One whole time through the piece: this fixture's pattern comes round
-    // after a single cycle.
     expect(onExport).toHaveBeenCalledWith({
       signal: expect.any(AbortSignal),
       filename: 'manual-title',
-      beginCycle: 0,
-      endCycle: 1,
+      startMs: 0,
+      endMs: 2000,
       sampleRate: 48000,
       format: 'wav',
     });
     consoleError.mockRestore();
   });
 
-  it.each(['mp3', 'm4a'])('exports %s with the chosen sample rate and range', async (format) => {
+  it.each(['mp3', 'm4a'] as const)('exports %s with the chosen sample rate and range', async (format) => {
     const onExport = vi.fn().mockResolvedValue(true);
     const { container, root } = renderTopActionBar({ onExport });
     roots.push(root);
+
+    // Open collapsible Format & tracks panel
+    act(() => { container.querySelector<HTMLButtonElement>('#export-prefs-toggle')!.click(); });
     expect(getButton(container, 'WAV').getAttribute('aria-pressed')).toBe('true');
+    expect(getButton(container, '48 kHz').getAttribute('aria-pressed')).toBe('true');
+
     act(() => { getButton(container, format.toUpperCase()).click(); });
     expect(getButton(container, format.toUpperCase()).getAttribute('aria-pressed')).toBe('true');
-    act(() => { getButton(container, '48000 Hz').click(); });
-    act(() => { getButton(container, '44100 Hz').click(); });
+    act(() => { getButton(container, '44.1 kHz').click(); });
+    expect(getButton(container, '44.1 kHz').getAttribute('aria-pressed')).toBe('true');
+
     changeInput(getFilenameInput(container), 'mp3-song');
-    await act(async () => { getLastButton(container, 'Download').click(); });
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-mix-button').click(); });
     expect(onExport).toHaveBeenCalledWith({
       signal: expect.any(AbortSignal),
-      filename: 'mp3-song', beginCycle: 0, endCycle: 1, sampleRate: 44100, format,
+      filename: 'mp3-song',
+      startMs: 0,
+      endMs: 2000,
+      sampleRate: 44100,
+      format,
     });
   });
 
@@ -500,7 +511,7 @@ describe('TopActionBar export title generation', () => {
   });
 });
 
-describe('ExportPopover window and form', () => {
+describe('ExportPopover v2 window, trimming, tracks and preview', () => {
   const roots: Root[] = [];
 
   afterEach(() => {
@@ -509,149 +520,16 @@ describe('ExportPopover window and form', () => {
     viewport.mobile = false;
   });
 
-  /* A piece whose estimated display range is longer than one cycle, so the
-     code-derived default is visibly different from a fixed range. */
-  const LOOPING_CODE = `setcps(0.2917)
+  const PIANO_15S = `setcps(1 / 3)
 stack(
-  /* @layer PIANO */
-  note("<[e4 g4 b4] [d4 f#4 a4] [c4 e4 g4] [b3 d4 f#4] [a3 c4 e4] [g3 b3 d4] [f#3 a3 c4] [b3 d4 f#4]>")
-    .s("gm_acoustic_grand_piano"),
-  /* @layer LOW */
-  note("<e2 d2 c2 b1 a1 g1 f#1 b1>/2").s("gm_contrabass"),
-  /* @layer AIR */
-  stack(
-    s("wind").gain("<0.10 0.14 0.11 0.16 0.12 0.15 0.13>")
-      .pan(perlin.range(0.15, 0.85).slow(16)),
-    s("birds").gain("<0 0.16 0 0 0.12 0 0.18 0 0 0.14 0>"),
-    s("insects").gain("<0.08 0.11 0.09 0.13 0.10 0.12 0.08 0.14 0.09 0.11 0.13 0.10 0.12>")
-  )
+  /* @layer RH */
+  note("<c4 d4 e4 f4 g4>").s("piano"),
+  /* @layer LH */
+  note("<c3 g2 a2 f2 g2>").s("piano")
 )`;
 
-  function renderPopover(code: string, extra: Partial<React.ComponentProps<typeof ExportPopover>> = {}) {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    roots.push(root);
-    const rerender = (overrides: Partial<React.ComponentProps<typeof ExportPopover>> = {}) => act(() => {
-      root.render(
-        <ExportPopover
-          open
-          onClose={vi.fn()}
-          exportState={{ status: 'idle', progress: 0 }}
-          onResetState={vi.fn()}
-          onExport={vi.fn().mockResolvedValue(true)}
-          code={code}
-          messages={messages}
-          onGenerateTitle={vi.fn().mockResolvedValue('Generated groove')}
-          bpm={144}
-          {...extra}
-          {...overrides}
-        />,
-      );
-    });
-    rerender();
-    return { container, root, rerender };
-  }
-
-  const cycleInputs = (scope: ParentNode) => (
-    [...scope.querySelectorAll<HTMLInputElement>('input[inputmode="numeric"]')]
-  );
-
-  it('opens on the same default display range and estimate as the transport', () => {
-    const { container } = renderPopover(LOOPING_CODE);
-
-    const displayCycles = getStrudelLoopCycles(LOOPING_CODE);
-    expect(displayCycles).toBe(16);
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', String(displayCycles)]);
-    // The same seconds the playback bar under the editor is drawn from.
-    expect(container.textContent)
-      .toContain(`${getStrudelLoopDurationSeconds(LOOPING_CODE).toFixed(1)}s`);
-  });
-
-  it('rounds a fractional display range up to an integer export boundary', () => {
-    const code = 'setcps(0.5)\nn("<0 1>*4")';
-    const { container } = renderPopover(code);
-
-    expect(getStrudelLoopCycles(code)).toBe(0.5);
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '1']);
-    expect(container.textContent).toContain('2.0s');
-  });
-
-  it('restores the code-derived display range after a manual edit and reopen', () => {
-    const { container, rerender } = renderPopover(LOOPING_CODE);
-    const end = cycleInputs(container)[1];
-
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(end, '24');
-      end.dispatchEvent(new Event('input', { bubbles: true }));
-      end.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
-    });
-    expect(cycleInputs(container)[1].value).toBe('24');
-
-    rerender({ open: false });
-    rerender({ open: true });
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '16']);
-  });
-
-  it('falls back to a few cycles for code with no display range to measure', () => {
-    const { container } = renderPopover('   ');
-
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '4']);
-  });
-
-  describe('separate tracks', () => {
-    const checkboxes = (scope: ParentNode) => [...scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
-    const click = (element: HTMLElement) => act(() => { element.click(); });
-    const download = async (container: HTMLElement) => {
-      await act(async () => { getLastButton(container, 'Download').click(); });
-    };
-
-    it('exports the full mix unless told otherwise (D1)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(LOOPING_CODE, { onExport });
-      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
-      expect(checkboxes(container)).toHaveLength(0);
-      await download(container);
-      expect(onExport.mock.calls[0][0]).not.toHaveProperty('stems');
-    });
-
-    it('needs a selection, then exports it in source order (D2, D3)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(LOOPING_CODE, { onExport });
-      click(getButton(container, 'Tracks'));
-      expect(checkboxes(container).map((box) => box.closest('label')?.textContent)).toEqual(['PIANO', 'LOW', 'AIR']);
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
-
-      click(checkboxes(container)[2]);
-      await download(container);
-      click(checkboxes(container)[0]);
-      await download(container);
-      click(getButton(container, 'Select all'));
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems.map((stem: { name: string }) => stem.name)))
-        .toEqual([['AIR'], ['PIANO', 'AIR'], ['PIANO', 'LOW', 'AIR']]);
-
-      click(getButton(container, 'Clear'));
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
-    });
-
-    it('offers no choice for a piece with one track (D4)', () => {
-      const { container } = renderPopover('stack(\n  /* @layer KICK */\n  s("bd*4")\n)');
-      expect(container.textContent).not.toContain('Export content');
-    });
-
-    it('starts over each time it opens (D5)', () => {
-      const { container, rerender } = renderPopover(LOOPING_CODE);
-      click(getButton(container, 'Tracks'));
-      click(checkboxes(container)[0]);
-      rerender({ open: false });
-      rerender({ open: true });
-      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
-      click(getButton(container, 'Tracks'));
-      expect(checkboxes(container).some((box) => box.checked)).toBe(false);
-    });
-
-    const KIT = `stack(
+  const KIT_CODE = `setcps(0.5)
+stack(
   /* @layer BASS */
   note("c2").s("sawtooth"),
   /* @layer KICK */
@@ -661,83 +539,304 @@ stack(
   /* @layer HATS */
   s("hh*8")
 )`;
-    const labels = (scope: ParentNode) => checkboxes(scope).map((box) => box.closest('label')?.textContent);
 
-    const DRUM_MIX = { name: 'Drums', tracks: ['KICK', 'HATS'] };
-    const alone = (name: string) => ({ name, tracks: [name] });
-
-    it('folds the kit into one entry that exports as one file (D7)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(KIT, { onExport });
-      click(getButton(container, 'Tracks'));
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
-      click(checkboxes(container)[1]);
-      await download(container);
-      click(getButton(container, 'Select all'));
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems))
-        .toEqual([[DRUM_MIX], [alone('BASS'), DRUM_MIX, alone('LEAD')]]);
-      click(getButton(container, 'Clear'));
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
+  function renderPopover(code: string, extra: Partial<React.ComponentProps<typeof ExportPopover>> = {}) {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const onPreviewRange = extra.onPreviewRange ?? vi.fn().mockResolvedValue({
+      sampleRate: 48000,
+      frameCount: 480000,
+      fullChannels: [new Float32Array(480000).fill(0.5), new Float32Array(480000).fill(0.5)],
+      channels: [new Float32Array(480000).fill(0.5), new Float32Array(480000).fill(0.5)],
     });
-
-    it('opens the kit to export single parts, apart from the mix (D8)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(KIT, { onExport });
-      click(getButton(container, 'Tracks'));
-      click(getButton(container, 'Expand drums'));
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'KICK', 'HATS', 'LEAD']);
-      click(checkboxes(container)[3]);
-      expect(checkboxes(container)[1].checked).toBe(false);
-      await download(container);
-      click(checkboxes(container)[1]);
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems))
-        .toEqual([[alone('HATS')], [DRUM_MIX, alone('HATS')]]);
-      const extraFiles = 'Besides the drum mix, each part you picked downloads as its own file';
-      expect(container.textContent).toContain(extraFiles);
-      click(getButton(container, 'Collapse drums'));
-      expect(container.textContent).toContain(extraFiles);
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
-      expect(container.textContent).toContain('+1');
-      click(checkboxes(container)[1]);
-      expect(container.textContent).not.toContain(extraFiles);
+    const onStopPreview = extra.onStopPreview ?? vi.fn();
+    const rerender = (overrides: Partial<React.ComponentProps<typeof ExportPopover>> = {}) => act(() => {
+      root.render(
+        <ExportPopover
+          open
+          onClose={vi.fn()}
+          exportState={{ status: 'idle', progress: 0 }}
+          onResetState={vi.fn()}
+          onExport={vi.fn().mockResolvedValue(true)}
+          code={code}
+          sessionTitle="Rainy Pages"
+          messages={messages}
+          onGenerateTitle={vi.fn().mockResolvedValue('Generated groove')}
+          bpm={120}
+          onPreviewRange={onPreviewRange}
+          onStopPreview={onStopPreview}
+          {...extra}
+          {...overrides}
+        />,
+      );
     });
+    rerender();
+    return { container, root, rerender, onPreviewRange, onStopPreview };
+  }
 
-    it('lists a lone drum track by itself (D9)', () => {
-      const { container } = renderPopover(KIT.replace('s("hh*8")', 's("vinyl")'));
-      click(getButton(container, 'Tracks'));
-      expect(labels(container)).toEqual(['BASS', 'KICK', 'LEAD', 'HATS']);
-    });
+  const checkboxes = (scope: ParentNode) => [...scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  const click = (element: HTMLElement) => act(() => { element.click(); });
 
-    it('drops a chosen track the code loses while open (D6)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container, rerender } = renderPopover(LOOPING_CODE, { onExport });
-      click(getButton(container, 'Tracks'));
-      click(getButton(container, 'Select all'));
-      rerender({ code: LOOPING_CODE.replace('@layer LOW', '@layer BASS') });
-      await download(container);
-      expect(onExport.mock.calls[0][0].stems).toEqual([
-        { name: 'PIANO', tracks: ['PIANO'] }, { name: 'AIR', tracks: ['AIR'] },
-      ]);
+  it('defaults to whole piece, WAV 48 kHz, direct mix & stems download, and has no visible cycle, repeat or auto-loop controls', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    const { container, onPreviewRange } = renderPopover(PIANO_15S, { onExport });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Full piece');
+    expect(text).toContain('15 s');
+    expect(text.toLowerCase()).not.toContain('cycle');
+    expect(text.toLowerCase()).not.toContain('repeat');
+    expect(text.toLowerCase()).not.toContain('auto-loop');
+    // Trim controls are collapsed by default and opening never triggers preview rendering.
+    expect(container.querySelector('#export-trim-region')).toBeNull();
+    expect(onPreviewRange).not.toHaveBeenCalled();
+
+    const mixBtn = getTestId<HTMLButtonElement>(container, 'export-mix-button');
+    const stemsBtn = getTestId<HTMLButtonElement>(container, 'export-stems-button');
+    expect(mixBtn.disabled).toBe(false);
+    expect(stemsBtn.disabled).toBe(false);
+    expect(mixBtn.textContent).toContain('WAV');
+    expect(stemsBtn.textContent).toContain('2 tracks ZIP');
+
+    await act(async () => { mixBtn.click(); });
+    expect(onExport).toHaveBeenCalledWith({
+      filename: 'Rainy Pages',
+      startMs: 0,
+      endMs: 15000,
+      sampleRate: 48000,
+      format: 'wav',
     });
+    expect(getTestId(container, 'export-receipt').textContent).toContain('Rainy Pages.wav');
   });
 
-  /* The phone's form of the same dialog. It is opened from a row of keys hung
-     on the code window, and that window is drawn at a scale — so anything
-     `fixed` left inside it measures itself against the window rather than the
-     page, which is what laid a dark rectangle over a rounded panel and squared
-     off its corners. */
+  it('lists flat individual tracks (no drum folding), selects all by default, isolates selection from mix/preview, and exports single vs ZIP', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    const { container, onPreviewRange } = renderPopover(KIT_CODE, { onExport });
+
+    click(container.querySelector<HTMLButtonElement>('#export-prefs-toggle')!);
+    const boxes = checkboxes(container);
+    // All 4 tracks listed flat (no "Drums (mixed)" folding) and all checked by default!
+    expect(boxes.map((b) => b.getAttribute('aria-label'))).toEqual(['BASS', 'KICK', 'LEAD', 'HATS']);
+    expect(boxes.every((b) => b.checked)).toBe(true);
+    expect(container.textContent).not.toContain('Drums (mixed)');
+
+    // Multi-track ZIP export
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-stems-button').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'Rainy Pages',
+      stems: [
+        { name: 'BASS', tracks: ['BASS'], filename: '01_BASS' },
+        { name: 'KICK', tracks: ['KICK'], filename: '02_KICK' },
+        { name: 'LEAD', tracks: ['LEAD'], filename: '03_LEAD' },
+        { name: 'HATS', tracks: ['HATS'], filename: '04_HATS' },
+      ],
+    }));
+    expect(getTestId(container, 'export-receipt').textContent).toContain('Rainy Pages.zip');
+
+    // Clear all -> stems disabled, mix still enabled
+    click(getButton(container, 'Clear'));
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(false);
+
+    // Pick single track -> direct single audio file, mix & preview unaffected
+    click(checkboxes(container)[1]); // KICK only
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').textContent).toContain('1 track WAV');
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-stems-button').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      stems: [{ name: 'KICK', tracks: ['KICK'], filename: 'Rainy Pages_KICK' }],
+    }));
+    expect(getTestId(container, 'export-receipt').textContent).toContain('Rainy Pages_KICK.wav');
+
+    // Mix export still has NO stems and NO track filter (selection does not affect mix!)
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-mix-button').click(); });
+    const mixCall = onExport.mock.calls.at(-1)![0];
+    expect(mixCall.stems).toBeUndefined();
+    expect(mixCall.activeTracks).toBeUndefined();
+
+    // Preview also does NOT filter by stem selection
+    click(container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-preview-button').click(); });
+    expect(onPreviewRange).toHaveBeenCalledWith(expect.objectContaining({
+      activeTracks: undefined,
+    }));
+  });
+
+  it('expands trim on demand, preserves 3.333 verbatim, shares range across mix & stems, validates errors, and restores full', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    const { container, onPreviewRange } = renderPopover(PIANO_15S, { onExport });
+
+    click(container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    expect(container.querySelector('#export-trim-region')).not.toBeNull();
+    // Expanding trim alone MUST NOT trigger preview rendering (on-demand only).
+    expect(onPreviewRange).not.toHaveBeenCalled();
+
+    const startInput = container.querySelector<HTMLInputElement>('#export-start-sec')!;
+    const endInput = container.querySelector<HTMLInputElement>('#export-end-sec')!;
+    changeInput(startInput, '3.333');
+    changeInput(endInput, '10');
+    expect(startInput.value).toBe('3.333');
+    expect(endInput.value).toBe('10');
+
+    // Mix and stems share exact same 3333..10000 ms range
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-mix-button').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ startMs: 3333, endMs: 10000 }));
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-stems-button').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      startMs: 3333,
+      endMs: 10000,
+      stems: [
+        { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+        { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+      ],
+    }));
+
+    // Out-of-bounds (> 15s) disables BOTH mix and stems and shows inline error
+    changeInput(endInput, '18.000');
+    expect(container.querySelector('#export-range-issue')?.textContent).toContain('15');
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-preview-button').disabled).toBe(true);
+
+    // Negative start disables BOTH
+    changeInput(endInput, '10');
+    changeInput(startInput, '-1');
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
+
+    // Start >= End disables BOTH
+    changeInput(startInput, '10');
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
+
+    // Restore full resets range to 0..15 and collapses trim
+    click(getButton(container, 'Restore full'));
+    expect(container.querySelector('#export-trim-region')).toBeNull();
+    expect(getTestId(container, 'export-range-summary').textContent).toContain('Full piece');
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(false);
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(false);
+  });
+
+  it('rejects illegal filenames and disables both download buttons', () => {
+    const { container } = renderPopover(PIANO_15S);
+    changeInput(getFilenameInput(container), 'bad/file:name');
+    expect(container.querySelector('#export-name-hint')?.textContent).toContain('cannot contain');
+    expect(getTestId<HTMLButtonElement>(container, 'export-mix-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(container, 'export-stems-button').disabled).toBe(true);
+  });
+
+  it('handles partial _$: mute, all-muted silent state, solo contract, and non-separable flat pieces accurately', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+
+    // 1. Partial _$: mute (does NOT infer solo even with 1 active track remaining)
+    const partialMuted = `setcps(1 / 3)
+/* @layer RH */
+$: note("<c4 d4 e4 f4 g4>").s("piano")
+/* @layer LH */
+_$: note("<c3 g2 a2 f2 g2>").s("piano")`;
+    const r1 = renderPopover(partialMuted, { onExport });
+    expect(getTestId(r1.container, 'export-track-notice').textContent).toContain('LH muted');
+    expect(getTestId(r1.container, 'export-track-notice').textContent).not.toContain('solo');
+    click(r1.container.querySelector<HTMLButtonElement>('#export-prefs-toggle')!);
+    const muteBoxes = checkboxes(r1.container);
+    expect(muteBoxes[0].checked).toBe(true);
+    expect(muteBoxes[1].disabled).toBe(true);
+
+    // 2. All-muted ($: every track muted with _$:) disables mix, stems AND preview
+    const allMuted = `setcps(1 / 3)
+/* @layer RH */
+_$: note("c4").s("piano")
+/* @layer LH */
+_$: note("c3").s("piano")`;
+    const r2 = renderPopover(allMuted, { onExport });
+    expect(getTestId(r2.container, 'export-track-notice').textContent).toContain('All tracks are muted');
+    expect(getTestId<HTMLButtonElement>(r2.container, 'export-mix-button').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>(r2.container, 'export-stems-button').disabled).toBe(true);
+    click(r2.container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    expect(getTestId<HTMLButtonElement>(r2.container, 'export-preview-button').disabled).toBe(true);
+
+    // 3. Explicit solo contract passes active solo subset to BOTH preview and mix
+    const r3 = renderPopover(PIANO_15S, { onExport, soloTracks: ['LH'] });
+    expect(getTestId(r3.container, 'export-track-notice').textContent).toContain('LH soloed');
+    click(r3.container.querySelector<HTMLButtonElement>('#export-prefs-toggle')!);
+    expect(r3.container.textContent).toContain('LH (Solo)');
+    expect(r3.container.textContent).toContain('Not soloed');
+    await act(async () => { getTestId<HTMLButtonElement>(r3.container, 'export-mix-button').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ activeTracks: ['LH'] }));
+    click(r3.container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    await act(async () => { getTestId<HTMLButtonElement>(r3.container, 'export-preview-button').click(); });
+    expect(r3.onPreviewRange).toHaveBeenCalledWith(expect.objectContaining({ activeTracks: ['LH'] }));
+
+    // 4. Flat non-separable piece disables stems and keeps mix available
+    const r4 = renderPopover('s("bd*4")', { onExport });
+    expect(getTestId(r4.container, 'export-track-notice').textContent).toContain('no separable tracks');
+    expect(getTestId<HTMLButtonElement>(r4.container, 'export-mix-button').disabled).toBe(false);
+    expect(getTestId<HTMLButtonElement>(r4.container, 'export-stems-button').disabled).toBe(true);
+  });
+
+  it('shows Preparing preview on demand, upgrades waveform to PCM on ready, and ignores late render after range edit or close', async () => {
+    let resolvePreview!: (value: {
+      sampleRate: number;
+      frameCount: number;
+      fullChannels: Float32Array[];
+      channels: Float32Array[];
+    }) => void;
+    const onPreviewRange = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolvePreview = resolve; }),
+    );
+    const onStopPreview = vi.fn();
+    const { container, rerender } = renderPopover(PIANO_15S, { onPreviewRange, onStopPreview });
+
+    click(container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    expect(getTestId(container, 'export-waveform').getAttribute('data-waveform-source')).toBe('placeholder');
+
+    // Click Preview -> enters preparing state
+    click(getTestId<HTMLButtonElement>(container, 'export-preview-button'));
+    expect(getTestId(container, 'export-preview-button').textContent).toContain('Preparing preview');
+
+    // Edit range while render is in flight -> cancels preview; late resolution MUST NOT switch to playing!
+    changeInput(container.querySelector<HTMLInputElement>('#export-end-sec')!, '10');
+    expect(onStopPreview).toHaveBeenCalled();
+    expect(getTestId(container, 'export-preview-button').textContent).toContain('Preview clip');
+
+    await act(async () => {
+      resolvePreview({
+        sampleRate: 48000,
+        frameCount: 480000,
+        fullChannels: [new Float32Array(480000).fill(0.4), new Float32Array(480000).fill(0.4)],
+        channels: [new Float32Array(480000).fill(0.4), new Float32Array(480000).fill(0.4)],
+      });
+    });
+    expect(getTestId(container, 'export-preview-button').textContent).toContain('Preview clip');
+    expect(getTestId(container, 'export-waveform').getAttribute('data-waveform-source')).toBe('placeholder');
+
+    // Second preview completes normally -> upgrades waveform to real PCM and enters playing state
+    const pcmResult = {
+      sampleRate: 48000,
+      frameCount: 480000,
+      fullChannels: [new Float32Array(480000).fill(0.6), new Float32Array(480000).fill(0.6)],
+      channels: [new Float32Array(480000).fill(0.6), new Float32Array(480000).fill(0.6)],
+    };
+    onPreviewRange.mockResolvedValueOnce(pcmResult);
+    await act(async () => { getTestId<HTMLButtonElement>(container, 'export-preview-button').click(); });
+    expect(getTestId(container, 'export-waveform').getAttribute('data-waveform-source')).toBe('pcm');
+    expect(getTestId(container, 'export-preview-button').textContent).toContain('Pause preview');
+
+    // Closing dialog stops preview
+    rerender({ open: false });
+    expect(onStopPreview).toHaveBeenCalled();
+  });
+
   it('stands the phone dialog on the page rather than inside what opened it', () => {
     viewport.mobile = true;
-    const { container } = renderPopover(LOOPING_CODE);
+    const { container } = renderPopover(PIANO_15S);
 
     const dialog = document.querySelector<HTMLElement>('[data-testid="export-dialog-mobile"]')!;
     expect(dialog).not.toBeNull();
     expect(container.contains(dialog)).toBe(false);
     expect(dialog.parentElement).toBe(document.body);
 
-    // In the middle of the page, over a page that has gone soft behind it.
     expect(dialog.className).toContain('items-center');
     expect(dialog.className).toContain('justify-center');
     expect(dialog.firstElementChild?.className).toContain('backdrop-blur');

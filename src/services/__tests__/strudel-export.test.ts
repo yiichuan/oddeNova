@@ -24,7 +24,7 @@ class OfflineContext {
       throw new Error('render failed');
     }
     this.state = 'closed';
-    return { numberOfChannels: 2, sampleRate: 48000, getChannelData: () => new Float32Array(8) };
+    return { numberOfChannels: 2, sampleRate: 48000, getChannelData: (_ch?: number) => new Float32Array(8) };
   }
 }
 
@@ -457,6 +457,349 @@ describe('audio export context recovery', () => {
       await instance.exportAudio({ ...params, stems: [stem('BASS')] });
       expect(await sounded()).toEqual(['sawtooth']);
       expect(duck.mock.calls).toEqual([[2, 0, undefined, undefined, 0.8]]);
+    });
+  });
+
+  describe('export v2 millisecond precision, cut semantics, shared cache and preview recovery', () => {
+    /** Reads RIFF/WAVE header fields and exact PCM frame count from a WAV Blob. */
+    async function parseWavHeader(blob: Blob) {
+      const ab = await blob.arrayBuffer();
+      const view = new DataView(ab);
+      const tag = (offset: number) => new TextDecoder().decode(new Uint8Array(ab, offset, 4));
+      const channels = view.getUint16(22, true);
+      const sampleRate = view.getUint32(24, true);
+      const bitDepth = view.getUint16(34, true);
+      const dataBytes = view.getUint32(40, true);
+      const frames = dataBytes / (channels * (bitDepth / 8));
+      return {
+        riff: tag(0),
+        wave: tag(8),
+        channels,
+        sampleRate,
+        bitDepth,
+        dataBytes,
+        frames,
+        view,
+      };
+    }
+
+    /** Creates an OfflineAudioContext fake that renders scheduled superdough onsets into real PCM samples. */
+    function installSynthesizingOfflineContext() {
+      const created: { channels: number; length: number; sampleRate: number }[] = [];
+      let scheduledEvents: { startSec: number; durationSec: number; amp: number }[] = [];
+
+      vi.stubGlobal('OfflineAudioContext', class extends OfflineContext {
+        readonly numberOfChannels: number;
+        readonly length: number;
+        readonly sampleRate: number;
+        constructor(channels: number, length: number, sampleRate: number) {
+          super();
+          this.numberOfChannels = channels;
+          this.length = length;
+          this.sampleRate = sampleRate;
+          created.push({ channels, length, sampleRate });
+          scheduledEvents = [];
+        }
+        async startRendering() {
+          if (OfflineContext.failNextRender) {
+            OfflineContext.failNextRender = false;
+            throw new Error('render failed');
+          }
+          const left = new Float32Array(this.length);
+          const right = new Float32Array(this.length);
+          for (const ev of scheduledEvents) {
+            const start = Math.max(0, Math.round(ev.startSec * this.sampleRate));
+            const end = Math.min(this.length, Math.round((ev.startSec + ev.durationSec) * this.sampleRate));
+            for (let i = start; i < end; i += 1) {
+              left[i] = Math.min(1, left[i] + ev.amp);
+              right[i] = Math.min(1, right[i] + ev.amp);
+            }
+          }
+          this.state = 'closed';
+          return {
+            numberOfChannels: this.numberOfChannels,
+            length: this.length,
+            sampleRate: this.sampleRate,
+            getChannelData: (ch = 0) => (ch === 0 ? left : right),
+          };
+        }
+      });
+
+      return {
+        created,
+        recordEvent: (startSec: number, durationSec: number, amp = 0.5) => {
+          scheduledEvents.push({ startSec, durationSec, amp });
+        },
+      };
+    }
+
+    it('exports 15s piece trimmed to 0–10s at 48 kHz WAV with exact 480000 frames and no new onset or tail at end', async () => {
+      const synth = installSynthesizingOfflineContext();
+      const { superdough } = await import('superdough');
+      vi.mocked(superdough).mockImplementation(async (val: unknown, time: number, duration: number) => {
+        synth.recordEvent(time, duration, (val as { gain?: number }).gain ?? 0.5);
+      });
+
+      const cps = 1 / 3; // 5 cycles = 15 seconds; 10 seconds = 10/3 cycles.
+      const onsets = [0, 1, 2, 3, 10 / 3, 4]; // 10/3 is exactly at 10.000s boundary and MUST NOT trigger.
+      const instance = await service((begin, end) => onsets
+        .filter((t) => t >= begin && t <= end)
+        .map((t) => ({
+          whole: { begin: t },
+          duration: 1 / 3,
+          hasOnset: () => true,
+          ensureObjectValue: () => {},
+          value: { s: 'piano', note: t, gain: 0.5 },
+        })));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (instance as any).editorInstance.repl.scheduler.cps = cps;
+
+      await instance.exportAudio({
+        filename: '雨间翻页',
+        startMs: 0,
+        endMs: 10000,
+        sampleRate: 48000,
+        format: 'wav',
+      });
+
+      expect(synth.created).toHaveLength(1);
+      expect(synth.created[0]).toEqual({ channels: 2, length: 480000, sampleRate: 48000 });
+      // Onsets at 0, 1, 2, 3 cycles (< 10/3) scheduled; onset at 10/3 (10.000s) strictly excluded!
+      expect(vi.mocked(superdough).mock.calls.map((c: unknown[]) => (c[0] as { note: number }).note)).toEqual([0, 1, 2, 3]);
+
+      const blob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)?.[0] as Blob;
+      const wav = await parseWavHeader(blob);
+      expect(wav.riff).toBe('RIFF');
+      expect(wav.wave).toBe('WAVE');
+      expect(wav.channels).toBe(2);
+      expect(wav.sampleRate).toBe(48000);
+      expect(wav.frames).toBe(480000);
+      expect(wav.dataBytes).toBe(480000 * 4);
+    });
+
+    it('preserves carry-over sustain across non-zero start cut and trims strictly at end without tail', async () => {
+      const synth = installSynthesizingOfflineContext();
+      const { superdough } = await import('superdough');
+      vi.mocked(superdough).mockImplementation(async (_val: unknown, time: number, duration: number) => {
+        synth.recordEvent(time, duration, 0.5);
+      });
+
+      // One held chord starting at 0s and sustaining for 6s; user trims [2000ms, 5000ms] at 48 kHz.
+      const cps = 0.5; // 2s per cycle
+      const instance = await service((begin, end) => (begin <= 0 && end > 0
+        ? [{
+          whole: { begin: 0 },
+          duration: 3, // 3 cycles = 6 seconds -> crosses 2s start AND 5s end!
+          hasOnset: () => true,
+          ensureObjectValue: () => {},
+          value: { s: 'piano', note: 'c4' },
+        }]
+        : []));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (instance as any).editorInstance.repl.scheduler.cps = cps;
+
+      await instance.exportAudio({
+        filename: 'sustain-trim',
+        startMs: 2000,
+        endMs: 5000,
+        sampleRate: 48000,
+        format: 'wav',
+      });
+
+      // Rendered from 0..5s (240000 frames), sliced to [96000, 240000) -> exact 144000 frames!
+      expect(synth.created[0].length).toBe(240000);
+      const blob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)?.[0] as Blob;
+      const wav = await parseWavHeader(blob);
+      expect(wav.frames).toBe(144000);
+      // First sample at t=2.000s MUST be non-zero (carry-over sustain from the 0s chord!).
+      expect(wav.view.getInt16(44, true)).toBeGreaterThan(10000);
+      // Last sample at t=4.99998s is still part of the chord; no extra tail frames past 144000.
+      expect(wav.view.getInt16(44 + (144000 - 1) * 4, true)).toBeGreaterThan(10000);
+    });
+
+    it('renders equal-length stems preserving leading silence for direct DAW alignment', async () => {
+      const { evalScope, stack, s } = await import('@strudel/core');
+      await evalScope(import('@strudel/core'), import('@strudel/mini'));
+      const synth = installSynthesizingOfflineContext();
+      const { superdough } = await import('superdough');
+      vi.mocked(superdough).mockImplementation(async (_val: unknown, time: number, duration: number) => {
+        synth.recordEvent(time, duration, 0.5);
+      });
+
+      const CODE = `setcps(0.5)
+stack(
+  /* @layer RH */
+  s("piano"),
+  /* @layer LH */
+  s("piano").mask("<0 1>")
+)`;
+      const mix = stack(s('piano'), s('piano').mask('<0 1>'));
+      const instance = await service((begin, end) => mix.queryArc(begin, end));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: CODE });
+
+      await instance.exportAudio({
+        filename: '雨间翻页',
+        startMs: 0,
+        endMs: 4000,
+        sampleRate: 48000,
+        format: 'wav',
+        stems: [
+          { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+          { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+        ],
+      });
+
+      const { unzipSync } = await import('fflate');
+      const zipBlob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)?.[0] as Blob;
+      const files = unzipSync(new Uint8Array(await zipBlob.arrayBuffer()));
+      expect(Object.keys(files)).toEqual(['01_RH.wav', '02_LH.wav']);
+
+      const rhWav = await parseWavHeader(new Blob([files['01_RH.wav']]));
+      const lhWav = await parseWavHeader(new Blob([files['02_LH.wav']]));
+      // Both stems are exact equal length (4s * 48000 = 192000 frames).
+      expect(rhWav.frames).toBe(192000);
+      expect(lhWav.frames).toBe(192000);
+      // RH starts at 0s (non-zero at frame 0); LH enters at cycle 1 = 2s (leading silence at frame 0, non-zero at frame 96000!).
+      expect(rhWav.view.getInt16(44, true)).toBeGreaterThan(10000);
+      expect(lhWav.view.getInt16(44, true)).toBe(0);
+      expect(lhWav.view.getInt16(44 + 96000 * 4, true)).toBeGreaterThan(10000);
+    });
+
+    it('reuses a single offline render between clip preview and mix export for identical settings, and invalidates on change', async () => {
+      const synth = installSynthesizingOfflineContext();
+      const { superdough } = await import('superdough');
+      vi.mocked(superdough).mockImplementation(async (_val: unknown, time: number, duration: number) => {
+        synth.recordEvent(time, duration, 0.4);
+      });
+
+      const sourceStart = vi.fn();
+      const makePlaybackLiveCtx = () => ({
+        ...liveContext('running'),
+        currentTime: 0,
+        resume: vi.fn(async () => {}),
+        createBuffer: (channels: number, length: number, sampleRate: number) => {
+          const data = Array.from({ length: channels }, () => new Float32Array(length));
+          return { numberOfChannels: channels, length, sampleRate, getChannelData: (i: number) => data[i] };
+        },
+        createBufferSource: () => ({
+          buffer: null,
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: sourceStart,
+          stop: vi.fn(),
+        }),
+      });
+      current = makePlaybackLiveCtx();
+      // Ensure rebuilt live contexts also have createBuffer/createBufferSource.
+      const superdoughMod = await import('superdough');
+      const origSet = superdoughMod.setAudioContext;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(superdoughMod, 'getAudioContext').mockImplementation(() => (current ??= makePlaybackLiveCtx()) as any);
+      void origSet;
+
+      const instance = await service(() => [{
+        whole: { begin: 0 },
+        duration: 1,
+        hasOnset: () => true,
+        ensureObjectValue: () => {},
+        value: { s: 'piano' },
+      }]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: 'setcps(0.5)\ns("piano")' });
+
+      const preview = await instance.playRangePreview({
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+      });
+      expect(preview?.frameCount).toBe(96000);
+      expect(sourceStart).toHaveBeenCalledOnce();
+      expect(synth.created).toHaveLength(1);
+
+      // Export mix with the exact same range & sample rate -> MUST reuse cache (still 1 offline render total!).
+      await instance.exportAudio({
+        filename: 'shared-cache',
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+        format: 'wav',
+      });
+      expect(synth.created).toHaveLength(1);
+
+      // Change sampleRate to 44100 -> cache invalidated -> renders once more!
+      await instance.exportAudio({
+        filename: 'shared-cache-44k',
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 44100,
+        format: 'wav',
+      });
+      expect(synth.created).toHaveLength(2);
+    });
+
+    it('never auto-plays a late preview render after cancellation/range change and restores live AudioContext after cancel or failure', async () => {
+      let resolveRender!: (buffer: Awaited<ReturnType<OfflineContext['startRendering']>>) => void;
+      vi.spyOn(OfflineContext.prototype, 'startRendering').mockImplementationOnce(
+        () => new Promise((resolve) => { resolveRender = resolve; }),
+      );
+      const sourceStart = vi.fn();
+      const makePlaybackLiveCtx = () => ({
+        ...liveContext('running'),
+        currentTime: 0,
+        resume: vi.fn(async () => {}),
+        createBuffer: (channels: number, length: number, sampleRate: number) => {
+          const data = Array.from({ length: channels }, () => new Float32Array(length));
+          return { numberOfChannels: channels, length, sampleRate, getChannelData: (i: number) => data[i] };
+        },
+        createBufferSource: () => ({
+          buffer: null,
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: sourceStart,
+          stop: vi.fn(),
+        }),
+      });
+      current = makePlaybackLiveCtx();
+      const superdoughMod = await import('superdough');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      vi.spyOn(superdoughMod, 'getAudioContext').mockImplementation(() => (current ??= makePlaybackLiveCtx()) as any);
+
+      const instance = await service(() => []);
+      const controller = new AbortController();
+      const previewJob = instance.playRangePreview({
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+        signal: controller.signal,
+      });
+
+      await vi.waitFor(() => expect(resolveRender).toBeTypeOf('function'));
+      // User edits range or closes popover -> aborts in-flight preview.
+      controller.abort();
+      instance.stopRangePreview();
+      const result = await previewJob;
+      expect(result).toBeNull();
+      // Live context must be restored and running!
+      expect(current).not.toBeInstanceOf(OfflineContext);
+      expect(current?.state).toBe('running');
+
+      // Late render completes after cancel -> MUST NOT start playback!
+      resolveRender({ numberOfChannels: 2, sampleRate: 48000, getChannelData: () => new Float32Array(96000) });
+      await Promise.resolve();
+      expect(sourceStart).not.toHaveBeenCalled();
+
+      // Now verify failure recovery: offline render fails -> live context still recovers to running!
+      OfflineContext.failNextRender = true;
+      await expect(instance.playRangePreview({
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+      })).rejects.toThrow('render failed');
+      expect(current).not.toBeInstanceOf(OfflineContext);
+      expect(current?.state).toBe('running');
     });
   });
 });
