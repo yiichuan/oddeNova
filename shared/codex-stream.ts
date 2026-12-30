@@ -9,7 +9,6 @@ export const RUN_STATUS_PROBE_TIMEOUT_MS = 8_000;
 export const CODEX_TURN_TOTAL_BUDGET_MS = 17 * 60_000;
 export const CODEX_RUN_TOTAL_BUDGET_MS = 17 * 60_000;
 export const DETACHED_DRAIN_MAX_MS = 20 * 60_000;
-export const DETACHED_DRAIN_MAX_BYTES = 16 * 1024 * 1024;
 
 export const CODEX_STREAM_ROUTES = new Set([
   'router',

@@ -6,6 +6,7 @@ import { createTimeoutSignal } from '../../shared/codex-stream';
 import { InvalidRouterResponse } from '../agent/router';
 import type { LLMCaller } from '../agent/loop';
 import { isZh, t } from '../lib/i18n';
+import { redactTraceSecrets } from '../lib/agent-trace';
 import type { SystemNoticeKey } from '../lib/system-notice';
 import { CodexClientError, CodexStreamError, localError } from './codex-error';
 import { createUserAbortError, post, readEvents } from './codex-client';
@@ -134,8 +135,18 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
             }
             if (event.type === 'decision_failure') {
               hadProgress = true;
-              request.trace?.({ from: 'router', label: 'Codex Agent · decision 校验失败', failed: true, durationMs: event.data.durationMs,
-                data: { runId, sequence, ...event.data } });
+              request.trace?.({
+                from: 'router',
+                label: 'Codex Agent · decision 校验失败',
+                failed: true,
+                durationMs: event.data.durationMs,
+                data: {
+                  runId,
+                  sequence,
+                  ...event.data,
+                  raw: typeof event.data.raw === 'string' ? redactTraceSecrets(event.data.raw) : event.data.raw,
+                },
+              });
               continue;
             }
             if (event.type === 'error') {

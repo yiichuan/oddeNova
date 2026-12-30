@@ -3,6 +3,7 @@ import { bindReadDeadline } from '../../shared/codex-decision';
 import {
   CODEX_RUN_TOTAL_BUDGET_MS,
   RUN_STATUS_PROBE_TIMEOUT_MS,
+  awaitWithSignal,
   createTimeoutSignal,
 } from '../../shared/codex-stream';
 import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunState } from '../../shared/codex-run';
@@ -175,14 +176,49 @@ export async function runCodexConversation(request: ConversationRequest, researc
       stopped.set(ids.sessionId, { turn: ref.turnId, writer });
       if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
     }
-    cancelled ??= control({ action: 'cancel' }, 5000, runAccessToken).then(
-      () => {
-        trace?.({ from: 'client', label: '停止请求已送达服务端', data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: true } });
-      },
-      () => {
-        trace?.({ from: 'client', label: '本地已停止但未确认服务端取消', failed: true, data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: false } });
-      },
-    );
+    cancelled ??= (async () => {
+      const budget = createTimeoutSignal(5000);
+      try {
+        const response = await post('run-control', { ...ids, control: { action: 'cancel' } }, budget.signal, trace, {
+          traceId: tracker.traceId,
+          uiLanguage,
+          headerTimeoutMs: 5000,
+          ...(runAccessToken && { preferredToken: runAccessToken }),
+          onToken: rememberToken,
+        });
+        let confirmed = false;
+        if (response.status === 200) {
+          const parsed = await awaitWithSignal(
+            response.json().catch(() => null),
+            budget.signal,
+          ).catch(() => null) as { ok?: unknown } | null;
+          confirmed = Boolean(parsed && typeof parsed === 'object' && parsed.ok === true);
+        }
+        if (confirmed) {
+          trace?.({
+            from: 'client',
+            label: '停止请求已送达服务端',
+            data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: true, httpStatus: response.status },
+          });
+        } else {
+          trace?.({
+            from: 'client',
+            label: '本地已停止但未确认服务端取消',
+            failed: true,
+            data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: false, httpStatus: response.status },
+          });
+        }
+      } catch {
+        trace?.({
+          from: 'client',
+          label: '本地已停止但未确认服务端取消',
+          failed: true,
+          data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: false },
+        });
+      } finally {
+        budget.clear();
+      }
+    })();
     fetchAbort.abort();
     closed.abort();
   };

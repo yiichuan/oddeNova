@@ -7,6 +7,7 @@ import { cloudCodex } from '../lib/codex-mode';
 import { codexMaterials, playableAnswer } from './codex-materials';
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
 import { type HummingWaveformEvent, type CodexActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
+import { redactTraceSecrets } from '../lib/agent-trace';
 import type { ConversationRequest, ConversationResult } from './llm';
 import { isZh, t } from '../lib/i18n';
 import type { ChatMessage } from '../hooks/useChat';
@@ -14,7 +15,6 @@ import {
   CODEX_KEEPALIVE_MS_HEADER,
   CODEX_TRACE_ID_HEADER,
   CODEX_TURN_TOTAL_BUDGET_MS,
-  DETACHED_DRAIN_MAX_BYTES,
   DETACHED_DRAIN_MAX_MS,
   HEADER_TIMEOUT_MS,
   READER_CANCEL_TIMEOUT_MS,
@@ -96,13 +96,14 @@ function recordCodexEvent(trace: NonNullable<ConversationRequest['trace']>, even
     const executable = command?.match(/^[a-zA-Z0-9_./-]+/)?.[0].split('/').at(-1);
     const name = executable === 'nova' ? command?.match(/^nova(?: +[a-z-]+){0,2}/)?.[0] : executable;
     const status = stage === 'started' ? '开始' : failed ? '失败' : '完成';
+    const safeError = typeof error === 'string' ? redactTraceSecrets(error) : error;
     trace({ from: 'tool', label: status + ' · ' + (name || kind), failed, durationMs: durationMs ?? undefined,
-      data: { kind, stage, id, exitCode, error, files: event.files, command: name,
+      data: { kind, stage, id, exitCode, error: safeError, files: event.files, command: name,
         picker: event.picker, resultChars: event.resultChars, reused: event.reused, candidates: event.candidates, adopted: event.adopted } });
     return;
   }
   if (event.type === 'error') {
-    trace({ from: 'session', label: 'Codex Agent 服务失败', failed: true, data: { error: String(event.error).slice(0, 2000) } });
+    trace({ from: 'session', label: 'Codex Agent 服务失败', failed: true, data: { error: redactTraceSecrets(String(event.error)).slice(0, 2000) } });
     return;
   }
   if (event.type === 'candidate') {
@@ -280,8 +281,19 @@ export async function post(
     const error = await response.json().catch(() => null);
     if (route === 'turn' && 'rewind' in body && response.status === 400 && error?.error === '无效字段 revisionId')
       throw new LegacyTurn();
-    trace?.({ from: 'client', label: 'Codex Agent HTTP · ' + route, failed: true,
-      data: { status: response.status, code: typeof error?.code === 'string' ? error.code : undefined, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
+    const errorKind = resolveCodexErrorReason(error?.error, { status: response.status, code: error?.code });
+    // Strict whitelist: never pass raw HTTP response bodies, echoed headers,
+    // or free-form error strings into trace callbacks.
+    trace?.({
+      from: 'client',
+      label: 'Codex Agent HTTP · ' + route,
+      failed: true,
+      data: {
+        httpStatus: response.status,
+        errorKind,
+        closeReason: 'http_error',
+      },
+    });
     throw new CodexHttpError(response.status, error?.error, error?.code, options?.uiLanguage);
   }
   return response;
@@ -334,7 +346,6 @@ export interface ReadEventsOptions {
   readIdleTimeoutMs?: number;
   keepStreamOpenOnUncertain?: boolean;
   detachedDrainMaxMs?: number;
-  detachedDrainMaxBytes?: number;
   onReadIdle?: (probeSignal: AbortSignal) => Promise<'continue' | 'stop'>;
 }
 
@@ -358,19 +369,18 @@ function isAsciiWhitespaceOnly(bytes: Uint8Array): boolean {
 function detachReaderWithoutCancel(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null,
-  options?: { maxMs?: number; maxBytes?: number; cancelTimeoutMs?: number },
+  options?: { maxMs?: number; cancelTimeoutMs?: number },
 ) {
   // Keep the underlying HTTP connection open when exiting on an uncertain
   // outcome (e.g. probe timeout or total budget exhaustion) so we never send a
   // TCP FIN/RST that triggers a server-side disconnect abort. Passively drain
-  // and discard bytes (O(1) memory) until server EOF, bounded by a zombie-socket
-  // backstop strictly beyond the server/client max run lifetime (20m) and a
-  // runaway-byte cap (16 MiB).
+  // and immediately discard each chunk in O(1) memory until natural server EOF
+  // — NEVER cancel on byte volume during active server work. Only enforce a
+  // zombie-socket lifetime backstop strictly beyond the server/client max run
+  // lifetime (20m) so permanently stalled connections without EOF still free.
   const maxMs = options?.maxMs ?? DETACHED_DRAIN_MAX_MS;
-  const maxBytes = options?.maxBytes ?? DETACHED_DRAIN_MAX_BYTES;
   const cancelTimeoutMs = options?.cancelTimeoutMs ?? READER_CANCEL_TIMEOUT_MS;
   void (async () => {
-    let drainedBytes = 0;
     let closedByBackstop = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stopAndCancel = () => {
@@ -383,18 +393,11 @@ function detachReaderWithoutCancel(
       (timer as { unref?: () => void }).unref?.();
     }
     try {
-      let next = pendingRead ?? reader.read();
-      while (!closedByBackstop) {
-        const { done, value } = await next;
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          drainedBytes += value.byteLength;
-          if (drainedBytes > maxBytes) {
-            stopAndCancel();
-            break;
-          }
-        }
-        if (closedByBackstop) break;
+      let next: Promise<ReadableStreamReadResult<Uint8Array>> | null = pendingRead ?? reader.read();
+      while (!closedByBackstop && next) {
+        const { done } = await next;
+        next = null;
+        if (done || closedByBackstop) break;
         next = reader.read();
       }
     } catch {
@@ -697,7 +700,6 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
     if (detachStream && !reachedEof && !options?.userSignal?.aborted) {
       detachReaderWithoutCancel(reader, pendingRead, {
         maxMs: options?.detachedDrainMaxMs,
-        maxBytes: options?.detachedDrainMaxBytes,
         cancelTimeoutMs: options?.cancelTimeoutMs,
       });
     } else if (reachedEof) {

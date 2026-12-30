@@ -12,11 +12,15 @@ export type AgentTraceSink = (event: {
 }) => void;
 export type TimedTraceEvent = Parameters<AgentTraceSink>[0] & { elapsedMs: number };
 
-export function traceError(error: unknown) {
-  const message = getErrorMessage(error)
+export function redactTraceSecrets(text: string): string {
+  return text
     .replace(/\bBearer\s+[A-Za-z0-9_.~+/-]+/gi, 'Bearer [redacted]')
+    .replace(/\bAuthorization\s*:\s*[^\s,;]+/gi, 'Authorization: [redacted]')
     .replace(/\bsk-[A-Za-z0-9_*-]{8,}/g, '[redacted]');
-  return { message, status: getErrorStatus(error) };
+}
+
+export function traceError(error: unknown) {
+  return { message: redactTraceSecrets(getErrorMessage(error)), status: getErrorStatus(error) };
 }
 
 /** Readable reasoning of a model reply: DeepSeek-style text or Anthropic thinking text, never signatures. */

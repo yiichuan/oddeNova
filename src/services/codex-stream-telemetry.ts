@@ -15,6 +15,8 @@ export type CodexStreamTelemetryListener = (telemetry: ClientStreamTelemetry) =>
 
 const listeners = new Set<CodexStreamTelemetryListener>();
 const activeTurnTrackers = new Map<string, ClientStreamTracker[]>();
+const composerInteractiveWaiters = new Set<() => void>();
+const UI_INTERACTIVE_WAIT_MAX_MS = 2_000;
 
 export function subscribeCodexStreamTelemetry(listener: CodexStreamTelemetryListener): () => void {
   listeners.add(listener);
@@ -23,13 +25,47 @@ export function subscribeCodexStreamTelemetry(listener: CodexStreamTelemetryList
   };
 }
 
+function queryComposerTextareas(): HTMLTextAreaElement[] {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return [];
+  return Array.from(document.querySelectorAll<HTMLTextAreaElement>('[data-chat-input-textarea]'));
+}
+
+function isComposerInteractiveInDom(): boolean {
+  const textareas = queryComposerTextareas();
+  if (textareas.length === 0) return true;
+  return textareas.every(el => !el.disabled);
+}
+
+/**
+ * Called by ChatInput's post-commit effect once `!inputDisabled && !isLoading`
+ * has committed to the DOM, waking any pending UI telemetry settlement waiters.
+ */
+export function notifyComposerInteractive(): void {
+  for (const notify of Array.from(composerInteractiveWaiters)) {
+    try {
+      notify();
+    } catch {
+      // Never interfere with React effects.
+    }
+  }
+}
+
 /**
  * Registers an active UI turn scope (called from useAgentRunner) so stream
  * trackers created during this turn receive the real UI settlement timestamps
- * (`uiStateSettledAtMs` after `endLoading` and `uiFinishedAtMs` after paint).
+ * (`uiStateSettledAtMs` after `endLoading` and `uiFinishedAtMs` after the
+ * composer DOM actually recovers interactivity).
  */
 export function beginTurnUiTelemetry(turnId: string): void {
   activeTurnTrackers.set(turnId, []);
+}
+
+export function markTurnUiStateSettled(turnId: string): void {
+  const trackers = activeTurnTrackers.get(turnId);
+  if (!trackers) return;
+  for (const tracker of trackers) {
+    tracker.markUiStateSettled();
+  }
 }
 
 export function finishTurnUiTelemetry(turnId: string): void {
@@ -44,16 +80,92 @@ export function finishTurnUiTelemetry(turnId: string): void {
       tracker.finishUi();
     }
   };
-  // Defer `uiFinishedAtMs` until after the next animation frame + macrotask in
-  // browser environments so React DOM updates (removing the Stop button and
-  // re-enabling input) have committed before stamping render completion.
-  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-    window.requestAnimationFrame(() => {
-      setTimeout(emitUiFinished, 0);
-    });
-  } else {
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
     emitUiFinished();
+    return;
   }
+
+  // Ensure `uiFinishedAtMs` is stamped strictly AFTER React commits both
+  // `endLoading` and `withSubmission` (`sendBusy = false`) so the actual DOM
+  // composer textarea has `disabled === false` before emitting UI completion.
+  let settled = false;
+  let scheduledEmit = false;
+  let observers: MutationObserver[] = [];
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cleanup = () => {
+    composerInteractiveWaiters.delete(onPotentialInteractive);
+    for (const obs of observers) {
+      try {
+        obs.disconnect();
+      } catch {
+        // Ignore observer teardown errors.
+      }
+    }
+    observers = [];
+    if (fallbackTimer !== undefined) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = undefined;
+    }
+  };
+
+  const finalize = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    emitUiFinished();
+  };
+
+  const scheduleFinalizeAfterMutation = () => {
+    if (settled || scheduledEmit) return;
+    scheduledEmit = true;
+    cleanup();
+    // Run in a fresh macrotask strictly after DOM mutation & MutationObserver microtasks.
+    setTimeout(finalize, 0);
+  };
+
+  const attachObserversIfStillDisabled = () => {
+    if (settled || scheduledEmit) return;
+    if (isComposerInteractiveInDom()) {
+      scheduleFinalizeAfterMutation();
+      return;
+    }
+    if (observers.length === 0 && typeof MutationObserver === 'function') {
+      const disabledInputs = queryComposerTextareas().filter(el => el.disabled);
+      for (const el of disabledInputs) {
+        const obs = new MutationObserver(() => {
+          if (isComposerInteractiveInDom()) {
+            scheduleFinalizeAfterMutation();
+          }
+        });
+        obs.observe(el, { attributes: true, attributeFilter: ['disabled'] });
+        observers.push(obs);
+      }
+    }
+  };
+
+  const onPotentialInteractive = () => {
+    if (settled || scheduledEmit) return;
+    if (isComposerInteractiveInDom()) {
+      scheduleFinalizeAfterMutation();
+    }
+  };
+
+  composerInteractiveWaiters.add(onPotentialInteractive);
+  fallbackTimer = setTimeout(finalize, UI_INTERACTIVE_WAIT_MAX_MS);
+  (fallbackTimer as { unref?: () => void }).unref?.();
+
+  window.requestAnimationFrame(() => {
+    if (settled || scheduledEmit) return;
+    setTimeout(() => {
+      if (settled || scheduledEmit) return;
+      if (isComposerInteractiveInDom()) {
+        finalize();
+      } else {
+        attachObserversIfStillDisabled();
+      }
+    }, 0);
+  });
 }
 
 export function publishClientStreamTelemetry(

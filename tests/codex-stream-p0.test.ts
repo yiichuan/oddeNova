@@ -714,4 +714,159 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       unsubscribe();
     }
   });
+
+  it('never leaks raw HTTP 500 error bodies, echoed Bearer/Authorization tokens, or prompts into trace callbacks', async () => {
+    const traces: unknown[] = [];
+    const secretToken = 'sk-secret-token-999';
+    const secretPrompt = 'SECRET_USER_PROMPT_BODY';
+    const secretCode = 'Bearer leaked-code-value';
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(
+      {
+        error: `Upstream failed: Authorization: Bearer ${secretToken} prompt=${secretPrompt}`,
+        code: secretCode,
+      },
+      { status: 500 },
+    )));
+
+    const req = {
+      ref: { sessionId: 'song-trace', messageId: 'msg-trace', turnId: 'turn-trace' },
+      ownerKey: 'user:alice',
+      text: secretPrompt,
+      uiLanguage: 'zh' as const,
+      current: { code: '' },
+      signal: new AbortController().signal,
+      trace: (event: unknown) => traces.push(event),
+    };
+    const router = createCodexRouter(req);
+
+    await expect(
+      router('decision').chatWithTools([{ role: 'system', content: 'sys' }], []),
+    ).rejects.toThrow();
+
+    const httpTrace = traces.find(
+      t => typeof t === 'object' && t !== null && (t as { label?: string }).label === 'Codex Agent HTTP · router',
+    ) as { failed?: boolean; data?: Record<string, unknown> } | undefined;
+    expect(httpTrace).toMatchObject({
+      failed: true,
+      data: {
+        httpStatus: 500,
+        errorKind: 'turn_failed',
+        closeReason: 'http_error',
+      },
+    });
+    expect(httpTrace?.data).not.toHaveProperty('error');
+    expect(httpTrace?.data).not.toHaveProperty('code');
+
+    const serialized = JSON.stringify(traces);
+    expect(serialized).not.toContain(secretToken);
+    expect(serialized).not.toContain(secretPrompt);
+    expect(serialized).not.toContain(secretCode);
+    expect(serialized).not.toContain('Bearer');
+    expect(serialized).not.toContain('Authorization');
+  });
+
+  it('defers uiFinishedAtMs strictly until composer DOM textarea recovers disabled === false', async () => {
+    const events: Array<{ event: ClientStreamTelemetry; disabledAtEmit: boolean; emittedAtMs: number }> = [];
+    const fakeTextarea = { disabled: true };
+    const observerCallbacks: Array<() => void> = [];
+    let disconnected = false;
+
+    class MockMutationObserver {
+      private readonly cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+      }
+      observe() {
+        observerCallbacks.push(this.cb);
+      }
+      disconnect() {
+        disconnected = true;
+      }
+    }
+
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 5),
+    });
+    vi.stubGlobal('document', {
+      querySelectorAll: (selector: string) => (selector === '[data-chat-input-textarea]' ? [fakeTextarea] : []),
+    });
+    vi.stubGlobal('MutationObserver', MockMutationObserver);
+
+    const unsubscribe = subscribeCodexStreamTelemetry(e => {
+      events.push({ event: e, disabledAtEmit: fakeTextarea.disabled, emittedAtMs: performance.now() });
+    });
+
+    let currentController: AbortController | null = null;
+    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([
+      JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '等待输入恢复后打点' }) }) + '\n',
+    ])));
+
+    const deps: AgentTurnDeps = {
+      codex: true,
+      router: {
+        run: async request => {
+          const decision = await request.nativeRouter!('decision').chatWithTools(
+            [{ role: 'system', content: 'sys' }], [],
+          );
+          return { kind: 'reply', route: 'reply', text: decision.content ?? '' };
+        },
+        snapshot: () => ({ id: 'S1', title: 'Song', code: '', createdAt: 0, updatedAt: 0, messages: [] }),
+        commit: vi.fn(async () => 'rev-1'),
+        updateReceipt: vi.fn(),
+        flushLocalWrites: vi.fn(async () => {}),
+        getLiveEditorCode: () => '',
+        setEditorCode: vi.fn(),
+      },
+      makeProgressHandler: () => vi.fn(),
+      play: vi.fn(async () => true),
+      engineStatus: () => 'ready',
+      getCurrentId: () => 'S1',
+      isCurrentSession: () => true,
+      snapshotHistory: () => [],
+      acceptTurn: vi.fn(async () => ({ id: 'u1', isFirstUserMessage: false, isFirstMessageRetry: false })),
+      finalizeLastAssistantMessage: vi.fn(),
+      checkpointSession: vi.fn(async () => {}),
+      beginLoading: () => {
+        currentController = new AbortController();
+        return currentController;
+      },
+      endLoading: vi.fn(),
+      isCurrentController: (_id, c) => c === currentController,
+      resetSuggestions: vi.fn(),
+      setCommitSuggestions: vi.fn(),
+      getModelConfig: () => ({ provider: 'codex', model: 'codex' }),
+      trackAgentTurnStarted: vi.fn(),
+      trackAgentTurnFinished: vi.fn(),
+    };
+
+    try {
+      const outcome = await runAgentTurn(
+        { text: 'hello', entryPoint: 'text', includeHistory: false },
+        deps,
+      );
+      expect(outcome).toBe('sent');
+
+      // Wait past initial rAF + setTimeout(0) while sendBusy still holds textarea.disabled === true:
+      // UI telemetry MUST NOT fire prematurely while the input is still disabled!
+      await new Promise(resolve => setTimeout(resolve, 35));
+      expect(events.map(e => e.event.telemetryStage)).toEqual(['service']);
+      expect(observerCallbacks.length).toBeGreaterThanOrEqual(1);
+
+      // Now simulate sendBusy clearing and React committing textarea.disabled = false
+      const recoveredAtMs = performance.now();
+      fakeTextarea.disabled = false;
+      for (const cb of observerCallbacks) cb();
+
+      await vi.waitFor(() => expect(events).toHaveLength(2));
+      expect(disconnected).toBe(true);
+      expect(events[1].event.telemetryStage).toBe('ui');
+      expect(events[1].disabledAtEmit).toBe(false);
+      expect(events[1].emittedAtMs).toBeGreaterThanOrEqual(recoveredAtMs);
+      expect(events[1].event.uiFinishedAtMs).toBeGreaterThanOrEqual(events[1].event.uiStateSettledAtMs!);
+      expect(events[1].event.uiStateSettledAtMs).toBeGreaterThanOrEqual(events[1].event.serviceFinishedAtMs!);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

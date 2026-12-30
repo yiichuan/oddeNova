@@ -15,6 +15,7 @@ import { ChevronUp, Globe, LoaderCircle, MessageCircleMore, Mic, MicVocal, Music
 import { ArrowUpIcon, StopIcon } from '../icons';
 import { ImagePlus } from 'lucide-react';
 import { isWebSearchEnabled, setWebSearchEnabled, subscribeToWebSearchPreference } from '../../lib/web-search-preference';
+import { notifyComposerInteractive } from '../../services/codex-stream-telemetry';
 import HummingAudioPlayer from './HummingAudioPlayer';
 import RecordingDots from './RecordingDots';
 import ControlHoverButton from '../studio/ControlHoverButton';
@@ -810,6 +811,11 @@ export default function ChatInput({
 
   const inputDisabled = (sendBusy || isLoading || moodPending || Boolean(humming?.isSubmitting))
     && replayValue === undefined;
+  useEffect(() => {
+    if (!inputDisabled && !isLoading) {
+      notifyComposerInteractive();
+    }
+  }, [inputDisabled, isLoading]);
   const recordingAvailable = !isVideoMode && !presetLock && replayValue === undefined;
   const voiceEnabled = recordingAvailable && voiceSpeech.supported;
   const startVoiceInput = () => {

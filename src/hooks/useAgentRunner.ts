@@ -37,7 +37,7 @@ import { summarizeHummingTake } from '../lib/humming-context';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
 import { isAbortError, classifyAgentResponseError, TurnSubmissionError } from '../lib/errors';
-import { beginTurnUiTelemetry, finishTurnUiTelemetry } from '../services/codex-stream-telemetry';
+import { beginTurnUiTelemetry, finishTurnUiTelemetry, markTurnUiStateSettled } from '../services/codex-stream-telemetry';
 import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
 import { isTranscribedHumming, type HummingAttachment } from '../types/humming';
 import type { Submission } from '../lib/turn-storage';
@@ -873,14 +873,18 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     // updater queued after every message this turn wrote, whenever it runs.
     const shouldCheckpoint = ownsTurn();
     deps.endLoading(sessionId, controller);
-    if (deps.codex) finishTurnUiTelemetry(turnId);
-    if (shouldCheckpoint) {
-      // The Codex workspace has already settled. Release the composer and
-      // cross-tab turn lock after local persistence, even on a slow cloud save.
-      const checkpoint = deps.checkpointSession(sessionId);
-      if (deps.codex) void checkpoint.catch(() => {});
-      else await checkpoint;
-      if (ref) await router.flushLocalWrites(sessionId);
+    if (deps.codex) markTurnUiStateSettled(turnId);
+    try {
+      if (shouldCheckpoint) {
+        // The Codex workspace has already settled. Release the composer and
+        // cross-tab turn lock after local persistence, even on a slow cloud save.
+        const checkpoint = deps.checkpointSession(sessionId);
+        if (deps.codex) void checkpoint.catch(() => {});
+        else await checkpoint;
+        if (ref) await router.flushLocalWrites(sessionId);
+      }
+    } finally {
+      if (deps.codex) finishTurnUiTelemetry(turnId);
     }
   }
   if (outcome === 'aborted') return 'cancelled';

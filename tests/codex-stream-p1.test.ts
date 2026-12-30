@@ -1280,10 +1280,10 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
       },
     );
 
-    it('detached background drain releases reader lock on late EOF and enforces 20m zombie-socket backstop without aborting server early', async () => {
+    it('detached background drain drains 20+ MiB in O(1) without cancelling active stream, releases lock on late EOF, and enforces 20m zombie-socket backstop', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
 
-      // 1) Late EOF at 1135s (before 20m backstop): releases lock cleanly without cancelling early
+      // 1) 20 × 1 MiB late chunks + late EOF at 1135s: NEVER calls reader.cancel(), releases lock on EOF
       const streamEof = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
       let runSignalEof: AbortSignal | undefined;
       vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -1299,19 +1299,31 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
       await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
       await pEof;
       expect(errEof).toMatchObject({ systemNotice: 'codexResultUnconfirmed' });
+      for (let i = 0; i < 20; i++) {
+        streamEof.pushBytes(new Uint8Array(1024 * 1024));
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(streamEof.cancelled).toBe(false);
+      expect(runSignalEof?.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(1_100_000);
       expect(streamEof.response.body!.locked).toBe(true);
+      expect(streamEof.cancelled).toBe(false);
       expect(runSignalEof?.aborted).toBe(false);
       streamEof.push(makeRunFrame(1, { type: 'candidate', token: 'late', changed: true, code: 'late' }));
       streamEof.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(streamEof.response.body!.locked).toBe(false);
+      expect(streamEof.cancelled).toBe(false);
       expect(runSignalEof?.aborted).toBe(false);
 
       // 2) Zombie stream that NEVER sends EOF -> backstop cancels and releases lock at DETACHED_DRAIN_MAX_MS (20m)
       const streamZombie = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
-      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-        if (url.endsWith('/run')) return streamZombie.response;
+      let runSignalZombie: AbortSignal | undefined;
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/run')) {
+          runSignalZombie = init?.signal ?? undefined;
+          return streamZombie.response;
+        }
         return Response.json({});
       }));
       const pZombie = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
@@ -1319,10 +1331,217 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
       await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
       await pZombie;
       expect(streamZombie.response.body!.locked).toBe(true);
-      await vi.advanceTimersByTimeAsync(DETACHED_DRAIN_MAX_MS);
+      await vi.advanceTimersByTimeAsync(DETACHED_DRAIN_MAX_MS - 1);
+      expect(streamZombie.response.body!.locked).toBe(true);
+      expect(streamZombie.cancelled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       await vi.advanceTimersByTimeAsync(0);
       expect(streamZombie.cancelled).toBe(true);
       expect(streamZombie.response.body!.locked).toBe(false);
+      expect(runSignalZombie?.aborted).toBe(false);
     });
+
+    it('real local HTTP: 17x1 MiB late frames after 35s unknown probe NEVER trigger reader.cancel() or server disconnect abort', async () => {
+      const realFetch = globalThis.fetch;
+      const gate = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let serverSignal: AbortSignal | undefined;
+      let disconnectAborted = false;
+      let controlCalls = 0;
+      let runBody: ReadableStream<Uint8Array> | null = null;
+      let fetchSignal: AbortSignal | undefined;
+
+      const fakeService = {
+        run: async (
+          input: { sessionId: string; messageId: string; webTurnId: string },
+          _admin: string,
+          emit: (frame: RunFrame) => void,
+          signal: AbortSignal,
+        ) => {
+          serverSignal = signal;
+          signal.addEventListener('abort', () => {
+            disconnectAborted = true;
+          });
+          await gate.promise;
+          const payload = 'x'.repeat(1024 * 1024);
+          for (let i = 1; i <= 17; i++) {
+            emit({
+              webTurnId: input.webTurnId,
+              messageId: input.messageId,
+              sessionId: input.sessionId,
+              seq: i,
+              event: { type: 'progress', event: { kind: 'code_draft', code: payload } },
+            });
+          }
+          await release.promise;
+        },
+        runStatus: async () => undefined,
+        control: async () => {
+          controlCalls++;
+          return {};
+        },
+      } as unknown as MusicService;
+
+      // 60s server keepalive so client 35s read-idle probe fires over real local HTTP.
+      const api = await listen(fakeService, 0, undefined, async () => true, undefined, 210_000, 60_000);
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const path = url.split('/').pop()!;
+        const res = await realFetch(`${api.url}/${path}`, {
+          ...init,
+          headers: {
+            ...(init?.headers as Record<string, string> | undefined),
+            Authorization: `Bearer ${api.token}`,
+            'x-nova-admin': 'alice',
+          },
+        });
+        if (path === 'run') {
+          runBody = res.body;
+          fetchSignal = init?.signal ?? undefined;
+        }
+        return res;
+      }));
+
+      try {
+        const err = await runCodexConversation(
+          makeRunRequest(new AbortController().signal),
+          fakeResearch,
+          base,
+          () => true,
+          () => true,
+        ).catch(e => e);
+
+        expect(err).toMatchObject({
+          systemNotice: 'codexResultUnconfirmed',
+          message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+        });
+        expect(serverSignal?.aborted).toBe(false);
+        expect(disconnectAborted).toBe(false);
+
+        // Emit 17 × 1 MiB (> 17 MiB) late frames while server work is still active!
+        gate.resolve();
+        await new Promise(resolve => setTimeout(resolve, 1_400));
+
+        expect(serverSignal?.aborted).toBe(false);
+        expect(disconnectAborted).toBe(false);
+        expect(controlCalls).toBe(0);
+        expect(fetchSignal?.aborted).toBe(false);
+
+        // Server finishes naturally -> EOF releases reader lock cleanly.
+        release.resolve();
+        await vi.waitFor(() => expect(runBody?.locked).toBe(false), { timeout: 3_000 });
+        expect(serverSignal?.aborted).toBe(false);
+        expect(disconnectAborted).toBe(false);
+        expect(controlCalls).toBe(0);
+      } finally {
+        gate.resolve();
+        release.resolve();
+        await api.close();
+      }
+    }, 46_000);
+
+    it.each([
+      'success',
+      'deny',
+      'empty',
+      'noContent',
+      'badBody',
+      '401',
+      'twice',
+      'offline',
+      '500',
+      'echo',
+      '4999',
+      '5000',
+      '5001',
+      'timeout',
+    ] as const)(
+      'run-control cancel confirmation (%s): enforces HTTP 200 + ok:true protocol, JWT TTL boundary, and zero trace leak',
+      async mode => {
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+        const token = 'qa-private-marker';
+        const syntheticJwt = (expSec: number) =>
+          `stub.${Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url')}.stub`;
+        const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+        const ctrl = new AbortController();
+        const events: Array<[number, 'cached' | 'fresh']> = [];
+        const traces: Array<{ data?: Record<string, unknown> }> = [];
+        const ttl = Number(mode) > 4000 ? Number(mode) : 0;
+        vi.spyOn(Date, 'now').mockReturnValue(2_000_000 - (ttl || 6_000));
+        const cached = ttl ? syntheticJwt(2_000) : token;
+        const auth = vi.mocked(getAccessToken).mockReset().mockResolvedValueOnce(cached).mockResolvedValue('fresh-marker');
+
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith('/run')) return stream.response;
+          const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization;
+          events.push([Math.round(performance.now()), authHeader === `Bearer ${cached}` ? 'cached' : 'fresh']);
+          if (mode === 'offline') throw new Error('offline');
+          if (mode === 'timeout') {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+            });
+          }
+          if (mode === 'deny') return Response.json({ ok: false, cancelled: false });
+          if (mode === 'empty') return Response.json({});
+          if (mode === 'noContent') return new Response(null, { status: 204 });
+          if (mode === 'badBody') return new Response('not json');
+          if (mode === 'twice' || (mode === '401' && events.length === 1)) {
+            return Response.json({ error: 'denied' }, { status: 401 });
+          }
+          if (mode === 'echo' || mode === '500') {
+            return Response.json({ error: mode === 'echo' ? `Bearer ${token}` : 'down' }, { status: 500 });
+          }
+          return Response.json({ ok: true });
+        }));
+
+        const request = makeRunRequest(ctrl.signal);
+        request.trace = e => traces.push(e as { data?: Record<string, unknown> });
+        const promise = runCodexConversation(request, fakeResearch, base, () => true, () => true).catch(e => (e as Error).name);
+        await vi.advanceTimersByTimeAsync(0);
+        ctrl.abort(new DOMException('User stopped', 'AbortError'));
+        await vi.advanceTimersByTimeAsync(5_001);
+        const end = await promise;
+
+        const flags = traces
+          .filter(t => t.data?.localStopped === true)
+          .map(t => [t.data!.localStopped, t.data!.serverCancelConfirmed]);
+        const serializedTraces = JSON.stringify(traces);
+
+        expect(end).toBe('AbortError');
+        expect(serializedTraces).not.toContain(cached);
+        expect(serializedTraces).not.toContain('Bearer');
+        expect(flags).toEqual([[true, ['success', '401', '4999', '5000', '5001'].includes(mode)]]);
+        expect(events).toHaveLength(['401', 'twice'].includes(mode) ? 2 : 1);
+        if (ttl) {
+          expect(events[0][1]).toBe(ttl > 5_000 ? 'cached' : 'fresh');
+          expect(auth).toHaveBeenCalledTimes(ttl > 5_000 ? 1 : 2);
+        }
+      },
+    );
+
+    it.each(['retry', 'reject'] as const)(
+      'cloudPost preferredToken 401 fallback refreshes once (%s)',
+      async mode => {
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+        const cached = 'qa-private-marker';
+        const auth = vi.mocked(getAccessToken).mockReset().mockResolvedValue('fresh-marker');
+        const calls: Array<'cached' | 'fresh'> = [];
+
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+          const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization;
+          calls.push(authHeader === `Bearer ${cached}` ? 'cached' : 'fresh');
+          return Response.json({}, { status: calls.length === 1 || mode === 'reject' ? 401 : 200 });
+        }));
+
+        const res = await cloudPost(
+          'run-control',
+          { sessionId: '["user:alice","s"]' },
+          new AbortController().signal,
+          { preferredToken: cached },
+        );
+        expect(res.status).toBe(mode === 'retry' ? 200 : 401);
+        expect(calls).toEqual(['cached', 'fresh']);
+        expect(auth).toHaveBeenCalledOnce();
+      },
+    );
   });
 });
