@@ -71,7 +71,6 @@ Your ideas and your choices are what the work is made of
 - **Composition in stages** — The Agent never drops a finished track on you at once; it builds the layers up from simple to complex, the way writing music actually goes
 - **Visible thinking** — The reasoning stays on screen, so you can see at a glance how the Agent structures a section in code
 - **Arrangement suggestions** — Next-step suggestions offered automatically from the current context
-- **Built-in official AI service** — Both the website ([www.oddenova.com](https://www.oddenova.com)) and the regular app use the official AI service out of the box, with no personal API key required on first launch; switching providers and using a personal API key are only available in the local developer tool `/local-tools/agent-workflow`
 
 **Session & History**
 
@@ -90,15 +89,13 @@ Your ideas and your choices are what the work is made of
 
 ## Local Quick Start
 
-> If you just want to start creating music, visit [www.oddenova.com](https://www.oddenova.com) to use the official AI service directly — no local setup or personal API key is required on first launch.
+> If you just want to try it out, visit [www.oddenova.com](https://www.oddenova.com) to start creating right away — no local setup or personal API key required.
 
 ### Requirements
 
-- Node.js `^20.19.0` or `>=22.12.0` (per Vite 8's `engines.node` requirement in `package-lock.json`)
+- Node.js `^20.19.0` or `>=22.12.0`
 
-### 1. Start the Local Page & Code Editor Only (No Env Vars Required)
-
-If you only want to run the local frontend page and write or play Strudel code directly, no environment variables or personal API key are needed:
+### Installation & Running
 
 ```bash
 git clone https://github.com/yiichuan/oddeNova.git
@@ -107,21 +104,9 @@ npm install
 npm run dev
 ```
 
-After startup, open the local URL printed in your terminal (defaults to `http://localhost:5173`, or the next available port if `5173` is in use).
+After startup, open the local URL printed in your terminal (defaults to `http://localhost:5173`) to write and play Strudel code directly.
 
-### 2. Enable Real AI Conversation & Generation Locally
-
-The regular app (`/`) is fixed to the same-origin official proxy at `/api/official/v1/chat/completions` and does not include a Settings provider switcher or a first-launch personal API key modal.
-
-- **Option A: Enable real AI in the regular app (recommended, with `npm run dev`)**
-  The dev middleware in `vite.config.ts` mounts `api/official/v1/chat/completions.ts` directly and automatically loads `.env.local` in the project root (or your current shell environment). Add the minimum required server-side environment variable in `.env.local` and restart `npm run dev`:
-  - `OFFICIAL_API_KEY` (**minimum required**): Server-side DeepSeek API key used by the official proxy for default text chat and generation.
-  - `AI_GATEWAY_API_KEY` (**optional**): Only needed if you route roles to Vercel AI Gateway via `OFFICIAL_<ROLE>_MODEL=gateway:<model>` (on Vercel, `VERCEL_OIDC_TOKEN` is used when this variable is unset).
-
-  > Note: Do **not** prefix server-side keys with `VITE_`, and never commit `.env.local` containing real keys to Git.
-
-- **Option B: Switch custom providers for local development only (`/local-tools/agent-workflow`)**
-  While running `npm run dev`, open `/local-tools/agent-workflow` on the local loopback address printed in your terminal (default `http://localhost:5173/local-tools/agent-workflow`) to switch providers (Official / DeepSeek / Kimi / OpenAI / Anthropic (Claude) / GLM) and enter a personal API key (stored only in your browser's `localStorage`). This tool is restricted to local development on loopback hosts (`localhost`, `127.0.0.1`, or `[::1]`) and is not exposed on the website or in the regular app.
+To enable AI conversation and generation locally, set `OFFICIAL_API_KEY` in `.env.local` at the project root and restart `npm run dev` (never commit your key).
 
 ### Available Scripts
 
@@ -175,7 +160,7 @@ The Agent manages the complete Strudel code directly via `setCode`. Each convers
 | Styling | Tailwind CSS v4 |
 | Code editor | CodeMirror 6 |
 | Audio engine | [Strudel](https://strudel.cc/) + superdough (WebAudio API) |
-| AI models | Regular app is fixed to the official model service (`/api/official/v1`); local developer tool `/local-tools/agent-workflow` supports switching DeepSeek / Kimi / OpenAI / Anthropic (Claude) / GLM |
+| AI models | Built-in official AI service |
 | Data persistence | IndexedDB (session storage) |
 | Testing | Vitest |
 | Deployment | Vercel (with Serverless Functions) |
@@ -208,7 +193,7 @@ The Agent manages the complete Strudel code directly via `setCode`. Each convers
 │               │  (WebAudio API) │                   │
 │               └─────────────────┘                   │
 │                                                     │
-│  ── Official LLM API (/api/official/v1) ────────── │
+│  ── Official AI API ────────────────────────────── │
 │  ── IndexedDB (session + undo history) ─────────── │
 └─────────────────────────────────────────────────────┘
 ```
