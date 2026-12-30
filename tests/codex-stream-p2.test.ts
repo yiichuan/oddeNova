@@ -2900,4 +2900,104 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
     expect(storage.getItem('oddenova:codex-run-stopping:' + sessionId)).toBeNull();
     expect(storage.getItem('oddenova:codex-run-stopping-watch:' + sessionId)).toBeNull();
   });
+
+  it('QA-F1-malformed-status-envelope: malformed or error HTTP 200 /run-status envelopes never prematurely unlock while explicit legacy null/terminal and new slotReleased:true unlock cleanly', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    vi.resetModules();
+    const recMod = await import('../src/services/codex-run-recovery');
+    const lockMod = await import('../src/lib/session-turn-lock');
+    const ids = { sessionId, messageId: 'm-env', webTurnId: 't-env' };
+    const sessionObj: Session = { id: songId, code: '', messages: [], title: 'Env', createdAt: 1, updatedAt: 1 };
+    const trySend = () => lockMod.withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent', null)
+      .catch(e => (e as TurnSubmissionError).code);
+
+    // 1) All malformed / error / non-terminal / contradictory HTTP 200 payloads MUST keep guard held (return false)
+    const rejectPayloads: unknown[] = [
+      { error: 'upstream_error' },
+      { ok: false },
+      {},
+      [],
+      null,
+      { state: {} },
+      { state: { phase: 'running' } },
+      { state: { phase: 'unknown' } },
+      { active: true, slotReleased: true },
+      { active: false, slotReleased: false },
+      { active: true, slotReleased: false, state: { phase: 'interrupted' } },
+    ];
+    for (const payload of rejectPayloads) {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(payload)));
+      const handle = recMod.beginSessionStoppingHandle(sessionId);
+      handle.handoffToReleaseWatch({ ids });
+      expect(await recMod.verifyPendingStopReleaseBeforeSend(sessionId)).toBe(false);
+      expect(await trySend()).toBe('run_in_progress');
+      expect(recMod.isSessionStopping(sessionId)).toBe(true);
+      handle.release();
+    }
+
+    // 2) Valid release confirmations (legacy { state: null }, legacy terminal phases, new active:false/slotReleased:true) MUST unlock cleanly
+    const acceptPayloads: unknown[] = [
+      { state: null },
+      { state: { phase: 'interrupted' } },
+      { state: { phase: 'finished', final: 'ok' } },
+      { state: { phase: 'failed' } },
+      { state: { phase: 'cancelled' } },
+      { state: { phase: 'interrupted' }, active: false, slotReleased: true },
+    ];
+    for (const payload of acceptPayloads) {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(payload)));
+      const handle = recMod.beginSessionStoppingHandle(sessionId);
+      handle.handoffToReleaseWatch({ ids });
+      expect(await trySend()).toBe('sent');
+      expect(recMod.isSessionStopping(sessionId)).toBe(false);
+      handle.release();
+    }
+  });
+
+  it('QA-F1-heartbeat-no-resurrect: after another tab verifies release and clears stopping lease at 4900ms, original owner 5000ms heartbeat never resurrects lease across 5000ms/5500ms/6000ms', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const sharedStorage = makeMemoryStorage();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    vi.resetModules();
+    const tabA = await import('../src/services/codex-run-recovery');
+    vi.resetModules();
+    const tabB = await import('../src/services/codex-run-recovery');
+    const lockB = await import('../src/lib/session-turn-lock');
+    expect(tabA).not.toBe(tabB);
+
+    const ids = { sessionId, messageId: 'm-hb', webTurnId: 't-hb' };
+    const sessionObj: Session = { id: songId, code: '', messages: [], title: 'HB', createdAt: 1, updatedAt: 1 };
+    const sendFromB = () => lockB.withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent', null)
+      .catch(e => (e as TurnSubmissionError).code);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      active: performance.now() < 4_900,
+      slotReleased: performance.now() >= 4_900,
+    })));
+
+    const handleA = tabA.beginSessionStoppingHandle(sessionId);
+    handleA.handoffToReleaseWatch({ ids });
+
+    // Before 4900ms: slot still active -> blocked
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await sendFromB()).toBe('run_in_progress');
+
+    // At 4900ms: Tab B verifies slot released, clears stopping lease, and succeeds!
+    await vi.advanceTimersByTimeAsync(900);
+    expect(await sendFromB()).toBe('sent');
+    expect(tabB.isSessionStopping(sessionId)).toBe(false);
+    expect(sharedStorage.getItem('oddenova:codex-run-stopping:' + sessionId)).toBeNull();
+
+    // Cross 5000ms, 5500ms, 6000ms: Tab A's old 5000ms heartbeat MUST NOT resurrect the cleared lease!
+    for (const step of [100, 500, 500]) {
+      await vi.advanceTimersByTimeAsync(step);
+      expect(tabB.isSessionStopping(sessionId)).toBe(false);
+      expect(tabA.isSessionStopping(sessionId)).toBe(false);
+      expect(sharedStorage.getItem('oddenova:codex-run-stopping:' + sessionId)).toBeNull();
+      expect(await sendFromB()).toBe('sent');
+    }
+    handleA.release();
+  });
 });

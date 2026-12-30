@@ -463,6 +463,8 @@ function removeStoppingOwnerEntryForce(sessionId: string, ownerId: string): void
   }
 }
 
+const LEGACY_TERMINAL_PHASES = new Set(['finished', 'interrupted', 'failed', 'canceled', 'cancelled']);
+
 async function probeRunSlotReleased(
   ids: RunIds,
   timeoutMs: number,
@@ -477,19 +479,34 @@ async function probeRunSlotReleased(
     });
     if (response.status === 404 || response.status === 409) return true;
     if (response.status !== 200) return false;
-    const parsed = await awaitWithSignal(
+    const raw = await awaitWithSignal(
       response.json().catch(() => null),
       budget.signal,
-    ).catch(() => null) as { state?: RunState; active?: unknown; slotReleased?: unknown } | null;
-    if (!parsed || typeof parsed !== 'object') return false;
-    if (typeof parsed.slotReleased === 'boolean') {
-      return parsed.slotReleased && parsed.active !== true;
+    ).catch(() => null) as unknown;
+    // Must be a non-null plain JSON object (reject null, arrays, primitives).
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const parsed = raw as Record<string, unknown>;
+    // Any error envelope or explicit ok:false is treated as unknown (never unlock).
+    if ('error' in parsed && parsed.error !== undefined && parsed.error !== null) return false;
+    if (parsed.ok === false) return false;
+
+    const hasSlotReleased = typeof parsed.slotReleased === 'boolean';
+    const hasActive = typeof parsed.active === 'boolean';
+    if (hasSlotReleased || hasActive) {
+      if (hasSlotReleased && parsed.slotReleased !== true) return false;
+      if (hasActive && parsed.active !== false) return false;
+      return true;
     }
-    if (typeof parsed.active === 'boolean') {
-      return !parsed.active;
-    }
-    // Backward compatibility with legacy servers without active/slotReleased fields.
-    return !parsed.state || parsed.state.phase === 'finished' || parsed.state.phase === 'interrupted';
+
+    // Legacy compatibility (no boolean active / slotReleased fields):
+    // Require an explicit own `'state'` key so malformed envelopes (`{}`, `[]`, `{ error }`)
+    // are never mistaken for "no record = released".
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'state')) return false;
+    const state = parsed.state;
+    if (state === null) return true;
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
+    const phase = (state as Record<string, unknown>).phase;
+    return typeof phase === 'string' && LEGACY_TERMINAL_PHASES.has(phase);
   } catch (err) {
     const status = (err as { status?: unknown })?.status;
     if (status === 404 || status === 409) return true;
@@ -534,6 +551,16 @@ export function beginSessionStoppingHandle(sessionId: string): SessionStoppingHa
   let watchCapTimer: ReturnType<typeof setTimeout> | undefined;
   const heartbeatTimer = setInterval(() => {
     if (!active) return;
+    const storage = getStorage();
+    if (storage) {
+      const current = readActiveStoppingOwners(sessionId);
+      if (!Object.prototype.hasOwnProperty.call(current, ownerId)) {
+        // Another tab/probe already confirmed slot release and cleared our
+        // ownerId: never resurrect it; tear down timers and local state.
+        release();
+        return;
+      }
+    }
     writeStoppingOwnerEntry(sessionId, ownerId);
   }, RECOVERY_LEASE_HEARTBEAT_MS);
   (heartbeatTimer as { unref?: () => void }).unref?.();
@@ -810,13 +837,7 @@ function registerRecoveryWaiter(sessionId: string, ownerId: string): () => void 
   owners.add(ownerId);
   writeWaiterEntry(sessionId, ownerId);
   let active = true;
-  const timer = setInterval(() => {
-    if (!active) return;
-    writeWaiterEntry(sessionId, ownerId);
-  }, RECOVERY_LEASE_HEARTBEAT_MS);
-  (timer as { unref?: () => void }).unref?.();
-
-  return () => {
+  const unregister = () => {
     if (!active) return;
     active = false;
     clearInterval(timer);
@@ -827,6 +848,21 @@ function registerRecoveryWaiter(sessionId: string, ownerId: string): () => void 
     }
     removeOwnWaiterEntry(sessionId, ownerId);
   };
+  const timer = setInterval(() => {
+    if (!active) return;
+    const storage = getStorage();
+    if (storage) {
+      const waiters = readActiveWaiters(sessionId);
+      if (!Object.prototype.hasOwnProperty.call(waiters, ownerId)) {
+        unregister();
+        return;
+      }
+    }
+    writeWaiterEntry(sessionId, ownerId);
+  }, RECOVERY_LEASE_HEARTBEAT_MS);
+  (timer as { unref?: () => void }).unref?.();
+
+  return unregister;
 }
 
 function writeRecoveryLeaseForOwner(sessionId: string, ownerId: string, hasWebLock: boolean): void {
@@ -979,8 +1015,14 @@ function startOwnedRecoveryLease(
   let released = false;
   const timer = setInterval(() => {
     if (!heartbeatActive) return;
-    const current = readRecoveryLease(sessionId);
-    if (current && current.owner !== ownerId) return;
+    const storage = getStorage();
+    if (storage) {
+      const current = readRecoveryLease(sessionId);
+      if (!current || current.owner !== ownerId) {
+        stopHeartbeat();
+        return;
+      }
+    }
     writeRecoveryLeaseForOwner(sessionId, ownerId, hasWebLock);
   }, RECOVERY_LEASE_HEARTBEAT_MS);
   (timer as { unref?: () => void }).unref?.();
