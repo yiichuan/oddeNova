@@ -841,6 +841,7 @@ stack(
         connect: vi.fn(),
         disconnect: vi.fn(),
       };
+      let currentLiveLpfNode: { type: string; frequency: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> }; connect: ReturnType<typeof vi.fn> } | null = null;
       const previewPlaybackRecords: {
         bufferChannels: Float32Array[];
         sourceConnects: unknown[];
@@ -863,6 +864,7 @@ stack(
               },
               connect: vi.fn(),
             };
+            currentLiveLpfNode = filter;
             return filter;
           },
           resume: vi.fn(async () => {}),
@@ -1025,6 +1027,7 @@ stack(
         offlineRenders,
         previewPlaybackRecords,
         getLiveDestGain: () => currentLiveDestGain,
+        getLiveLpfNode: () => currentLiveLpfNode,
         getLiveDestination: () => (current && !(current instanceof OfflineContext) ? current.destination : null),
       };
     }
@@ -1303,5 +1306,99 @@ stack(
       expect(hasNonZeroPcm(wavPcm)).toBe(true);
       expect(harness.getLiveDestGain().gain.value).toBe(0);
     });
+
+    it.each([
+      { outcome: 'success' as const, label: '25% -> muted + LPF 20000 -> 1350', initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+      { outcome: 'success' as const, label: 'muted -> 25% + LPF 1350 -> 20000', initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+      { outcome: 'cancel' as const, label: '25% -> muted + LPF 20000 -> 1350', initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+      { outcome: 'cancel' as const, label: 'muted -> 25% + LPF 1350 -> 20000', initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+      { outcome: 'failure' as const, label: '25% -> muted + LPF 20000 -> 1350', initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+      { outcome: 'failure' as const, label: 'muted -> 25% + LPF 1350 -> 20000', initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+    ])(
+      'preserves latest mid-export monitor volume and LPF across $outcome ($label) and applies them to live graph and next preview',
+      async ({ outcome, initialVol, nextVol, initialLpf, nextLpf }) => {
+        const harness = await installMonitorDecouplingHarness();
+        let releaseRender!: () => void;
+        let rejectRender!: (err: Error) => void;
+        const renderGate = new Promise<void>((resolve, reject) => {
+          releaseRender = resolve;
+          rejectRender = reject;
+        });
+        const origStart = OfflineAudioContext.prototype.startRendering;
+        vi.spyOn(OfflineAudioContext.prototype, 'startRendering').mockImplementationOnce(async function (this: OfflineAudioContext) {
+          await renderGate;
+          return origStart.call(this);
+        });
+
+        const instance = await service(() => [{
+          whole: { begin: 0 },
+          duration: 1,
+          hasOnset: () => true,
+          ensureObjectValue: () => {},
+          value: { s: 'piano', gain: 0.6 },
+        }]);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        Object.assign((instance as any).editorInstance, { code: 'setcps(0.5)\ns("piano").gain(0.6)' });
+
+        await instance.setMasterVolume(initialVol);
+        await instance.setMasterLPF(initialLpf);
+
+        const controller = new AbortController();
+        const exportJob = instance.exportAudio({
+          filename: `mid-switch-${outcome}`,
+          startMs: 0,
+          endMs: 2000,
+          sampleRate: 48000,
+          format: 'wav',
+          signal: controller.signal,
+        });
+        await vi.waitFor(() => expect(current).toBeInstanceOf(OfflineAudioContext));
+
+        // Switch BOTH monitor volume and master LPF while offline rendering is in flight.
+        await instance.setMasterVolume(nextVol);
+        await instance.setMasterLPF(nextLpf);
+
+        if (outcome === 'success') {
+          releaseRender();
+          await exportJob;
+          expect(harness.offlineRenders).toHaveLength(1);
+          expect(harness.offlineRenders[0].destGainValue).toBe(1);
+          expect(harness.offlineRenders[0].masterGainValue).toBe(1);
+          expect(harness.offlineRenders[0].lpfHz).toBe(initialLpf);
+          const wavPcm = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
+          expect(hasNonZeroPcm(wavPcm)).toBe(true);
+        } else if (outcome === 'cancel') {
+          const assertion = expect(exportJob).rejects.toMatchObject({ name: 'AbortError' });
+          controller.abort();
+          await assertion;
+          releaseRender();
+          await Promise.resolve();
+          expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+        } else {
+          const assertion = expect(exportJob).rejects.toThrow('injected render failure');
+          rejectRender(new Error('injected render failure'));
+          await assertion;
+          expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+        }
+
+        // Live audio graph MUST be restored with the LATEST monitor volume & LPF (never reverted to initialVol/initialLpf).
+        expect(current).not.toBeInstanceOf(OfflineContext);
+        expect(current?.state).toBe('running');
+        expect(harness.getLiveDestGain().gain.value).toBe(nextVol);
+        expect(harness.getLiveLpfNode()?.frequency.value).toBe(nextLpf);
+
+        // Next clip preview MUST start with the LATEST monitor gain (nextVol) and render with the LATEST LPF (nextLpf).
+        await instance.playRangePreview({
+          startMs: 0,
+          endMs: 2000,
+          sampleRate: 48000,
+        });
+        const nextPreview = harness.previewPlaybackRecords.at(-1)!;
+        expect(nextPreview.initialGainAtStart).toBe(nextVol);
+        expect(harness.offlineRenders.at(-1)?.lpfHz).toBe(nextLpf);
+        expect(harness.getLiveDestGain().gain.value).toBe(nextVol);
+        expect(harness.getLiveLpfNode()?.frequency.value).toBe(nextLpf);
+      },
+    );
   });
 });

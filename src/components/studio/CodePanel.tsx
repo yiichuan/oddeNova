@@ -635,13 +635,8 @@ export default function CodePanel({
   const isMobile = useIsMobile();
   const prefersReducedMotion = usePrefersReducedMotion();
 
-  const exportWithVolumeRestore = useCallback(async (params: ExportParams) => {
-    const ok = await onExport(params);
-    await strudelService.setMasterVolume(volume);
-    return ok;
-  }, [onExport, volume]);
   const { exportOpen, setExportOpen, handleExport } = useExportPopoverController(
-    exportWithVolumeRestore,
+    onExport,
     onResetExportState,
   );
 

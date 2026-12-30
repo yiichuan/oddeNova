@@ -1150,12 +1150,16 @@ export class StrudelService {
 
   setMasterLPF = async (freq: number): Promise<void> => {
     this.currentMasterLpfHz = freq;
+    const { getAudioContext } = await import('superdough');
+    if (isOfflineAudioContext(getAudioContext())) return;
     await this.setupMasterChain();
-    if (this.masterLpfNode) {
-      const { getAudioContext } = await import('superdough');
-      const ctx = getAudioContext();
-      if (!isOfflineAudioContext(ctx)) {
-        this.masterLpfNode.frequency.setTargetAtTime(freq, ctx.currentTime, 0.01);
+    const liveCtx = getAudioContext();
+    if (isOfflineAudioContext(liveCtx)) return;
+    if (this.masterLpfNode?.frequency) {
+      if (typeof this.masterLpfNode.frequency.setTargetAtTime === 'function') {
+        this.masterLpfNode.frequency.setTargetAtTime(freq, liveCtx.currentTime ?? 0, 0.01);
+      } else {
+        this.masterLpfNode.frequency.value = freq;
       }
     }
   };
@@ -1850,6 +1854,7 @@ export class StrudelService {
     endMs: number,
     sampleRate: number,
     activeTracks?: readonly string[],
+    masterLpfHz = this.currentMasterLpfHz,
   ): string {
     return JSON.stringify({
       code,
@@ -1857,7 +1862,7 @@ export class StrudelService {
       endMs,
       sampleRate,
       activeTracks: activeTracks?.length ? [...activeTracks] : null,
-      masterLpfHz: this.currentMasterLpfHz,
+      masterLpfHz,
     });
   }
 
@@ -1940,7 +1945,8 @@ export class StrudelService {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const code: string = (this.editorInstance as any).code ?? this._state.code;
-      const key = this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks);
+      const renderLpfHz = this.currentMasterLpfHz;
+      const key = this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks, renderLpfHz);
       let rendered = this.cachedMixRender?.key === key ? this.cachedMixRender : null;
 
       if (!rendered) {
@@ -1950,6 +1956,7 @@ export class StrudelService {
           endMs,
           sampleRate,
           activeTracks,
+          masterLpfHz: renderLpfHz,
           signal: previewAbort.signal,
         }, measurements));
         if (isStale()) return null;
@@ -2061,6 +2068,7 @@ export class StrudelService {
     sampleRate: number;
     stems?: ExportStem[];
     activeTracks?: string[];
+    masterLpfHz?: number;
     format?: 'wav' | 'mp3' | 'm4a';
     onJobProgress?: (jobIndex: number, jobCount: number, progress: number) => void;
     signal?: AbortSignal;
@@ -2078,6 +2086,7 @@ export class StrudelService {
       sampleRate,
       stems,
       activeTracks,
+      masterLpfHz = this.currentMasterLpfHz,
       format = 'wav',
       onJobProgress,
       signal,
@@ -2216,7 +2225,7 @@ export class StrudelService {
           masterGain.gain.value = 1;
           const lpf = offlineCtx.createBiquadFilter();
           lpf.type = 'lowpass';
-          lpf.frequency.value = this.currentMasterLpfHz;
+          lpf.frequency.value = masterLpfHz;
           destGain.connect(masterGain);
           masterGain.connect(lpf);
           lpf.connect(offlineCtx.destination);
@@ -2446,8 +2455,9 @@ export class StrudelService {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const code: string = (this.editorInstance as any).code ?? this._state.code;
       const isMix = !stems?.length;
+      const renderLpfHz = this.currentMasterLpfHz;
       const cacheKey = useMsRange && isMix
-        ? this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks)
+        ? this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks, renderLpfHz)
         : null;
 
       const blobs: Blob[] = [];
@@ -2464,6 +2474,7 @@ export class StrudelService {
           sampleRate,
           stems,
           activeTracks,
+          masterLpfHz: renderLpfHz,
           format,
           onJobProgress: onProgress
             ? (idx, total, p) => onProgress((idx + p) / total)

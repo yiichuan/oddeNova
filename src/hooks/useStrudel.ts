@@ -155,9 +155,8 @@ export function useStrudel() {
   const canUndo = historyLen > 0 || state.code !== '';
 
   // Export the current pattern to WAV, MP3, or M4A.
-  // NOTE: After this returns (success OR error), the underlying audio graph is rebuilt and
-  // master volume / LPF are at their defaults. The caller (CodePanel) must re-apply the
-  // current UI values via strudelService.setMasterVolume / setMasterLPF.
+  // strudelService restores the latest live master volume and LPF automatically when
+  // rebuilding the live audio graph in finally — callers must not write back stale values.
   const exportAudio = useCallback(
     async (params: ExportParams): Promise<boolean> => {
       if (exportActive.current) return false;

@@ -1440,10 +1440,163 @@ stack(
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
     expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
 
-    // Mix export while muted succeeds and restores muted monitor volume (0), never unmuting.
+    // Mix export while muted succeeds and keeps muted monitor volume (0), never unmuting.
     await act(async () => { mixBtn.click(); });
     expect(onExport).toHaveBeenCalledOnce();
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
     expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
   });
+
+  it.each([
+    { outcome: 'success' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'success' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+    { outcome: 'cancel' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'cancel' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+    { outcome: 'failure' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'failure' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+  ])(
+    'never overwrites mid-export monitor volume/LPF switches with stale closure state on $outcome ($direction)',
+    async ({ outcome, direction, initialVol, nextVol, initialLpf, nextLpf }) => {
+      installMatchMedia(false);
+
+      // Track live monitor gain, live LPF, and preview start gain on the mocked service
+      // so any stale post-export setMasterVolume(oldVolume) writeback immediately fails assertions.
+      const serviceState = {
+        liveGain: 1,
+        liveLpfHz: 20000,
+        lastPreviewStartGain: null as number | null,
+        lastPreviewLpfHz: null as number | null,
+      };
+      vi.mocked(strudelService.setMasterVolume).mockImplementation(async (val: number) => {
+        serviceState.liveGain = val;
+      });
+      vi.mocked(strudelService.setMasterLPF).mockImplementation(async (hz: number) => {
+        serviceState.liveLpfHz = hz;
+      });
+      vi.mocked(strudelService.playRangePreview).mockImplementation(async () => {
+        serviceState.lastPreviewStartGain = serviceState.liveGain;
+        serviceState.lastPreviewLpfHz = serviceState.liveLpfHz;
+        return {
+          sampleRate: 48000,
+          frameCount: 96000,
+          fullChannels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
+          channels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
+        };
+      });
+
+      let resolveExport!: (ok: boolean) => void;
+      let capturedSignal: AbortSignal | undefined;
+      const onExport = vi.fn((params: { signal?: AbortSignal }) => {
+        capturedSignal = params.signal;
+        return new Promise<boolean>((resolve) => {
+          resolveExport = resolve;
+          params.signal?.addEventListener('abort', () => resolve(false), { once: true });
+        });
+      });
+
+      const multiTrackCode = `setcps(0.5)
+stack(
+  /* @layer RH */
+  note("c4 d4").s("piano"),
+  /* @layer LH */
+  note("c3 g2").s("piano")
+)`;
+      const { container, root, rerender } = renderCodePanel({
+        code: multiTrackCode,
+        onExport,
+        exportState: { status: 'idle', progress: 0 },
+      });
+      roots.push(root);
+
+      const getVolumeBtn = () => container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${t('mute')}"], button[aria-label="${t('unmute')}"]`,
+      )!;
+
+      // 1. Configure initial volume (25% or muted with 25% remembered as last nonzero) & initial LPF.
+      act(() => {
+        getVolumeBtn().dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      });
+      const slider = document.querySelector<HTMLInputElement>('[data-testid="code-panel-volume-slider"]')!;
+      act(() => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setValue?.call(slider, '25');
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      if (direction === 'mute -> 25%') {
+        act(() => getVolumeBtn().click());
+      }
+      await strudelService.setMasterLPF(initialLpf);
+      expect(serviceState.liveGain).toBe(initialVol);
+      expect(serviceState.liveLpfHz).toBe(initialLpf);
+
+      // 2. Open export popover and start mix download (export now in flight).
+      const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+      act(() => exportButton.click());
+      const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-mix-button"]')!;
+      act(() => { mixBtn.click(); });
+      expect(onExport).toHaveBeenCalledOnce();
+      rerender({ code: multiTrackCode, onExport, exportState: { status: 'exporting', progress: 0.4 } });
+
+      // 3. Mid-export: toggle mute via studio player button (25% -> muted OR muted -> 25%) and switch LPF.
+      act(() => getVolumeBtn().click());
+      await strudelService.setMasterLPF(nextLpf);
+      expect(serviceState.liveGain).toBe(nextVol);
+      expect(serviceState.liveLpfHz).toBe(nextLpf);
+
+      const volumeCallsBeforeSettle = vi.mocked(strudelService.setMasterVolume).mock.calls.length;
+
+      // 4. Settle export via success, cancel, or failure.
+      if (outcome === 'success') {
+        await act(async () => {
+          resolveExport(true);
+          await Promise.resolve();
+        });
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'idle', progress: 0 } });
+      } else if (outcome === 'cancel') {
+        const cancelBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-cancel-button"]')
+          ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === t('cancel'));
+        expect(cancelBtn).toBeTruthy();
+        await act(async () => {
+          cancelBtn!.click();
+          await Promise.resolve();
+        });
+        expect(capturedSignal?.aborted).toBe(true);
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'idle', progress: 0 } });
+      } else {
+        await act(async () => {
+          resolveExport(false);
+          await Promise.resolve();
+        });
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'error', progress: 0, error: 'Export failed' } });
+      }
+
+      // 5a. Assert CodePanel UI reflects the LATEST mute/volume state.
+      const expectedMuted = nextVol === 0;
+      const settledBtn = getVolumeBtn();
+      expect(settledBtn.getAttribute('aria-label')).toBe(expectedMuted ? t('unmute') : t('mute'));
+      expect(settledBtn.getAttribute('aria-pressed')).toBe(expectedMuted ? 'true' : 'false');
+      act(() => {
+        settledBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      });
+      expect(document.querySelector('[data-testid="code-panel-volume-popover"]')?.textContent).toContain(
+        `${Math.round(nextVol * 100)}%`,
+      );
+
+      // 5b. Assert strudelService live gain & LPF remain at the LATEST values (zero stale writebacks!).
+      expect(vi.mocked(strudelService.setMasterVolume).mock.calls.length).toBe(volumeCallsBeforeSettle);
+      expect(serviceState.liveGain).toBe(nextVol);
+      expect(serviceState.liveLpfHz).toBe(nextLpf);
+
+      // 5c. Immediately trigger the next clip preview and assert its starting monitor gain & LPF match the latest values.
+      if (!document.querySelector('#export-trim-toggle')) {
+        act(() => exportButton.click());
+      }
+      act(() => { document.querySelector<HTMLButtonElement>('#export-trim-toggle')?.click(); });
+      const previewBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-preview-button"]')!;
+      await act(async () => { previewBtn.click(); });
+      expect(serviceState.lastPreviewStartGain).toBe(nextVol);
+      expect(serviceState.lastPreviewLpfHz).toBe(nextLpf);
+      expect(getVolumeBtn().getAttribute('aria-pressed')).toBe(expectedMuted ? 'true' : 'false');
+    },
+  );
 });
