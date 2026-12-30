@@ -30,7 +30,10 @@ import {
   isSessionRecovering,
   readRunRecovery,
   saveRunRecovery,
+  sessionTurnLockName,
 } from '../src/services/codex-run-recovery';
+import { withSessionTurnLock } from '../src/lib/session-turn-lock';
+import type { Session } from '../src/hooks/useSessions';
 import { mapTurnSubmissionErrorKey, TurnSubmissionError } from '../src/lib/errors';
 import { t } from '../src/lib/i18n';
 import type { ConversationRequest } from '../src/services/llm';
@@ -1149,5 +1152,376 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
     endSessionRecovery(sessionId);
     expect(isSessionRecovering(sessionId)).toBe(false);
     clearRunRecovery(sessionId);
+  });
+
+  it.each(['gap', 'session', 'message', 'turn', 'resume_init_id', 'replay_gap_id'] as const)(
+    'QA-seq (%s): recovery strictly rejects non-contiguous seq or mismatched turn IDs and degrades to read-only /run-status',
+    async mode => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      vi.stubGlobal('localStorage', makeMemoryStorage());
+      const ids = { sessionId, messageId: 'msg-seq-check', webTurnId: 'turn-seq-check' };
+      saveRunRecovery({
+        ids,
+        ownerKey: owner,
+        resumeToken: 'rt-seq-check',
+        lastSeq: 1,
+        resumeSupported: true,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+      let statusCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url.endsWith('/run-stream')) return stream.response;
+        if (url.endsWith('/run-status')) {
+          statusCalls++;
+          return Response.json({});
+        }
+        return Response.json({ ok: true });
+      }));
+
+      const recPromise = recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      if (mode === 'resume_init_id') {
+        stream.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2, webTurnId: 'wrong-turn' }) + '\n');
+        stream.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '串轮伪造结果' }, ids));
+      } else if (mode === 'replay_gap_id') {
+        stream.push(JSON.stringify({
+          type: 'replay_gap',
+          generation: 2,
+          oldestBufferedSeq: 2,
+          latestSeq: 2,
+          sessionId: JSON.stringify([owner, 'other-song']),
+          state: { phase: 'finished', route: 'reply', final: '串轮伪造结果' },
+        }) + '\n');
+      } else {
+        stream.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 3 }) + '\n');
+        const spoofedIds = {
+          sessionId: mode === 'session' ? JSON.stringify([owner, 'other-song']) : ids.sessionId,
+          messageId: mode === 'message' ? 'msg-other' : ids.messageId,
+          webTurnId: mode === 'turn' ? 'turn-other' : ids.webTurnId,
+        };
+        const spoofedSeq = mode === 'gap' ? 3 : 2;
+        stream.push(makeRunFrame(spoofedSeq, { type: 'finished', route: 'reply', text: '越序或串轮伪造结果' }, spoofedIds));
+      }
+      stream.close();
+
+      const result = await recPromise;
+      expect(result.status).toBe('unconfirmed');
+      expect(statusCalls).toBe(1);
+    },
+  );
+
+  it('QA-seq (live runCodexConversation resume): rejects gapped seq or mismatched turn IDs on resumed stream and reconciles via /run-status', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const ids = { sessionId, messageId: 'msg-p2', turnId: 'turn-p2', webTurnId: 'turn-p2' };
+    const stream1 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    const stream2 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let statusCalls = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run')) return stream1.response;
+      if (url.endsWith('/run-stream')) return stream2.response;
+      if (url.endsWith('/run-status')) {
+        statusCalls++;
+        return Response.json({ state: { phase: 'finished', route: 'reply', final: '权威状态回复' } });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const runPromise = runCodexConversation(
+      makeRunRequest(new AbortController().signal),
+      fakeResearch,
+      base,
+      () => true,
+      () => true,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    stream1.push(JSON.stringify({ type: 'resume_init', generation: 1, latestSeq: 0, resumeToken: 'rt-live-seq' }) + '\n');
+    stream1.push(makeRunFrame(1, { type: 'aligned' }, ids));
+    stream1.error(new TypeError('network drop'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Resumed stream injects skipped seq=3 (gap after seq=1) with spoofed text
+    stream2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 3 }) + '\n');
+    stream2.push(makeRunFrame(3, { type: 'finished', route: 'reply', text: '跳号伪造回复' }, ids));
+    stream2.close();
+
+    const result = await runPromise;
+    expect(statusCalls).toBe(1);
+    expect(result.routed).toMatchObject({ kind: 'reply', text: '权威状态回复' });
+  });
+
+  it('QA-gap: read-only replay_gap never clobbers a concurrent newer generation activeWriter, never clears 60s disconnect grace, and obeys exact 256-event / 2MiB boundaries', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ids = { sessionId, messageId: 'msg-gap-race', webTurnId: 'turn-gap-race' };
+
+    // 1) Concurrent race: Gen 2 replay_gap suspended on readStatus while Gen 3 attaches -> Gen 3 still receives frame 258!
+    const statusGate = Promise.withResolvers<undefined>();
+    const session = new RunStreamSession({
+      adminId: 'alice',
+      ids,
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      readStatus: () => statusGate.promise,
+      onSettled: () => {},
+    });
+    const fake1 = makeFakeServerResponse();
+    session.attachInitial(fake1.res, () => fake1.writer);
+
+    for (let i = 1; i <= REPLAY_BUFFER_MAX_EVENTS + 1; i++) {
+      session.pushFrame({
+        ...ids,
+        seq: i,
+        event: { type: 'progress', event: { kind: 'text', text: `f${i}` } },
+      } as never);
+    }
+    expect(session.oldestAvailableSeq).toBe(2);
+    expect(session.currentSeq).toBe(257);
+
+    // Start read-only replay_gap (afterSeq=0 < oldestAvailableSeq-1=1), suspended in readStatus()
+    const fakeGap = makeFakeServerResponse();
+    const gapPromise = session.attachResume(
+      fakeGap.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 0 },
+      () => fakeGap.writer,
+    );
+
+    // Meanwhile Gen 2 live stream attaches at afterSeq=257
+    const fakeLive = makeFakeServerResponse();
+    const liveAttach = await session.attachResume(
+      fakeLive.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 257 },
+      () => fakeLive.writer,
+    );
+    expect(liveAttach).toEqual({ ok: true, status: 200, generation: 2, replayGap: false });
+
+    // Now release the suspended replay_gap readStatus()
+    statusGate.resolve(undefined);
+    const gapAttach = await gapPromise;
+    expect(gapAttach.ok && gapAttach.replayGap).toBe(true);
+    expect(fakeGap.res.writableEnded).toBe(true);
+    expect(fakeGap.parsed().some(w => w.type === 'replay_gap')).toBe(true);
+
+    // Push frame 258 -> MUST arrive on live stream (NOT clobbered by replay_gap!)
+    session.pushFrame({
+      ...ids,
+      seq: 258,
+      event: { type: 'finished', route: 'reply', text: 'frame-258-live' },
+    });
+    expect(fakeLive.parsed().some(w => w.seq === 258)).toBe(true);
+
+    // 2) Disconnect enters 60s grace -> read-only replay_gap MUST NOT clear or extend grace!
+    fakeLive.disconnect();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const fakeGapGrace = makeFakeServerResponse();
+    const graceGap = await session.attachResume(
+      fakeGapGrace.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 0 },
+      () => fakeGapGrace.writer,
+    );
+    expect(graceGap.ok && graceGap.replayGap).toBe(true);
+    expect(session.state).toBe('running');
+
+    // Original 60s grace expires at +50s (total 60s since disconnect), NOT extended!
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(session.state).toBe('running');
+    expect(session.controller.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.state).toBe('cancelled_grace_expired');
+    expect(session.controller.signal.aborted).toBe(true);
+    session.dispose();
+
+    // 3) Exact byte boundary: 2097152 bytes retained vs 2097153 bytes evicts frame 1
+    const byteIds = { ...ids, webTurnId: 'turn-bytes' };
+    const byteSession = new RunStreamSession({
+      adminId: 'alice',
+      ids: byteIds,
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      readStatus: async () => undefined,
+      onSettled: () => {},
+    });
+    const fakeByte = makeFakeServerResponse();
+    byteSession.attachInitial(fakeByte.res, () => fakeByte.writer);
+    const frame1 = {
+      ...byteIds,
+      seq: 1,
+      event: { type: 'progress', event: { kind: 'text', text: 'a' } },
+    } as never;
+    byteSession.pushFrame(frame1);
+    const frame1Bytes = Buffer.byteLength(JSON.stringify(frame1), 'utf8') + 1;
+    const emptyFrame2Bytes = Buffer.byteLength(
+      JSON.stringify({ ...byteIds, seq: 2, event: { type: 'progress', event: { kind: 'text', text: '' } } }),
+      'utf8',
+    ) + 1;
+    const exactFill = REPLAY_BUFFER_MAX_BYTES - frame1Bytes - emptyFrame2Bytes;
+    byteSession.pushFrame({
+      ...byteIds,
+      seq: 2,
+      event: { type: 'progress', event: { kind: 'text', text: 'x'.repeat(exactFill) } },
+    } as never);
+    expect(byteSession.oldestAvailableSeq).toBe(1);
+    // One more tiny frame crosses 2MiB -> evicts frame 1 cleanly
+    byteSession.pushFrame({
+      ...byteIds,
+      seq: 3,
+      event: { type: 'progress', event: { kind: 'text', text: 'y' } },
+    } as never);
+    expect(byteSession.oldestAvailableSeq).toBeGreaterThan(1);
+    byteSession.dispose();
+  });
+
+  it('QA-sync3: dual-tab same-session recovery holds Web Lock + localStorage lease, blocks Tab B with codexBusy without blocking other sessions, and releases cleanly on finish or crash', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const sharedStorage = makeMemoryStorage();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    // Shared mock LockManager simulating two tabs in the same browser profile
+    const heldLocks = new Set<string>();
+    const sharedLocks: Pick<LockManager, 'request'> = {
+      request: async (name: string, _options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+        if (heldLocks.has(name)) return callback(null);
+        heldLocks.add(name);
+        try {
+          return await callback({ name, mode: 'exclusive' });
+        } finally {
+          heldLocks.delete(name);
+        }
+      },
+    } as Pick<LockManager, 'request'>;
+
+    const guestOwner = 'guest';
+    const guestSong = 'song-sync3';
+    const guestSessionId = JSON.stringify([guestOwner, guestSong]);
+    const guestIds = { sessionId: guestSessionId, messageId: 'msg-sync3', webTurnId: 'turn-sync3' };
+    const sessionA: Session = {
+      id: guestSong, code: 's("bd")', messages: [], title: 'Sync3', createdAt: 1, updatedAt: 1,
+    };
+    const otherSession: Session = {
+      id: 'song-other', code: 's("hh")', messages: [], title: 'Other', createdAt: 1, updatedAt: 1,
+    };
+
+    saveRunRecovery({
+      ids: guestIds,
+      ownerKey: guestOwner,
+      resumeToken: 'rt-sync3-token',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const liveStream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) return liveStream.response;
+      return Response.json({ ok: true });
+    }));
+
+    // Tab A starts real recovery
+    const recPromise = recoverCodexSessionRun({
+      ids: guestIds,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      locks: sharedLocks,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 1) Web Lock is actively held under the exact session-turn lock name
+    expect(heldLocks.has(sessionTurnLockName(guestSessionId))).toBe(true);
+
+    // 2) Tab B attempts to send on the SAME session -> blocked immediately with run_in_progress -> codexBusy (draft preserved, zero decision!)
+    const tabBRead = vi.fn(async () => sessionA);
+    const tabBRun = vi.fn(async () => 'should-not-run');
+    const tabBRejection = await withSessionTurnLock(guestOwner, sessionA, tabBRead, tabBRun, sharedLocks)
+      .catch(err => err);
+    expect(tabBRejection).toBeInstanceOf(TurnSubmissionError);
+    expect((tabBRejection as TurnSubmissionError).code).toBe('run_in_progress');
+    expect(mapTurnSubmissionErrorKey(tabBRejection)).toBe('codexBusy');
+    expect(t(mapTurnSubmissionErrorKey(tabBRejection) as 'codexBusy', 'zh')).toBe('上一项操作尚未结束，请稍候。');
+    expect(tabBRead).not.toHaveBeenCalled();
+    expect(tabBRun).not.toHaveBeenCalled();
+
+    // 3) Tab B without Web Locks (e.g., fallback browser) is ALSO blocked via shared localStorage lease
+    const tabBNoLocksRejection = await withSessionTurnLock(guestOwner, sessionA, tabBRead, tabBRun, undefined)
+      .catch(err => err);
+    expect(tabBNoLocksRejection).toBeInstanceOf(TurnSubmissionError);
+    expect((tabBNoLocksRejection as TurnSubmissionError).code).toBe('run_in_progress');
+    expect(tabBRun).not.toHaveBeenCalled();
+
+    // 4) Tab B on a DIFFERENT session is NOT affected at all
+    const otherResult = await withSessionTurnLock(
+      guestOwner,
+      otherSession,
+      async () => otherSession,
+      async () => 'other-ok',
+      sharedLocks,
+    );
+    expect(otherResult).toBe('other-ok');
+
+    // 5) Tab A recovery completes -> Web Lock & localStorage lease released -> Tab B immediately unblocked!
+    liveStream.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2 }) + '\n');
+    liveStream.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '恢复完成' }, guestIds));
+    liveStream.close();
+    const recRes = await recPromise;
+    expect(recRes.status).toBe('finished');
+    expect(heldLocks.has(sessionTurnLockName(guestSessionId))).toBe(false);
+    expect(isSessionRecovering(guestSessionId)).toBe(false);
+
+    const afterUnlock = await withSessionTurnLock(
+      guestOwner,
+      sessionA,
+      async () => sessionA,
+      async () => 'tab-b-sent',
+      sharedLocks,
+    );
+    expect(afterUnlock).toBe('tab-b-sent');
+
+    // 6) Pure cross-tab simulation (Tab B has empty in-memory Map, while foreign Tab A holds Web Lock + localStorage lease)
+    let releaseForeignTabLock!: () => void;
+    const foreignLockHeld = new Promise<void>(resolve => { releaseForeignTabLock = resolve; });
+    let foreignLockAcquired!: () => void;
+    const foreignLockReady = new Promise<void>(resolve => { foreignLockAcquired = resolve; });
+    const foreignTabLock = sharedLocks.request(sessionTurnLockName(guestSessionId), { ifAvailable: true }, async lock => {
+      expect(lock).not.toBeNull();
+      foreignLockAcquired();
+      await foreignLockHeld;
+    });
+    await foreignLockReady;
+    sharedStorage.setItem(
+      'oddenova:codex-run-recovering:' + guestSessionId,
+      JSON.stringify({ owner: 'foreign-tab-a', expiresAt: Date.now() + 15_000, hasWebLock: true }),
+    );
+    expect(isSessionRecovering(guestSessionId, { respectWebLock: true })).toBe(false);
+    expect(isSessionRecovering(guestSessionId)).toBe(true);
+    const crossTabRead = vi.fn(async () => sessionA);
+    const crossTabRun = vi.fn(async () => 'blocked');
+    const crossTabErr = await withSessionTurnLock(guestOwner, sessionA, crossTabRead, crossTabRun, sharedLocks)
+      .catch(err => err);
+    expect(crossTabErr).toBeInstanceOf(TurnSubmissionError);
+    expect((crossTabErr as TurnSubmissionError).code).toBe('run_in_progress');
+    expect(mapTurnSubmissionErrorKey(crossTabErr)).toBe('codexBusy');
+    expect(crossTabRead).not.toHaveBeenCalled();
+    expect(crossTabRun).not.toHaveBeenCalled();
+
+    // 7) Crash resilience: foreign Tab A closes/crashes without clearing localStorage -> browser releases Web Lock -> Tab B immediately unblocks in 0ms!
+    releaseForeignTabLock();
+    await foreignTabLock;
+    const afterCrash = await withSessionTurnLock(
+      guestOwner,
+      sessionA,
+      async () => sessionA,
+      async () => 'recovered-from-crash',
+      sharedLocks,
+    );
+    expect(afterCrash).toBe('recovered-from-crash');
+    expect(isSessionRecovering(guestSessionId)).toBe(false);
   });
 });

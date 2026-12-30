@@ -1808,5 +1808,73 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
         expect(stream.cancelled).toBe(false);
       },
     );
+
+    it.each([0, 3_000, 11_000])(
+      'claim HTTP 500 with stalled JSON body (headerDelay=%i) and empty /run-status: settles at 12s with codexResultUnconfirmed, zero not_applied, zero abort, and zero reader.cancel',
+      async headerDelay => {
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+        const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+        const gate = Promise.withResolvers<unknown>();
+        void gate.promise.catch(() => {});
+        const calls: string[] = [];
+        let wireSignal: AbortSignal | undefined;
+        let settled: [number, string] | undefined;
+
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          const path = url.split('/').pop()!;
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          const action = body.control?.receipt?.status ?? body.control?.action ?? path;
+          calls.push(action);
+          if (path === 'run') {
+            wireSignal = init?.signal ?? undefined;
+            return stream.response;
+          }
+          if (body.control?.action === 'claim') {
+            if (headerDelay > 0) await new Promise(resolve => setTimeout(resolve, headerDelay));
+            return {
+              ok: false,
+              status: 500,
+              headers: new Headers(),
+              json: () => gate.promise,
+            } as unknown as Response;
+          }
+          if (path === 'run-status') {
+            return Response.json({});
+          }
+          return Response.json({ ok: true });
+        }));
+
+        const p = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
+          .catch(e => { settled = [Math.round(performance.now()), (e as Error).message]; });
+
+        stream.push(makeRunFrame(1, { type: 'aligned' }));
+        stream.push(makeRunFrame(2, { type: 'candidate', token: 'tok-1', code: 'note("e4")', changed: true }));
+        stream.push(makeRunFrame(3, {
+          type: 'apply',
+          token: 'tok-1',
+          nativeId: 'native-1',
+          revisionId: 'rev-turn-1',
+          execution: {
+            kind: 'execute',
+            created: false,
+            status: 'candidate',
+            result: { code: 'note("e4")', iterations: 1, committed: true, terminationReason: 'committed' },
+          },
+        }));
+
+        await vi.advanceTimersByTimeAsync(11_999);
+        expect(settled).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        await p;
+        gate.reject(new Error('late-500-body'));
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(settled).toEqual([12_000, '暂时无法确认本轮结果，请先核对作品，勿重复发送。']);
+        expect(calls).not.toContain('not_applied');
+        expect(calls).not.toContain('cancel');
+        expect(wireSignal?.aborted).toBe(false);
+        expect(stream.cancelled).toBe(false);
+      },
+    );
   });
 });

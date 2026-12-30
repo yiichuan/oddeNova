@@ -134,6 +134,23 @@ interface RunFramesControl {
   trace?: ConversationRequest['trace'];
 }
 
+function hasMismatchedOptionalIds(frame: object, ids: RunIds): boolean {
+  const record = frame as Record<string, unknown>;
+  if (record.sessionId !== undefined && record.sessionId !== ids.sessionId) return true;
+  if (record.messageId !== undefined && record.messageId !== ids.messageId) return true;
+  if (record.webTurnId !== undefined && record.webTurnId !== ids.webTurnId) return true;
+  return false;
+}
+
+function isValidRunFrameForIds(frame: RunFrame, ids: RunIds): boolean {
+  return frame.sessionId === ids.sessionId
+    && frame.messageId === ids.messageId
+    && frame.webTurnId === ids.webTurnId
+    && typeof frame.seq === 'number'
+    && Number.isInteger(frame.seq)
+    && frame.seq >= 1;
+}
+
 // Unified stream reader supporting:
 // - P2 planned handoff (210s) without waiting for old stream EOF
 // - P2 unexpected disconnect reconnect via resume(afterSeq) within 60s grace
@@ -221,6 +238,7 @@ async function* runFrames(
     try {
       for await (const frame of readEvents<RunFrame | RunStreamControlFrame>(response, readOptions)) {
         if ('type' in frame && frame.type === 'resume_init') {
+          if (hasMismatchedOptionalIds(frame, ids)) throw Error('invalid_frame');
           if (typeof frame.resumeToken === 'string' && frame.resumeToken) {
             resumeToken = frame.resumeToken;
           }
@@ -228,11 +246,13 @@ async function* runFrames(
           continue;
         }
         if ('type' in frame && frame.type === 'replay_gap') {
+          if (hasMismatchedOptionalIds(frame, ids)) throw Error('invalid_frame');
           control.onReplayGap(frame.state);
           return;
         }
         if ('ticket' in frame) {
           if (typeof frame.ticket !== 'string') throw Error('invalid_stream');
+          if (hasMismatchedOptionalIds(frame, ids)) throw Error('invalid_frame');
           if (control.resumeSupported && resumeToken) {
             // Planned 210s handoff: immediately establish successor stream and
             // switch without waiting for the old stream's EOF.
@@ -259,8 +279,11 @@ async function* runFrames(
           }).catch(() => undefined);
           continue;
         }
-        // Strict deduplication & out-of-order guard: discard any seq already processed.
-        if (frame.seq <= control.getLastSeq()) continue;
+        // Validate all 3 turn IDs and strict seq continuity before dedup or yield.
+        if (!isValidRunFrameForIds(frame, ids)) throw Error('invalid_frame');
+        const expectedLastSeq = control.getLastSeq();
+        if (frame.seq <= expectedLastSeq) continue;
+        if (frame.seq !== expectedLastSeq + 1) throw Error('invalid_frame');
         yield frame;
       }
     } catch (err) {
@@ -932,15 +955,17 @@ export async function runCodexConversation(request: ConversationRequest, researc
           } };
         }
       }
-      if (!state && error instanceof CodexHttpError) receivedError = true;
-      else if (!state && applied && !reported) {
-        // Claim timed out and /run-status could not confirm state: never send
-        // not_applied, never abort the live stream, surface unconfirmed notice.
+      if (!state && applied && !reported) {
+        // Claim failed or timed out (including HTTP 500 with stalled body) and
+        // /run-status returned unknown/empty state: never send not_applied,
+        // never abort the live stream or cancel reader, surface unconfirmed notice.
         suppressCancel = true;
         probeSettled = true;
         keepStreamOpen = true;
         suppressReceiptOnClose = true;
         failure = noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
+      } else if (!state && error instanceof CodexHttpError) {
+        receivedError = true;
       } else {
         failure = uncertain(state, uiLanguage);
       }

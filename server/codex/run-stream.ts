@@ -297,6 +297,28 @@ export class RunStreamSession {
     const { afterSeq } = check;
     const isGap = afterSeq < this.oldestAvailableSeq - 1;
 
+    if (isGap) {
+      // Replay buffer overflowed: strictly read-only gap notification.
+      // Never mutate activeGeneration, activeWriter, graceTimer, handoffTimer,
+      // or pendingTicketHash so concurrent/newer live streams and any active
+      // 60s disconnect grace timer are completely unaffected.
+      const observedGeneration = this.activeGeneration;
+      const state = await this.readStatus().catch(() => undefined);
+      if (res.destroyed) {
+        return { ok: false, status: 409, error: 'stream_destroyed' };
+      }
+      const gapWriter = createWriter(res);
+      gapWriter.write({
+        type: 'replay_gap',
+        generation: observedGeneration,
+        oldestBufferedSeq: this.oldestAvailableSeq,
+        latestSeq: this.latestSeq,
+        ...(state && { state }),
+      });
+      gapWriter.end();
+      return { ok: true, status: 200, generation: observedGeneration, replayGap: true };
+    }
+
     // Atomically clear disconnect grace & advance generation BEFORE ending old
     // writer so any half-open old stream is cleanly superseded without triggering
     // a disconnect abort or stale grace timer.
@@ -307,30 +329,6 @@ export class RunStreamSession {
     const priorWriter = this.activeWriter;
     this.activeGeneration += 1;
     const gen = this.activeGeneration;
-
-    if (isGap) {
-      // Replay buffer overflowed: emit explicit read-only replay_gap without
-      // re-issuing one-time claim authority and without creating a new run.
-      const state = await this.readStatus().catch(() => undefined);
-      const nextWriter = createWriter(res);
-      nextWriter.write({
-        type: 'replay_gap',
-        generation: gen,
-        oldestBufferedSeq: this.oldestAvailableSeq,
-        latestSeq: this.latestSeq,
-        ...(state && { state }),
-      });
-      nextWriter.end();
-      if (priorWriter && priorWriter !== nextWriter) {
-        try {
-          priorWriter.end();
-        } catch {
-          // Ignore already closed prior writer.
-        }
-      }
-      this.activeWriter = undefined;
-      return { ok: true, status: 200, generation: gen, replayGap: true };
-    }
 
     const nextWriter = createWriter(res);
     // Emit handshake + replay slice synchronously BEFORE assigning activeWriter

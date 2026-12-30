@@ -11,7 +11,23 @@ import {
 import { post, readEvents } from './codex-client';
 
 const RECOVERY_STORAGE_PREFIX = 'oddenova:codex-run-recovery:';
+const RECOVERING_LEASE_PREFIX = 'oddenova:codex-run-recovering:';
+const SESSION_TURN_LOCK_PREFIX = 'oddenova:agent-turn:';
 const RECOVERY_TTL_MS = CODEX_RUN_TOTAL_BUDGET_MS + DISCONNECT_GRACE_MS;
+const RECOVERY_LEASE_TTL_MS = 15_000;
+const RECOVERY_LEASE_HEARTBEAT_MS = 5_000;
+
+const RECOVERY_TAB_OWNER = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+interface RecoveryLeaseRecord {
+  owner: string;
+  expiresAt: number;
+  hasWebLock: boolean;
+}
+
+export function sessionTurnLockName(codexId: string): string {
+  return SESSION_TURN_LOCK_PREFIX + codexId;
+}
 
 export interface StoredRunRecovery {
   ids: RunIds;
@@ -120,10 +136,108 @@ export function clearRunRecovery(sessionId: string, webTurnId?: string): void {
 }
 
 // Tracks sessions currently recovering an active or interrupted Service Run so
-// same-session sends are intercepted cleanly (preserving draft + showing
-// codexBusy) without affecting any other session.
+// same-session sends (in this tab or any other tab) are intercepted cleanly
+// (preserving draft + showing codexBusy) without affecting any other session.
 const recoveringSessions = new Map<string, number>();
+const recoveryLeaseTimers = new Map<string, ReturnType<typeof setInterval>>();
+const recoveryLeaseWebLockHeld = new Map<string, boolean>();
 const recoveryListeners = new Set<() => void>();
+let unloadListenerRegistered = false;
+
+function recoveringLeaseKey(sessionId: string): string {
+  return RECOVERING_LEASE_PREFIX + sessionId;
+}
+
+function writeRecoveryLease(sessionId: string, hasWebLock: boolean): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const record: RecoveryLeaseRecord = {
+      owner: RECOVERY_TAB_OWNER,
+      expiresAt: Date.now() + RECOVERY_LEASE_TTL_MS,
+      hasWebLock,
+    };
+    storage.setItem(recoveringLeaseKey(sessionId), JSON.stringify(record));
+  } catch {
+    // Ignore unavailable/quota-exceeded localStorage.
+  }
+}
+
+function readRecoveryLease(sessionId: string, now = Date.now()): RecoveryLeaseRecord | null {
+  const storage = getStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(recoveringLeaseKey(sessionId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RecoveryLeaseRecord>;
+    if (
+      !parsed
+      || typeof parsed.owner !== 'string'
+      || typeof parsed.expiresAt !== 'number'
+      || !Number.isFinite(parsed.expiresAt)
+    ) {
+      storage.removeItem(recoveringLeaseKey(sessionId));
+      return null;
+    }
+    if (parsed.expiresAt <= now) {
+      storage.removeItem(recoveringLeaseKey(sessionId));
+      return null;
+    }
+    return {
+      owner: parsed.owner,
+      expiresAt: parsed.expiresAt,
+      hasWebLock: Boolean(parsed.hasWebLock),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function removeOwnRecoveryLease(sessionId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const raw = storage.getItem(recoveringLeaseKey(sessionId));
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<RecoveryLeaseRecord>;
+    if (parsed.owner === RECOVERY_TAB_OWNER) {
+      storage.removeItem(recoveringLeaseKey(sessionId));
+    }
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+export function clearStaleCrossTabRecoveryLease(sessionId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const lease = readRecoveryLease(sessionId);
+    if (lease && lease.owner !== RECOVERY_TAB_OWNER && lease.hasWebLock) {
+      storage.removeItem(recoveringLeaseKey(sessionId));
+    }
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+function ensureUnloadCleanupRegistered(): void {
+  if (unloadListenerRegistered || typeof window === 'undefined') return;
+  unloadListenerRegistered = true;
+  const clearAllOwnLeases = () => {
+    for (const sessionId of Array.from(recoveringSessions.keys())) {
+      removeOwnRecoveryLease(sessionId);
+    }
+  };
+  window.addEventListener('pagehide', clearAllOwnLeases);
+  window.addEventListener('beforeunload', clearAllOwnLeases);
+}
+
+function setRecoveryLeaseWebLockHeld(sessionId: string, held: boolean): void {
+  if ((recoveringSessions.get(sessionId) ?? 0) <= 0) return;
+  recoveryLeaseWebLockHeld.set(sessionId, held);
+  writeRecoveryLease(sessionId, held);
+}
 
 function notifyRecoveryListeners() {
   for (const listener of Array.from(recoveryListeners)) {
@@ -136,19 +250,52 @@ function notifyRecoveryListeners() {
 }
 
 export function beginSessionRecovery(sessionId: string): void {
-  recoveringSessions.set(sessionId, (recoveringSessions.get(sessionId) ?? 0) + 1);
+  const nextCount = (recoveringSessions.get(sessionId) ?? 0) + 1;
+  recoveringSessions.set(sessionId, nextCount);
+  if (nextCount === 1) {
+    ensureUnloadCleanupRegistered();
+    recoveryLeaseWebLockHeld.set(sessionId, false);
+    writeRecoveryLease(sessionId, false);
+    const timer = setInterval(() => {
+      if ((recoveringSessions.get(sessionId) ?? 0) <= 0) return;
+      writeRecoveryLease(sessionId, Boolean(recoveryLeaseWebLockHeld.get(sessionId)));
+    }, RECOVERY_LEASE_HEARTBEAT_MS);
+    (timer as { unref?: () => void }).unref?.();
+    recoveryLeaseTimers.set(sessionId, timer);
+  }
   notifyRecoveryListeners();
 }
 
 export function endSessionRecovery(sessionId: string): void {
   const current = recoveringSessions.get(sessionId) ?? 0;
-  if (current <= 1) recoveringSessions.delete(sessionId);
-  else recoveringSessions.set(sessionId, current - 1);
+  if (current <= 1) {
+    recoveringSessions.delete(sessionId);
+    recoveryLeaseWebLockHeld.delete(sessionId);
+    const timer = recoveryLeaseTimers.get(sessionId);
+    if (timer) {
+      clearInterval(timer);
+      recoveryLeaseTimers.delete(sessionId);
+    }
+    removeOwnRecoveryLease(sessionId);
+  } else {
+    recoveringSessions.set(sessionId, current - 1);
+  }
   notifyRecoveryListeners();
 }
 
-export function isSessionRecovering(sessionId: string): boolean {
-  return (recoveringSessions.get(sessionId) ?? 0) > 0;
+export function isSessionRecovering(
+  sessionId: string,
+  options?: { respectWebLock?: boolean },
+): boolean {
+  if ((recoveringSessions.get(sessionId) ?? 0) > 0) return true;
+  const lease = readRecoveryLease(sessionId);
+  if (!lease) return false;
+  if (options?.respectWebLock && lease.hasWebLock && lease.owner !== RECOVERY_TAB_OWNER) {
+    // Defer to Web Lock acquisition in withSessionTurnLock so a crashed tab
+    // whose Web Lock was already released by the browser never blocks sends.
+    return false;
+  }
+  return true;
 }
 
 export function subscribeSessionRecovery(listener: () => void): () => void {
@@ -156,6 +303,62 @@ export function subscribeSessionRecovery(listener: () => void): () => void {
   return () => {
     recoveryListeners.delete(listener);
   };
+}
+
+async function acquireRecoveryWebLock(
+  sessionId: string,
+  locks: Pick<LockManager, 'request'> | undefined = globalThis.navigator?.locks,
+): Promise<{ held: boolean; release: () => Promise<void> }> {
+  if (!locks?.request) return { held: false, release: async () => {} };
+  let releaseLock: (() => void) | undefined;
+  const holdPromise = new Promise<void>(resolve => { releaseLock = resolve; });
+  let settled = false;
+  let requestPromise: Promise<unknown> = Promise.resolve();
+  return await new Promise<{ held: boolean; release: () => Promise<void> }>(resolve => {
+    let acquired = false;
+    const finish = (held: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        held,
+        release: async () => {
+          releaseLock?.();
+          await requestPromise.catch(() => {});
+        },
+      });
+    };
+    requestPromise = Promise.resolve(
+      locks.request(sessionTurnLockName(sessionId), { ifAvailable: true }, async lock => {
+        if (!lock) {
+          finish(false);
+          return;
+        }
+        acquired = true;
+        finish(true);
+        await holdPromise;
+      }),
+    );
+    void requestPromise.catch(() => {
+      if (!acquired) finish(false);
+    });
+  });
+}
+
+function hasMismatchedOptionalIds(frame: object, ids: RunIds): boolean {
+  const record = frame as Record<string, unknown>;
+  if (record.sessionId !== undefined && record.sessionId !== ids.sessionId) return true;
+  if (record.messageId !== undefined && record.messageId !== ids.messageId) return true;
+  if (record.webTurnId !== undefined && record.webTurnId !== ids.webTurnId) return true;
+  return false;
+}
+
+function isValidRunFrameForIds(frame: RunFrame, ids: RunIds): boolean {
+  return frame.sessionId === ids.sessionId
+    && frame.messageId === ids.messageId
+    && frame.webTurnId === ids.webTurnId
+    && typeof frame.seq === 'number'
+    && Number.isInteger(frame.seq)
+    && frame.seq >= 1;
 }
 
 export type SessionRecoveryResult =
@@ -257,8 +460,9 @@ export async function recoverCodexSessionRun(params: {
   maxWaitMs?: number;
   pollIntervalMs?: number;
   preferredToken?: string;
+  locks?: Pick<LockManager, 'request'>;
 }): Promise<SessionRecoveryResult> {
-  const { ids, ownerKey, uiLanguage, signal, detachSignal, onProgress, preferredToken } = params;
+  const { ids, ownerKey, uiLanguage, signal, detachSignal, onProgress, preferredToken, locks } = params;
   const maxWaitMs = Math.max(1, Math.min(params.maxWaitMs ?? DISCONNECT_GRACE_MS, DISCONNECT_GRACE_MS));
   const pollIntervalMs = Math.max(100, params.pollIntervalMs ?? 2_000);
   const startedAt = performance.now();
@@ -268,7 +472,14 @@ export async function recoverCodexSessionRun(params: {
   const combinedSignal = combinedSignals.length > 1 ? AbortSignal.any(combinedSignals) : combinedSignals[0];
 
   beginSessionRecovery(ids.sessionId);
+  let releaseWebLock: () => Promise<void> = async () => {};
   try {
+    const lockHandle = await acquireRecoveryWebLock(ids.sessionId, locks);
+    releaseWebLock = lockHandle.release;
+    if (lockHandle.held) {
+      setRecoveryLeaseWebLockHeld(ids.sessionId, true);
+    }
+
     if (signal?.aborted) {
       clearRunRecovery(ids.sessionId, ids.webTurnId);
       const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
@@ -287,6 +498,7 @@ export async function recoverCodexSessionRun(params: {
 
     // 1) If we have a valid owner-scoped resumeToken and server declared resume support,
     // attempt live resume(seq) first.
+    let streamRejected = false;
     if (matchingStored?.resumeSupported && matchingStored.resumeToken && remainingMs() > 0) {
       let lastSeq = matchingStored.lastSeq;
       try {
@@ -309,8 +521,18 @@ export async function recoverCodexSessionRun(params: {
             totalSignal: combinedSignal,
           })) {
             if (signal?.aborted) break;
-            if ('type' in frame && frame.type === 'resume_init') continue;
+            if ('type' in frame && frame.type === 'resume_init') {
+              if (hasMismatchedOptionalIds(frame, ids)) {
+                streamRejected = true;
+                break;
+              }
+              continue;
+            }
             if ('type' in frame && frame.type === 'replay_gap') {
+              if (hasMismatchedOptionalIds(frame, ids)) {
+                streamRejected = true;
+                break;
+              }
               const gapState = frame.state;
               if (gapState?.phase === 'finished') {
                 clearRunRecovery(ids.sessionId, ids.webTurnId);
@@ -325,8 +547,23 @@ export async function recoverCodexSessionRun(params: {
               }
               break;
             }
-            if ('ticket' in frame) continue;
+            if ('ticket' in frame) {
+              if (hasMismatchedOptionalIds(frame, ids)) {
+                streamRejected = true;
+                break;
+              }
+              continue;
+            }
+            // Validate all 3 turn IDs and strict seq continuity BEFORE accepting any frame.
+            if (!isValidRunFrameForIds(frame, ids)) {
+              streamRejected = true;
+              break;
+            }
             if (frame.seq <= lastSeq) continue;
+            if (frame.seq !== lastSeq + 1) {
+              streamRejected = true;
+              break;
+            }
             lastSeq = frame.seq;
             updateRunRecoverySeq(ids.sessionId, ids.webTurnId, lastSeq);
             const { event } = frame;
@@ -405,6 +642,9 @@ export async function recoverCodexSessionRun(params: {
       if (detachSignal?.aborted) return { status: 'detached' };
       lastState = state;
       if (!state) {
+        if (streamRejected) {
+          return { status: 'unconfirmed' };
+        }
         clearRunRecovery(ids.sessionId, ids.webTurnId);
         return { status: 'unknown' };
       }
@@ -431,6 +671,7 @@ export async function recoverCodexSessionRun(params: {
     }
   } finally {
     recoveryBudget.clear();
+    await releaseWebLock();
     endSessionRecovery(ids.sessionId);
   }
 }

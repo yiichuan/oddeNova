@@ -1,4 +1,9 @@
 import type { Session } from '../hooks/useSessions';
+import {
+  clearStaleCrossTabRecoveryLease,
+  isSessionRecovering,
+  sessionTurnLockName,
+} from '../services/codex-run-recovery';
 import { TurnSubmissionError } from './errors';
 
 function conversationHead(session: Session): string | undefined {
@@ -17,13 +22,27 @@ export async function withSessionTurnLock<T>(
   locks: Pick<LockManager, 'request'> | undefined = globalThis.navigator?.locks,
 ): Promise<T> {
   if (!session) return run();
-  const name = `oddenova:agent-turn:${JSON.stringify([ownerKey, session.id])}`;
+  const codexId = JSON.stringify([ownerKey, session.id]);
+  const name = sessionTurnLockName(codexId);
+  if (isSessionRecovering(codexId, { respectWebLock: Boolean(locks) })) {
+    throw new TurnSubmissionError('run_in_progress');
+  }
   if (active.has(name)) throw new TurnSubmissionError(locks ? 'busy_in_another_tab' : 'send_in_progress');
   active.add(name);
   try {
     if (!locks) return await run();
     return await locks.request(name, { ifAvailable: true }, async lock => {
-      if (!lock) throw new TurnSubmissionError('busy_in_another_tab');
+      if (!lock) {
+        throw new TurnSubmissionError(
+          isSessionRecovering(codexId) ? 'run_in_progress' : 'busy_in_another_tab',
+        );
+      }
+      // We hold the exclusive Web Lock now, so any cross-tab lease marked as
+      // Web-Lock-backed belongs to a closed/crashed tab and can be cleared.
+      clearStaleCrossTabRecoveryLease(codexId);
+      if (isSessionRecovering(codexId)) {
+        throw new TurnSubmissionError('run_in_progress');
+      }
       const stored = await readStored(session.id);
       if (stored && (
         stored.localTurnId !== session.localTurnId
