@@ -14,12 +14,16 @@ const RECOVERY_STORAGE_PREFIX = 'oddenova:codex-run-recovery:';
 const RECOVERING_LEASE_PREFIX = 'oddenova:codex-run-recovering:';
 const RECOVERING_WAITERS_PREFIX = 'oddenova:codex-run-waiters:';
 const STOPPING_LEASE_PREFIX = 'oddenova:codex-run-stopping:';
+const STOPPING_WATCH_PREFIX = 'oddenova:codex-run-stopping-watch:';
 const STOPPED_TURN_PREFIX = 'oddenova:codex-run-stopped:';
 const SESSION_TURN_LOCK_PREFIX = 'oddenova:agent-turn:';
 const RECOVERY_TTL_MS = CODEX_RUN_TOTAL_BUDGET_MS + DISCONNECT_GRACE_MS;
 const RECOVERY_LEASE_TTL_MS = 15_000;
 const RECOVERY_LEASE_HEARTBEAT_MS = 5_000;
 const STOPPING_LEASE_TTL_MS = 10_000;
+const CANCEL_RELEASE_WATCH_MAX_MS = 60_000;
+const CANCEL_RELEASE_WATCH_BACKOFF_MS = [100, 200, 500, 1_000] as const;
+const CANCEL_RELEASE_PROBE_TIMEOUT_MS = 2_000;
 const STOPPED_TURN_TTL_MS = 30 * 60_000;
 const STOPPED_TURN_MAX_ENTRIES = 32;
 const CROSS_TAB_STOP_POLL_MS = 100;
@@ -198,6 +202,8 @@ const standaloneLeaseReleases = new Map<string, () => void>();
 const activeOwnLeaseOwners = new Map<string, Set<string>>();
 const activeOwnWaiterOwners = new Map<string, Set<string>>();
 const activeOwnStoppingOwners = new Map<string, Set<string>>();
+const activeLocalStoppingCleanups = new Map<string, Map<string, () => void>>();
+const activeLocalStoppingWatches = new Map<string, Map<string, RunIds>>();
 const recoveryListeners = new Set<() => void>();
 let unloadListenerRegistered = false;
 
@@ -211,6 +217,10 @@ function recoveringWaitersKey(sessionId: string): string {
 
 function stoppingLeaseKey(sessionId: string): string {
   return STOPPING_LEASE_PREFIX + sessionId;
+}
+
+function stoppingWatchKey(sessionId: string): string {
+  return STOPPING_WATCH_PREFIX + sessionId;
 }
 
 function stoppedTurnKey(sessionId: string): string {
@@ -367,13 +377,146 @@ function removeOwnStoppingOwnerEntry(sessionId: string, ownerId: string): void {
   }
 }
 
+interface StoppingWatchRecord {
+  ids: RunIds;
+  expiresAt: number;
+}
+
+function readActiveStoppingWatches(sessionId: string, now = Date.now()): Record<string, StoppingWatchRecord> {
+  const storage = getStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(stoppingWatchKey(sessionId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      storage.removeItem(stoppingWatchKey(sessionId));
+      return {};
+    }
+    const active: Record<string, StoppingWatchRecord> = {};
+    let changed = false;
+    for (const [owner, val] of Object.entries(parsed)) {
+      const rec = val as Partial<StoppingWatchRecord> | null;
+      if (
+        rec
+        && typeof rec === 'object'
+        && typeof rec.expiresAt === 'number'
+        && Number.isFinite(rec.expiresAt)
+        && rec.expiresAt > now
+        && rec.ids
+        && typeof rec.ids.sessionId === 'string'
+        && typeof rec.ids.messageId === 'string'
+        && typeof rec.ids.webTurnId === 'string'
+      ) {
+        active[owner] = { ids: rec.ids, expiresAt: rec.expiresAt };
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      if (Object.keys(active).length === 0) storage.removeItem(stoppingWatchKey(sessionId));
+      else storage.setItem(stoppingWatchKey(sessionId), JSON.stringify(active));
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoppingWatchEntry(sessionId: string, ownerId: string, ids: RunIds, expiresAt: number): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const map = readActiveStoppingWatches(sessionId);
+    map[ownerId] = { ids, expiresAt };
+    storage.setItem(stoppingWatchKey(sessionId), JSON.stringify(map));
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+function removeStoppingWatchEntry(sessionId: string, ownerId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const map = readActiveStoppingWatches(sessionId);
+    if (!Object.prototype.hasOwnProperty.call(map, ownerId)) return;
+    delete map[ownerId];
+    if (Object.keys(map).length === 0) storage.removeItem(stoppingWatchKey(sessionId));
+    else storage.setItem(stoppingWatchKey(sessionId), JSON.stringify(map));
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+function removeStoppingOwnerEntryForce(sessionId: string, ownerId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const map = readActiveStoppingOwners(sessionId);
+    if (!Object.prototype.hasOwnProperty.call(map, ownerId)) return;
+    delete map[ownerId];
+    if (Object.keys(map).length === 0) storage.removeItem(stoppingLeaseKey(sessionId));
+    else storage.setItem(stoppingLeaseKey(sessionId), JSON.stringify(map));
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+async function probeRunSlotReleased(
+  ids: RunIds,
+  timeoutMs: number,
+  preferredToken?: string,
+): Promise<boolean> {
+  const boundedMs = Math.max(1, Math.min(CANCEL_RELEASE_PROBE_TIMEOUT_MS, Math.ceil(timeoutMs)));
+  const budget = createTimeoutSignal(boundedMs);
+  try {
+    const response = await post('run-status', ids, budget.signal, undefined, {
+      headerTimeoutMs: boundedMs,
+      ...(preferredToken && { preferredToken }),
+    });
+    if (response.status === 404 || response.status === 409) return true;
+    if (response.status !== 200) return false;
+    const parsed = await awaitWithSignal(
+      response.json().catch(() => null),
+      budget.signal,
+    ).catch(() => null) as { state?: RunState; active?: unknown; slotReleased?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return false;
+    if (typeof parsed.slotReleased === 'boolean') {
+      return parsed.slotReleased && parsed.active !== true;
+    }
+    if (typeof parsed.active === 'boolean') {
+      return !parsed.active;
+    }
+    // Backward compatibility with legacy servers without active/slotReleased fields.
+    return !parsed.state || parsed.state.phase === 'finished' || parsed.state.phase === 'interrupted';
+  } catch (err) {
+    const status = (err as { status?: unknown })?.status;
+    if (status === 404 || status === 409) return true;
+    return false;
+  } finally {
+    budget.clear();
+  }
+}
+
+export interface SessionStoppingHandle {
+  ownerId: string;
+  release: () => void;
+  handoffToReleaseWatch: (params: {
+    ids: RunIds;
+    preferredToken?: string;
+    maxWaitMs?: number;
+  }) => void;
+}
+
 /**
- * Holds a cross-tab send-protection guard for `sessionId` while an explicit
- * `/run-control cancel` is in flight and waiting for the server to release the
- * run slot. Both Web-Lock and non-Web-Lock tabs honor this guard and reject
- * same-session sends with `run_in_progress` (`codexBusy`) until released.
+ * Acquires a cross-tab stopping send-protection handle for `sessionId`.
+ * - Call `release()` immediately when `/run-control cancel` confirms slot release.
+ * - Call `handoffToReleaseWatch()` when cancel times out or returns
+ *   `released: false`: keeps the stopping guard alive and hands it to a bounded,
+ *   read-only `/run-status` release watcher (zero duplicate cancels).
  */
-export function beginSessionStopping(sessionId: string): () => void {
+export function beginSessionStoppingHandle(sessionId: string): SessionStoppingHandle {
   ensureUnloadCleanupRegistered();
   const ownerId = nextRecoveryLeaseOwner();
   stoppingSessions.set(sessionId, (stoppingSessions.get(sessionId) ?? 0) + 1);
@@ -387,32 +530,206 @@ export function beginSessionStopping(sessionId: string): () => void {
   notifyRecoveryListeners();
 
   let active = true;
-  const timer = setInterval(() => {
+  let watchPollTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchCapTimer: ReturnType<typeof setTimeout> | undefined;
+  const heartbeatTimer = setInterval(() => {
     if (!active) return;
     writeStoppingOwnerEntry(sessionId, ownerId);
   }, RECOVERY_LEASE_HEARTBEAT_MS);
-  (timer as { unref?: () => void }).unref?.();
+  (heartbeatTimer as { unref?: () => void }).unref?.();
 
-  return () => {
+  const release = () => {
     if (!active) return;
     active = false;
-    clearInterval(timer);
+    clearInterval(heartbeatTimer);
+    if (watchPollTimer !== undefined) {
+      clearTimeout(watchPollTimer);
+      watchPollTimer = undefined;
+    }
+    if (watchCapTimer !== undefined) {
+      clearTimeout(watchCapTimer);
+      watchCapTimer = undefined;
+    }
+    const cleanupsForSession = activeLocalStoppingCleanups.get(sessionId);
+    if (cleanupsForSession) {
+      cleanupsForSession.delete(ownerId);
+      if (cleanupsForSession.size === 0) activeLocalStoppingCleanups.delete(sessionId);
+    }
+    const localWatches = activeLocalStoppingWatches.get(sessionId);
+    if (localWatches) {
+      localWatches.delete(ownerId);
+      if (localWatches.size === 0) activeLocalStoppingWatches.delete(sessionId);
+    }
     const set = activeOwnStoppingOwners.get(sessionId);
     if (set) {
       set.delete(ownerId);
       if (set.size === 0) activeOwnStoppingOwners.delete(sessionId);
     }
+    removeStoppingWatchEntry(sessionId, ownerId);
     removeOwnStoppingOwnerEntry(sessionId, ownerId);
     const current = stoppingSessions.get(sessionId) ?? 0;
     if (current <= 1) stoppingSessions.delete(sessionId);
     else stoppingSessions.set(sessionId, current - 1);
     notifyRecoveryListeners();
   };
+
+  let cleanupsForSession = activeLocalStoppingCleanups.get(sessionId);
+  if (!cleanupsForSession) {
+    cleanupsForSession = new Map();
+    activeLocalStoppingCleanups.set(sessionId, cleanupsForSession);
+  }
+  cleanupsForSession.set(ownerId, release);
+
+  const handoffToReleaseWatch = (params: {
+    ids: RunIds;
+    preferredToken?: string;
+    maxWaitMs?: number;
+  }) => {
+    if (!active) return;
+    const maxWaitMs = Math.max(1, Math.min(params.maxWaitMs ?? CANCEL_RELEASE_WATCH_MAX_MS, CANCEL_RELEASE_WATCH_MAX_MS));
+    const watchStartedAt = performance.now();
+    const watchDeadlineEpoch = Date.now() + maxWaitMs;
+    let localWatches = activeLocalStoppingWatches.get(sessionId);
+    if (!localWatches) {
+      localWatches = new Map();
+      activeLocalStoppingWatches.set(sessionId, localWatches);
+    }
+    localWatches.set(ownerId, params.ids);
+    writeStoppingWatchEntry(sessionId, ownerId, params.ids, watchDeadlineEpoch);
+
+    // Hard upper bound prevents any permanent deadlock even if server is unreachable.
+    watchCapTimer = setTimeout(() => {
+      release();
+    }, maxWaitMs);
+    (watchCapTimer as { unref?: () => void }).unref?.();
+
+    let step = 0;
+    const scheduleNext = () => {
+      if (!active) return;
+      const left = maxWaitMs - (performance.now() - watchStartedAt);
+      if (left <= 0) {
+        release();
+        return;
+      }
+      const delay = Math.min(
+        CANCEL_RELEASE_WATCH_BACKOFF_MS[Math.min(step, CANCEL_RELEASE_WATCH_BACKOFF_MS.length - 1)],
+        left,
+      );
+      step += 1;
+      watchPollTimer = setTimeout(() => {
+        watchPollTimer = undefined;
+        if (!active) return;
+        // Self-terminate immediately if another tab/probe already cleared our watch entry.
+        const storage = getStorage();
+        if (storage) {
+          const currentOwners = readActiveStoppingOwners(sessionId);
+          if (!Object.prototype.hasOwnProperty.call(currentOwners, ownerId)) {
+            release();
+            return;
+          }
+        }
+        const remaining = maxWaitMs - (performance.now() - watchStartedAt);
+        if (remaining <= 0) {
+          release();
+          return;
+        }
+        void probeRunSlotReleased(params.ids, remaining, params.preferredToken)
+          .then(released => {
+            if (!active) return;
+            if (released) {
+              release();
+            } else {
+              scheduleNext();
+            }
+          })
+          .catch(() => {
+            if (active) scheduleNext();
+          });
+      }, delay);
+      (watchPollTimer as { unref?: () => void }).unref?.();
+    };
+    scheduleNext();
+  };
+
+  return { ownerId, release, handoffToReleaseWatch };
+}
+
+/**
+ * Holds a cross-tab send-protection guard for `sessionId` while an explicit
+ * `/run-control cancel` is in flight and waiting for the server to release the
+ * run slot. Both Web-Lock and non-Web-Lock tabs honor this guard and reject
+ * same-session sends with `run_in_progress` (`codexBusy`) until released.
+ */
+export function beginSessionStopping(sessionId: string): () => void {
+  return beginSessionStoppingHandle(sessionId).release;
+}
+
+function reconcileClearedLocalWatchers(sessionId: string, now = Date.now()): void {
+  const storage = getStorage();
+  if (!storage) return;
+  const localWatches = activeLocalStoppingWatches.get(sessionId);
+  if (!localWatches || localWatches.size === 0) return;
+  const storedOwners = readActiveStoppingOwners(sessionId, now);
+  for (const ownerId of Array.from(localWatches.keys())) {
+    if (!Object.prototype.hasOwnProperty.call(storedOwners, ownerId)) {
+      activeLocalStoppingCleanups.get(sessionId)?.get(ownerId)?.();
+    }
+  }
 }
 
 export function isSessionStopping(sessionId: string, now = Date.now()): boolean {
+  reconcileClearedLocalWatchers(sessionId, now);
   if ((stoppingSessions.get(sessionId) ?? 0) > 0) return true;
   return Object.keys(readActiveStoppingOwners(sessionId, now)).length > 0;
+}
+
+function isOnlyReleaseWatchingStopping(sessionId: string, now = Date.now()): boolean {
+  reconcileClearedLocalWatchers(sessionId, now);
+  const localCount = stoppingSessions.get(sessionId) ?? 0;
+  const localWatches = activeLocalStoppingWatches.get(sessionId)?.size ?? 0;
+  if (localCount > localWatches) return false;
+  const owners = Object.keys(readActiveStoppingOwners(sessionId, now));
+  const watches = readActiveStoppingWatches(sessionId, now);
+  if (owners.length === 0 && localCount === 0) return false;
+  return owners.every(owner => Object.prototype.hasOwnProperty.call(watches, owner));
+}
+
+/**
+ * On-demand read-only `/run-status` verification when a send attempt encounters
+ * a post-timeout `waiting_release` stopping guard:
+ * - If any `/run-control cancel` is still in flight (not yet in watch phase),
+ *   returns `false` immediately with zero network calls.
+ * - If only post-timeout release watchers remain, probes `/run-status` once;
+ *   returns `true` (and clears the guard) ONLY when the server confirms the
+ *   session slot is actually released (`!active && slotReleased`).
+ */
+export async function verifyPendingStopReleaseBeforeSend(sessionId: string): Promise<boolean> {
+  if (!isSessionStopping(sessionId)) return true;
+  if (!isOnlyReleaseWatchingStopping(sessionId)) return false;
+
+  const watches = readActiveStoppingWatches(sessionId);
+  const toCheck = new Map<string, RunIds>();
+  for (const [ownerId, record] of Object.entries(watches)) {
+    toCheck.set(ownerId, record.ids);
+  }
+  const localWatches = activeLocalStoppingWatches.get(sessionId);
+  if (localWatches) {
+    for (const [ownerId, ids] of localWatches.entries()) {
+      if (!toCheck.has(ownerId)) toCheck.set(ownerId, ids);
+    }
+  }
+  if (toCheck.size === 0) {
+    return !isSessionStopping(sessionId);
+  }
+
+  for (const [ownerId, ids] of toCheck.entries()) {
+    const released = await probeRunSlotReleased(ids, CANCEL_RELEASE_PROBE_TIMEOUT_MS);
+    if (!released) return false;
+    removeStoppingWatchEntry(sessionId, ownerId);
+    removeStoppingOwnerEntryForce(sessionId, ownerId);
+    activeLocalStoppingCleanups.get(sessionId)?.get(ownerId)?.();
+  }
+  return !isSessionStopping(sessionId);
 }
 
 function readActiveWaiters(sessionId: string, now = Date.now()): Record<string, number> {
@@ -589,8 +906,15 @@ function ensureUnloadCleanupRegistered(): void {
   if (unloadListenerRegistered || typeof window === 'undefined') return;
   unloadListenerRegistered = true;
   const clearAllOwnLeases = () => {
+    for (const [sessionId, cleanups] of Array.from(activeLocalStoppingCleanups.entries())) {
+      for (const cleanup of Array.from(cleanups.values())) {
+        cleanup();
+      }
+      activeLocalStoppingCleanups.delete(sessionId);
+    }
     for (const [sessionId, owners] of Array.from(activeOwnStoppingOwners.entries())) {
       for (const ownerId of Array.from(owners)) {
+        removeStoppingWatchEntry(sessionId, ownerId);
         removeOwnStoppingOwnerEntry(sessionId, ownerId);
       }
     }
@@ -734,9 +1058,16 @@ export function endSessionRecovery(sessionId: string): void {
 
 export function isSessionRecovering(
   sessionId: string,
-  options?: { respectWebLock?: boolean },
+  options?: { respectWebLock?: boolean; deferReleaseWatch?: boolean },
 ): boolean {
-  if (isSessionStopping(sessionId)) return true;
+  if (isSessionStopping(sessionId)) {
+    if (options?.deferReleaseWatch && isOnlyReleaseWatchingStopping(sessionId)) {
+      // Defer to async `withSessionTurnLock`, which verifies slot release via
+      // read-only `/run-status` before allowing or rejecting the send.
+      return false;
+    }
+    return true;
+  }
   if ((recoveringSessions.get(sessionId) ?? 0) > 0) return true;
   const lease = readRecoveryLease(sessionId);
   if (lease) {
@@ -924,7 +1255,11 @@ async function sendExplicitCancel(
   ids: RunIds,
   uiLanguage?: string,
   preferredToken?: string,
-): Promise<{ localStopped: true; serverCancelConfirmed: boolean }> {
+): Promise<{
+  localStopped: true;
+  serverCancelConfirmed: boolean;
+  needsReleaseWatch: boolean;
+}> {
   const budget = createTimeoutSignal(5_000);
   try {
     const response = await post('run-control', { ...ids, control: { action: 'cancel' } }, budget.signal, undefined, {
@@ -936,14 +1271,25 @@ async function sendExplicitCancel(
       const parsed = await awaitWithSignal(
         response.json().catch(() => null),
         budget.signal,
-      ).catch(() => null) as { ok?: unknown } | null;
-      if (parsed && typeof parsed === 'object' && parsed.ok === true) {
-        return { localStopped: true, serverCancelConfirmed: true };
+      ).catch(() => null) as { ok?: unknown; released?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && parsed.ok === true && parsed.released !== false) {
+        return { localStopped: true, serverCancelConfirmed: true, needsReleaseWatch: false };
+      }
+      if (parsed && typeof parsed === 'object' && parsed.released === false) {
+        return { localStopped: true, serverCancelConfirmed: false, needsReleaseWatch: true };
       }
     }
-    return { localStopped: true, serverCancelConfirmed: false };
+    return {
+      localStopped: true,
+      serverCancelConfirmed: false,
+      needsReleaseWatch: budget.signal.aborted,
+    };
   } catch {
-    return { localStopped: true, serverCancelConfirmed: false };
+    return {
+      localStopped: true,
+      serverCancelConfirmed: false,
+      needsReleaseWatch: budget.signal.aborted,
+    };
   } finally {
     budget.clear();
   }
@@ -1060,15 +1406,27 @@ export async function recoverCodexSessionRun(params: {
     // Hold cross-tab send protection across the entire cancel roundtrip so no
     // tab (neither active A nor stopping B) can submit a new turn before the
     // server finishes unwinding the old run and releasing its session slot.
-    const releaseStopping = beginSessionStopping(ids.sessionId);
+    const stopping = beginSessionStoppingHandle(ids.sessionId);
+    let handedOff = false;
     try {
       // Only cancel and clear the exact matching account + session + message + turn.
       clearRunRecovery(ids.sessionId, ids.webTurnId, ids.messageId, ownerKey);
       publishCrossTabTurnStop(ownerKey, ids);
       const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
-      return { status: 'stopped', ...cancelResult };
+      if (cancelResult.needsReleaseWatch) {
+        // Server explicitly reported `released: false` (or cancel timed out):
+        // keep the stopping protection guard alive under a bounded read-only
+        // `/run-status` release watcher instead of releasing prematurely.
+        handedOff = true;
+        stopping.handoffToReleaseWatch({ ids, preferredToken });
+      }
+      return {
+        status: 'stopped',
+        localStopped: cancelResult.localStopped,
+        serverCancelConfirmed: cancelResult.serverCancelConfirmed,
+      };
     } finally {
-      releaseStopping();
+      if (!handedOff) stopping.release();
     }
   };
 

@@ -2,7 +2,9 @@ import type { Session } from '../hooks/useSessions';
 import {
   clearStaleCrossTabRecoveryLease,
   isSessionRecovering,
+  isSessionStopping,
   sessionTurnLockName,
+  verifyPendingStopReleaseBeforeSend,
 } from '../services/codex-run-recovery';
 import { TurnSubmissionError } from './errors';
 
@@ -24,6 +26,10 @@ export async function withSessionTurnLock<T>(
   if (!session) return run();
   const codexId = JSON.stringify([ownerKey, session.id]);
   const name = sessionTurnLockName(codexId);
+  if (isSessionStopping(codexId)) {
+    const released = await verifyPendingStopReleaseBeforeSend(codexId);
+    if (!released) throw new TurnSubmissionError('run_in_progress');
+  }
   if (isSessionRecovering(codexId, { respectWebLock: Boolean(locks) })) {
     throw new TurnSubmissionError('run_in_progress');
   }
@@ -40,6 +46,10 @@ export async function withSessionTurnLock<T>(
       // We hold the exclusive Web Lock now, so any cross-tab lease marked as
       // Web-Lock-backed belongs to a closed/crashed tab and can be cleared.
       clearStaleCrossTabRecoveryLease(codexId);
+      if (isSessionStopping(codexId)) {
+        const released = await verifyPendingStopReleaseBeforeSend(codexId);
+        if (!released) throw new TurnSubmissionError('run_in_progress');
+      }
       if (isSessionRecovering(codexId, { respectWebLock: true })) {
         throw new TurnSubmissionError('run_in_progress');
       }

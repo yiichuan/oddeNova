@@ -467,7 +467,13 @@ export async function listen(
           res.once('close', () => resumeMetrics.publish());
           return;
         }
-        if (req.url === '/run-status') return void send({ state: await service.runStatus(ids) });
+        if (req.url === '/run-status') {
+          const state = await service.runStatus(ids);
+          const active = typeof service.isSessionActive === 'function'
+            ? service.isSessionActive(ids.sessionId)
+            : false;
+          return void send({ state, active, slotReleased: !active });
+        }
         if (req.url === '/run-control') {
           const action = body.control?.action;
           if (action === 'cancel') {

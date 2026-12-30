@@ -1539,7 +1539,10 @@ export default function App() {
     const session = sessions.currentSession;
     if (!id || !session || session.id !== id || !sessions.isReadyForOwner) return false;
     const scope = imageScope;
-    if (codexMode && isSessionRecovering(codexSessionId(ownerKey, id), { respectWebLock: Boolean(globalThis.navigator?.locks) })) {
+    if (codexMode && isSessionRecovering(codexSessionId(ownerKey, id), {
+      respectWebLock: Boolean(globalThis.navigator?.locks),
+      deferReleaseWatch: true,
+    })) {
       throw new TurnSubmissionError('run_in_progress');
     }
     if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new TurnSubmissionError('send_in_progress');

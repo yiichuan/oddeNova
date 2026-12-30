@@ -42,7 +42,7 @@ import {
 } from './codex-client';
 import { ClientStreamTracker } from './codex-stream-telemetry';
 import {
-  beginSessionStopping,
+  beginSessionStoppingHandle,
   clearRunRecovery,
   recoverCodexSessionRun,
   saveRunRecovery,
@@ -414,8 +414,9 @@ export async function runCodexConversation(request: ConversationRequest, researc
       if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
     }
     cancelled ??= (async () => {
-      const releaseStopping = beginSessionStopping(ids.sessionId);
+      const stopping = beginSessionStoppingHandle(ids.sessionId);
       const budget = createTimeoutSignal(5000);
+      let handedOff = false;
       try {
         const response = await post('run-control', { ...ids, control: { action: 'cancel' } }, budget.signal, trace, {
           traceId: tracker.traceId,
@@ -425,12 +426,14 @@ export async function runCodexConversation(request: ConversationRequest, researc
           onToken: rememberToken,
         });
         let confirmed = false;
+        let explicitUnreleased = false;
         if (response.status === 200) {
           const parsed = await awaitWithSignal(
             response.json().catch(() => null),
             budget.signal,
-          ).catch(() => null) as { ok?: unknown } | null;
-          confirmed = Boolean(parsed && typeof parsed === 'object' && parsed.ok === true);
+          ).catch(() => null) as { ok?: unknown; released?: unknown } | null;
+          confirmed = Boolean(parsed && typeof parsed === 'object' && parsed.ok === true && parsed.released !== false);
+          explicitUnreleased = Boolean(parsed && typeof parsed === 'object' && parsed.released === false);
         }
         if (confirmed) {
           trace?.({
@@ -439,6 +442,10 @@ export async function runCodexConversation(request: ConversationRequest, researc
             data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: true, httpStatus: response.status },
           });
         } else {
+          if (explicitUnreleased || budget.signal.aborted) {
+            handedOff = true;
+            stopping.handoffToReleaseWatch({ ids, preferredToken: runAccessToken });
+          }
           trace?.({
             from: 'client',
             label: '本地已停止但未确认服务端取消',
@@ -447,6 +454,10 @@ export async function runCodexConversation(request: ConversationRequest, researc
           });
         }
       } catch {
+        if (budget.signal.aborted) {
+          handedOff = true;
+          stopping.handoffToReleaseWatch({ ids, preferredToken: runAccessToken });
+        }
         trace?.({
           from: 'client',
           label: '本地已停止但未确认服务端取消',
@@ -455,7 +466,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
         });
       } finally {
         budget.clear();
-        releaseStopping();
+        if (!handedOff) stopping.release();
       }
     })();
     fetchAbort.abort();

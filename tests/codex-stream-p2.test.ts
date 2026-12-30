@@ -2616,4 +2616,288 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
       expect((await recoverCodexSessionRun({ ids, ownerKey: owner, locks: null })).status).toBe('finished');
     },
   );
+
+  it('QA-F1-timeout-unreleased-dual-tab: real local HTTP 4.5s cancel timeout keeps A & B blocked while slot occupied, auto-clears via read-only /run-status watcher on release with 0 busy and 1 cancel', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'nova-p2-f1-timeout-')));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+
+    const late = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    let firstAborted = false;
+    let runCount = 0;
+
+    const service = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      runtime: () => ({
+        open: async t => t ?? 'thread-to',
+        latest: async () => undefined,
+        close: async () => {},
+        revert: async () => {},
+        async run() { return 'ok'; },
+      }),
+    });
+    vi.spyOn(service, 'wakeRouter').mockImplementation(async (_wake, sig) => {
+      runCount++;
+      if (runCount === 1) {
+        started.resolve();
+        await new Promise<void>(resolve => {
+          sig.addEventListener('abort', () => {
+            firstAborted = true;
+            void late.promise.then(() => resolve());
+          }, { once: true });
+        });
+        return JSON.stringify({ reply: '旧迟到' });
+      }
+      return JSON.stringify({ reply: '第二轮解锁成功' });
+    });
+    cleanups.push(async () => {
+      late.resolve();
+      await service.drain();
+    });
+
+    // Use real default 4500ms server cancel release timeout!
+    const api = await listen(service, 0, undefined, async () => true, undefined, 210_000, 10_000);
+    cleanups.push(api.close);
+
+    const makeBody = (turnId: string): RunInput => ({
+      sessionId,
+      messageId: 'msg-' + turnId,
+      webTurnId: turnId,
+      revisionId: null,
+      revisionIds: [],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: 'hello', current: { code: '' }, uiLanguage: 'zh' },
+    });
+
+    const nativeFetch = globalThis.fetch;
+    const postReal = (path: string, body: unknown, sig?: AbortSignal) =>
+      nativeFetch(`${api.url}/${path}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${api.token}`,
+          'content-type': 'application/json',
+          'x-nova-admin': 'alice',
+        },
+        body: JSON.stringify(body),
+        signal: sig,
+      });
+
+    const res1 = await postReal('run', makeBody('to-turn-1'));
+    expect(res1.headers.get(CODEX_RESUME_HEADER)).toBe('1');
+    const reader1 = res1.body!.getReader();
+    const decoder = new TextDecoder();
+    let initText = '';
+    let resumeLine: { type?: string; resumeToken?: string } | undefined;
+    while (!resumeLine) {
+      const chunk = await reader1.read();
+      if (chunk.done) break;
+      initText += decoder.decode(chunk.value, { stream: true });
+      resumeLine = initText
+        .split('\n')
+        .filter(l => l.trim().length > 0)
+        .map(l => JSON.parse(l) as { type?: string; resumeToken?: string })
+        .find(x => x.type === 'resume_init');
+    }
+    expect(typeof resumeLine?.resumeToken).toBe('string');
+    await started.promise;
+
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const ids = { sessionId, messageId: 'msg-to-turn-1', webTurnId: 'to-turn-1' };
+    saveRunRecovery({
+      ids,
+      ownerKey: owner,
+      resumeToken: resumeLine!.resumeToken,
+      lastSeq: 0,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const streamArrived = Promise.withResolvers<void>();
+    const cancelWireSeen = Promise.withResolvers<Record<string, unknown>>();
+    let cancelCount = 0;
+    let streamCount = 0;
+    let statusCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (u: string, o?: RequestInit) => {
+      const path = u.split('/').pop()!;
+      const body = JSON.parse(String(o?.body ?? '{}'));
+      if (path === 'run-control') cancelCount++;
+      if (path === 'run-status') statusCount++;
+      const res = await postReal(path, body, o?.signal ?? undefined);
+      if (path === 'run-stream') {
+        streamCount++;
+        streamArrived.resolve();
+      }
+      if (path === 'run-control') {
+        cancelWireSeen.resolve(await res.clone().json() as Record<string, unknown>);
+      }
+      return res;
+    }));
+
+    const stopB = new AbortController();
+    const recA = recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh', locks: navigator.locks });
+    await streamArrived.promise;
+
+    vi.resetModules();
+    const secondRec = await import('../src/services/codex-run-recovery');
+    const secondLock = await import('../src/lib/session-turn-lock');
+    const recB = secondRec.recoverCodexSessionRun({
+      ids,
+      ownerKey: owner,
+      uiLanguage: 'zh',
+      locks: navigator.locks,
+      signal: stopB.signal,
+    });
+    await vi.waitFor(async () => {
+      expect((await navigator.locks.query()).pending?.some(l => l.name === sessionTurnLockName(sessionId))).toBe(true);
+    });
+
+    const sessionObj: Session = { id: songId, code: '', messages: [], title: 'T', createdAt: 1, updatedAt: 1 };
+    const otherSession: Session = { id: 'other-to-song', code: '', messages: [], title: 'O', createdAt: 1, updatedAt: 1 };
+    const probeA = () => withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent').catch(e => (e as TurnSubmissionError).code);
+    const probeB = () => secondLock.withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent').catch(e => (e as TurnSubmissionError).code);
+
+    // Trigger Stop on queued B -> old business holds past 4.5s server cancel timeout!
+    stopB.abort();
+    await vi.waitFor(() => expect(firstAborted).toBe(true));
+    const resA = await recA;
+    expect(resA.status).toBe('interrupted');
+
+    const wireBody = await cancelWireSeen.promise;
+    expect(wireBody).toMatchObject({ ok: false, released: false, error: 'cancel_release_timeout' });
+    const resB = await recB;
+    expect(resB).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: false });
+
+    // CRITICAL ASSERTION: after 4.5s cancel timeout response, old slot is STILL occupied ->
+    // BOTH A and B MUST remain blocked with run_in_progress (0 /run, 0 busy), while other session succeeds!
+    expect(service.isSessionActive(sessionId)).toBe(true);
+    expect(await probeA()).toBe('run_in_progress');
+    expect(await probeB()).toBe('run_in_progress');
+    expect(await withSessionTurnLock(owner, otherSession, async () => null, async () => 'other-ok')).toBe('other-ok');
+
+    // Release old business -> server frees slot -> next send succeeds IMMEDIATELY with 0 busy!
+    late.resolve();
+    await vi.waitFor(() => expect(service.isSessionActive(sessionId)).toBe(false));
+    const nextRes = await withSessionTurnLock(owner, sessionObj, async () => null, () => postReal('run', makeBody('to-turn-2')));
+    expect(nextRes.status).toBe(200);
+    const nextText = await nextRes.text();
+    expect(nextText).toContain('第二轮解锁成功');
+    expect(nextText).not.toContain('busy');
+    expect(cancelCount).toBe(1);
+    expect(streamCount).toBe(1);
+    expect(statusCount).toBeGreaterThanOrEqual(1);
+    await reader1.cancel().catch(() => {});
+  }, 15_000);
+
+  it('QA-F1-timeout-unreleased-single-tab: single-tab runCodexConversation cancel timeout hands off to read-only /run-status watcher and unlocks automatically on slot release', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const ctrl = new AbortController();
+    const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let serverActive = true;
+    let cancelCalls = 0;
+    let statusCalls = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.split('/').pop()!;
+      if (path === 'run') return stream.response;
+      if (path === 'run-control') {
+        cancelCalls++;
+        return Response.json({ ok: false, released: false, error: 'cancel_release_timeout' });
+      }
+      if (path === 'run-status') {
+        statusCalls++;
+        return Response.json({
+          state: { phase: serverActive ? 'running' : 'interrupted' },
+          active: serverActive,
+          slotReleased: !serverActive,
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const runPromise = runCodexConversation(makeRunRequest(ctrl.signal), fakeResearch, base, () => true, () => true)
+      .catch(e => (e as Error).name);
+    await vi.advanceTimersByTimeAsync(0);
+    ctrl.abort(new DOMException('User stopped', 'AbortError'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await runPromise).toBe('AbortError');
+    expect(cancelCalls).toBe(1);
+
+    const sessionObj: Session = { id: songId, code: '', messages: [], title: 'S', createdAt: 1, updatedAt: 1 };
+    const probe = () => withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent', null)
+      .catch(e => (e as TurnSubmissionError).code);
+
+    // While serverActive === true, background watcher polls /run-status and keeps guard held!
+    expect(await probe()).toBe('run_in_progress');
+    await vi.advanceTimersByTimeAsync(350);
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+    expect(cancelCalls).toBe(1); // ZERO duplicate cancel!
+    expect(isSessionRecovering(sessionId)).toBe(true);
+
+    // Server releases slot -> background watcher detects it automatically within <= 500ms and clears guard!
+    serverActive = false;
+    await vi.advanceTimersByTimeAsync(600);
+    expect(isSessionRecovering(sessionId)).toBe(false);
+    expect(await probe()).toBe('sent');
+    expect(cancelCalls).toBe(1);
+  });
+
+  it('QA-F1-watch-cap-and-pagehide: background release watcher auto-releases at 60s hard cap (zero deadlock) and cleans up cleanly on pagehide', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const win = new EventTarget();
+    const storage = makeMemoryStorage();
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('localStorage', storage);
+
+    vi.resetModules();
+    const recMod = await import('../src/services/codex-run-recovery');
+    const ids = { sessionId, messageId: 'm-cap', webTurnId: 't-cap' };
+    let cancelCalls = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.split('/').pop()!;
+      if (path === 'run-control') {
+        cancelCalls++;
+        return Response.json({ ok: false, released: false, error: 'cancel_release_timeout' });
+      }
+      if (path === 'run-status') {
+        return Response.json({ state: { phase: 'running' }, active: true, slotReleased: false });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    // 1) 60s hard cap: stays blocked through 59,999ms, auto-releases at 60,000ms with 0 extra cancels
+    const stopped1 = await recMod.recoverCodexSessionRun({
+      ids,
+      ownerKey: owner,
+      signal: AbortSignal.abort(),
+      locks: null,
+    });
+    expect(stopped1).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: false });
+    expect(recMod.isSessionStopping(sessionId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(recMod.isSessionStopping(sessionId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(recMod.isSessionStopping(sessionId)).toBe(false);
+    expect(storage.getItem('oddenova:codex-run-stopping:' + sessionId)).toBeNull();
+    expect(storage.getItem('oddenova:codex-run-stopping-watch:' + sessionId)).toBeNull();
+    expect(cancelCalls).toBe(1);
+
+    // 2) pagehide cleans up active watcher & both storage keys immediately
+    const stopped2 = await recMod.recoverCodexSessionRun({
+      ids: { ...ids, webTurnId: 't-cap-2' },
+      ownerKey: owner,
+      signal: AbortSignal.abort(),
+      locks: null,
+    });
+    expect(stopped2).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: false });
+    expect(recMod.isSessionStopping(sessionId)).toBe(true);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(recMod.isSessionStopping(sessionId)).toBe(false);
+    expect(storage.getItem('oddenova:codex-run-stopping:' + sessionId)).toBeNull();
+    expect(storage.getItem('oddenova:codex-run-stopping-watch:' + sessionId)).toBeNull();
+  });
 });

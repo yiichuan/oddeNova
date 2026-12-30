@@ -307,6 +307,10 @@ export class MusicService {
     await project.save();
   }
 
+  isSessionActive(sessionId: string): boolean {
+    return this.active.has(sessionId);
+  }
+
   async runStatus(ids: RunIds): Promise<RunState | undefined> {
     const record = this.records.get(this.runKey(ids));
     if (record) return record.messageId === ids.messageId ? record.state : undefined;
