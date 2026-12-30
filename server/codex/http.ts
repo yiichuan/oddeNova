@@ -269,6 +269,42 @@ function codexServerErrorCode(error: unknown, fallback: 'run_failed' | 'router_f
   return fallback;
 }
 
+const CANCEL_RELEASE_TIMEOUT_MS = 4_500;
+
+async function awaitCancelReleaseBounded(
+  promise: Promise<unknown>,
+  req: IncomingMessage,
+  res: ServerResponse,
+  timeoutMs = CANCEL_RELEASE_TIMEOUT_MS,
+): Promise<{ status: 'released'; value: unknown } | { status: 'timeout' } | { status: 'aborted' }> {
+  if (req.aborted || res.destroyed || res.writableEnded) {
+    return { status: 'aborted' };
+  }
+  return await new Promise(resolve => {
+    let settled = false;
+    const finish = (outcome: { status: 'released'; value: unknown } | { status: 'timeout' } | { status: 'aborted' }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off('aborted', onAbort);
+      res.off('close', onClose);
+      resolve(outcome);
+    };
+    const onAbort = () => finish({ status: 'aborted' });
+    const onClose = () => {
+      if (!res.writableEnded) finish({ status: 'aborted' });
+    };
+    const timer = setTimeout(() => finish({ status: 'timeout' }), Math.max(1, timeoutMs));
+    timer.unref?.();
+    req.once('aborted', onAbort);
+    res.once('close', onClose);
+    Promise.resolve(promise).then(
+      value => finish({ status: 'released', value }),
+      () => finish({ status: 'released', value: undefined }),
+    );
+  });
+}
+
 async function read(req: IncomingMessage) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw Error('需要 application/json');
   const buffers: Buffer[] = [];
@@ -335,6 +371,7 @@ export async function listen(
   streamWindowMs = 210_000,
   keepaliveMs = CODEX_SERVER_KEEPALIVE_MS,
   disconnectGraceMs = DISCONNECT_GRACE_MS,
+  cancelReleaseTimeoutMs = CANCEL_RELEASE_TIMEOUT_MS,
 ) {
   if (token.length < 32) throw Error('本机服务密钥过短');
   // Owns live Service Run streams: atomic generation takeover, bounded replay
@@ -434,16 +471,31 @@ export async function listen(
         if (req.url === '/run-control') {
           const action = body.control?.action;
           if (action === 'cancel') {
-            // Explicit Stop skips the 60s disconnect grace immediately and
-            // marks the stream session non-revivable.
+            // Explicit Stop skips the 60s disconnect grace immediately, marks the
+            // stream session non-revivable, and waits (bounded & abort-aware) for
+            // the old run to unwind and release its session slot before returning
+            // HTTP 200 `{ ok: true }`. Never falsely confirms release on timeout.
             try {
               const controlResult = service.control(ids, body.control);
               streamRegistry.markExplicitCancel(ids);
-              const resolved = await controlResult;
-              return void send({ ok: true, ...(resolved && typeof resolved === 'object' ? resolved : {}) });
+              if (controlResult && typeof (controlResult as PromiseLike<unknown>).then === 'function') {
+                const outcome = await awaitCancelReleaseBounded(
+                  Promise.resolve(controlResult),
+                  req,
+                  res,
+                  cancelReleaseTimeoutMs,
+                );
+                if (outcome.status === 'aborted') return;
+                if (outcome.status === 'timeout') {
+                  return void send({ ok: false, released: false, error: 'cancel_release_timeout' });
+                }
+                const resolved = outcome.value;
+                return void send({ ok: true, released: true, ...(resolved && typeof resolved === 'object' ? resolved : {}) });
+              }
+              return void send({ ok: true, released: true, ...(controlResult && typeof controlResult === 'object' ? controlResult : {}) });
             } catch (error) {
               const cancelledStream = streamRegistry.markExplicitCancel(ids);
-              if (cancelledStream) return void send({ ok: true });
+              if (cancelledStream) return void send({ ok: true, released: true });
               throw error;
             }
           }

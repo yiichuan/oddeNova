@@ -2135,4 +2135,485 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
       state: { phase: 'finished', final: 'B切页不影响A完成' },
     });
   });
+
+  it.each(['weblocks', 'fallback'] as const)(
+    'QA-F1-stop-gate (%s): holds cross-tab stopping guard across pending /run-control cancel, blocking A & B sends with codexBusy without blocking other sessions, and unlocks cleanly after ack',
+    async mode => {
+      const sharedStorage = makeMemoryStorage();
+      vi.stubGlobal('localStorage', sharedStorage);
+
+      const held = new Set<string>();
+      const queues = new Map<string, Array<{
+        name: string;
+        callback: LockGrantedCallback<unknown>;
+        resolve: (value: unknown) => void;
+        reject: (reason?: unknown) => void;
+        signal?: AbortSignal;
+        onAbort?: () => void;
+      }>>();
+      const grantNext = (name: string) => {
+        if (held.has(name)) return;
+        const q = queues.get(name);
+        if (!q || q.length === 0) return;
+        const next = q.shift()!;
+        if (q.length === 0) queues.delete(name);
+        if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort);
+        held.add(name);
+        Promise.resolve()
+          .then(() => next.callback({ name, mode: 'exclusive' }))
+          .then(
+            v => { held.delete(name); grantNext(name); next.resolve(v); },
+            e => { held.delete(name); grantNext(name); next.reject(e); },
+          );
+      };
+      const locks: Pick<LockManager, 'request'> | null = mode === 'weblocks' ? {
+        request: (name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+          const busy = held.has(name) || Boolean(queues.get(name)?.length);
+          if (options.ifAvailable) {
+            if (busy) return Promise.resolve(callback(null));
+            held.add(name);
+            return Promise.resolve().then(() => callback({ name, mode: 'exclusive' })).finally(() => {
+              held.delete(name);
+              grantNext(name);
+            });
+          }
+          if (options.signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'));
+          return new Promise((resolve, reject) => {
+            const w = { name, callback, resolve, reject, signal: options.signal, onAbort: undefined as (() => void) | undefined };
+            if (options.signal) {
+              w.onAbort = () => {
+                const q = queues.get(name);
+                if (q) {
+                  const idx = q.indexOf(w);
+                  if (idx >= 0) q.splice(idx, 1);
+                  if (q.length === 0) queues.delete(name);
+                }
+                reject(new DOMException('aborted', 'AbortError'));
+              };
+              options.signal.addEventListener('abort', w.onAbort, { once: true });
+            }
+            const q = queues.get(name) ?? [];
+            q.push(w);
+            queues.set(name, q);
+            if (!held.has(name)) grantNext(name);
+          });
+        },
+      } as Pick<LockManager, 'request'> : null;
+
+      const modA = await import('../src/services/codex-run-recovery');
+      const { withSessionTurnLock: sendA } = await import('../src/lib/session-turn-lock');
+      vi.resetModules();
+      const modB = await import('../src/services/codex-run-recovery');
+      const { withSessionTurnLock: sendB } = await import('../src/lib/session-turn-lock');
+
+      const ids = { sessionId, messageId: 'm-f1-gate', webTurnId: 't-f1-gate' };
+      modA.saveRunRecovery({
+        ids,
+        ownerKey: owner,
+        resumeToken: 'rt-f1-gate',
+        lastSeq: 1,
+        resumeSupported: true,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const streamA = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+      const cancelSent = Promise.withResolvers<void>();
+      const cancelAck = Promise.withResolvers<Response>();
+      const calls: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const path = url.split('/').pop()!;
+        calls.push(path);
+        if (path === 'run-stream') return streamA.response;
+        if (path === 'run-control') {
+          cancelSent.resolve();
+          return await cancelAck.promise;
+        }
+        return Response.json({ ok: true });
+      }));
+
+      const recA = modA.recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh', locks });
+      await vi.waitFor(() => expect(calls).toEqual(['run-stream']));
+
+      const stopB = new AbortController();
+      const recB = modB.recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh', locks, signal: stopB.signal });
+      if (mode === 'weblocks') {
+        await vi.waitFor(() => expect(queues.get(sessionTurnLockName(sessionId))?.length).toBe(1));
+      } else {
+        await new Promise(r => setTimeout(r, 20));
+      }
+
+      // B initiates explicit Stop while /run-control cancel stays pending!
+      stopB.abort();
+      await cancelSent.promise;
+
+      // Delayed in-flight finished arrives on A -> A immediately rejects it and exits `interrupted`!
+      streamA.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'late-should-not-apply' }, ids));
+      streamA.close();
+      const resA = await recA;
+      expect(resA).toEqual({ status: 'interrupted', state: { phase: 'interrupted' } });
+
+      // CRITICAL F1 ASSERTION: A has already exited & released its Web Lock/lease,
+      // yet B's /run-control cancel is STILL pending -> BOTH A and B MUST remain blocked!
+      const sessionObj: Session = { id: songId, code: '', messages: [], title: 'S', createdAt: 1, updatedAt: 1 };
+      const otherSession: Session = { id: 'other-song', code: '', messages: [], title: 'O', createdAt: 1, updatedAt: 1 };
+      const runDecisionA = vi.fn(async () => 'decision-A');
+      const runDecisionB = vi.fn(async () => 'decision-B');
+
+      const errA = await sendA(owner, sessionObj, async () => null, runDecisionA, locks).catch(e => e);
+      const errB = await sendB(owner, sessionObj, async () => null, runDecisionB, locks).catch(e => e);
+      expect((errA as { name?: string; code?: string }).name).toBe('TurnSubmissionError');
+      expect((errA as { code?: string }).code).toBe('run_in_progress');
+      expect(mapTurnSubmissionErrorKey(errA)).toBe('codexBusy');
+      expect(t(mapTurnSubmissionErrorKey(errA) as 'codexBusy', 'zh')).toBe('上一项操作尚未结束，请稍候。');
+      expect((errB as { name?: string; code?: string }).name).toBe('TurnSubmissionError');
+      expect((errB as { code?: string }).code).toBe('run_in_progress');
+      expect(runDecisionA).not.toHaveBeenCalled();
+      expect(runDecisionB).not.toHaveBeenCalled();
+
+      // Cross-session send is completely unaffected!
+      expect(await sendA(owner, otherSession, async () => null, async () => 'other-ok', locks)).toBe('other-ok');
+
+      // Release cancel ack -> B finishes confirmed, stopping guard clears -> first send succeeds!
+      cancelAck.resolve(Response.json({ ok: true, released: true }));
+      expect(await recB).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: true });
+      expect(await sendA(owner, sessionObj, async () => null, async () => 'after-stop-ok', locks)).toBe('after-stop-ok');
+      expect(calls).toEqual(['run-stream', 'run-control']);
+    },
+  );
+
+  it('QA-F1-real-http: delayed cancel & server slot release block premature sends until old run exits (0 busy on next turn), and bounded server timeout never lies ok:true', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'nova-p2-f1-http-')));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+
+    const late1 = Promise.withResolvers<void>();
+    const late3 = Promise.withResolvers<void>();
+    const started1 = Promise.withResolvers<void>();
+    const started3 = Promise.withResolvers<void>();
+    let firstAborted = false;
+    let holdTurn3 = false;
+    let runCount = 0;
+
+    const service = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      runtime: () => ({
+        open: async t => t ?? 'thread-f1',
+        latest: async () => undefined,
+        close: async () => {},
+        revert: async () => {},
+        async run() { return 'ok'; },
+      }),
+    });
+    vi.spyOn(service, 'wakeRouter').mockImplementation(async (_wake, sig) => {
+      if (holdTurn3) {
+        started3.resolve();
+        // Run 3: holds past server cancelReleaseTimeoutMs (2s) to verify non-lying timeout response
+        await late3.promise;
+        return JSON.stringify({ reply: 'never' });
+      }
+      runCount++;
+      if (runCount === 1) {
+        started1.resolve();
+        await new Promise<void>(resolve => {
+          sig.addEventListener('abort', () => {
+            firstAborted = true;
+            void late1.promise.then(() => resolve());
+          }, { once: true });
+        });
+        return JSON.stringify({ reply: '旧迟到' });
+      }
+      return JSON.stringify({ reply: '第二轮解锁成功' });
+    });
+    cleanups.push(async () => {
+      late1.resolve();
+      late3.resolve();
+      await service.drain();
+    });
+
+    const api = await listen(service, 0, undefined, async () => true, undefined, 210_000, 10_000, DISCONNECT_GRACE_MS, 2_000);
+    cleanups.push(api.close);
+
+    const makeBody = (turnId: string): RunInput => ({
+      sessionId,
+      messageId: 'msg-' + turnId,
+      webTurnId: turnId,
+      revisionId: null,
+      revisionIds: [],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: 'hello', current: { code: '' }, uiLanguage: 'zh' },
+    });
+
+    const nativeFetch = globalThis.fetch;
+    const postReal = (path: string, body: unknown, sig?: AbortSignal) =>
+      nativeFetch(`${api.url}/${path}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${api.token}`,
+          'content-type': 'application/json',
+          'x-nova-admin': 'alice',
+        },
+        body: JSON.stringify(body),
+        signal: sig,
+      });
+
+    // Start Run 1 and read resumeToken
+    const res1 = await postReal('run', makeBody('f1-turn-1'));
+    expect(res1.headers.get(CODEX_RESUME_HEADER)).toBe('1');
+    const reader1 = res1.body!.getReader();
+    const decoder = new TextDecoder();
+    let initText = '';
+    let resumeLine: { type?: string; resumeToken?: string } | undefined;
+    while (!resumeLine) {
+      const chunk = await reader1.read();
+      if (chunk.done) break;
+      initText += decoder.decode(chunk.value, { stream: true });
+      resumeLine = initText
+        .split('\n')
+        .filter(l => l.trim().length > 0)
+        .map(l => JSON.parse(l) as { type?: string; resumeToken?: string })
+        .find(x => x.type === 'resume_init');
+    }
+    expect(typeof resumeLine?.resumeToken).toBe('string');
+    await started1.promise;
+
+    // Two independent module instances sharing localStorage + real navigator.locks
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const ids = { sessionId, messageId: 'msg-f1-turn-1', webTurnId: 'f1-turn-1' };
+    saveRunRecovery({
+      ids,
+      ownerKey: owner,
+      resumeToken: resumeLine!.resumeToken,
+      lastSeq: 0,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const streamArrived = Promise.withResolvers<void>();
+    const cancelSent = Promise.withResolvers<void>();
+    const releaseCancelDelivery = Promise.withResolvers<void>();
+    const releaseCancelAck = Promise.withResolvers<void>();
+    let cancelCount = 0;
+    let streamCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (u: string, o?: RequestInit) => {
+      const path = u.split('/').pop()!;
+      const body = JSON.parse(String(o?.body ?? '{}'));
+      if (path === 'run-control') {
+        cancelCount++;
+        cancelSent.resolve();
+        await releaseCancelDelivery.promise;
+      }
+      const res = await postReal(path, body, o?.signal ?? undefined);
+      if (path === 'run-stream') {
+        streamCount++;
+        streamArrived.resolve();
+      }
+      if (path === 'run-control') {
+        await releaseCancelAck.promise;
+      }
+      return res;
+    }));
+
+    const stopB = new AbortController();
+    const recA = recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh', locks: navigator.locks });
+    await streamArrived.promise;
+
+    vi.resetModules();
+    const secondRec = await import('../src/services/codex-run-recovery');
+    const secondLock = await import('../src/lib/session-turn-lock');
+    const recB = secondRec.recoverCodexSessionRun({
+      ids,
+      ownerKey: owner,
+      uiLanguage: 'zh',
+      locks: navigator.locks,
+      signal: stopB.signal,
+    });
+    await vi.waitFor(async () => {
+      const q = await navigator.locks.query();
+      expect(q.pending?.some(l => l.name === sessionTurnLockName(sessionId))).toBe(true);
+    });
+
+    const sessionObj: Session = { id: songId, code: '', messages: [], title: 'F1', createdAt: 1, updatedAt: 1 };
+    const probeA = () => withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent').catch(e => (e as TurnSubmissionError).code);
+    const probeB = () => secondLock.withSessionTurnLock(owner, sessionObj, async () => null, async () => 'sent').catch(e => (e as TurnSubmissionError).code);
+
+    // Trigger Stop on queued B; hold cancel delivery for 250ms
+    stopB.abort();
+    await cancelSent.promise;
+    expect(await probeA()).toBe('run_in_progress');
+    await new Promise(r => setTimeout(r, 250));
+    // Even after 250ms (A's 100ms watcher already exited A!), A & B are STILL blocked!
+    expect(firstAborted).toBe(false);
+    expect(await probeA()).toBe('run_in_progress');
+    expect(await probeB()).toBe('run_in_progress');
+
+    // Deliver cancel -> server aborts Run 1, but Run 1 has NOT unwound yet (`late1` pending)
+    releaseCancelDelivery.resolve();
+    await vi.waitFor(() => expect(firstAborted).toBe(true));
+    const resA = await recA;
+    expect(resA.status).toBe('interrupted');
+    expect('state' in resA ? resA.state?.final : undefined).toBeUndefined();
+    // Still blocked on BOTH A & B while Run 1 is unwinding and before cancel ack!
+    expect(await probeA()).toBe('run_in_progress');
+    expect(await probeB()).toBe('run_in_progress');
+
+    // Unwind Run 1 -> server releases session slot -> returns HTTP 200 { ok:true, released:true }
+    late1.resolve();
+    releaseCancelAck.resolve();
+    const resB = await recB;
+    expect(resB).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: true });
+
+    // Immediately after B finishes, next turn on A succeeds with 0 busy!
+    const nextRes = await withSessionTurnLock(owner, sessionObj, async () => null, () => postReal('run', makeBody('f1-turn-2')));
+    expect(nextRes.status).toBe(200);
+    const nextText = await nextRes.text();
+    expect(nextText).toContain('第二轮解锁成功');
+    expect(nextText).not.toContain('busy');
+    expect(nextText).not.toContain('旧迟到');
+
+    // Old turn resume probe returns 409
+    const oldResume = await postReal('run-stream', { ...ids, afterSeq: 0, resumeToken: resumeLine!.resumeToken });
+    expect(oldResume.status).toBe(409);
+    expect(cancelCount).toBe(1);
+    expect(streamCount).toBe(1);
+    await reader1.cancel().catch(() => {});
+
+    // Part B: server cancel release timeout returns { ok: false, released: false } cleanly without lying ok:true
+    holdTurn3 = true;
+    const res3 = await postReal('run', makeBody('f1-turn-3'));
+    await started3.promise;
+    const timeoutCancelRes = await postReal('run-control', {
+      sessionId,
+      messageId: 'msg-f1-turn-3',
+      webTurnId: 'f1-turn-3',
+      control: { action: 'cancel' },
+    });
+    expect(timeoutCancelRes.status).toBe(200);
+    const timeoutBody = await timeoutCancelRes.json() as { ok?: boolean; released?: boolean; error?: string };
+    expect(timeoutBody.ok).toBe(false);
+    expect(timeoutBody.released).toBe(false);
+    late3.resolve();
+    await res3.body?.cancel().catch(() => {});
+  }, 15_000);
+
+  it.each(['finished', 'candidate', 'next'] as const)(
+    'QA-F2-cross-turn (%s): multi-entry 4-tuple stop set + superseding new-turn guard rejects delayed frames even with polling & storage disabled without harming new turn',
+    async mode => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      vi.stubGlobal('localStorage', makeMemoryStorage());
+      const ids = { sessionId, messageId: 'm-f2', webTurnId: 't-f2' };
+      const lock = sessionTurnLockName(sessionId);
+      const s = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+      const calls: string[] = [];
+      saveRunRecovery({
+        ids,
+        ownerKey: owner,
+        resumeToken: 'qa-f2-old',
+        lastSeq: 1,
+        resumeSupported: true,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const path = url.split('/').pop()!;
+        calls.push(path);
+        if (path === 'run-stream') return s.response;
+        if (path === 'run-status') return Response.json({ state: { phase: 'interrupted' } });
+        return Response.json({ ok: true });
+      }));
+
+      const p = { ids, ownerKey: owner, locks: navigator.locks };
+      const ctrl = new AbortController();
+      const a = recoverCodexSessionRun(p);
+      await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+      vi.resetModules();
+      const second = await import('../src/services/codex-run-recovery');
+      const b = second.recoverCodexSessionRun({ ...p, signal: ctrl.signal });
+      await vi.waitFor(async () => {
+        expect((await navigator.locks.query()).pending?.some(l => l.name === lock)).toBe(true);
+      });
+
+      ctrl.abort();
+      const stopped = await b;
+      expect(stopped).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: true });
+
+      if (mode === 'next') {
+        // Save brand-new turn BEFORE old A sees the stop marker -> must NOT clear old turn's stop entry!
+        saveRunRecovery({
+          ids: { ...ids, messageId: 'new-msg', webTurnId: 'new-turn' },
+          ownerKey: owner,
+          resumeToken: 'qa-f2-new',
+          lastSeq: 0,
+          resumeSupported: true,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
+
+      s.push(makeRunFrame(
+        2,
+        mode === 'candidate'
+          ? { type: 'candidate', token: 'tok', code: 'late', changed: true }
+          : { type: 'finished', route: 'reply', text: 'late' },
+        ids,
+      ));
+      s.close();
+
+      const result = await a;
+      expect(result.status).toBe('interrupted');
+      expect('state' in result ? result.state?.final : undefined).toBeUndefined();
+      expect(calls).toEqual(['run-stream', 'run-control']);
+
+      if (mode === 'next') {
+        // New turn recovery record MUST remain completely intact and unaffected!
+        expect(readRunRecovery(sessionId, owner)?.ids.webTurnId).toBe('new-turn');
+        const newStream = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+        vi.stubGlobal('fetch', vi.fn(async () => newStream.response));
+        const newRec = recoverCodexSessionRun({
+          ids: { ...ids, messageId: 'new-msg', webTurnId: 'new-turn' },
+          ownerKey: owner,
+          locks: null,
+        });
+        newStream.push(makeRunFrame(1, { type: 'finished', route: 'reply', text: 'new-turn-ok' }, {
+          ...ids,
+          messageId: 'new-msg',
+          webTurnId: 'new-turn',
+        }));
+        newStream.close();
+        expect(await newRec).toMatchObject({
+          status: 'finished',
+          state: { phase: 'finished', final: 'new-turn-ok' },
+        });
+      }
+    },
+  );
+
+  it.each(['sessionId', 'messageId', 'webTurnId', 'ownerKey'] as const)(
+    'QA-F2-mismatch (%s): mismatched 4-tuple stop marker (both single-object and array formats) never blocks valid turn',
+    async field => {
+      vi.stubGlobal('localStorage', makeMemoryStorage());
+      const ids = { sessionId, messageId: 'm-f2-mis', webTurnId: 't-f2-mis' };
+      const s = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+      saveRunRecovery({
+        ids,
+        ownerKey: owner,
+        resumeToken: 'qa-f2-mis',
+        lastSeq: 1,
+        resumeSupported: true,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      localStorage.setItem(
+        'oddenova:codex-run-stopped:' + sessionId,
+        JSON.stringify({ ...ids, ownerKey: owner, [field]: 'other', stoppedAt: Date.now(), expiresAt: Date.now() + 15_000 }),
+      );
+      vi.stubGlobal('fetch', vi.fn(async () => s.response));
+      s.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'valid' }, ids));
+      s.close();
+      expect((await recoverCodexSessionRun({ ids, ownerKey: owner, locks: null })).status).toBe('finished');
+    },
+  );
 });

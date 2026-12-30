@@ -42,6 +42,7 @@ import {
 } from './codex-client';
 import { ClientStreamTracker } from './codex-stream-telemetry';
 import {
+  beginSessionStopping,
   clearRunRecovery,
   recoverCodexSessionRun,
   saveRunRecovery,
@@ -413,6 +414,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
     }
     cancelled ??= (async () => {
+      const releaseStopping = beginSessionStopping(ids.sessionId);
       const budget = createTimeoutSignal(5000);
       try {
         const response = await post('run-control', { ...ids, control: { action: 'cancel' } }, budget.signal, trace, {
@@ -453,6 +455,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
         });
       } finally {
         budget.clear();
+        releaseStopping();
       }
     })();
     fetchAbort.abort();

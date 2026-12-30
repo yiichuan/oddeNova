@@ -362,9 +362,15 @@ export class MusicService {
     const record = this.records.get(this.runKey(ids));
     const entry = this.active.get(ids.sessionId);
     const waiting = entry?.waiting;
-    if (control.action === 'cancel' && waiting?.id === ids.webTurnId && waiting.messageId === ids.messageId) {
-      waiting.stop.abort();
-      return;
+    if (control.action === 'cancel') {
+      if (waiting?.id === ids.webTurnId && waiting.messageId === ids.messageId) {
+        waiting.stop.abort();
+        return;
+      }
+      if (entry && entry.webTurnId === ids.webTurnId && entry.messageId === ids.messageId) {
+        entry.stop.abort(Error('已取消本轮创作'));
+        return entry.released?.promise;
+      }
     }
     if (!record || record.messageId !== ids.messageId) throw Error('stale_run');
     const channel = entry?.channel?.record === record ? entry.channel : undefined;

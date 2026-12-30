@@ -13,11 +13,15 @@ import { post, readEvents } from './codex-client';
 const RECOVERY_STORAGE_PREFIX = 'oddenova:codex-run-recovery:';
 const RECOVERING_LEASE_PREFIX = 'oddenova:codex-run-recovering:';
 const RECOVERING_WAITERS_PREFIX = 'oddenova:codex-run-waiters:';
+const STOPPING_LEASE_PREFIX = 'oddenova:codex-run-stopping:';
 const STOPPED_TURN_PREFIX = 'oddenova:codex-run-stopped:';
 const SESSION_TURN_LOCK_PREFIX = 'oddenova:agent-turn:';
 const RECOVERY_TTL_MS = CODEX_RUN_TOTAL_BUDGET_MS + DISCONNECT_GRACE_MS;
 const RECOVERY_LEASE_TTL_MS = 15_000;
 const RECOVERY_LEASE_HEARTBEAT_MS = 5_000;
+const STOPPING_LEASE_TTL_MS = 10_000;
+const STOPPED_TURN_TTL_MS = 30 * 60_000;
+const STOPPED_TURN_MAX_ENTRIES = 32;
 const CROSS_TAB_STOP_POLL_MS = 100;
 
 const RECOVERY_TAB_OWNER = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -77,9 +81,10 @@ export function saveRunRecovery(record: StoredRunRecovery): void {
   const storage = getStorage();
   if (!storage) return;
   try {
+    // Do NOT clear older turn stop markers here: an earlier turn's stop entry
+    // is strictly 4-tuple scoped and must remain visible so a delayed stream
+    // frame for that old turn is still rejected even after a new turn starts.
     storage.setItem(recoveryKey(record.ids.sessionId), JSON.stringify(record));
-    // Starting/saving a new turn clears any stale stop marker from an earlier turn.
-    clearStaleCrossTabTurnStop(record.ids.sessionId, record.ids.webTurnId);
   } catch {
     // Storage quota/privacy mode failures must never block run execution.
   }
@@ -188,9 +193,11 @@ function hasStoredRunRecovery(sessionId: string, now = Date.now()): boolean {
 // same-session sends (in this tab or any other tab) are intercepted cleanly
 // (preserving draft + showing codexBusy) without affecting any other session.
 const recoveringSessions = new Map<string, number>();
+const stoppingSessions = new Map<string, number>();
 const standaloneLeaseReleases = new Map<string, () => void>();
 const activeOwnLeaseOwners = new Map<string, Set<string>>();
 const activeOwnWaiterOwners = new Map<string, Set<string>>();
+const activeOwnStoppingOwners = new Map<string, Set<string>>();
 const recoveryListeners = new Set<() => void>();
 let unloadListenerRegistered = false;
 
@@ -202,8 +209,60 @@ function recoveringWaitersKey(sessionId: string): string {
   return RECOVERING_WAITERS_PREFIX + sessionId;
 }
 
+function stoppingLeaseKey(sessionId: string): string {
+  return STOPPING_LEASE_PREFIX + sessionId;
+}
+
 function stoppedTurnKey(sessionId: string): string {
   return STOPPED_TURN_PREFIX + sessionId;
+}
+
+function parseCrossTabStopEntry(value: unknown, now: number): CrossTabStopRecord | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Partial<CrossTabStopRecord>;
+  if (
+    typeof record.ownerKey !== 'string'
+    || typeof record.sessionId !== 'string'
+    || typeof record.messageId !== 'string'
+    || typeof record.webTurnId !== 'string'
+    || typeof record.expiresAt !== 'number'
+    || !Number.isFinite(record.expiresAt)
+    || record.expiresAt <= now
+  ) {
+    return null;
+  }
+  return {
+    ownerKey: record.ownerKey,
+    sessionId: record.sessionId,
+    messageId: record.messageId,
+    webTurnId: record.webTurnId,
+    stoppedAt: typeof record.stoppedAt === 'number' && Number.isFinite(record.stoppedAt) ? record.stoppedAt : now,
+    expiresAt: record.expiresAt,
+  };
+}
+
+function readCrossTabTurnStops(sessionId: string, now = Date.now()): CrossTabStopRecord[] {
+  const storage = getStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(stoppedTurnKey(sessionId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    const rawList = Array.isArray(parsed) ? parsed : [parsed];
+    const active: CrossTabStopRecord[] = [];
+    for (const item of rawList) {
+      const entry = parseCrossTabStopEntry(item, now);
+      if (entry) active.push(entry);
+    }
+    if (active.length === 0) {
+      storage.removeItem(stoppedTurnKey(sessionId));
+    } else if (Array.isArray(parsed) && active.length !== parsed.length) {
+      storage.setItem(stoppedTurnKey(sessionId), JSON.stringify(active));
+    }
+    return active;
+  } catch {
+    return [];
+  }
 }
 
 function publishCrossTabTurnStop(ownerKey: string, ids: RunIds): void {
@@ -211,53 +270,149 @@ function publishCrossTabTurnStop(ownerKey: string, ids: RunIds): void {
   if (!storage) return;
   try {
     const now = Date.now();
-    const record: CrossTabStopRecord = {
+    const existing = readCrossTabTurnStops(ids.sessionId, now).filter(
+      e => !(
+        e.ownerKey === ownerKey
+        && e.sessionId === ids.sessionId
+        && e.messageId === ids.messageId
+        && e.webTurnId === ids.webTurnId
+      ),
+    );
+    existing.push({
       ownerKey,
       sessionId: ids.sessionId,
       messageId: ids.messageId,
       webTurnId: ids.webTurnId,
       stoppedAt: now,
-      expiresAt: now + RECOVERY_TTL_MS,
-    };
-    storage.setItem(stoppedTurnKey(ids.sessionId), JSON.stringify(record));
-  } catch {
-    // Ignore unavailable localStorage.
-  }
-}
-
-function clearStaleCrossTabTurnStop(sessionId: string, currentWebTurnId: string): void {
-  const storage = getStorage();
-  if (!storage) return;
-  try {
-    const raw = storage.getItem(stoppedTurnKey(sessionId));
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Partial<CrossTabStopRecord>;
-    if (parsed.webTurnId && parsed.webTurnId !== currentWebTurnId) {
-      storage.removeItem(stoppedTurnKey(sessionId));
+      expiresAt: now + STOPPED_TURN_TTL_MS,
+    });
+    if (existing.length > STOPPED_TURN_MAX_ENTRIES) {
+      existing.splice(0, existing.length - STOPPED_TURN_MAX_ENTRIES);
     }
+    storage.setItem(stoppedTurnKey(ids.sessionId), JSON.stringify(existing));
   } catch {
     // Ignore unavailable localStorage.
   }
 }
 
 function isCrossTabTurnStopped(ownerKey: string, ids: RunIds, now = Date.now()): boolean {
+  const entries = readCrossTabTurnStops(ids.sessionId, now);
+  return entries.some(
+    entry => entry.ownerKey === ownerKey
+      && entry.sessionId === ids.sessionId
+      && entry.messageId === ids.messageId
+      && entry.webTurnId === ids.webTurnId,
+  );
+}
+
+function isSupersededByNewerTurnRecovery(ownerKey: string, ids: RunIds): boolean {
+  const stored = readRunRecovery(ids.sessionId, ownerKey);
+  if (!stored) return false;
+  return stored.ids.webTurnId !== ids.webTurnId || stored.ids.messageId !== ids.messageId;
+}
+
+function readActiveStoppingOwners(sessionId: string, now = Date.now()): Record<string, number> {
   const storage = getStorage();
-  if (!storage) return false;
+  if (!storage) return {};
   try {
-    const raw = storage.getItem(stoppedTurnKey(ids.sessionId));
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as Partial<CrossTabStopRecord>;
-    if (typeof parsed.expiresAt !== 'number' || parsed.expiresAt <= now) {
-      storage.removeItem(stoppedTurnKey(ids.sessionId));
-      return false;
+    const raw = storage.getItem(stoppingLeaseKey(sessionId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      storage.removeItem(stoppingLeaseKey(sessionId));
+      return {};
     }
-    return parsed.ownerKey === ownerKey
-      && parsed.sessionId === ids.sessionId
-      && parsed.messageId === ids.messageId
-      && parsed.webTurnId === ids.webTurnId;
+    const active: Record<string, number> = {};
+    let changed = false;
+    for (const [owner, exp] of Object.entries(parsed)) {
+      if (typeof exp === 'number' && Number.isFinite(exp) && exp > now) {
+        active[owner] = exp;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      if (Object.keys(active).length === 0) storage.removeItem(stoppingLeaseKey(sessionId));
+      else storage.setItem(stoppingLeaseKey(sessionId), JSON.stringify(active));
+    }
+    return active;
   } catch {
-    return false;
+    return {};
   }
+}
+
+function writeStoppingOwnerEntry(sessionId: string, ownerId: string, now = Date.now()): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const map = readActiveStoppingOwners(sessionId, now);
+    map[ownerId] = now + STOPPING_LEASE_TTL_MS;
+    storage.setItem(stoppingLeaseKey(sessionId), JSON.stringify(map));
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+function removeOwnStoppingOwnerEntry(sessionId: string, ownerId: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const map = readActiveStoppingOwners(sessionId);
+    if (!Object.prototype.hasOwnProperty.call(map, ownerId)) return;
+    delete map[ownerId];
+    if (Object.keys(map).length === 0) storage.removeItem(stoppingLeaseKey(sessionId));
+    else storage.setItem(stoppingLeaseKey(sessionId), JSON.stringify(map));
+  } catch {
+    // Ignore unavailable localStorage.
+  }
+}
+
+/**
+ * Holds a cross-tab send-protection guard for `sessionId` while an explicit
+ * `/run-control cancel` is in flight and waiting for the server to release the
+ * run slot. Both Web-Lock and non-Web-Lock tabs honor this guard and reject
+ * same-session sends with `run_in_progress` (`codexBusy`) until released.
+ */
+export function beginSessionStopping(sessionId: string): () => void {
+  ensureUnloadCleanupRegistered();
+  const ownerId = nextRecoveryLeaseOwner();
+  stoppingSessions.set(sessionId, (stoppingSessions.get(sessionId) ?? 0) + 1);
+  let owners = activeOwnStoppingOwners.get(sessionId);
+  if (!owners) {
+    owners = new Set();
+    activeOwnStoppingOwners.set(sessionId, owners);
+  }
+  owners.add(ownerId);
+  writeStoppingOwnerEntry(sessionId, ownerId);
+  notifyRecoveryListeners();
+
+  let active = true;
+  const timer = setInterval(() => {
+    if (!active) return;
+    writeStoppingOwnerEntry(sessionId, ownerId);
+  }, RECOVERY_LEASE_HEARTBEAT_MS);
+  (timer as { unref?: () => void }).unref?.();
+
+  return () => {
+    if (!active) return;
+    active = false;
+    clearInterval(timer);
+    const set = activeOwnStoppingOwners.get(sessionId);
+    if (set) {
+      set.delete(ownerId);
+      if (set.size === 0) activeOwnStoppingOwners.delete(sessionId);
+    }
+    removeOwnStoppingOwnerEntry(sessionId, ownerId);
+    const current = stoppingSessions.get(sessionId) ?? 0;
+    if (current <= 1) stoppingSessions.delete(sessionId);
+    else stoppingSessions.set(sessionId, current - 1);
+    notifyRecoveryListeners();
+  };
+}
+
+export function isSessionStopping(sessionId: string, now = Date.now()): boolean {
+  if ((stoppingSessions.get(sessionId) ?? 0) > 0) return true;
+  return Object.keys(readActiveStoppingOwners(sessionId, now)).length > 0;
 }
 
 function readActiveWaiters(sessionId: string, now = Date.now()): Record<string, number> {
@@ -434,6 +589,11 @@ function ensureUnloadCleanupRegistered(): void {
   if (unloadListenerRegistered || typeof window === 'undefined') return;
   unloadListenerRegistered = true;
   const clearAllOwnLeases = () => {
+    for (const [sessionId, owners] of Array.from(activeOwnStoppingOwners.entries())) {
+      for (const ownerId of Array.from(owners)) {
+        removeOwnStoppingOwnerEntry(sessionId, ownerId);
+      }
+    }
     for (const [sessionId, owners] of Array.from(activeOwnWaiterOwners.entries())) {
       for (const ownerId of Array.from(owners)) {
         removeOwnWaiterEntry(sessionId, ownerId);
@@ -576,6 +736,7 @@ export function isSessionRecovering(
   sessionId: string,
   options?: { respectWebLock?: boolean },
 ): boolean {
+  if (isSessionStopping(sessionId)) return true;
   if ((recoveringSessions.get(sessionId) ?? 0) > 0) return true;
   const lease = readRecoveryLease(sessionId);
   if (lease) {
@@ -872,14 +1033,18 @@ export async function recoverCodexSessionRun(params: {
   const hadMatchingStoredBeforeLock = Boolean(findMatchingStoredRecovery(ids, ownerKey));
 
   const checkCrossTabStopped = () => {
-    if (!crossTabStopController.signal.aborted && isCrossTabTurnStopped(ownerKey, ids)) {
+    if (
+      !crossTabStopController.signal.aborted
+      && (isCrossTabTurnStopped(ownerKey, ids) || isSupersededByNewerTurnRecovery(ownerKey, ids))
+    ) {
       crossTabStopController.abort();
     }
     return crossTabStopController.signal.aborted;
   };
   const stopKey = stoppedTurnKey(ids.sessionId);
+  const recKey = recoveryKey(ids.sessionId);
   const onStopStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === stopKey) {
+    if (event.key === null || event.key === stopKey || event.key === recKey) {
       checkCrossTabStopped();
     }
   };
@@ -892,11 +1057,19 @@ export async function recoverCodexSessionRun(params: {
   (stopPollTimer as { unref?: () => void }).unref?.();
 
   const stopTurnExplicitly = async (): Promise<SessionRecoveryResult> => {
-    // Only cancel and clear the exact matching account + session + message + turn.
-    clearRunRecovery(ids.sessionId, ids.webTurnId, ids.messageId, ownerKey);
-    publishCrossTabTurnStop(ownerKey, ids);
-    const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
-    return { status: 'stopped', ...cancelResult };
+    // Hold cross-tab send protection across the entire cancel roundtrip so no
+    // tab (neither active A nor stopping B) can submit a new turn before the
+    // server finishes unwinding the old run and releasing its session slot.
+    const releaseStopping = beginSessionStopping(ids.sessionId);
+    try {
+      // Only cancel and clear the exact matching account + session + message + turn.
+      clearRunRecovery(ids.sessionId, ids.webTurnId, ids.messageId, ownerKey);
+      publishCrossTabTurnStop(ownerKey, ids);
+      const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
+      return { status: 'stopped', ...cancelResult };
+    } finally {
+      releaseStopping();
+    }
   };
 
   // Mark local recovery presence immediately (blocks same-tab sends while queued),
