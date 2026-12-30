@@ -27,6 +27,57 @@ export function formatSampleRate(rate: number): string {
 }
 
 /**
+ * Whole-second display ceiling for a piece duration (minimum 1s so short clips
+ * like 0.4s never collapse to 0–0). Used purely for UI display & bounds;
+ * actual export endMs at the right boundary always preserves exact `totalMs`.
+ */
+export function displayTotalSeconds(totalMs: number): number {
+  if (!Number.isFinite(totalMs) || totalMs <= 0) return 1;
+  return Math.max(1, Math.round(totalMs / 1000));
+}
+
+/** Formats milliseconds as a whole-second display string (e.g. `70735` -> `"71"`). */
+export function formatWholeSeconds(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0';
+  return String(Math.round(ms / 1000));
+}
+
+/** Formats a positive clip duration in whole seconds (minimum `"1"` for sub-second clips). */
+export function formatDurationSeconds(ms: number): string {
+  return String(displayTotalSeconds(ms));
+}
+
+/**
+ * Computes evenly spaced whole-second waveform ruler ticks from `0` to
+ * `displayTotalSeconds(totalMs)` (e.g. `80s` -> `[0, 20, 40, 60, 80]`,
+ * `0.4s` -> `[0, 1]`, `1.5s` -> `[0, 1, 2]`). Always finite & strictly increasing.
+ */
+export function buildWaveformRulerTicks(totalMs: number): number[] {
+  const maxSec = displayTotalSeconds(totalMs);
+  if (maxSec <= 4) {
+    return Array.from({ length: maxSec + 1 }, (_, i) => i);
+  }
+  return [
+    0,
+    Math.round(maxSec * 0.25),
+    Math.round(maxSec * 0.5),
+    Math.round(maxSec * 0.75),
+    maxSec,
+  ];
+}
+
+/**
+ * Maps a validated whole-second end boundary back to exact milliseconds.
+ * Reaching the piece's displayed maximum whole second always preserves the
+ * exact true tail `totalMs` (never truncating or padding silence).
+ */
+export function resolveWholeSecondEndMs(endSec: number, totalMs: number): number {
+  const maxDisplaySec = displayTotalSeconds(totalMs);
+  if (endSec >= maxDisplaySec) return totalMs;
+  return Math.min(totalMs, Math.max(0, endSec * 1000));
+}
+
+/**
  * Formats integer milliseconds as compact decimal seconds without rounding
  * loss (e.g. `15000` -> `"15"`, `3333` -> `"3.333"`, `1250` -> `"1.25"`).
  */
@@ -142,19 +193,12 @@ export function validateExportFilename(
   return { base: clean };
 }
 
-/**
- * Exact decimal-to-integer-milliseconds parser without float rounding drift.
- * Accepts non-negative decimal strings with at most 3 fractional digits.
- */
-function parseDecimalSecondsToMs(trimmed: string): number {
-  const [intPart = '0', fracPart = ''] = trimmed.split('.');
-  const whole = intPart ? Number(intPart) : 0;
-  const frac = fracPart ? Number(fracPart.padEnd(3, '0')) : 0;
-  return whole * 1000 + frac;
-}
-
 export interface RangeValidationResult {
   valid: boolean;
+  startSec: number;
+  endSec: number;
+  displayMaxSec: number;
+  displayDurationSec: number;
   startMs: number;
   endMs: number;
   durationMs: number;
@@ -171,11 +215,12 @@ export function validateExportRange(
   lang?: string,
 ): RangeValidationResult {
   const resolvedLang = lang ?? (isZh() ? 'zh' : 'en');
+  const maxDisplaySec = displayTotalSeconds(totalMs);
   let issue = '';
   let badField: '' | 'start' | 'end' = '';
   let incomplete = false;
-  let startMs = 0;
-  let endMs = totalMs;
+  let startSec = 0;
+  let endSec = maxDisplaySec;
 
   const fields: readonly ['start' | 'end', string, string][] = [
     ['start', t('exportRangeStartLabel', resolvedLang), rawStart],
@@ -187,23 +232,20 @@ export function validateExportRange(
     if (!trimmed) {
       issue = t('exportRangeEmpty', resolvedLang).replace('{field}', label);
       incomplete = true;
-    } else if (/^\d*\.$/.test(trimmed)) {
-      issue = t('exportRangeIncompleteDecimal', resolvedLang);
-      incomplete = true;
     } else if (/^-[\d.]*$/.test(trimmed)) {
       issue = t('exportRangeNegative', resolvedLang).replace('{field}', label);
-    } else if (!/^(?:\d+(?:\.\d{1,3})?|\.\d{1,3})$/.test(trimmed)) {
+    } else if (!/^\d+$/.test(trimmed)) {
       issue = t('exportRangeInvalidNumber', resolvedLang).replace('{field}', label);
     } else {
-      const ms = parseDecimalSecondsToMs(trimmed);
-      if (ms > totalMs) {
+      const sec = Number(trimmed);
+      if (!Number.isSafeInteger(sec) || sec > maxDisplaySec) {
         issue = t('exportRangeExceedsDuration', resolvedLang)
           .replace('{field}', label)
-          .replace('{max}', formatSecondsMs(totalMs));
+          .replace('{max}', String(maxDisplaySec));
       } else if (key === 'start') {
-        startMs = ms;
+        startSec = sec;
       } else {
-        endMs = ms;
+        endSec = sec;
       }
     }
     if (issue) {
@@ -212,18 +254,26 @@ export function validateExportRange(
     }
   }
 
-  if (!issue && startMs >= endMs) {
+  if (!issue && startSec >= endSec) {
     issue = t('exportRangeEndBeforeStart', resolvedLang);
     badField = 'end';
   }
 
   const valid = !issue;
+  const startMs = valid ? startSec * 1000 : 0;
+  const endMs = valid ? resolveWholeSecondEndMs(endSec, totalMs) : totalMs;
+  const durationMs = valid ? Math.max(1, endMs - startMs) : 0;
+  const whole = valid && startSec === 0 && endSec === maxDisplaySec;
   return {
     valid,
+    startSec,
+    endSec,
+    displayMaxSec: maxDisplaySec,
+    displayDurationSec: valid ? Math.max(1, endSec - startSec) : 0,
     startMs,
     endMs,
-    durationMs: valid ? endMs - startMs : 0,
-    whole: valid && startMs === 0 && endMs === totalMs,
+    durationMs,
+    whole,
     issue,
     badField,
     incomplete,
@@ -253,6 +303,9 @@ export interface ExportPlan {
   zip: boolean;
   format: ExportFormat;
   sampleRate: ExportSampleRate;
+  startSec: number;
+  endSec: number;
+  displayDurationSec: number;
   startMs: number;
   endMs: number;
   durationMs: number;
@@ -313,7 +366,7 @@ export function buildExportPlan(
   const baseName = evaluation.filename.base;
   if (!baseName) return null;
   const { format, sampleRate, trackAnalysis } = options;
-  const { startMs, endMs, durationMs, whole } = evaluation.range;
+  const { startSec, endSec, displayDurationSec, startMs, endMs, durationMs, whole } = evaluation.range;
 
   if (kind === 'mix') {
     const downloadName = `${baseName}.${format}`;
@@ -329,6 +382,9 @@ export function buildExportPlan(
       zip: false,
       format,
       sampleRate,
+      startSec,
+      endSec,
+      displayDurationSec,
       startMs,
       endMs,
       durationMs,
@@ -351,6 +407,9 @@ export function buildExportPlan(
       zip: false,
       format,
       sampleRate,
+      startSec,
+      endSec,
+      displayDurationSec,
       startMs,
       endMs,
       durationMs,
@@ -373,6 +432,9 @@ export function buildExportPlan(
     zip: true,
     format,
     sampleRate,
+    startSec,
+    endSec,
+    displayDurationSec,
     startMs,
     endMs,
     durationMs,

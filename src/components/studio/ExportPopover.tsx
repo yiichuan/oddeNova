@@ -8,15 +8,18 @@ import { isZh, t } from '../../lib/i18n';
 import { inspectExportTracks, orderedStemFilenames } from '../../lib/export-tracks';
 import {
   buildExportPlan,
+  buildWaveformRulerTicks,
   computeWaveformBars,
   DEFAULT_EXPORT_FORMAT,
   DEFAULT_EXPORT_SAMPLE_RATE,
+  displayTotalSeconds,
   evaluateExportState,
   extractPcmWaveformBars,
+  formatDurationSeconds,
   formatSampleRate,
-  formatSecondsMs,
   resolveInitialExportFilename,
   resolvePieceExportTiming,
+  resolveWholeSecondEndMs,
   type ExportFormat,
   type ExportPlan,
   type ExportSampleRate,
@@ -78,7 +81,7 @@ interface TitleFormState {
 
 interface WaveDragState {
   edge: '' | 'start' | 'end';
-  anchorMs: number;
+  anchorSec: number;
   startX: number;
   moved: boolean;
 }
@@ -131,6 +134,8 @@ export function ExportPopover({
   const lang = zhLang ? 'zh' : 'en';
 
   const timing = useMemo(() => resolvePieceExportTiming(code, bpm), [code, bpm]);
+  const maxDisplaySec = useMemo(() => displayTotalSeconds(timing.totalMs), [timing.totalMs]);
+  const rulerTicks = useMemo(() => buildWaveformRulerTicks(timing.totalMs), [timing.totalMs]);
   const trackAnalysis = useMemo(
     () => inspectExportTracks(code, { mutedTracks, soloTracks }),
     [code, mutedTracks, soloTracks],
@@ -155,8 +160,13 @@ export function ExportPopover({
   const [expanded, setExpanded] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [rawStart, setRawStart] = useState('0');
-  const [rawEnd, setRawEnd] = useState(() => formatSecondsMs(timing.totalMs));
-  const [lastValidRange, setLastValidRange] = useState({ startMs: 0, endMs: timing.totalMs });
+  const [rawEnd, setRawEnd] = useState(() => String(maxDisplaySec));
+  const [lastValidRange, setLastValidRange] = useState(() => ({
+    startSec: 0,
+    endSec: maxDisplaySec,
+    startMs: 0,
+    endMs: timing.totalMs,
+  }));
   const [focusedField, setFocusedField] = useState<'' | 'start' | 'end'>('');
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>(() =>
     trackAnalysis.available.map((track) => track.id),
@@ -213,8 +223,8 @@ export function ExportPopover({
       setExpanded(false);
       setPrefsOpen(false);
       setRawStart('0');
-      setRawEnd(formatSecondsMs(timing.totalMs));
-      setLastValidRange({ startMs: 0, endMs: timing.totalMs });
+      setRawEnd(String(maxDisplaySec));
+      setLastValidRange({ startSec: 0, endSec: maxDisplaySec, startMs: 0, endMs: timing.totalMs });
       setFocusedField('');
       setSelectedTrackIds(trackAnalysis.available.map((track) => track.id));
       setPrevTrackSignature(availableKey);
@@ -310,13 +320,26 @@ export function ExportPopover({
   );
 
   // Remember the latest valid range so waveform handles stay positioned smoothly during edits.
+  const activeStartSec = evaluation.range.valid ? evaluation.range.startSec : lastValidRange.startSec;
+  const activeEndSec = evaluation.range.valid ? evaluation.range.endSec : lastValidRange.endSec;
   const activeStartMs = evaluation.range.valid ? evaluation.range.startMs : lastValidRange.startMs;
   const activeEndMs = evaluation.range.valid ? evaluation.range.endMs : lastValidRange.endMs;
   useEffect(() => {
     if (evaluation.range.valid) {
-      setLastValidRange({ startMs: evaluation.range.startMs, endMs: evaluation.range.endMs });
+      setLastValidRange({
+        startSec: evaluation.range.startSec,
+        endSec: evaluation.range.endSec,
+        startMs: evaluation.range.startMs,
+        endMs: evaluation.range.endMs,
+      });
     }
-  }, [evaluation.range.valid, evaluation.range.startMs, evaluation.range.endMs]);
+  }, [
+    evaluation.range.valid,
+    evaluation.range.startSec,
+    evaluation.range.endSec,
+    evaluation.range.startMs,
+    evaluation.range.endMs,
+  ]);
 
   const isExporting = exportState.status === 'exporting' || pendingKind !== null;
   const isEditingIncomplete = evaluation.range.incomplete && focusedField === evaluation.range.badField;
@@ -356,27 +379,45 @@ export function ExportPopover({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, handleCloseSafe]);
 
-  const setEdgeMs = useCallback((edge: 'start' | 'end', nextMs: number) => {
+  const setEdgeSec = useCallback((edge: 'start' | 'end', nextSec: number) => {
     invalidatePreview(false);
     setReceipt(null);
     setManifestOpen(false);
     const bounded = edge === 'start'
-      ? clamp(Math.round(nextMs), 0, Math.max(0, activeEndMs - 1))
-      : clamp(Math.round(nextMs), Math.min(timing.totalMs, activeStartMs + 1), timing.totalMs);
+      ? clamp(Math.round(nextSec), 0, Math.max(0, activeEndSec - 1))
+      : clamp(Math.round(nextSec), Math.min(maxDisplaySec, activeStartSec + 1), maxDisplaySec);
     if (edge === 'start') {
-      setRawStart(formatSecondsMs(bounded));
-      setLastValidRange({ startMs: bounded, endMs: activeEndMs });
+      setRawStart(String(bounded));
+      setLastValidRange({
+        startSec: bounded,
+        endSec: activeEndSec,
+        startMs: bounded * 1000,
+        endMs: activeEndMs,
+      });
     } else {
-      setRawEnd(formatSecondsMs(bounded));
-      setLastValidRange({ startMs: activeStartMs, endMs: bounded });
+      const resolvedEndMs = resolveWholeSecondEndMs(bounded, timing.totalMs);
+      setRawEnd(String(bounded));
+      setLastValidRange({
+        startSec: activeStartSec,
+        endSec: bounded,
+        startMs: activeStartMs,
+        endMs: resolvedEndMs,
+      });
     }
-  }, [activeEndMs, activeStartMs, invalidatePreview, timing.totalMs]);
+  }, [activeEndMs, activeEndSec, activeStartMs, activeStartSec, invalidatePreview, maxDisplaySec, timing.totalMs]);
 
   const pointerToMs = useCallback((clientX: number): number => {
     const rect = waveRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return 0;
     return clamp(Math.round(((clientX - rect.left) / rect.width) * timing.totalMs), 0, timing.totalMs);
   }, [timing.totalMs]);
+
+  const pointerToSec = useCallback((clientX: number): number => {
+    const rect = waveRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
+    return Math.round(ratio * maxDisplaySec);
+  }, [maxDisplaySec]);
 
   const handleWavePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || isExporting) return;
@@ -386,33 +427,38 @@ export function ExportPopover({
     event.currentTarget.setPointerCapture?.(event.pointerId);
     dragRef.current = {
       edge,
-      anchorMs: pointerToMs(event.clientX),
+      anchorSec: pointerToSec(event.clientX),
       startX: event.clientX,
       moved: false,
     };
-  }, [isExporting, pointerToMs]);
+  }, [isExporting, pointerToSec]);
 
   const handleWavePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
     if (!drag.moved && Math.abs(event.clientX - drag.startX) < 3) return;
     drag.moved = true;
-    const pos = pointerToMs(event.clientX);
+    const posSec = pointerToSec(event.clientX);
     if (drag.edge) {
-      setEdgeMs(drag.edge, pos);
+      setEdgeSec(drag.edge, posSec);
     } else {
       invalidatePreview(false);
       setReceipt(null);
       setManifestOpen(false);
-      const low = Math.min(drag.anchorMs, pos);
-      const high = Math.max(low + 1, Math.max(drag.anchorMs, pos));
-      const clampedHigh = Math.min(timing.totalMs, high);
+      const low = Math.min(drag.anchorSec, posSec);
+      const high = Math.max(low + 1, Math.max(drag.anchorSec, posSec));
+      const clampedHigh = Math.min(maxDisplaySec, high);
       const clampedLow = Math.min(low, Math.max(0, clampedHigh - 1));
-      setRawStart(formatSecondsMs(clampedLow));
-      setRawEnd(formatSecondsMs(clampedHigh));
-      setLastValidRange({ startMs: clampedLow, endMs: clampedHigh });
+      setRawStart(String(clampedLow));
+      setRawEnd(String(clampedHigh));
+      setLastValidRange({
+        startSec: clampedLow,
+        endSec: clampedHigh,
+        startMs: clampedLow * 1000,
+        endMs: resolveWholeSecondEndMs(clampedHigh, timing.totalMs),
+      });
     }
-  }, [invalidatePreview, pointerToMs, setEdgeMs, timing.totalMs]);
+  }, [invalidatePreview, maxDisplaySec, pointerToSec, setEdgeSec, timing.totalMs]);
 
   const handleWavePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
@@ -428,15 +474,15 @@ export function ExportPopover({
     if (isExporting) return;
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
-    const step = event.shiftKey ? 100 : 1;
-    const current = edge === 'start' ? activeStartMs : activeEndMs;
+    const step = event.shiftKey ? 5 : 1;
+    const current = edge === 'start' ? activeStartSec : activeEndSec;
     const next = event.key === 'Home'
       ? 0
       : event.key === 'End'
-        ? timing.totalMs
+        ? maxDisplaySec
         : current + (event.key === 'ArrowRight' ? step : -step);
-    setEdgeMs(edge, next);
-  }, [activeEndMs, activeStartMs, isExporting, setEdgeMs, timing.totalMs]);
+    setEdgeSec(edge, next);
+  }, [activeEndSec, activeStartSec, isExporting, maxDisplaySec, setEdgeSec]);
 
   const handleTogglePreview = useCallback(async () => {
     if (isExporting || !evaluation.range.valid || trackAnalysis.mode === 'silent') return;
@@ -651,9 +697,9 @@ export function ExportPopover({
     setManifestOpen(false);
     setExpanded(false);
     setRawStart('0');
-    setRawEnd(formatSecondsMs(timing.totalMs));
-    setLastValidRange({ startMs: 0, endMs: timing.totalMs });
-  }, [invalidatePreview, timing.totalMs]);
+    setRawEnd(String(maxDisplaySec));
+    setLastValidRange({ startSec: 0, endSec: maxDisplaySec, startMs: 0, endMs: timing.totalMs });
+  }, [invalidatePreview, maxDisplaySec, timing.totalMs]);
 
   const handleToggleTrack = useCallback((trackId: string) => {
     setSelectedTrackIds((current) => (
@@ -748,21 +794,21 @@ export function ExportPopover({
     : !evaluation.range.valid
       ? <span className="text-error font-normal">{t('exportCheckTime')}</span>
       : expanded
-        ? <span>{t('exportTotalDuration').replace('{duration}', formatSecondsMs(evaluation.range.durationMs))}</span>
+        ? <span>{t('exportTotalDuration').replace('{duration}', String(evaluation.range.displayDurationSec))}</span>
         : evaluation.range.whole
           ? (
             <span>
               {t('exportFullPiece')}{' '}
               <span className="text-text-muted font-normal">
-                · {formatSecondsMs(timing.totalMs)} {t('exportSecondsUnit')}
+                · {maxDisplaySec} {t('exportSecondsUnit')}
               </span>
             </span>
           )
           : (
             <span>
-              {formatSecondsMs(evaluation.range.startMs)}–{formatSecondsMs(evaluation.range.endMs)} {t('exportSecondsUnit')}{' '}
+              {evaluation.range.startSec}–{evaluation.range.endSec} {t('exportSecondsUnit')}{' '}
               <span className="text-text-muted font-normal">
-                · {t('exportTotalDuration').replace('{duration}', formatSecondsMs(evaluation.range.durationMs))}
+                · {t('exportTotalDuration').replace('{duration}', String(evaluation.range.displayDurationSec))}
               </span>
             </span>
           );
@@ -793,7 +839,7 @@ export function ExportPopover({
           title={`${formatUpper} · ${formatSampleRate(sampleRate)}`}
           className={`ml-auto inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
             prefsOpen
-              ? 'bg-surface-selected text-brand-accent'
+              ? 'bg-surface-hover text-text-primary'
               : 'text-text-secondary hover:bg-surface-hover hover:text-text-primary'
           }`}
         >
@@ -821,8 +867,8 @@ export function ExportPopover({
             {t('filename')}
           </label>
           <div
-            className={`flex h-9 min-w-0 items-center rounded-[8px] border bg-auth-field transition-colors focus-within:border-brand-accent ${
-              evaluation.filename.error ? 'border-error' : 'border-border hover:border-border-hover'
+            className={`flex h-9 min-w-0 items-center rounded-[9px] border bg-auth-field transition-colors focus-within:border-border-hover ${
+              evaluation.filename.error ? 'border-error' : 'border-transparent hover:border-border'
             }`}
           >
             <input
@@ -837,7 +883,7 @@ export function ExportPopover({
               aria-invalid={Boolean(evaluation.filename.error)}
               aria-describedby="export-name-hint"
               onChange={(event) => handleFilenameChange(event.target.value)}
-              className="h-full min-w-0 flex-1 bg-transparent pl-2.5 pr-1 text-[13px] text-text-primary outline-none placeholder:text-text-muted disabled:opacity-60"
+              className="h-full min-w-0 flex-1 bg-transparent pl-3 pr-1 text-[13px] text-text-primary outline-none placeholder:text-text-muted disabled:opacity-60"
             />
             <button
               type="button"
@@ -845,7 +891,7 @@ export function ExportPopover({
               disabled={isExporting || titleForm.generateTitleState === 'loading'}
               aria-label={generateTitleLabel}
               title={generateTitleLabel}
-              className={`mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-text-secondary transition-colors hover:bg-surface-hover hover:text-brand-accent disabled:cursor-not-allowed disabled:opacity-45 ${
+              className={`mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45 ${
                 titleForm.generateTitleState === 'loading' ? 'animate-pulse' : ''
               }`}
             >
@@ -874,7 +920,7 @@ export function ExportPopover({
             <button
               type="button"
               onClick={handleRestoreFilename}
-              className="ml-auto shrink-0 text-[12px] font-medium text-brand-accent hover:underline"
+              className="ml-auto shrink-0 text-[12px] font-medium text-text-secondary hover:text-text-primary hover:underline"
             >
               {t('exportRestoreFilename')}
             </button>
@@ -906,7 +952,7 @@ export function ExportPopover({
                 disabled={isExporting}
                 aria-expanded={expanded}
                 aria-controls="export-trim-region"
-                className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-brand-accent transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {expanded ? (
                   <>
@@ -933,10 +979,10 @@ export function ExportPopover({
           >
             <div className="flex items-center gap-2">
               <label
-                className={`flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-[7px] border bg-auth-field px-2.5 text-[12px] text-text-muted transition-colors focus-within:border-brand-accent ${
+                className={`flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-[9px] border bg-auth-field px-3 text-[12px] text-text-muted transition-colors focus-within:border-border-hover ${
                   !evaluation.range.valid && !isEditingIncomplete && evaluation.range.badField === 'start'
                     ? 'border-error'
-                    : 'border-border'
+                    : 'border-transparent hover:border-border'
                 }`}
               >
                 <span className="shrink-0">{t('exportFrom')}</span>
@@ -944,10 +990,10 @@ export function ExportPopover({
                   ref={startInputRef}
                   id="export-start-sec"
                   type="text"
-                  inputMode="decimal"
+                  inputMode="numeric"
                   autoComplete="off"
                   spellCheck={false}
-                  maxLength={18}
+                  maxLength={10}
                   value={rawStart}
                   disabled={isExporting}
                   aria-label={t('exportRangeStartLabel')}
@@ -961,16 +1007,16 @@ export function ExportPopover({
                     setManifestOpen(false);
                     setRawStart(event.target.value);
                   }}
-                  className="h-full min-w-[28px] flex-1 bg-transparent text-right font-mono text-[13px] text-text-primary outline-none disabled:opacity-60"
+                  className="h-full min-w-[28px] flex-1 bg-transparent text-right font-mono text-[13px] tabular-nums text-text-primary outline-none disabled:opacity-60"
                 />
-                <span className="shrink-0 text-[11px]">{t('exportSecondsUnit')}</span>
+                <span className="shrink-0 text-[12px] text-text-secondary">{t('exportSecondsUnit')}</span>
               </label>
 
               <label
-                className={`flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-[7px] border bg-auth-field px-2.5 text-[12px] text-text-muted transition-colors focus-within:border-brand-accent ${
+                className={`flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-[9px] border bg-auth-field px-3 text-[12px] text-text-muted transition-colors focus-within:border-border-hover ${
                   !evaluation.range.valid && !isEditingIncomplete && evaluation.range.badField === 'end'
                     ? 'border-error'
-                    : 'border-border'
+                    : 'border-transparent hover:border-border'
                 }`}
               >
                 <span className="shrink-0">{t('exportTo')}</span>
@@ -978,10 +1024,10 @@ export function ExportPopover({
                   ref={endInputRef}
                   id="export-end-sec"
                   type="text"
-                  inputMode="decimal"
+                  inputMode="numeric"
                   autoComplete="off"
                   spellCheck={false}
-                  maxLength={18}
+                  maxLength={10}
                   value={rawEnd}
                   disabled={isExporting}
                   aria-label={t('exportRangeEndLabel')}
@@ -995,9 +1041,9 @@ export function ExportPopover({
                     setManifestOpen(false);
                     setRawEnd(event.target.value);
                   }}
-                  className="h-full min-w-[28px] flex-1 bg-transparent text-right font-mono text-[13px] text-text-primary outline-none disabled:opacity-60"
+                  className="h-full min-w-[28px] flex-1 bg-transparent text-right font-mono text-[13px] tabular-nums text-text-primary outline-none disabled:opacity-60"
                 />
-                <span className="shrink-0 text-[11px]">{t('exportSecondsUnit')}</span>
+                <span className="shrink-0 text-[12px] text-text-secondary">{t('exportSecondsUnit')}</span>
               </label>
 
               <button
@@ -1005,7 +1051,7 @@ export function ExportPopover({
                 data-testid="export-preview-button"
                 onClick={() => void handleTogglePreview()}
                 disabled={!evaluation.range.valid || isExporting || trackAnalysis.mode === 'silent'}
-                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-[7px] border border-brand-accent/35 bg-brand-accent/12 px-3 text-[12px] font-medium text-brand-accent transition-colors hover:bg-brand-accent/20 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--color-export-capsule)] px-3.5 text-[12.5px] font-medium text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {previewStatus === 'preparing' ? (
                   <Loader2 size={14} className="animate-spin" aria-hidden="true" />
@@ -1019,7 +1065,7 @@ export function ExportPopover({
             </div>
 
             {/* Waveform Scrubber */}
-            <div className="select-none px-1">
+            <div className="select-none px-1 pt-0.5">
               <div
                 ref={waveRef}
                 data-testid="export-waveform"
@@ -1029,23 +1075,21 @@ export function ExportPopover({
                 onPointerMove={handleWavePointerMove}
                 onPointerUp={handleWavePointerUp}
                 onPointerCancel={() => { dragRef.current = null; }}
-                className="relative h-[54px] cursor-crosshair touch-none rounded-[4px] border border-border bg-auth-field"
+                className="relative h-[50px] cursor-crosshair touch-none rounded-[5px] bg-[var(--color-export-wave-bg)]"
               >
-                {/* Active selection highlight */}
+                {/* Active selection highlight (light grey — blue reserved exclusively for the two drag handles) */}
                 <div
-                  className={`pointer-events-none absolute inset-y-0 border-y border-brand-accent/55 bg-brand-accent/12 ${
+                  className={`pointer-events-none absolute inset-y-0 bg-[var(--color-export-wave-selection)] ${
                     !evaluation.range.valid ? 'opacity-20' : ''
                   }`}
                   style={{ left: 'var(--l)', right: 'calc(100% - var(--r))' }}
                 />
-                {/* Center line */}
-                <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-border/80" />
                 {/* Base muted bars */}
                 <svg
                   viewBox={`0 0 ${WAVE_BAR_COUNT * 3} 100`}
                   preserveAspectRatio="none"
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full text-text-muted/45"
+                  className="pointer-events-none absolute inset-0 h-full w-full text-[var(--color-export-wave-bar-muted)]"
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="1.9"
@@ -1053,7 +1097,7 @@ export function ExportPopover({
                 >
                   <path d={wavePath} />
                 </svg>
-                {/* Highlighted bars inside [start, end] */}
+                {/* Selected dark-grey bars inside [start, end] */}
                 <div
                   className={`pointer-events-none absolute inset-0 ${!evaluation.range.valid ? 'opacity-20' : ''}`}
                   style={{ clipPath: 'inset(0 calc(100% - var(--r)) 0 var(--l))' }}
@@ -1062,7 +1106,7 @@ export function ExportPopover({
                     viewBox={`0 0 ${WAVE_BAR_COUNT * 3} 100`}
                     preserveAspectRatio="none"
                     aria-hidden="true"
-                    className="h-full w-full text-brand-accent"
+                    className="h-full w-full text-[var(--color-export-wave-bar-active)]"
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="1.9"
@@ -1079,9 +1123,9 @@ export function ExportPopover({
                     style={{ left: 'var(--head)' }}
                   />
                 )}
-                {/* Draggable start / end handles */}
+                {/* Draggable start / end handles (blue accent reserved solely here) */}
                 {(['start', 'end'] as const).map((edge) => {
-                  const valMs = edge === 'start' ? activeStartMs : activeEndMs;
+                  const valSec = edge === 'start' ? activeStartSec : activeEndSec;
                   const label = edge === 'start' ? t('exportWaveStartHandle') : t('exportWaveEndHandle');
                   return (
                     <button
@@ -1092,33 +1136,35 @@ export function ExportPopover({
                       disabled={isExporting}
                       aria-label={label}
                       aria-valuemin={0}
-                      aria-valuemax={Number(formatSecondsMs(timing.totalMs))}
-                      aria-valuenow={Number(formatSecondsMs(valMs))}
-                      aria-valuetext={`${formatSecondsMs(valMs)} ${t('exportSecondsUnit')}`}
+                      aria-valuemax={maxDisplaySec}
+                      aria-valuenow={valSec}
+                      aria-valuetext={`${valSec} ${t('exportSecondsUnit')}`}
                       title={t('exportWaveHandleTip')}
                       onKeyDown={(event) => handleHandleKeyDown(edge, event)}
                       style={{ left: edge === 'start' ? 'var(--l)' : 'var(--r)' }}
-                      className={`absolute inset-y-0 z-20 flex w-3.5 -translate-x-1/2 cursor-ew-resize items-center justify-center focus-visible:outline-2 focus-visible:outline-brand-accent ${
+                      className={`absolute inset-y-0 z-20 flex w-3.5 -translate-x-1/2 cursor-ew-resize items-center justify-center focus-visible:outline-2 focus-visible:outline-[var(--color-export-handle)] ${
                         !evaluation.range.valid ? 'opacity-25' : ''
                       }`}
                     >
-                      <span className="absolute inset-y-0 w-[2px] bg-brand-accent" />
-                      <span className="relative h-5 w-2.5 rounded-[3px] bg-brand-accent shadow-sm" />
+                      <span className="absolute inset-y-0 w-[1.5px] bg-[var(--color-export-handle)]" />
+                      <span className="relative h-5 w-[7px] rounded-full bg-[var(--color-export-handle)]" />
                     </button>
                   );
                 })}
               </div>
 
-              {/* Ruler */}
-              <div className="relative mt-1 flex h-4 items-center justify-between text-[11px] tabular-nums text-text-muted">
-                <span>0</span>
-                <span>{formatSecondsMs(Math.round(timing.totalMs / 3))}</span>
-                <span>{formatSecondsMs(Math.round((timing.totalMs * 2) / 3))}</span>
-                <span>
-                  {showNeedle
-                    ? `${formatSecondsMs(Math.floor(playheadMs))} ${t('exportSecondsUnit')}`
-                    : `${formatSecondsMs(timing.totalMs)} ${t('exportSecondsUnit')}`}
-                </span>
+              {/* Whole-second ruler */}
+              <div
+                data-testid="export-waveform-ruler"
+                className="relative mt-1.5 flex h-4 items-center justify-between text-[11px] tabular-nums text-text-muted"
+              >
+                {rulerTicks.map((tick, index) => (
+                  <span key={`${tick}-${index}`}>
+                    {index === rulerTicks.length - 1
+                      ? `${tick} ${t('exportSecondsUnit')}`
+                      : String(tick)}
+                  </span>
+                ))}
               </div>
             </div>
           </section>
@@ -1147,7 +1193,7 @@ export function ExportPopover({
                       onClick={() => handleFormatChange(value)}
                       className={`h-7 flex-1 rounded-[5px] text-[12px] font-medium transition-colors ${
                         format === value
-                          ? 'bg-popover-surface text-brand-accent shadow-sm'
+                          ? 'bg-popover-surface text-text-primary shadow-sm'
                           : 'text-text-secondary hover:text-text-primary'
                       }`}
                     >
@@ -1168,7 +1214,7 @@ export function ExportPopover({
                       onClick={() => handleSampleRateChange(rate)}
                       className={`h-7 flex-1 rounded-[5px] px-1.5 text-[12px] font-medium transition-colors ${
                         sampleRate === rate
-                          ? 'bg-popover-surface text-brand-accent shadow-sm'
+                          ? 'bg-popover-surface text-text-primary shadow-sm'
                           : 'text-text-secondary hover:text-text-primary'
                       }`}
                     >
@@ -1194,7 +1240,7 @@ export function ExportPopover({
                       type="button"
                       disabled={isExporting}
                       onClick={handleToggleAllTracks}
-                      className="ml-auto font-medium text-brand-accent hover:underline disabled:opacity-45"
+                      className="ml-auto font-medium text-text-secondary hover:text-text-primary hover:underline disabled:opacity-45"
                     >
                       {allSelected ? t('exportClearSelection') : t('exportSelectAll')}
                     </button>
@@ -1232,7 +1278,7 @@ export function ExportPopover({
                           disabled={excluded || isExporting}
                           aria-label={track.name}
                           onChange={() => handleToggleTrack(track.id)}
-                          className="h-3.5 w-3.5 shrink-0 accent-brand-accent"
+                          className="h-3.5 w-3.5 shrink-0 accent-text-primary"
                         />
                         <span className="min-w-0 truncate">
                           {track.name}
@@ -1269,12 +1315,12 @@ export function ExportPopover({
             data-testid="export-track-notice"
             className={`mt-3 flex items-start gap-2 rounded-[7px] px-2.5 py-2 text-[12px] leading-relaxed ${
               showSingleSelectionInfo
-                ? 'bg-brand-accent/10 text-text-secondary'
+                ? 'bg-auth-field text-text-secondary'
                 : 'bg-warning/15 text-text-primary'
             }`}
           >
             {showSingleSelectionInfo ? (
-              <Layers size={14} className="mt-0.5 shrink-0 text-brand-accent" aria-hidden="true" />
+              <Layers size={14} className="mt-0.5 shrink-0 text-text-secondary" aria-hidden="true" />
             ) : (
               <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
             )}
@@ -1287,7 +1333,7 @@ export function ExportPopover({
               <button
                 type="button"
                 onClick={handleTogglePrefs}
-                className="ml-auto shrink-0 font-medium text-brand-accent hover:underline"
+                className="ml-auto shrink-0 font-medium text-text-primary hover:underline"
               >
                 {selectedCount === 0 ? t('exportPickTracks') : t('exportAdjustTracks')}
               </button>
@@ -1310,7 +1356,7 @@ export function ExportPopover({
             </div>
             <div className="h-[3px] w-full overflow-hidden rounded-full bg-border">
               <div
-                className="h-full bg-brand-accent transition-[width] duration-100 ease-linear"
+                className="h-full bg-text-primary transition-[width] duration-100 ease-linear"
                 style={{ width: `${Math.round(exportState.progress * 100)}%` }}
               />
             </div>
@@ -1348,17 +1394,17 @@ export function ExportPopover({
                 <p className="mt-0.5 text-text-secondary">
                   {(receipt.whole
                     ? t('exportFullPiece')
-                    : `${formatSecondsMs(receipt.startMs)}–${formatSecondsMs(receipt.endMs)} ${t('exportSecondsUnit')}`)}
+                    : `${receipt.startSec}–${receipt.endSec} ${t('exportSecondsUnit')}`)}
                   {' · '}
                   {receipt.zip
                     ? t('exportReceiptZip')
                       .replace('{count}', String(receipt.files.length))
-                      .replace('{duration}', formatSecondsMs(receipt.durationMs))
+                      .replace('{duration}', String(receipt.displayDurationSec))
                     : receipt.kind === 'mix'
-                      ? t('exportReceiptMix').replace('{duration}', formatSecondsMs(receipt.durationMs))
+                      ? t('exportReceiptMix').replace('{duration}', String(receipt.displayDurationSec))
                       : t('exportReceiptSingleStem')
                         .replace('{name}', receipt.files[0].id)
-                        .replace('{duration}', formatSecondsMs(receipt.durationMs))}
+                        .replace('{duration}', String(receipt.displayDurationSec))}
                   {' · '}
                   {receipt.format.toUpperCase()}
                   {' · '}
@@ -1370,7 +1416,7 @@ export function ExportPopover({
                   type="button"
                   aria-expanded={manifestOpen}
                   onClick={() => setManifestOpen((current) => !current)}
-                  className="inline-flex shrink-0 items-center gap-0.5 font-medium text-brand-accent hover:underline"
+                  className="inline-flex shrink-0 items-center gap-0.5 font-medium text-text-primary hover:underline"
                 >
                   <span>{manifestOpen ? t('exportHideManifest') : t('exportShowManifest')}</span>
                   {manifestOpen ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
@@ -1383,7 +1429,7 @@ export function ExportPopover({
                   <div key={file.name} className="flex items-center justify-between gap-2 py-0.5">
                     <code className="truncate font-mono text-text-primary">{file.name}</code>
                     <span className="shrink-0 tabular-nums">
-                      {formatSecondsMs(file.durationMs)} {t('exportSecondsUnit')}
+                      {formatDurationSeconds(file.durationMs)} {t('exportSecondsUnit')}
                     </span>
                   </div>
                 ))}
@@ -1394,8 +1440,8 @@ export function ExportPopover({
         )}
       </div>
 
-      {/* Footer: Direct Download Mix + Download Stems */}
-      <footer className="flex-none border-t border-border bg-auth-field/60 px-5 py-3.5">
+      {/* Footer: Peer-level capsule buttons directly on the card surface (no divider or footer band) */}
+      <footer className="flex-none px-5 pt-1 pb-4">
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <button
             type="button"
@@ -1403,11 +1449,11 @@ export function ExportPopover({
             disabled={!evaluation.mixOK || isExporting}
             title={
               mixPlan
-                ? `${mixPlan.downloadName} · ${formatSecondsMs(mixPlan.durationMs)} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
+                ? `${mixPlan.downloadName} · ${mixPlan.displayDurationSec} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
                 : evaluation.filename.error || evaluation.range.issue || warningNotices.at(-1) || ''
             }
             onClick={() => void handleDownload('mix')}
-            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-[8px] bg-brand-accent px-3 text-[13px] font-semibold text-on-accent transition-colors hover:bg-brand-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-full bg-[var(--color-export-capsule)] px-3.5 text-[13px] font-semibold text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {pendingKind === 'mix' ? (
               <>
@@ -1419,7 +1465,7 @@ export function ExportPopover({
                 <DownloadIcon size={15} />
                 <span className="inline-flex items-baseline gap-1.5">
                   <span>{t('exportDownloadMix')}</span>
-                  <span className="text-[11.5px] font-normal opacity-85">· {formatUpper}</span>
+                  <span className="text-[12px] font-normal text-text-secondary">{formatUpper}</span>
                 </span>
               </>
             )}
@@ -1431,11 +1477,11 @@ export function ExportPopover({
             disabled={!evaluation.stemOK || isExporting}
             title={
               stemsPlan
-                ? `${stemsPlan.downloadName} · ${formatSecondsMs(stemsPlan.durationMs)} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
+                ? `${stemsPlan.downloadName} · ${stemsPlan.displayDurationSec} ${t('exportSecondsUnit')} · ${formatSampleRate(sampleRate)}`
                 : evaluation.filename.error || evaluation.range.issue || warningNotices.at(-1) || ''
             }
             onClick={() => void handleDownload('stems')}
-            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-[8px] border border-brand-accent/45 bg-brand-accent/10 px-3 text-[13px] font-semibold text-brand-accent transition-colors hover:bg-brand-accent/18 disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-full bg-[var(--color-export-capsule)] px-3.5 text-[13px] font-semibold text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {pendingKind === 'stems' ? (
               <>
@@ -1447,7 +1493,7 @@ export function ExportPopover({
                 <Layers size={15} aria-hidden="true" />
                 <span className="inline-flex items-baseline gap-1.5">
                   <span>{t('exportDownloadStems')}</span>
-                  <span className="text-[11.5px] font-normal opacity-85">· {stemDetail}</span>
+                  <span className="text-[12px] font-normal text-text-secondary">{stemDetail}</span>
                 </span>
               </>
             )}
