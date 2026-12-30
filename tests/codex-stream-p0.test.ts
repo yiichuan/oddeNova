@@ -21,6 +21,7 @@ import {
   readEvents,
   subscribeCodexStreamTelemetry,
 } from '../src/services/codex-client';
+import { CodexHttpError } from '../src/services/codex-error';
 import { notifyComposerInteractive } from '../src/services/codex-stream-telemetry';
 import { createCodexRouter } from '../src/services/codex-router';
 import { routeConversation } from '../src/agent/router';
@@ -983,6 +984,71 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       });
       expect(sanitized.uiFinishedFallbackReason).toBeUndefined();
       expect(JSON.stringify(sanitized)).not.toContain('secret-reason');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('preserves original CodexHttpError (HTTP 400) from router readResult instead of misclassifying as total_timeout / reply_timeout', async () => {
+    const events: ClientStreamTelemetry[] = [];
+    const unsubscribe = subscribeCodexStreamTelemetry(e => events.push(e));
+    const encoder = new TextEncoder();
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}'));
+      if (payload.phase === 'readResult') {
+        return new Response(JSON.stringify({ error: 'stale_router_read' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            JSON.stringify({
+              type: 'routerRead',
+              token: 'tok-400',
+              tool: 'pieceOverview',
+              args: {},
+            }) + '\n',
+          ));
+          init?.signal?.addEventListener('abort', () => {
+            try { controller.error(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')); } catch { /* already closed */ }
+          }, { once: true });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/x-ndjson' },
+      });
+    }));
+
+    try {
+      const router = createCodexRouter({
+        ownerKey: 'user:admin-1',
+        ref: { sessionId: 'S1', turnId: 'turn-400' },
+        signal: new AbortController().signal,
+        uiLanguage: 'zh',
+      } as unknown as Parameters<typeof createCodexRouter>[0]);
+      const decisionCaller = router('decision');
+      decisionCaller.bindRouterReader?.(async () => 'overview text');
+
+      let caught: unknown;
+      try {
+        await decisionCaller.chatWithTools(
+          [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+          [{ type: 'function', function: { name: 'pieceOverview', description: 'read', parameters: { type: 'object' } } }],
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(CodexHttpError);
+      expect(caught).not.toBeInstanceOf(CodexStreamError);
+      expect((caught as CodexHttpError).status).toBe(400);
+      expect((caught as CodexHttpError).reason).toBe('revision_stale');
+      expect((caught as CodexHttpError).reason).not.toBe('reply_timeout');
+      expect(events.some(e => e.streamClose === 'total_timeout')).toBe(false);
     } finally {
       unsubscribe();
     }

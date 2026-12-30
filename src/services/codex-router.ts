@@ -104,7 +104,7 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
             tracker,
             uiLanguage,
             userSignal: cancellation,
-            totalSignal: signal,
+            totalSignal: phaseTimeout.signal,
           })) {
             if (cancellation.aborted) {
               tracker.markStreamClose('aborted', 'user_abort');
@@ -208,8 +208,8 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
           // Once a terminal business error/result has been received, never let
           // cleanup-time timeouts overwrite it.
           if (settled) throw error;
-          if (error instanceof CodexStreamError) throw error;
           if (failed.signal.aborted) throw failed.signal.reason;
+          if (error instanceof CodexStreamError) throw error;
           if (signal.aborted) {
             tracker.markStreamClose('total_timeout', 'total_timeout');
             throw new CodexStreamError('total_timeout', {
