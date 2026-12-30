@@ -3,6 +3,7 @@ import { ROUTER_PROMPT, ROUTER_RESULT_PROMPT } from '../prompts/router';
 import type { PromptLanguage } from '../prompts/modules/types';
 import { hasCandidateSoundMarker, isValidCandidateSoundId } from '../lib/conversation-sounds';
 import { getRetryDelayMs, isRetryableRequestError, waitForRetryDelay } from '../lib/errors';
+import { isNoRetryError } from '../services/codex-error';
 import { createReplyLanguageHeaderFilter, stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import type { ChatMsg, LLMCaller } from './loop';
 import type { describeEditTargets } from './score-layout';
@@ -226,6 +227,7 @@ async function requestRouter<T>(
       return parse(response);
     } catch (error) {
       signal?.throwIfAborted();
+      if (isNoRetryError(error)) throw error;
       if (llm.managesRouterRequest && error instanceof Error && error.name === 'TimeoutError') throw error;
       const invalid = error instanceof InvalidRouterResponse && !llm.managesRouterRequest;
       if (attempt > 0 || !(deadline.aborted || invalid || isRetryableRequestError(error, signal))) {

@@ -1,7 +1,13 @@
+import { CODEX_TRACE_ID_HEADER, HEADER_TIMEOUT_MS } from '../../shared/codex-stream';
 import { getAccessToken } from './auth-service';
-import { CodexClientError } from './codex-error';
+import { CodexClientError, CodexStreamError } from './codex-error';
 
-export async function cloudPost(route: string, body: object, signal: AbortSignal) {
+export async function cloudPost(
+  route: string,
+  body: object,
+  signal: AbortSignal,
+  options?: { traceId?: string; headerTimeoutMs?: number; uiLanguage?: string },
+) {
   let owner: string | undefined;
   if ('sessionId' in body) {
     const [key] = JSON.parse(String(body.sessionId));
@@ -11,11 +17,41 @@ export async function cloudPost(route: string, body: object, signal: AbortSignal
   }
   const token = await getAccessToken(owner);
   if (!token) return new Response(null, { status: 401 });
-  const send = (action: string, payload: string) => fetch('/api/console?codex=' + action, {
-    method: 'POST', signal, cache: 'no-store',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: payload,
-  });
+  const headerTimeoutMs = options?.headerTimeoutMs ?? HEADER_TIMEOUT_MS;
+  const send = async (action: string, payload: string) => {
+    const headerController = new AbortController();
+    let headerTimedOut = false;
+    const timer = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+      ? setTimeout(() => {
+        headerTimedOut = true;
+        headerController.abort(new DOMException('Header timeout', 'TimeoutError'));
+      }, headerTimeoutMs)
+      : undefined;
+    try {
+      const fetchSignal = timer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
+      return await fetch('/api/console?codex=' + action, {
+        method: 'POST', signal: fetchSignal, cache: 'no-store',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json',
+          ...(options?.traceId && { [CODEX_TRACE_ID_HEADER]: options.traceId }),
+        },
+        body: payload,
+      });
+    } catch (error) {
+      if (headerTimedOut && !signal.aborted) {
+        throw new CodexStreamError('header_timeout', {
+          uiLanguage: options?.uiLanguage,
+          traceId: options?.traceId,
+          reason: 'reply_timeout',
+          uncertainOutcome: false,
+        });
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   const json = JSON.stringify(body);
   if (['turn', 'router', 'run', 'run-control'].includes(route)) {
     const bytes = new TextEncoder().encode(json);

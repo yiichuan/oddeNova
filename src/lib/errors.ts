@@ -263,6 +263,7 @@ export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 
 export function isRetryableRequestError(error: unknown, signal?: AbortSignal): boolean {
   if (isAbortError(error, signal)) return false;
+  if (error && typeof error === 'object' && (error as { noRetry?: unknown }).noRetry === true) return false;
 
   const status = getErrorStatus(error);
   if (status !== undefined) {

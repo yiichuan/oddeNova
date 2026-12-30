@@ -1,0 +1,542 @@
+// @vitest-environment happy-dom
+import { EventEmitter } from 'node:events';
+import { channel } from 'node:diagnostics_channel';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { Sandbox } from '@vercel/sandbox';
+import {
+  CODEX_TRACE_ID_HEADER,
+  READER_CANCEL_TIMEOUT_MS,
+  type ClientStreamTelemetry,
+  type ServerStreamTelemetry,
+} from '../shared/codex-stream';
+import {
+  CodexStreamError,
+  cancelReaderBounded,
+  readEvents,
+  subscribeCodexStreamTelemetry,
+} from '../src/services/codex-client';
+import { createCodexRouter } from '../src/services/codex-router';
+import { routeConversation } from '../src/agent/router';
+import { isAbortError } from '../src/lib/errors';
+import { listen } from '../server/codex/http';
+import type { MusicService } from '../server/codex/service';
+import gateway from '../server/codex-gateway';
+import { authenticateUser } from '../server/session-utils';
+
+vi.mock('../server/session-utils', () => ({ authenticateUser: vi.fn() }));
+
+const FORBIDDEN_USER_JARGON =
+  /Codex\s*Agent|\bCodex\b|\bDeepSeek\b|\bFlash\b|\bChatGPT\b|\bRouter\b|\/console|Sign\s+in\s+required/i;
+
+function ndjsonResponse(chunks: Array<string | Uint8Array>, options?: { keepOpen?: boolean; headers?: Record<string, string> }) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
+      }
+      if (!options?.keepOpen) controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'application/x-ndjson; charset=utf-8', ...options?.headers },
+  });
+}
+
+function makeFakeReaderResponse(opts: {
+  reads: Array<() => Promise<ReadableStreamReadResult<Uint8Array>>>;
+  cancel: () => Promise<void>;
+}) {
+  let idx = 0;
+  const reader = {
+    read: vi.fn(() => {
+      const fn = opts.reads[idx++];
+      return fn ? fn() : new Promise<ReadableStreamReadResult<Uint8Array>>(() => {});
+    }),
+    cancel: vi.fn(() => opts.cancel()),
+    releaseLock: vi.fn(),
+    closed: new Promise<void>(() => {}),
+  };
+  return {
+    reader,
+    response: {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/x-ndjson; charset=utf-8' }),
+      body: { getReader: () => reader },
+    } as unknown as Response,
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+describe('P0: Router early progression on first terminal frame, bounded cancel, framing, no blind retry, and sanitized telemetry', () => {
+  it('advances immediately (<=200ms) on first valid result without waiting for EOF, releases serial tail, records client_close, and never calls server cancel', async () => {
+    const telemetry: ClientStreamTelemetry[] = [];
+    const unsubscribe = subscribeCodexStreamTelemetry(t => telemetry.push(t));
+    const routes: string[] = [];
+    let callCount = 0;
+    let cancelCalls = 0;
+    const encoder = new TextEncoder();
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      routes.push(url);
+      callCount++;
+      const payload = callCount === 1
+        ? JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '第一轮完成' }) }) + '\n'
+        : JSON.stringify({ type: 'result', text: '交付回复完成' }) + '\n';
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(payload));
+          // Intentionally never call controller.close() — simulates proxy holding HTTP stream open after terminal frame.
+        },
+        cancel() {
+          cancelCalls++;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      });
+    }));
+
+    try {
+      const router = createCodexRouter({
+        ref: { sessionId: 's1', messageId: 'm1', turnId: 't1' },
+        text: '测试不等待EOF',
+        uiLanguage: 'zh',
+        signal: AbortSignal.timeout(5000),
+        current: { code: '' },
+      });
+
+      const started = performance.now();
+      const decisionPromise = router('decision').chatWithTools([{ role: 'system', content: 'sys' }], []);
+      const deliveryPromise = router('delivery').chatWithTools([{ role: 'system', content: 'sys' }], []);
+
+      const [decision, delivery] = await Promise.all([decisionPromise, deliveryPromise]);
+      const elapsed = performance.now() - started;
+
+      expect(elapsed).toBeLessThan(200);
+      expect(decision).toEqual({ content: '第一轮完成', toolCalls: [] });
+      expect(delivery).toEqual({ content: '交付回复完成', toolCalls: [] });
+      expect(cancelCalls).toBe(2);
+      // Must never trigger server business /cancel or /run-control
+      expect(routes.every(r => r.endsWith('/router'))).toBe(true);
+      expect(telemetry).toHaveLength(2);
+      for (const item of telemetry) {
+        expect(item.streamClose).toBe('client_close');
+        expect(item.streamClose).not.toBe('eof');
+        expect(item.terminalFrameType).toBe('result');
+        expect(item.closeReason).toBe('terminal_frame');
+        expect(item.readerCancelMs).toBeGreaterThanOrEqual(0);
+        expect(item.readerCancelTimedOut).toBe(false);
+        expect(item.uiFinishedAtMs).toBeGreaterThanOrEqual(0);
+      }
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('bounds a permanently hanging reader.cancel() to READER_CANCEL_TIMEOUT_MS (1s) and swallows sync/async rejections without unhandled rejections', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const telemetry: ClientStreamTelemetry[] = [];
+    const unsubscribe = subscribeCodexStreamTelemetry(t => telemetry.push(t));
+    const encoder = new TextEncoder();
+
+    try {
+      // 1) Hanging reader.cancel() -> resolves at exactly 1000ms
+      const hanging = makeFakeReaderResponse({
+        reads: [
+          async () => ({ value: encoder.encode(JSON.stringify({ type: 'result', text: '完成' }) + '\n'), done: false }),
+          () => new Promise(() => {}), // Never EOF
+        ],
+        cancel: () => new Promise(() => {}), // Permanently hangs
+      });
+      vi.stubGlobal('fetch', vi.fn(async () => hanging.response));
+
+      const router = createCodexRouter({
+        ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+        text: 'hang cancel',
+        uiLanguage: 'zh',
+        signal: new AbortController().signal,
+        current: { code: '' },
+      });
+
+      let settled = false;
+      const promise = router('delivery').chatWithTools([{ role: 'system', content: 'sys' }], []).then(res => {
+        settled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(READER_CANCEL_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const res = await promise;
+      expect(settled).toBe(true);
+      expect(res).toEqual({ content: '完成', toolCalls: [] });
+      expect(telemetry.at(-1)).toMatchObject({
+        streamClose: 'client_close',
+        readerCancelTimedOut: true,
+        readerCancelMs: READER_CANCEL_TIMEOUT_MS,
+      });
+
+      // 2) Async-rejecting reader.cancel() -> exits immediately, zero unhandled rejection
+      const asyncReject = makeFakeReaderResponse({
+        reads: [
+          async () => ({ value: encoder.encode(JSON.stringify({ type: 'result', text: '异步拒绝清理' }) + '\n'), done: false }),
+        ],
+        cancel: () => Promise.reject(new Error('cancel async boom')),
+      });
+      vi.stubGlobal('fetch', vi.fn(async () => asyncReject.response));
+      const res2 = await router('delivery').chatWithTools([{ role: 'system', content: 'sys' }], []);
+      expect(res2).toEqual({ content: '异步拒绝清理', toolCalls: [] });
+      expect(telemetry.at(-1)).toMatchObject({
+        streamClose: 'client_close',
+        readerCancelTimedOut: false,
+      });
+
+      // 3) Sync-throwing reader.cancel() -> exits immediately, zero unhandled rejection
+      const syncThrowReader = {
+        cancel: () => { throw new Error('cancel sync boom'); },
+      } as unknown as ReadableStreamDefaultReader<Uint8Array>;
+      const syncRes = await cancelReaderBounded(syncThrowReader, READER_CANCEL_TIMEOUT_MS);
+      expect(syncRes).toMatchObject({ timedOut: false, rejected: true });
+
+      await Promise.resolve();
+      expect(unhandled).toEqual([]);
+    } finally {
+      unsubscribe();
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('handles split lines, coalesced frames, multi-byte UTF-8 split across chunks, EOF without trailing newline, duplicate terminal frames, late errors, and invalid/truncated JSON', async () => {
+    const encoder = new TextEncoder();
+
+    // A) Split line + coalesced lines + 3-byte Chinese + 4-byte emoji split mid-character + blank keepalive + EOF without trailing \n
+    const chineseAndEmoji = JSON.stringify({ type: 'delta', text: '烟雨江南🎵🎼' });
+    const chineseBytes = encoder.encode(chineseAndEmoji + '\n\n' + JSON.stringify({ type: 'result', text: '尾行无换行' }));
+    // Split right in the middle of the multi-byte UTF-8 characters
+    const split1 = chineseBytes.slice(0, 26);
+    const split2 = chineseBytes.slice(26, 31);
+    const split3 = chineseBytes.slice(31);
+    const collected: Array<{ type: string; text?: string }> = [];
+    for await (const frame of readEvents<{ type: string; text?: string }>(ndjsonResponse([split1, split2, split3]))) {
+      collected.push(frame);
+    }
+    expect(collected).toEqual([
+      { type: 'delta', text: '烟雨江南🎵🎼' },
+      { type: 'result', text: '尾行无换行' },
+    ]);
+
+    // B) Same-chunk duplicate terminal frames AND late error after valid result -> accepts first result, ignores trailing duplicate/error
+    const coalescedTerminal =
+      JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '首个合法结果' }) }) + '\n' +
+      JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '重复终帧不应采纳' }) }) + '\n' +
+      JSON.stringify({ type: 'error', error: 'router_failed', code: 'router_failed' }) + '\n';
+
+    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([coalescedTerminal], { keepOpen: true })));
+    const router = createCodexRouter({
+      ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+      text: 'dup',
+      uiLanguage: 'zh',
+      signal: AbortSignal.timeout(5000),
+      current: { code: '' },
+    });
+    const out = await router('decision').chatWithTools([{ role: 'system', content: 'sys' }], []);
+    expect(out).toEqual({ content: '首个合法结果', toolCalls: [] });
+
+    // C) Malformed complete JSON line -> throws CodexStreamError('invalid_json'), never succeeds
+    await expect(async () => {
+      for await (const _ of readEvents(ndjsonResponse(['{"type":"broken"\n{"type":"result","text":"ok"}\n']))) {
+        // consume
+      }
+    }).rejects.toMatchObject({
+      name: 'CodexStreamError',
+      streamKind: 'invalid_json',
+      noRetry: true,
+      systemNotice: 'codexResultUnconfirmed',
+    });
+
+    // D) Truncated incomplete JSON at EOF without newline -> throws CodexStreamError('truncated_line'), never succeeds
+    await expect(async () => {
+      for await (const _ of readEvents(ndjsonResponse(['{"type":"delta","text":"hi"}\n{"type":"res']))) {
+        // consume
+      }
+    }).rejects.toMatchObject({
+      name: 'CodexStreamError',
+      streamKind: 'truncated_line',
+      noRetry: true,
+      systemNotice: 'codexResultUnconfirmed',
+    });
+  });
+
+  it.each([
+    'empty_stream',
+    'progress_only_eof',
+    'truncated_line',
+    'read_error',
+    'user_abort',
+  ] as const)('classifies %s explicitly and blocks outer router.ts blind retry (strictly 1 request)', async fault => {
+    const telemetry: ClientStreamTelemetry[] = [];
+    const unsubscribe = subscribeCodexStreamTelemetry(t => telemetry.push(t));
+    const userStop = new AbortController();
+    const fetchMock = vi.fn(async () => {
+      if (fault === 'empty_stream') {
+        return ndjsonResponse([]);
+      }
+      if (fault === 'progress_only_eof') {
+        return ndjsonResponse([
+          JSON.stringify({ type: 'researchStatus', action: 'search', phase: 'started' }) + '\n',
+        ]);
+      }
+      if (fault === 'truncated_line') {
+        return ndjsonResponse([
+          JSON.stringify({ type: 'researchStatus', action: 'search', phase: 'started' }) + '\n{"type":"result","te',
+        ]);
+      }
+      if (fault === 'read_error') {
+        const stream = new ReadableStream<Uint8Array>({
+          pull() {
+            throw new TypeError('network connection reset');
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        });
+      }
+      // user_abort
+      const stream = new ReadableStream<Uint8Array>({
+        pull() {
+          queueMicrotask(() => userStop.abort(new DOMException('User stopped', 'AbortError')));
+          return new Promise<void>((_, reject) => {
+            if (userStop.signal.aborted) {
+              reject(userStop.signal.reason);
+              return;
+            }
+            userStop.signal.addEventListener('abort', () => reject(userStop.signal.reason), { once: true });
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onRetry = vi.fn();
+    try {
+      const codexRouter = createCodexRouter({
+        ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+        text: '测试缺终帧归类',
+        uiLanguage: 'zh',
+        signal: userStop.signal,
+        current: { code: '' },
+      });
+      const promise = routeConversation(
+        codexRouter('decision'),
+        [],
+        '写一段钢琴',
+        { hasCode: false, hasHumming: false, uiLanguage: 'zh' },
+        { signal: userStop.signal, onRetry, locale: 'zh' },
+      );
+
+      if (fault === 'user_abort') {
+        const err = await promise.catch(e => e);
+        expect(isAbortError(err, userStop.signal)).toBe(true);
+        expect(telemetry.at(-1)).toMatchObject({
+          streamClose: 'aborted',
+          closeReason: 'user_abort',
+        });
+      } else {
+        const err = await promise.catch(e => e);
+        expect(err).toBeInstanceOf(CodexStreamError);
+        expect(err).toMatchObject({
+          streamKind: fault,
+          noRetry: true,
+          systemNotice: 'codexResultUnconfirmed',
+          message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+        });
+        expect((err as Error).message).not.toMatch(FORBIDDEN_USER_JARGON);
+        expect(telemetry.at(-1)?.closeReason).toBe(fault);
+      }
+
+      // Strictly 1 request total across outer router.ts + codex-router.ts, zero blind retries!
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(onRetry).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('propagates sanitized X-Codex-Trace-Id across client -> gateway -> relay -> http and publishes zero-secret telemetry', async () => {
+    const secretPrompt = 'SUPER_SECRET_USER_PROMPT_XYZ';
+    const secretAuth = 'Bearer TOP_SECRET_JWT_TOKEN_999';
+    const secretApiKey = 'sk-secret-deepseek-key-888';
+
+    const home = await mkdtemp(join(tmpdir(), 'nova-p0-trace-'));
+    const serverEvents: ServerStreamTelemetry[] = [];
+    const clientEvents: ClientStreamTelemetry[] = [];
+    const streamChan = channel('oddenova.codex.stream');
+    const onServerEvent = (msg: unknown) => serverEvents.push(msg as ServerStreamTelemetry);
+    streamChan.subscribe(onServerEvent);
+    const unsubClient = subscribeCodexStreamTelemetry(e => clientEvents.push(e));
+
+    const fakeService = {
+      wakeRouter: async (_wake: unknown, _signal: AbortSignal, delta: (t: string) => void) => {
+        delta('第一段');
+        return JSON.stringify({ reply: '最终回复内容' });
+      },
+    } as unknown as MusicService;
+
+    const api = await listen(fakeService, 0, undefined, async () => true);
+    try {
+      await writeFile(join(home, '.nova-endpoint'), JSON.stringify(api));
+      vi.stubEnv('CODEX_SANDBOX_SNAPSHOT', 'snap-p0');
+      vi.stubEnv('CONSOLE_ADMIN_USER_IDS', 'alice');
+      vi.stubEnv('DEEPSEEK_API_KEY', secretApiKey);
+      vi.mocked(authenticateUser).mockResolvedValue({ user: { id: 'alice' } } as Awaited<ReturnType<typeof authenticateUser>>);
+
+      const vm = {
+        runCommand({ cmd, args, stdin }: { cmd: string; args: string[]; stdin: NodeJS.ReadableStream }) {
+          if (cmd === 'flock') return {};
+          const child = spawn(process.execPath, args, { env: { HOME: home } });
+          const exit = new Promise(resolve => child.once('exit', resolve));
+          stdin.pipe(child.stdin);
+          return {
+            async *logs() {
+              for await (const chunk of child.stdout) yield { stream: 'stdout', data: String(chunk) };
+            },
+            wait: async () => ({ exitCode: await exit }),
+            kill: async () => { child.kill(); },
+          };
+        },
+      } as unknown as Awaited<ReturnType<typeof Sandbox.get>>;
+      vi.spyOn(Sandbox, 'get').mockResolvedValue(vm);
+
+      // Intercept client fetch and pipe through real Vercel gateway -> real cloud-relay.mjs -> real http.ts!
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+        const headersObj = init?.headers as Record<string, string>;
+        const incomingTrace = headersObj?.[CODEX_TRACE_ID_HEADER];
+        expect(incomingTrace).toMatch(/^[a-zA-Z0-9_-]{8,64}$/);
+
+        const req = {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: secretAuth,
+            'x-codex-trace-id': incomingTrace,
+          },
+          query: { codex: 'router' },
+          body: JSON.parse(String(init?.body ?? '{}')),
+        } as unknown as VercelRequest;
+
+        const respHeaders = new Headers();
+        let statusCode = 200;
+        const chunks: Uint8Array[] = [];
+        const res = Object.assign(new EventEmitter(), {
+          writableEnded: false,
+          headersSent: false,
+          destroyed: false,
+          setHeader(name: string, value: string) { respHeaders.set(name, value); },
+          status(code: number) { statusCode = code; return this; },
+          flushHeaders() { this.headersSent = true; },
+          write(chunk: Buffer | string) {
+            chunks.push(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
+            return true;
+          },
+          end(chunk?: Buffer | string) {
+            if (chunk) this.write(chunk);
+            this.writableEnded = true;
+            this.emit('close');
+          },
+          json(obj: unknown) {
+            this.end(JSON.stringify(obj));
+          },
+          destroy() {
+            this.destroyed = true;
+          },
+        });
+
+        await gateway(req, res as unknown as VercelResponse);
+        return new Response(new ReadableStream<Uint8Array>({
+          start(c) {
+            for (const ch of chunks) c.enqueue(ch);
+            c.close();
+          },
+        }), { status: statusCode, headers: respHeaders });
+      }));
+
+      const router = createCodexRouter({
+        ref: { sessionId: 's-trace', messageId: 'm-trace', turnId: 't-trace' },
+        text: secretPrompt,
+        uiLanguage: 'zh',
+        signal: AbortSignal.timeout(10_000),
+        current: { code: '' },
+      });
+      const result = await router('decision').chatWithTools(
+        [{ role: 'system', content: 'sys' }, { role: 'user', content: secretPrompt }],
+        [],
+      );
+      expect(result).toEqual({ content: '最终回复内容', toolCalls: [] });
+
+      expect(clientEvents).toHaveLength(1);
+      const clientRow = clientEvents[0];
+      expect(clientRow.traceId).toMatch(/^[a-zA-Z0-9_-]{8,64}$/);
+      expect(clientRow).toMatchObject({
+        hop: 'client',
+        route: 'router',
+        phase: 'decision',
+        requestStartMs: 0,
+        terminalFrameType: 'result',
+        closeReason: 'terminal_frame',
+      });
+      expect(clientRow.headersAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.firstByteAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.firstFrameAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.lastByteAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.lastFrameAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.terminalFrameAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.streamEndAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.uiFinishedAtMs).toBeGreaterThanOrEqual(0);
+
+      // Both gateway and http hops share the exact same traceId!
+      const httpRow = serverEvents.find(e => e.hop === 'http' && e.route === 'router');
+      const gwRow = serverEvents.find(e => e.hop === 'gateway' && e.route === 'router');
+      expect(httpRow?.traceId).toBe(clientRow.traceId);
+      expect(gwRow?.traceId).toBe(clientRow.traceId);
+
+      // Zero sensitive data anywhere in client or server telemetry!
+      const serializedAll = JSON.stringify({ clientEvents, serverEvents });
+      expect(serializedAll).not.toContain(secretPrompt);
+      expect(serializedAll).not.toContain(secretAuth);
+      expect(serializedAll).not.toContain(secretApiKey);
+      expect(serializedAll).not.toContain('TOP_SECRET');
+      expect(serializedAll).not.toContain('最终回复内容');
+      expect(serializedAll).not.toContain('alice');
+    } finally {
+      streamChan.unsubscribe(onServerEvent);
+      unsubClient();
+      await api.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+});

@@ -3,6 +3,17 @@ import { APIError, Sandbox } from '@vercel/sandbox';
 import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { admin } from './model-console.js';
+import {
+  CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_TRACE_ID_HEADER,
+  createCodexTraceId,
+  normalizeStreamRoute,
+  parseKeepaliveMsHeader,
+  sanitizeTraceId,
+  type CodexStreamCloseKind,
+  type CodexStreamCloseReason,
+} from '../shared/codex-stream.js';
+import { monotonicMs, publishServerStreamTelemetry } from './codex-stream-diagnostics.js';
 
 const streams = new Set(['turn', 'router', 'run', 'run-stream']);
 const routes = new Set(['run', 'run-stream', 'run-control', 'run-status', 'access', 'agent', 'runs', 'account', 'login', 'logout', 'model', 'files', 'router', 'turn', 'humming', 'accept', 'cancel', 'status', 'rewind', 'chunk']);
@@ -110,29 +121,108 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     // Request-scoped credentials travel only on the private stdin channel.
     // Never trust identity or configuration supplied in the browser payload.
+    const traceId = sanitizeTraceId(req.headers['x-codex-trace-id']) ?? createCodexTraceId();
+    const startNs = process.hrtime.bigint();
     const context = streams.has(route) && route !== 'run-stream' ? { adminId: user.id, deepSeekKey }
       : ['runs', 'run-status', 'run-control', 'run-stream'].includes(route) ? { adminId: user.id }
       : route === 'agent' ? { keyConfigured: !!deepSeekKey } : {};
-    const { command, key } = await relay(vm, { route, body, parts, ...context });
+    const { command, key } = await relay(vm, { route, body, parts, traceId, meta: true, ...context });
     const abort = new AbortController();
+    let clientDisconnected = false;
     res.once('close', () => {
       if (!res.writableEnded) {
+        clientDisconnected = true;
         abort.abort();
         void command.kill().catch(() => {});
       }
     });
     let status = 0;
-    for await (const chunk of frames(command.logs({ signal: abort.signal }), key)) {
-      if (!status) {
-        status = Number(chunk.toString());
-        if (!Number.isInteger(status) || status < 200 || status > 599) throw Error();
-        res.status(status);
-        res.setHeader('Content-Type', streams.has(route) && status === 200 ? 'application/x-ndjson' : 'application/json');
-        res.flushHeaders();
-      } else res.write(chunk);
+    let headersAtMs: number | undefined;
+    let firstByteAtMs: number | undefined;
+    let lastByteAtMs: number | undefined;
+    let byteCount = 0;
+    let keepaliveMs: number | undefined;
+    let streamClose: CodexStreamCloseKind = 'error';
+    let closeReason: CodexStreamCloseReason = 'upstream_error';
+    try {
+      for await (const chunk of frames(command.logs({ signal: abort.signal }), key)) {
+        if (!status) {
+          const text = chunk.toString();
+          let upstreamHeaders: Record<string, string> | undefined;
+          if (text.startsWith('{')) {
+            const parsed = JSON.parse(text) as { status?: unknown; headers?: Record<string, unknown> };
+            status = typeof parsed.status === 'number' ? parsed.status : 0;
+            if (parsed.headers && typeof parsed.headers === 'object') {
+              upstreamHeaders = {};
+              for (const [k, v] of Object.entries(parsed.headers)) {
+                if (typeof v === 'string') upstreamHeaders[k.toLowerCase()] = v;
+              }
+            }
+          } else {
+            status = Number(text);
+          }
+          if (!Number.isInteger(status) || status < 200 || status > 599) throw Error();
+          headersAtMs = monotonicMs(startNs);
+          res.status(status);
+          const contentType = upstreamHeaders?.['content-type']
+            || (streams.has(route) && status === 200 ? 'application/x-ndjson' : 'application/json');
+          res.setHeader('Content-Type', contentType);
+          res.setHeader(CODEX_TRACE_ID_HEADER, sanitizeTraceId(upstreamHeaders?.['x-codex-trace-id']) ?? traceId);
+          if (streams.has(route) && status === 200) {
+            if (upstreamHeaders?.['cache-control']) {
+              res.setHeader('Cache-Control', upstreamHeaders['cache-control']);
+            }
+            if (upstreamHeaders?.['x-accel-buffering']) {
+              res.setHeader('X-Accel-Buffering', upstreamHeaders['x-accel-buffering']);
+            }
+            const parsedKeepalive = parseKeepaliveMsHeader(upstreamHeaders?.['x-codex-keepalive-ms']);
+            if (parsedKeepalive !== undefined) {
+              keepaliveMs = parsedKeepalive;
+              res.setHeader(CODEX_KEEPALIVE_MS_HEADER, String(parsedKeepalive));
+            }
+          }
+          res.flushHeaders();
+        } else {
+          if (chunk.length > 0) {
+            const now = monotonicMs(startNs);
+            if (firstByteAtMs === undefined) firstByteAtMs = now;
+            lastByteAtMs = now;
+            byteCount += chunk.length;
+          }
+          res.write(chunk);
+        }
+      }
+      if (!status || (await command.wait()).exitCode !== 0) throw Error();
+      streamClose = 'eof';
+      closeReason = 'eof';
+      res.end();
+    } catch (streamError) {
+      if (clientDisconnected) {
+        streamClose = 'client_close';
+        closeReason = 'client_disconnect';
+      }
+      throw streamError;
+    } finally {
+      if (streams.has(route)) {
+        publishServerStreamTelemetry({
+          traceId,
+          hop: 'gateway',
+          route: normalizeStreamRoute(route),
+          requestStartMs: 0,
+          headersAtMs,
+          firstByteAtMs,
+          lastByteAtMs,
+          streamEndAtMs: monotonicMs(startNs),
+          streamClose,
+          closeReason,
+          keepaliveMs,
+          keepalivePings: 0,
+          frameCount: 0,
+          byteCount,
+          httpStatus: status || undefined,
+        });
+      }
     }
-    if (!status || (await command.wait()).exitCode !== 0) throw Error();
-    res.end();
   } catch {
     if (res.destroyed) return;
     if (!res.headersSent) return res.status(502).json({ error: 'codex_unavailable' });

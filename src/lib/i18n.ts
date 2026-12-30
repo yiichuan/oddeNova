@@ -235,6 +235,7 @@ const S: Record<string, readonly [string, string]> = {
   interrupted:      ['已中断', 'Interrupted'],
   agentTurnRecovered: ['上次处理已中断，你可以重试。', 'The last turn was interrupted. You can retry it.'],
   codexTurnUnconfirmed: ['本轮已中断，结果待核对。', 'The turn was interrupted. Its result is unconfirmed.'],
+  codexResultUnconfirmed: ['暂时无法确认本轮结果，请先核对作品，勿重复发送。', 'Unable to confirm this turn’s result right now. Check your piece before sending again.'],
   codexSaveUnconfirmed: ['已采用修订，保存状态待核对。', 'Revision applied. Save status is unconfirmed.'],
   codexPlaybackUnconfirmed: ['修订已保存，播放状态待核对。', 'Revision saved. Playback is unconfirmed.'],
   codexCandidateUnconfirmed: ['候选已确认，未核实本机保存和播放结果。', 'Candidate accepted. Local save and playback are unconfirmed.'],

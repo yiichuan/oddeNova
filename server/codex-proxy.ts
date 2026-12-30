@@ -5,6 +5,7 @@ import { codexSettings } from './codex/settings';
 import { homedir } from 'node:os';
 import { lstat } from 'node:fs/promises';
 import { codexSessionId } from '../shared/codex-files';
+import { CODEX_KEEPALIVE_MS_HEADER, CODEX_TRACE_ID_HEADER, sanitizeTraceId } from '../shared/codex-stream';
 import { workspaceDir } from './codex/workspace';
 import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -86,22 +87,35 @@ export function codexProxy(target: () => Promise<Target>, project?: string, auth
       }
       const { url, token } = await target();
       if (res.destroyed) return;
+      const traceId = sanitizeTraceId(req.headers['x-codex-trace-id']);
       const upstream = request(
         url + path,
         {
           method: 'POST',
           headers: {
             ...(adminId && { 'x-nova-admin': adminId }),
+            ...(traceId && { 'x-codex-trace-id': traceId }),
             authorization: 'Bearer ' + token,
             'content-type': 'application/json',
           },
         },
         (response) => {
-          res.writeHead(response.statusCode ?? 502, {
+          const headers: Record<string, string> = {
             'Content-Type': response.headers['content-type'] ?? 'application/json',
-            'Cache-Control': 'no-store',
+            'Cache-Control': typeof response.headers['cache-control'] === 'string'
+              ? response.headers['cache-control']
+              : 'no-store',
             'X-Content-Type-Options': 'nosniff',
-          });
+          };
+          if (typeof response.headers['x-accel-buffering'] === 'string') {
+            headers['X-Accel-Buffering'] = response.headers['x-accel-buffering'];
+          }
+          if (typeof response.headers['x-codex-keepalive-ms'] === 'string') {
+            headers[CODEX_KEEPALIVE_MS_HEADER] = response.headers['x-codex-keepalive-ms'];
+          }
+          const respTraceId = sanitizeTraceId(response.headers['x-codex-trace-id']) ?? traceId;
+          if (respTraceId) headers[CODEX_TRACE_ID_HEADER] = respTraceId;
+          res.writeHead(response.statusCode ?? 502, headers);
           res.flushHeaders();
           response.on('error', fail).pipe(res);
         },

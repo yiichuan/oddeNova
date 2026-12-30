@@ -491,8 +491,12 @@ describe('Late read receipt cancellation races & dual-entry regression (/router,
       });
       await readIssued.promise;
       const reader = streamRes.body!.getReader();
-      const firstChunk = await reader.read();
-      const line = new TextDecoder().decode(firstChunk.value).trim();
+      let line = '';
+      while (!line) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        line = new TextDecoder().decode(chunk.value).trim();
+      }
       capturedToken = (JSON.parse(line) as { token: string }).token;
       // Wait for the 30ms AbortError to fire while outer stream is still alive
       await new Promise(resolve => setTimeout(resolve, 60));

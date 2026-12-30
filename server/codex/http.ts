@@ -13,6 +13,195 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { MissingProject } from './project';
 import { MusicService } from './service';
+import {
+  CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_SERVER_KEEPALIVE_MS,
+  CODEX_TRACE_ID_HEADER,
+  createCodexTraceId,
+  normalizeStreamRoute,
+  sanitizeTraceId,
+  type CodexStreamCloseKind,
+  type CodexStreamCloseReason,
+  type CodexStreamPhase,
+  type CodexStreamTerminalType,
+} from '../../shared/codex-stream';
+import { monotonicMs, publishServerStreamTelemetry } from '../codex-stream-diagnostics';
+
+function terminalTypeOf(data: unknown): CodexStreamTerminalType | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as { type?: unknown; event?: { type?: unknown } };
+  const raw = typeof obj.type === 'string' ? obj.type : typeof obj.event?.type === 'string' ? obj.event.type : undefined;
+  if (raw === 'result' || raw === 'error' || raw === 'finished' || raw === 'completed' || raw === 'duplicate' || raw === 'apply') {
+    return raw;
+  }
+  return undefined;
+}
+
+class HttpStreamMetrics {
+  readonly startNs = process.hrtime.bigint();
+  readonly traceId: string;
+  readonly route: string;
+  readonly phase?: CodexStreamPhase;
+  headersAtMs?: number;
+  firstByteAtMs?: number;
+  firstFrameAtMs?: number;
+  lastByteAtMs?: number;
+  lastFrameAtMs?: number;
+  terminalFrameAtMs?: number;
+  terminalFrameType?: CodexStreamTerminalType;
+  streamClose: CodexStreamCloseKind = 'eof';
+  closeReason: CodexStreamCloseReason = 'eof';
+  keepaliveMs?: number;
+  keepalivePings = 0;
+  frameCount = 0;
+  byteCount = 0;
+  httpStatus = 200;
+  private published = false;
+
+  constructor(traceId: string, route: string, phase?: CodexStreamPhase) {
+    this.traceId = traceId;
+    this.route = route;
+    this.phase = phase;
+  }
+
+  markHeaders(status = 200, keepaliveMs?: number) {
+    if (this.headersAtMs === undefined) this.headersAtMs = monotonicMs(this.startNs);
+    this.httpStatus = status;
+    if (keepaliveMs !== undefined && keepaliveMs > 0) this.keepaliveMs = keepaliveMs;
+  }
+
+  markRawBytes(bytes: number, isKeepalive = false) {
+    if (bytes <= 0) return;
+    const now = monotonicMs(this.startNs);
+    if (this.firstByteAtMs === undefined) this.firstByteAtMs = now;
+    this.lastByteAtMs = now;
+    this.byteCount += bytes;
+    if (isKeepalive) this.keepalivePings++;
+  }
+
+  markFrame(data: unknown, bytes: number) {
+    const now = monotonicMs(this.startNs);
+    if (this.firstByteAtMs === undefined) this.firstByteAtMs = now;
+    if (this.firstFrameAtMs === undefined) this.firstFrameAtMs = now;
+    this.lastByteAtMs = now;
+    this.lastFrameAtMs = now;
+    this.frameCount++;
+    this.byteCount += bytes;
+    const term = terminalTypeOf(data);
+    if (term && this.terminalFrameAtMs === undefined) {
+      this.terminalFrameAtMs = now;
+      this.terminalFrameType = term;
+    }
+  }
+
+  markClose(kind: CodexStreamCloseKind, reason: CodexStreamCloseReason) {
+    this.streamClose = kind;
+    this.closeReason = reason;
+  }
+
+  publish() {
+    if (this.published) return;
+    this.published = true;
+    publishServerStreamTelemetry({
+      traceId: this.traceId,
+      hop: 'http',
+      route: normalizeStreamRoute(this.route),
+      phase: this.phase,
+      requestStartMs: 0,
+      headersAtMs: this.headersAtMs,
+      firstByteAtMs: this.firstByteAtMs,
+      firstFrameAtMs: this.firstFrameAtMs,
+      lastByteAtMs: this.lastByteAtMs,
+      lastFrameAtMs: this.lastFrameAtMs,
+      terminalFrameAtMs: this.terminalFrameAtMs,
+      terminalFrameType: this.terminalFrameType,
+      streamEndAtMs: monotonicMs(this.startNs),
+      streamClose: this.streamClose,
+      closeReason: this.closeReason,
+      keepaliveMs: this.keepaliveMs,
+      keepalivePings: this.keepalivePings,
+      frameCount: this.frameCount,
+      byteCount: this.byteCount,
+      httpStatus: this.httpStatus,
+    });
+  }
+}
+
+class NdjsonStreamWriter {
+  private readonly res: ServerResponse;
+  private readonly metrics: HttpStreamMetrics;
+  private timer?: ReturnType<typeof setInterval>;
+  private writing = false;
+  private ended = false;
+
+  constructor(res: ServerResponse, traceId: string, metrics: HttpStreamMetrics, keepaliveMs: number) {
+    this.res = res;
+    this.metrics = metrics;
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      [CODEX_KEEPALIVE_MS_HEADER]: String(keepaliveMs),
+      [CODEX_TRACE_ID_HEADER]: traceId,
+    });
+    res.flushHeaders();
+    metrics.markHeaders(200, keepaliveMs);
+    // Write one initial keepalive blank line right after flushing headers so
+    // proxies and clients observe immediate first-byte liveness.
+    this.writeKeepalive();
+    this.timer = setInterval(() => this.writeKeepalive(), keepaliveMs);
+    this.timer.unref?.();
+    const stop = () => this.stopTimer();
+    res.once('close', stop);
+    res.once('error', stop);
+  }
+
+  private stopTimer() {
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private writeKeepalive() {
+    if (this.ended || this.writing || this.res.destroyed || this.res.writableEnded) return;
+    this.writing = true;
+    try {
+      this.res.write('\n');
+      this.metrics.markRawBytes(1, true);
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  write(data: unknown) {
+    if (this.ended || this.res.destroyed || this.res.writableEnded) return;
+    const line = JSON.stringify(data) + '\n';
+    this.writing = true;
+    try {
+      this.res.write(line);
+      this.metrics.markFrame(data, Buffer.byteLength(line));
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  end(finalData?: unknown) {
+    this.stopTimer();
+    if (finalData !== undefined) this.write(finalData);
+    if (this.ended) return;
+    this.ended = true;
+    if (!this.res.destroyed && !this.res.writableEnded) this.res.end();
+  }
+
+  get destroyed() {
+    return this.res.destroyed;
+  }
+
+  get raw() {
+    return this.res;
+  }
+}
 
 const KNOWN_SERVER_ERROR_CODES = new Set([
   'codex_unavailable',
@@ -133,6 +322,7 @@ export async function listen(
     settings?: (selection: unknown, keyConfigured: boolean) => Promise<CodexSettings>;
   },
   streamWindowMs = 210_000,
+  keepaliveMs = CODEX_SERVER_KEEPALIVE_MS,
 ) {
   if (token.length < 32) throw Error('本机服务密钥过短');
   // Rotate only a live cloud response before the relay's per-request limit.
@@ -150,6 +340,8 @@ export async function listen(
     }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const traceId = sanitizeTraceId(req.headers['x-codex-trace-id']) ?? createCodexTraceId();
+    res.setHeader(CODEX_TRACE_ID_HEADER, traceId);
     const send = (data: unknown) => res.end(JSON.stringify(data) + '\n');
     try {
       if (req.method !== 'POST') {
@@ -229,19 +421,26 @@ export async function listen(
           previousTurnId: optional('previousTurnId'), cancelledWriterId: optional('cancelledWriterId'),
           revisionIds, removed, removedTurns, requireClaim, sessionTitle: optional('sessionTitle', 512) };
         const controller = new AbortController();
-        let stream = res;
+        const metrics = new HttpStreamMetrics(traceId, 'run');
+        let writer: NdjsonStreamWriter | undefined;
         let expiry: ReturnType<typeof setTimeout> | undefined;
         let pending: string | undefined;
-        const write = (data: unknown) => { if (!stream.destroyed) stream.write(JSON.stringify(data) + '\n'); };
+        const write = (data: unknown) => {
+          writer?.write(data);
+        };
         const attach = (next: ServerResponse) => {
           if (pending) handoffs.delete(pending);
-          if (controller.signal.aborted || stream.destroyed || next.destroyed) return void next.writeHead(409).end();
-          const prior = stream;
-          stream = next;
-          next.on('close', () => { if (stream === next && !next.writableEnded) controller.abort(); });
-          next.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
-          next.flushHeaders();
-          if (prior !== next) prior.end();
+          if (controller.signal.aborted || writer?.destroyed || next.destroyed) return void next.writeHead(409).end();
+          const prior = writer;
+          const nextWriter = new NdjsonStreamWriter(next, traceId, metrics, keepaliveMs);
+          writer = nextWriter;
+          next.on('close', () => {
+            if (writer === nextWriter && !next.writableEnded) {
+              metrics.markClose('client_close', 'client_disconnect');
+              controller.abort();
+            }
+          });
+          if (prior && prior !== nextWriter) prior.end();
           if (requireClaim && req.headers['x-nova-relay'] === '1') expiry = setTimeout(() => {
             if (controller.signal.aborted) return;
             const ticket = randomUUID();
@@ -262,10 +461,12 @@ export async function listen(
           const raw = error instanceof Error && error.name === 'TimeoutError' ? 'run_timeout'
             : error instanceof Error ? error.message : 'run_failed';
           write({ ...ids, seq: ++seq, event: { type: 'error', error: raw, code } });
+          if (metrics.streamClose === 'eof') metrics.markClose('error', 'upstream_error');
         } finally {
           clearTimeout(expiry);
           if (pending) handoffs.delete(pending);
-          stream.end();
+          writer?.end();
+          metrics.publish();
         }
         return;
       }
@@ -309,9 +510,26 @@ export async function listen(
         }
         let deepSeekSession: boolean | undefined;
         const controller = new AbortController();
-        res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+        const streamPhase = phase === 'decision' || phase === 'progress' || phase === 'delivery' ? phase : undefined;
+        const metrics = new HttpStreamMetrics(traceId, 'router', streamPhase);
         const reqOwner = owner();
+        const webTurnId = field('webTurnId');
+        const runId = field('runId');
+        const sequence = Number(field('sequence', 8));
+        const routerPhase = field('phase', 16);
+        const locale = field('locale') === 'en' ? 'en' as const : 'zh' as const;
+        const routerInput = field('input', 5_900_000);
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            metrics.markClose('client_close', 'client_disconnect');
+            controller.abort();
+          }
+        });
         const requestReadTokens = new Set<string>();
+        const routerWriter = new NdjsonStreamWriter(res, traceId, metrics, keepaliveMs);
+        const writeRouter = (data: unknown) => {
+          routerWriter.write(data);
+        };
         const wake = {
           entry: 'router' as const,
           research,
@@ -334,43 +552,44 @@ export async function listen(
                 resolve(value);
               } });
               readSignal.addEventListener('abort', abort, { once: true });
-              res.write(JSON.stringify({
+              writeRouter({
                 type: 'routerRead',
                 token,
                 tool,
                 args,
                 ...(timeoutMs !== undefined && { timeoutMs }),
-              }) + '\n');
+              });
             });
           },
           onResearch: (event: ResearchEvent) => {
-            if (!res.destroyed) res.write(JSON.stringify(event) + '\n');
+            writeRouter(event);
           },
           onDecisionFailure: (data: DecisionFailure) => {
-            if (!res.destroyed) res.write(JSON.stringify({ type: 'decision_failure', data }) + '\n');
+            writeRouter({ type: 'decision_failure', data });
           },
           onSession: (value: boolean) => { deepSeekSession = value; },
-          sessionId, webTurnId: field('webTurnId'), runId: field('runId'), sequence: Number(field('sequence', 8)),
+          sessionId, webTurnId, runId, sequence,
           adminId: typeof req.headers['x-nova-admin'] === 'string' ? req.headers['x-nova-admin'] : undefined,
-          phase: field('phase', 16), locale: field('locale') === 'en' ? 'en' as const : 'zh' as const,
-          input: field('input', 5_900_000),
+          phase: routerPhase, locale,
+          input: routerInput,
         };
-        res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
-        res.flushHeaders();
         try {
           const text = await service.wakeRouter(wake, controller.signal, text => {
-            if (!res.destroyed && wake.phase !== 'decision') res.write(JSON.stringify({ type: 'delta', text }) + '\n');
+            if (wake.phase !== 'decision') writeRouter({ type: 'delta', text });
           }, deepSeekKey);
-          send({ type: 'result', text, deepSeekSession });
+          routerWriter.end({ type: 'result', text, deepSeekSession });
         } catch (error) {
           const reason = codexServerErrorCode(error, 'router_failed');
-          if (!res.destroyed) send({ type: 'error', error: reason, code: reason });
+          if (metrics.streamClose === 'eof') metrics.markClose('error', 'upstream_error');
+          routerWriter.end({ type: 'error', error: reason, code: reason });
         } finally {
+          routerWriter.end();
           controller.abort();
           for (const token of requestReadTokens) {
             pendingReads.delete(token);
             timedOutReads.delete(token);
           }
+          metrics.publish();
         }
         return;
       }
@@ -421,20 +640,30 @@ export async function listen(
             code: field('code', 2000000, true),
           };
           const controller = new AbortController();
+          const metrics = new HttpStreamMetrics(traceId, 'turn');
           res.on('close', () => {
-            if (!res.writableEnded) controller.abort(Error('客户端断开'));
+            if (!res.writableEnded) {
+              metrics.markClose('client_close', 'client_disconnect');
+              controller.abort(Error('客户端断开'));
+            }
           });
-          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
-          res.flushHeaders();
-          const result = await service.turn(
-            input,
-            (e) => {
-              if (!res.destroyed) res.write(JSON.stringify(e) + '\n');
-            },
-            controller.signal,
-            deepSeekKey,
-          );
-          send(result);
+          const turnWriter = new NdjsonStreamWriter(res, traceId, metrics, keepaliveMs);
+          try {
+            const result = await service.turn(
+              input,
+              (e) => turnWriter.write(e),
+              controller.signal,
+              deepSeekKey,
+            );
+            turnWriter.end(result);
+          } catch (turnError) {
+            if (metrics.streamClose === 'eof') metrics.markClose('error', 'upstream_error');
+            const code = codexServerErrorCode(turnError, 'run_failed');
+            turnWriter.end({ type: 'error', error: turnError instanceof Error ? turnError.message : 'run_failed', code });
+          } finally {
+            turnWriter.end();
+            metrics.publish();
+          }
           break;
         }
         default:

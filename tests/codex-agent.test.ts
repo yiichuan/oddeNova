@@ -165,6 +165,7 @@ it('requires trusted admin identity from the loopback proxy and ignores body and
       const lines = buffer.split('\n');
       buffer = lines.pop()!;
       for (const line of lines) {
+        if (!line.trim()) continue;
         const event = JSON.parse(line);
         if (event.type === 'candidate') expect((await post('accept', { ...input, token: event.token })).ok).toBe(true);
         if (event.type === 'error') throw Error(event.error);

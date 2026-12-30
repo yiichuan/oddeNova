@@ -366,6 +366,7 @@ description: 按曲风查阅风格资料、配器手法和谱例，或为音色�
         const lines = pending.split('\n');
         pending = lines.pop()!;
         for (const line of lines) {
+          if (!line.trim()) continue;
           const e = JSON.parse(line);
           events.push(e.type);
           if (e.type === 'candidate')

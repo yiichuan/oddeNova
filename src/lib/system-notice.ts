@@ -20,6 +20,7 @@ export const SYSTEM_NOTICE_KEYS = [
   'agentTurnRecovered',
   'manualEditSaved',
   'codexTurnUnconfirmed',
+  'codexResultUnconfirmed',
   'codexSaveUnconfirmed',
   'codexPlaybackUnconfirmed',
   'codexCandidateUnconfirmed',

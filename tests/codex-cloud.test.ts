@@ -276,7 +276,9 @@ it('runs both Codex DeepSeek models through the admin gateway without ChatGPT an
         write(chunk: Buffer) {
           payload += chunk.toString();
           if (route === 'turn' && payload.endsWith('\n')) {
-            const event = JSON.parse(payload.trim().split('\n').at(-1)!);
+            const lastLine = payload.trim().split('\n').filter(Boolean).at(-1);
+            if (!lastLine) return;
+            const event = JSON.parse(lastLine);
             if (event.type === 'readHumming') {
               expect(event.takes).toEqual([2]);
               reading = call('humming', { sessionId: (body as { sessionId: string }).sessionId,

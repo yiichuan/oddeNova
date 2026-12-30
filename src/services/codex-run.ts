@@ -1,5 +1,10 @@
 import { codexSessionId } from '../../shared/codex-files';
 import { bindReadDeadline } from '../../shared/codex-decision';
+import {
+  CODEX_RUN_TOTAL_BUDGET_MS,
+  RUN_STATUS_PROBE_TIMEOUT_MS,
+  createTimeoutSignal,
+} from '../../shared/codex-stream';
 import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunState } from '../../shared/codex-run';
 import type { ConversationRequest, ConversationResult } from './conversation';
 import { getActivePersonaSync } from '../lib/persona-storage';
@@ -10,7 +15,17 @@ import { turnStatus } from '../lib/turn-status';
 import { pendingCodexRollback } from './codex-rollback';
 import { CodexMaterialError } from './codex-materials';
 import { assistRun } from './codex-assistance';
-import { CodexClientError, CodexHttpError, forgetConfirmedHead, localError, post, readEvents } from './codex-client';
+import {
+  CodexClientError,
+  CodexHttpError,
+  CodexStreamError,
+  forgetConfirmedHead,
+  localError,
+  post,
+  readEvents,
+  type ReadEventsOptions,
+} from './codex-client';
+import { ClientStreamTracker } from './codex-stream-telemetry';
 import type { CodexResearch } from './codex-research';
 
 export type ServiceRun = {
@@ -20,37 +35,63 @@ export type ServiceRun = {
   close: (adopted: boolean) => Promise<void>;
 };
 
-export async function queryCodexRun(ids: RunIds): Promise<RunState | undefined> {
-  const response = await post('run-status', ids, AbortSignal.timeout(8000));
-  return (await response.json()).state;
+export async function queryCodexRun(
+  ids: RunIds,
+  timeoutMs = RUN_STATUS_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
+  traceId?: string,
+): Promise<RunState | undefined> {
+  const boundedMs = Math.max(1, Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, Math.ceil(timeoutMs)));
+  const timeout = createTimeoutSignal(boundedMs);
+  try {
+    const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    const response = await post('run-status', ids, combined, undefined, {
+      traceId,
+      headerTimeoutMs: boundedMs,
+    });
+    return (await response.json()).state;
+  } finally {
+    timeout.clear();
+  }
 }
 
 // The gateway limits each HTTP stream. Connect its successor while the old
 // one is still live, drain the old frames in order, and keep the same seq.
-async function* runFrames(first: Response, ids: RunIds, signal: AbortSignal) {
+async function* runFrames(
+  first: Response,
+  ids: RunIds,
+  signal: AbortSignal,
+  readOptions: ReadEventsOptions,
+  shouldStopFollow: () => boolean,
+) {
   let response: Response | undefined = first;
   while (response) {
     let follow: Promise<Response | undefined> | undefined;
-    for await (const frame of readEvents<RunFrame | { ticket: string }>(response)) {
+    for await (const frame of readEvents<RunFrame | { ticket: string }>(response, readOptions)) {
       if ('ticket' in frame) {
         if (follow || typeof frame.ticket !== 'string') throw Error('invalid_stream');
-        follow = post('run-stream', { ...ids, ticket: frame.ticket }, signal).catch(() => undefined);
+        follow = post('run-stream', { ...ids, ticket: frame.ticket }, signal, undefined, {
+          traceId: readOptions.traceId,
+          uiLanguage: readOptions.uiLanguage,
+          userSignal: readOptions.userSignal,
+        }).catch(() => undefined);
       } else yield frame;
     }
+    if (shouldStopFollow()) break;
     response = await follow;
   }
 }
 
-function noticeError(key: SystemNoticeKey): Error {
-  const error = Error(turnStatus(key)) as Error & { systemNotice?: SystemNoticeKey };
+function noticeError(key: SystemNoticeKey, uiLanguage?: string): Error {
+  const error = Error(turnStatus(key, uiLanguage)) as Error & { systemNotice?: SystemNoticeKey };
   error.systemNotice = key;
   return error;
 }
 
-function uncertain(state?: RunState) {
-  if (state?.receipt?.status === 'saved') return noticeError('codexPlaybackUnconfirmed');
-  if (state?.accepted) return noticeError('codexCandidateUnconfirmed');
-  return noticeError('codexTurnUnconfirmed');
+function uncertain(state?: RunState, uiLanguage?: string) {
+  if (state?.receipt?.status === 'saved') return noticeError('codexPlaybackUnconfirmed', uiLanguage);
+  if (state?.accepted) return noticeError('codexCandidateUnconfirmed', uiLanguage);
+  return noticeError('codexTurnUnconfirmed', uiLanguage);
 }
 
 // A stopped successor may never have reached the server. Remember the last
@@ -83,12 +124,21 @@ export async function runCodexConversation(request: ConversationRequest, researc
       humming, images: meta(images), history: history?.map(turn => ({ ...turn, images: meta(turn.images) })) },
   };
   const active = () => !signal.aborted && owns();
+  const runStartedAt = performance.now();
+  const remainingTotalBudgetMs = () => Math.max(0, CODEX_RUN_TOTAL_BUDGET_MS - (performance.now() - runStartedAt));
+  const tracker = new ClientStreamTracker({ route: 'run' });
   const closed = new AbortController();
-  const lifetime = AbortSignal.any([closed.signal, AbortSignal.timeout(17 * 60_000)]);
+  const totalBudget = createTimeoutSignal(CODEX_RUN_TOTAL_BUDGET_MS);
+  const lifetime = AbortSignal.any([closed.signal, totalBudget.signal]);
   const control = (control: RunControl, timeout = 12_000) =>
-    post('run-control', { ...ids, control }, AbortSignal.timeout(timeout), trace);
+    post('run-control', { ...ids, control }, AbortSignal.timeout(timeout), trace, {
+      traceId: tracker.traceId,
+      uiLanguage,
+      headerTimeoutMs: timeout,
+    });
   const status = async () => {
-    const state = await queryCodexRun(ids).catch(() => undefined);
+    const state = await queryCodexRun(ids, Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, Math.max(1, remainingTotalBudgetMs())), undefined, tracker.traceId)
+      .catch(() => undefined);
     trace?.({ from: 'client', label: '核对本轮记录', data: { turnId: ref.turnId, phase: state?.phase,
       accepted: state?.accepted, receipt: state?.receipt } });
     return state;
@@ -112,6 +162,9 @@ export async function runCodexConversation(request: ConversationRequest, researc
   let reported = false;
   let finished = false;
   let receivedError = false;
+  let suppressCancel = false;
+  let probeSettled = false;
+  let probeFinishedState: RunState | undefined;
   let seq = 0;
   const assists = new Set<string>();
   let materialFailure: CodexMaterialError | undefined;
@@ -125,7 +178,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
     catch {
       const state = await status();
       if (!state?.receipt && state?.accepted) await control(payload);
-      else if (!state?.receipt) throw uncertain(state);
+      else if (!state?.receipt) throw uncertain(state, uiLanguage);
     }
   };
   const close = async (adopted: boolean) => {
@@ -136,16 +189,96 @@ export async function runCodexConversation(request: ConversationRequest, researc
         ? { status: 'save_unknown', revisionId: 'rev-' + ref.turnId, playback: 'not_attempted' }
         : { status: candidate.changed ? 'not_applied' : 'no_change', playback: 'not_attempted' };
       await sendReceipt(receipt).catch(() => {});
-    } else if (!finished && !applied && !receivedError) cancel();
+    } else if (!finished && !applied && !receivedError && (!suppressCancel || signal.aborted)) cancel();
     closed.abort();
+    totalBudget.clear();
     await events?.return(undefined).catch(() => {});
     await cancelled;
+    tracker.finish();
+  };
+
+  // Silent read-idle out-of-band /run-status probe:
+  // NEVER aborts the live stream first and NEVER triggers cancel on probe timeout/failure.
+  const onReadIdle = async (probeSignal: AbortSignal): Promise<'continue' | 'stop'> => {
+    if (probeSignal.aborted || !active()) return 'continue';
+    const remaining = remainingTotalBudgetMs();
+    if (remaining <= 0) {
+      suppressCancel = true;
+      probeSettled = true;
+      throw new CodexStreamError('total_timeout', {
+        uiLanguage,
+        traceId: tracker.traceId,
+        reason: 'reply_timeout',
+        uncertainOutcome: true,
+      });
+    }
+    const probeTimeoutMs = Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, remaining);
+    let state: RunState | undefined;
+    try {
+      state = await queryCodexRun(ids, probeTimeoutMs, probeSignal, tracker.traceId);
+    } catch {
+      if (probeSignal.aborted || signal.aborted) return 'continue';
+      suppressCancel = true;
+      probeSettled = true;
+      throw noticeError('codexResultUnconfirmed', uiLanguage);
+    }
+    if (probeSignal.aborted || signal.aborted) return 'continue';
+    trace?.({
+      from: 'client',
+      label: '读空闲旁路核对',
+      data: { turnId: ref.turnId, phase: state?.phase, accepted: Boolean(state?.accepted) },
+    });
+    if (state?.phase === 'running' || state?.phase === 'candidate' || state?.phase === 'accepted') {
+      return 'continue';
+    }
+    if (state?.phase === 'finished') {
+      probeFinishedState = state;
+      suppressCancel = true;
+      probeSettled = true;
+      return 'stop';
+    }
+    if (state?.phase === 'interrupted') {
+      suppressCancel = true;
+      probeSettled = true;
+      throw uncertain(state, uiLanguage);
+    }
+    suppressCancel = true;
+    probeSettled = true;
+    throw noticeError('codexResultUnconfirmed', uiLanguage);
   };
 
   const next = async () => {
     while (events) {
       const { done, value } = await events.next();
-      if (done) break;
+      if (done) {
+        if (probeFinishedState) {
+          const state = probeFinishedState;
+          probeFinishedState = undefined;
+          if (applied && reported) {
+            return {
+              type: 'finished' as const,
+              route: state.route ?? 'execute',
+              text: state.final ?? '',
+              systemNotice: state.finalSystemNotice,
+              receipt: state.finalReceipt,
+            };
+          }
+          if (!applied && !state.accepted && (state.final || isSystemNoticeKey(state.finalSystemNotice))) {
+            finished = true;
+            tracker.markTerminalFrame('finished');
+            tracker.setCloseReason('idle_probe_resolved');
+            return {
+              type: 'finished' as const,
+              route: state.route ?? 'reply',
+              text: state.final ?? '',
+              systemNotice: state.finalSystemNotice,
+              receipt: state.finalReceipt,
+            };
+          }
+          throw uncertain(state, uiLanguage);
+        }
+        break;
+      }
       if (!active()) throw new DOMException('Superseded', 'AbortError');
       if (value.webTurnId !== ids.webTurnId || value.messageId !== ids.messageId ||
         value.sessionId !== ids.sessionId || value.seq !== ++seq) throw Error('invalid_frame');
@@ -238,13 +371,19 @@ export async function runCodexConversation(request: ConversationRequest, researc
         case 'finished':
           if (applied !== (event.route === 'execute') || (applied && !reported)) throw Error('invalid_final');
           finished = true;
+          tracker.markTerminalFrame('finished');
+          tracker.setCloseReason('terminal_frame');
           return event;
         case 'duplicate':
           // A retransmission is an observation, never a second application lease.
           finished = true;
+          tracker.markTerminalFrame('duplicate');
+          tracker.setCloseReason('terminal_frame');
           throw new CodexClientError('updated_in_another_tab', { uiLanguage });
         case 'error':
           receivedError = event.error !== 'run_timeout';
+          tracker.markTerminalFrame('error');
+          tracker.setCloseReason('terminal_frame');
           if (event.error === 'material_unavailable' && materialFailure) throw materialFailure;
           throw localError(event.error, event.code, uiLanguage);
         default: throw Error('invalid_event');
@@ -257,8 +396,25 @@ export async function runCodexConversation(request: ConversationRequest, researc
   try {
     signal.throwIfAborted();
     if (!active()) throw new DOMException('Superseded', 'AbortError');
-    const response = await post('run', input, lifetime, trace);
-    events = runFrames(response, ids, lifetime);
+    const response = await post('run', input, lifetime, trace, {
+      tracker,
+      uiLanguage,
+      userSignal: signal,
+    });
+    events = runFrames(
+      response,
+      ids,
+      lifetime,
+      {
+        traceId: tracker.traceId,
+        tracker,
+        uiLanguage,
+        userSignal: signal,
+        totalSignal: lifetime,
+        onReadIdle,
+      },
+      () => probeSettled,
+    );
     const result = await next();
     if (result.type === 'finished') {
       const notice = isSystemNoticeKey(result.systemNotice) ? result.systemNotice : undefined;
@@ -281,14 +437,16 @@ export async function runCodexConversation(request: ConversationRequest, researc
           if (event.type !== 'finished' || event.receipt?.status !== receipt.status ||
             event.receipt.revisionId !== receipt.revisionId || event.receipt.playback !== receipt.playback)
             throw Error('missing_final');
+          finished = true;
           const notice = isSystemNoticeKey(event.systemNotice) ? event.systemNotice : undefined;
           if (notice) return { text: turnStatus(notice, uiLanguage), systemNotice: notice };
           return stripLegacyReplyLanguageHeader(event.text);
         } catch (error) {
-          if (active()) {
+          if (active() && !probeSettled) {
             const state = await status();
             if (state?.phase === 'finished' && state.finalReceipt?.status === receipt.status &&
               state.finalReceipt.revisionId === receipt.revisionId && state.finalReceipt.playback === receipt.playback && state.final) {
+              finished = true;
               const notice = isSystemNoticeKey(state.finalSystemNotice) ? state.finalSystemNotice : undefined;
               if (notice) return { text: turnStatus(notice, uiLanguage), systemNotice: notice };
               return stripLegacyReplyLanguageHeader(state.final);
@@ -303,7 +461,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
     if (!events && error instanceof CodexHttpError && error.status >= 400 && error.status < 500) receivedError = true;
     const isRevisionStale = (error instanceof CodexClientError && error.reason === 'revision_stale')
       || (error instanceof Error && (error as Error & { systemNotice?: unknown }).systemNotice === 'agentRevisionStale');
-    if (!receivedError && !finished && active() && !isRevisionStale) {
+    if (!receivedError && !finished && !probeSettled && active() && !isRevisionStale) {
       const state = await status();
       if (state?.phase === 'finished' && state.final && !state.accepted) {
         const notice = isSystemNoticeKey(state.finalSystemNotice) ? state.finalSystemNotice : undefined;
@@ -319,7 +477,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
         }
       }
       if (!state && error instanceof CodexHttpError) receivedError = true;
-      else failure = uncertain(state);
+      else failure = uncertain(state, uiLanguage);
     }
     await close(false);
     throw failure;

@@ -22,6 +22,7 @@ export type CodexErrorReason =
   | 'busy'
   | 'updated_in_another_tab'
   | 'check_previous_result'
+  | 'result_unconfirmed'
   | 'revision_stale'
   | 'session_deleted';
 
@@ -46,6 +47,7 @@ export const CODEX_REASON_TO_NOTICE: Readonly<Record<CodexErrorReason, SystemNot
   busy: 'codexBusy',
   updated_in_another_tab: 'codexUpdatedInAnotherTab',
   check_previous_result: 'codexCheckPreviousResult',
+  result_unconfirmed: 'codexResultUnconfirmed',
   revision_stale: 'agentRevisionStale',
   session_deleted: 'codexSessionDeleted',
 };
@@ -191,4 +193,52 @@ export class CodexHttpError extends CodexClientError {
 
 export function localError(reason: unknown, code?: unknown, uiLanguage?: string): CodexClientError {
   return new CodexClientError(resolveCodexErrorReason(reason, { code }), { uiLanguage });
+}
+
+export type CodexStreamErrorKind =
+  | 'empty_stream'
+  | 'progress_only_eof'
+  | 'truncated_line'
+  | 'invalid_json'
+  | 'read_error'
+  | 'user_abort'
+  | 'header_timeout'
+  | 'read_idle_timeout'
+  | 'total_timeout';
+
+export class CodexStreamError extends CodexClientError {
+  readonly streamKind: CodexStreamErrorKind;
+  readonly noRetry = true;
+  readonly uncertainOutcome: boolean;
+  readonly traceId?: string;
+
+  constructor(
+    streamKind: CodexStreamErrorKind,
+    options?: {
+      reason?: CodexErrorReason;
+      uiLanguage?: string;
+      traceId?: string;
+      uncertainOutcome?: boolean;
+    },
+  ) {
+    const uncertainOutcome = options?.uncertainOutcome ?? (
+      streamKind !== 'header_timeout' && streamKind !== 'user_abort'
+    );
+    const reason: CodexErrorReason = options?.reason ?? (
+      streamKind === 'header_timeout' || streamKind === 'total_timeout'
+        ? 'reply_timeout'
+        : uncertainOutcome
+          ? 'result_unconfirmed'
+          : 'service_unavailable'
+    );
+    super(reason, { uiLanguage: options?.uiLanguage });
+    this.name = 'CodexStreamError';
+    this.streamKind = streamKind;
+    this.uncertainOutcome = uncertainOutcome;
+    this.traceId = options?.traceId;
+  }
+}
+
+export function isNoRetryError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { noRetry?: unknown }).noRetry === true);
 }

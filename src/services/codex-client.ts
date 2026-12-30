@@ -11,21 +11,43 @@ import type { ConversationRequest, ConversationResult } from './llm';
 import { isZh, t } from '../lib/i18n';
 import type { ChatMessage } from '../hooks/useChat';
 import {
+  CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_TRACE_ID_HEADER,
+  CODEX_TURN_TOTAL_BUDGET_MS,
+  HEADER_TIMEOUT_MS,
+  READER_CANCEL_TIMEOUT_MS,
+  READ_IDLE_TIMEOUT_MS,
+  createCodexTraceId,
+  createTimeoutSignal,
+  parseKeepaliveMsHeader,
+} from '../../shared/codex-stream';
+import { ClientStreamTracker, subscribeCodexStreamTelemetry } from './codex-stream-telemetry';
+import {
   CodexClientError,
   CodexHttpError,
+  CodexStreamError,
   CODEX_REASON_TO_NOTICE,
+  isNoRetryError,
   localError,
   resolveCodexErrorReason,
   type CodexErrorReason,
+  type CodexStreamErrorKind,
 } from './codex-error';
 
 export {
   CodexClientError,
   CodexHttpError,
+  CodexStreamError,
   CODEX_REASON_TO_NOTICE,
+  HEADER_TIMEOUT_MS,
+  READER_CANCEL_TIMEOUT_MS,
+  READ_IDLE_TIMEOUT_MS,
+  isNoRetryError,
   localError,
   resolveCodexErrorReason,
+  subscribeCodexStreamTelemetry,
   type CodexErrorReason,
+  type CodexStreamErrorKind,
 };
 
 type Progress =
@@ -93,48 +115,412 @@ function recordCodexEvent(trace: NonNullable<ConversationRequest['trace']>, even
   trace({ from: 'session', label: labels[event.type], data: event.type === 'draft' ? { chars: event.code.length } : event });
 }
 
-export async function post(route: string, body: object, signal = AbortSignal.timeout(120000), trace?: ConversationRequest['trace']) {
+export interface PostOptions {
+  traceId?: string;
+  tracker?: ClientStreamTracker;
+  uiLanguage?: string;
+  headerTimeoutMs?: number;
+  userSignal?: AbortSignal;
+}
+
+export async function post(
+  route: string,
+  body: object,
+  signal = AbortSignal.timeout(120000),
+  trace?: ConversationRequest['trace'],
+  options?: PostOptions,
+) {
+  const traceId = options?.traceId ?? options?.tracker?.traceId ?? createCodexTraceId();
+  const headerTimeoutMs = options?.headerTimeoutMs ?? HEADER_TIMEOUT_MS;
   const owner = !cloudCodex && ['turn', 'router', 'run', 'run-control', 'run-status'].includes(route) && 'sessionId' in body && typeof body.sessionId === 'string'
     ? JSON.parse(body.sessionId)[0] : undefined;
   const token = typeof owner === 'string' && owner.startsWith('user:')
     ? await (await import('./auth-service')).getAccessToken(owner.slice(5)) : null;
-  const response = cloudCodex
-    ? await (await import('./cloud-codex')).cloudPost(route, body, signal)
-    : await fetch('/api/local/codex/' + route, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Nova-Client': 'studio', ...(token && { Authorization: 'Bearer ' + token }) },
-    body: JSON.stringify(body),
-    signal,
-  });
+  let response: Response;
+  if (cloudCodex) {
+    try {
+      response = await (await import('./cloud-codex')).cloudPost(route, body, signal, {
+        traceId,
+        headerTimeoutMs,
+        uiLanguage: options?.uiLanguage,
+      });
+    } catch (error) {
+      if (options?.userSignal?.aborted) {
+        options?.tracker?.markStreamClose('aborted', 'user_abort');
+        throw createUserAbortError(options.userSignal.reason);
+      }
+      if (error instanceof CodexStreamError && error.streamKind === 'header_timeout') {
+        options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
+      }
+      throw error;
+    }
+  } else {
+    const headerController = new AbortController();
+    let headerTimedOut = false;
+    const headerTimer = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+      ? setTimeout(() => {
+        headerTimedOut = true;
+        headerController.abort(new DOMException('Header timeout', 'TimeoutError'));
+      }, headerTimeoutMs)
+      : undefined;
+    try {
+      const fetchSignal = headerTimer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
+      response = await fetch('/api/local/codex/' + route, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Nova-Client': 'studio',
+          [CODEX_TRACE_ID_HEADER]: traceId,
+          ...(token && { Authorization: 'Bearer ' + token }),
+        },
+        body: JSON.stringify(body),
+        signal: fetchSignal,
+      });
+    } catch (error) {
+      if (options?.userSignal?.aborted) {
+        options?.tracker?.markStreamClose('aborted', 'user_abort');
+        throw createUserAbortError(options.userSignal.reason);
+      }
+      if (headerTimedOut && !signal.aborted) {
+        options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
+        throw new CodexStreamError('header_timeout', {
+          uiLanguage: options?.uiLanguage,
+          traceId,
+          reason: 'reply_timeout',
+          uncertainOutcome: false,
+        });
+      }
+      throw error;
+    } finally {
+      if (headerTimer !== undefined) clearTimeout(headerTimer);
+    }
+  }
+  const keepaliveMs = parseKeepaliveMsHeader(response.headers?.get?.(CODEX_KEEPALIVE_MS_HEADER));
+  options?.tracker?.markHeaders(response.status, keepaliveMs);
   if (!response.ok) {
+    options?.tracker?.markStreamClose('error', 'http_error');
     const error = await response.json().catch(() => null);
     if (route === 'turn' && 'rewind' in body && response.status === 400 && error?.error === '无效字段 revisionId')
       throw new LegacyTurn();
     trace?.({ from: 'client', label: 'Codex Agent HTTP · ' + route, failed: true,
       data: { status: response.status, code: typeof error?.code === 'string' ? error.code : undefined, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
-    throw new CodexHttpError(response.status, error?.error, error?.code);
+    throw new CodexHttpError(response.status, error?.error, error?.code, options?.uiLanguage);
   }
   return response;
 }
 
-export async function* readEvents<T = Event>(response: Response) {
-  if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson'))
-    throw new CodexClientError('service_unavailable');
+export function createUserAbortError(reason?: unknown): DOMException & { streamKind: 'user_abort'; noRetry: true } {
+  const err = reason instanceof DOMException && reason.name === 'AbortError'
+    ? reason
+    : new DOMException('Request was aborted.', 'AbortError');
+  return Object.assign(err, { streamKind: 'user_abort' as const, noRetry: true as const });
+}
+
+export function cancelReaderBounded(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = READER_CANCEL_TIMEOUT_MS,
+): Promise<{ durationMs: number; timedOut: boolean; rejected: boolean }> {
+  const start = performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  return new Promise(resolve => {
+    const finish = (timedOut: boolean, rejected: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve({
+        durationMs: Math.max(0, Math.round(performance.now() - start)),
+        timedOut,
+        rejected,
+      });
+    };
+    timer = setTimeout(() => finish(true, false), Math.max(0, timeoutMs));
+    try {
+      Promise.resolve(reader.cancel()).then(
+        () => finish(false, false),
+        () => finish(false, true),
+      );
+    } catch {
+      finish(false, true);
+    }
+  });
+}
+
+export interface ReadEventsOptions {
+  traceId?: string;
+  tracker?: ClientStreamTracker;
+  uiLanguage?: string;
+  userSignal?: AbortSignal;
+  totalSignal?: AbortSignal;
+  cancelTimeoutMs?: number;
+  readIdleTimeoutMs?: number;
+  onReadIdle?: (probeSignal: AbortSignal) => Promise<'continue' | 'stop'>;
+}
+
+type SignalRaceOutcome =
+  | { kind: 'read'; result: ReadableStreamReadResult<Uint8Array> }
+  | { kind: 'read_error'; error: unknown }
+  | { kind: 'abort' }
+  | { kind: 'idle' };
+
+function waitForReadOrTimeout(
+  pendingRead: Promise<ReadableStreamReadResult<Uint8Array>>,
+  signals: AbortSignal[],
+  idleMs?: number,
+): Promise<SignalRaceOutcome> {
+  return new Promise(resolve => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (outcome: SignalRaceOutcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      for (const sig of signals) sig.removeEventListener('abort', onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => finish({ kind: 'abort' });
+    for (const sig of signals) {
+      if (sig.aborted) {
+        finish({ kind: 'abort' });
+        return;
+      }
+      sig.addEventListener('abort', onAbort, { once: true });
+    }
+    if (idleMs !== undefined) {
+      timer = setTimeout(() => finish({ kind: 'idle' }), Math.max(0, idleMs));
+    }
+    pendingRead.then(
+      result => finish({ kind: 'read', result }),
+      error => finish({ kind: 'read_error', error }),
+    );
+  });
+}
+
+type ProbeRaceOutcome =
+  | { kind: 'read'; result: ReadableStreamReadResult<Uint8Array> }
+  | { kind: 'read_error'; error: unknown }
+  | { kind: 'abort' }
+  | { kind: 'probe'; action: 'continue' | 'stop' }
+  | { kind: 'probe_error'; error: unknown };
+
+function raceReadWithProbe(
+  pendingRead: Promise<ReadableStreamReadResult<Uint8Array>>,
+  probePromise: Promise<'continue' | 'stop'>,
+  signals: AbortSignal[],
+): Promise<ProbeRaceOutcome> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (outcome: ProbeRaceOutcome) => {
+      if (settled) return;
+      settled = true;
+      for (const sig of signals) sig.removeEventListener('abort', onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => finish({ kind: 'abort' });
+    for (const sig of signals) {
+      if (sig.aborted) {
+        finish({ kind: 'abort' });
+        return;
+      }
+      sig.addEventListener('abort', onAbort, { once: true });
+    }
+    pendingRead.then(
+      result => finish({ kind: 'read', result }),
+      error => finish({ kind: 'read_error', error }),
+    );
+    probePromise.then(
+      action => finish({ kind: 'probe', action }),
+      error => finish({ kind: 'probe_error', error }),
+    );
+  });
+}
+
+export async function* readEvents<T = Event>(response: Response, options?: ReadEventsOptions) {
+  const tracker = options?.tracker;
+  const traceId = options?.traceId ?? tracker?.traceId;
+  const uiLanguage = options?.uiLanguage;
+  if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
+    tracker?.markStreamClose('error', 'invalid_content_type');
+    throw new CodexClientError('service_unavailable', { uiLanguage });
+  }
+  const negotiatedKeepaliveMs = parseKeepaliveMsHeader(response.headers.get(CODEX_KEEPALIVE_MS_HEADER));
+  tracker?.markHeaders(response.status, negotiatedKeepaliveMs);
+  // Capability gating: enable short read-idle timeout ONLY when server declared a valid positive X-Codex-Keepalive-Ms.
+  const idleTimeoutMs = negotiatedKeepaliveMs !== undefined
+    ? (options?.readIdleTimeoutMs ?? READ_IDLE_TIMEOUT_MS)
+    : undefined;
+  const signals = [options?.userSignal, options?.totalSignal].filter((s): s is AbortSignal => Boolean(s));
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
+  let reachedEof = false;
+  let failed = false;
+  let probeStopped = false;
+  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+
+  const throwForSignalOrReadError = (): never => {
+    failed = true;
+    if (options?.userSignal?.aborted) {
+      tracker?.markStreamClose('aborted', 'user_abort');
+      throw createUserAbortError(options.userSignal.reason);
+    }
+    if (options?.totalSignal?.aborted) {
+      tracker?.markStreamClose('total_timeout', 'total_timeout');
+      throw new CodexStreamError('total_timeout', {
+        uiLanguage,
+        traceId,
+        reason: 'reply_timeout',
+        uncertainOutcome: true,
+      });
+    }
+    tracker?.markStreamClose('error', 'read_error');
+    throw new CodexStreamError('read_error', { uiLanguage, traceId, uncertainOutcome: true });
+  };
+
   try {
-    while (true) {
-      const { value, done } = await reader.read();
+    outer: while (true) {
+      // Read-idle timer runs ONLY while actively awaiting bytes from the stream.
+      // It is paused automatically while suspended at `yield` during consumer local work.
+      let idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
+      let chunk: ReadableStreamReadResult<Uint8Array> | undefined;
+
+      while (!chunk) {
+        if (options?.userSignal?.aborted || options?.totalSignal?.aborted) {
+          throwForSignalOrReadError();
+        }
+        const currentRead = (pendingRead ??= reader.read());
+        const waitMs = idleDeadlineAt !== undefined ? Math.max(0, idleDeadlineAt - performance.now()) : undefined;
+        const outcome = await waitForReadOrTimeout(currentRead, signals, waitMs);
+
+        if (outcome.kind === 'read') {
+          pendingRead = null;
+          const { value, done } = outcome.result;
+          if (done || (value && value.byteLength > 0)) {
+            chunk = outcome.result;
+            break;
+          }
+          // Zero-byte non-EOF chunk does NOT reset the read-idle timer.
+          continue;
+        }
+        if (outcome.kind === 'read_error' || outcome.kind === 'abort') {
+          if (outcome.kind === 'read_error') pendingRead = null;
+          throwForSignalOrReadError();
+        }
+        // outcome.kind === 'idle'
+        if (!options?.onReadIdle) {
+          failed = true;
+          tracker?.markStreamClose('idle_timeout', 'read_idle_timeout');
+          throw new CodexStreamError('read_idle_timeout', {
+            uiLanguage,
+            traceId,
+            uncertainOutcome: true,
+          });
+        }
+        // Service Run red line: keep original stream and pendingRead OPEN while probing /run-status.
+        const probeController = new AbortController();
+        const probePromise = options.onReadIdle(probeController.signal);
+        const raced = await raceReadWithProbe(currentRead, probePromise, signals);
+        if (raced.kind === 'read') {
+          // Stream recovered during probe: immediately abort & discard stale probe result!
+          probeController.abort();
+          void probePromise.catch(() => {});
+          pendingRead = null;
+          const { value, done } = raced.result;
+          if (done || (value && value.byteLength > 0)) {
+            chunk = raced.result;
+            break;
+          }
+          idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
+          continue;
+        }
+        if (raced.kind === 'read_error' || raced.kind === 'abort') {
+          probeController.abort();
+          void probePromise.catch(() => {});
+          if (raced.kind === 'read_error') pendingRead = null;
+          throwForSignalOrReadError();
+        }
+        if (raced.kind === 'probe') {
+          if (raced.action === 'continue') {
+            // Server is still running: keep stream open and reset next idle probe to full 35s.
+            idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
+            continue;
+          }
+          // Probe resolved a terminal state on server: close stream cleanly without sending cancel.
+          probeStopped = true;
+          tracker?.markStreamClose('client_close', 'idle_probe_resolved');
+          break outer;
+        }
+        if (raced.kind === 'probe_error') {
+          failed = true;
+          tracker?.markStreamClose('idle_timeout', 'idle_probe_failed');
+          throw raced.error;
+        }
+      }
+
+      const { value, done } = chunk;
+      if (value && value.byteLength > 0) {
+        tracker?.markBytes(value.byteLength);
+      }
       pending += decoder.decode(value, { stream: !done });
       const lines = pending.split('\n');
       pending = lines.pop()!;
-      for (const line of lines) if (line.trim()) yield JSON.parse(line) as T;
-      if (done) break;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          tracker?.markKeepalivePing();
+          continue;
+        }
+        let parsed: T;
+        try {
+          parsed = JSON.parse(trimmed) as T;
+        } catch {
+          failed = true;
+          tracker?.markStreamClose('error', 'invalid_json');
+          throw new CodexStreamError('invalid_json', { uiLanguage, traceId, uncertainOutcome: true });
+        }
+        tracker?.markFrame();
+        yield parsed;
+      }
+      if (done) {
+        reachedEof = true;
+        break;
+      }
     }
-    if (pending.trim()) yield JSON.parse(pending) as T;
+    if (!probeStopped) {
+      const trailing = pending.trim();
+      if (trailing) {
+        let parsed: T;
+        try {
+          parsed = JSON.parse(trailing) as T;
+        } catch {
+          failed = true;
+          tracker?.markStreamClose('eof', 'truncated_line');
+          throw new CodexStreamError('truncated_line', { uiLanguage, traceId, uncertainOutcome: true });
+        }
+        tracker?.markFrame();
+        yield parsed;
+      }
+    }
   } finally {
-    await reader.cancel().catch(() => {});
+    if (pendingRead) void pendingRead.catch(() => {});
+    if (reachedEof) {
+      if (!failed) tracker?.markStreamClose('eof', 'eof');
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if reader lock was already released.
+      }
+    } else {
+      if (!failed && !probeStopped) {
+        if (options?.userSignal?.aborted) {
+          tracker?.markStreamClose('aborted', 'user_abort');
+        } else {
+          tracker?.markStreamClose('client_close', 'terminal_frame');
+        }
+      }
+      const cancelled = await cancelReaderBounded(reader, options?.cancelTimeoutMs ?? READER_CANCEL_TIMEOUT_MS);
+      tracker?.markReaderCancel(cancelled.durationMs, cancelled.timedOut);
+    }
   }
 }
 
@@ -246,8 +632,11 @@ export async function runCodexTurn(
   signal.addEventListener('abort', stop, { once: true });
   const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition', isChinese);
   if (!sessionBrief) request.onProgress?.({ kind: 'router_stage', stage: media.recordings.length ? 'humming' : media.images.length ? 'image' : 'routing' });
+  const tracker = new ClientStreamTracker({ route: 'turn' });
+  const totalBudget = createTimeoutSignal(CODEX_TURN_TOTAL_BUDGET_MS);
+  let hadProgress = false;
   try {
-    const streamSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(17 * 60_000)]);
+    const streamSignal = AbortSignal.any([controller.signal, totalBudget.signal]);
     const head = confirmedHeads.get(ids.sessionId);
     const rollback = pending && {
       messageIds: pending.messageIds, removedTurns: pending.removedTurns,
@@ -258,17 +647,18 @@ export async function runCodexTurn(
     // can silently start a turn without applying the rewind.
     let stream: Response;
     try {
-      stream = await post('turn', rollback ? { ...input, revisionId: undefined, rewind: rollback } : input, streamSignal, request.trace);
+      stream = await post('turn', rollback ? { ...input, revisionId: undefined, rewind: rollback } : input, streamSignal, request.trace, { tracker, uiLanguage, userSignal: signal });
     } catch (error) {
       if (!(error instanceof LegacyTurn)) throw error;
       signal.throwIfAborted();
       await flushCodexRollbacks(owner, ref.sessionId);
       signal.throwIfAborted();
-      stream = await post('turn', input, streamSignal, request.trace);
+      stream = await post('turn', input, streamSignal, request.trace, { tracker, uiLanguage, userSignal: signal });
     }
     streamReady = true;
     if (stopped) cancel();
-    for await (const event of readEvents(stream)) {
+    for await (const event of readEvents(stream, { tracker, uiLanguage, userSignal: signal, totalSignal: streamSignal })) {
+      if (event.type !== 'error' && event.type !== 'completed') hadProgress = true;
       if (event.type === 'research' || event.type === 'researchStatus') {
         request.codexResearch?.receive(event, 'session');
         continue;
@@ -306,7 +696,11 @@ export async function runCodexTurn(
         }
         nativeId = event.turnId;
       }
-      if (event.type === 'error') throw localError(event.error, event.code, uiLanguage);
+      if (event.type === 'error') {
+        tracker.markTerminalFrame('error');
+        tracker.setCloseReason('terminal_frame');
+        throw localError(event.error, event.code, uiLanguage);
+      }
       if (event.type === 'candidate') {
         if (candidate || !nativeId) throw new CodexClientError('service_unavailable', { uiLanguage });
         if (sessionMode === 'audition' && (event.changed || event.code !== base.code || !event.audition)) {
@@ -334,6 +728,8 @@ export async function runCodexTurn(
         continue;
       }
       if (event.type === 'completed') {
+        tracker.markTerminalFrame('completed');
+        tracker.setCloseReason('terminal_frame');
         if (
           !candidate ||
           !accepted ||
@@ -386,7 +782,9 @@ export async function runCodexTurn(
       if (event.type === 'scoreRead' || (event.type === 'musicStep' && (event.action === 'inspect' || event.action === 'piece'))) inspected = true;
       if (!stopped) progress(event);
     }
-    throw new CodexClientError('service_unavailable', { uiLanguage });
+    const kind = hadProgress ? 'progress_only_eof' : 'empty_stream';
+    tracker.setCloseReason(kind);
+    throw new CodexStreamError(kind, { uiLanguage, traceId: tracker.traceId, uncertainOutcome: true });
   } catch (error) {
     if (!completed && !stale && candidate && nativeId) {
       if (!accepted) stop();
@@ -408,11 +806,17 @@ export async function runCodexTurn(
           await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
         }
       }
+      // Clean rollback/status check confirmed no silent commit remained.
+      if (error instanceof CodexStreamError && (error.streamKind === 'progress_only_eof' || error.streamKind === 'empty_stream')) {
+        throw new CodexClientError('service_unavailable', { uiLanguage });
+      }
     }
     if (stale) throw new CodexClientError('revision_stale', { uiLanguage });
     if (error instanceof TypeError) throw new CodexClientError('service_unavailable', { uiLanguage });
     throw error;
   } finally {
+    totalBudget.clear();
+    tracker.finish();
     if (sessionMode !== 'audition') request.onProgress?.({ kind: 'code_draft' });
     clearTimeout(timeout);
     signal.removeEventListener('abort', stop);
