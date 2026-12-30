@@ -7,4 +7,4 @@ export const GITHUB_URL = 'https://github.com/yiichuan/oddeNova';
  * Single source of truth: both the clickable link and the locally generated
  * SVG QR code read from this value (no manual QR image asset is needed).
  */
-export const DISCORD_INVITE_URL = 'https://discord.gg/DQNdArAz';
+export const DISCORD_INVITE_URL = 'https://discord.gg/JyVK4anEV7';

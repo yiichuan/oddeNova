@@ -27,7 +27,7 @@ vi.mock('../../../services/auth-service', () => ({
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-const EXPECTED_DISCORD_URL = 'https://discord.gg/DQNdArAz';
+const EXPECTED_DISCORD_URL = 'https://discord.gg/JyVK4anEV7';
 const OVERRIDE_DISCORD_URL = 'https://discord.example.test/invite/custom';
 
 /**
@@ -82,7 +82,7 @@ describe('community-invite helpers', () => {
     expect(normalizeDiscordInviteUrl(null)).toBeNull();
     expect(normalizeDiscordInviteUrl(undefined)).toBeNull();
     expect(normalizeDiscordInviteUrl('not-a-url')).toBeNull();
-    expect(normalizeDiscordInviteUrl('http://discord.gg/DQNdArAz')).toBeNull();
+    expect(normalizeDiscordInviteUrl('http://discord.gg/JyVK4anEV7')).toBeNull();
     expect(normalizeDiscordInviteUrl('javascript:alert(1)')).toBeNull();
     expect(normalizeDiscordInviteUrl('data:text/html,hi')).toBeNull();
     expect(normalizeDiscordInviteUrl(`  ${EXPECTED_DISCORD_URL}  `)).toBe(EXPECTED_DISCORD_URL);
@@ -139,7 +139,7 @@ describe('CommunityInviteCard', () => {
   });
 
   it.each(['card', 'inline'] as const)(
-    'renders Join us on Discord with a clickable local QR encoding https://discord.gg/DQNdArAz (%s variant)',
+    'renders Join us on Discord with a clickable local QR encoding https://discord.gg/JyVK4anEV7 (%s variant)',
     (variant) => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       setLanguagePreference('en');
@@ -210,7 +210,7 @@ describe('CommunityInviteCard', () => {
   it('omits the English card safely with no broken or unsafe links when invite URL is cleared or invalid', () => {
     setLanguagePreference('en');
 
-    for (const candidate of ['', '   ', 'javascript:alert(1)', 'http://discord.gg/DQNdArAz', 'not-a-url']) {
+    for (const candidate of ['', '   ', 'javascript:alert(1)', 'http://discord.gg/JyVK4anEV7', 'not-a-url']) {
       const container = mount(<CommunityInviteCard discordInviteUrl={candidate} />);
       expect(container.innerHTML).toBe('');
       expect(container.querySelector('a')).toBeNull();
