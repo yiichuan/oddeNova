@@ -1880,4 +1880,259 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
     expect((await recB4Takeover).status).toBe('finished');
     expect(readLease()).toBeNull();
   });
+
+  it('QA-transfer: two independent JS contexts without Web Locks have zero empty-lease gap on handover and release cleanly on final exit or abort-after-handoff', async () => {
+    const modA = await import('../src/services/codex-run-recovery');
+    const { withSessionTurnLock: sendFromA } = await import('../src/lib/session-turn-lock');
+    vi.resetModules();
+    const modB = await import('../src/services/codex-run-recovery');
+    expect(modB).not.toBe(modA);
+
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const sharedStorage = makeMemoryStorage();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    const ids = { sessionId: JSON.stringify(['guest', 'transfer-x']), messageId: 'm-tr', webTurnId: 't-tr' };
+    const params = { ids, ownerKey: 'guest', locks: null, uiLanguage: 'zh' } as const;
+    modA.saveRunRecovery({
+      ids,
+      ownerKey: 'guest',
+      resumeSupported: true,
+      resumeToken: 'qa-only',
+      lastSeq: 1,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const calls: Array<[number, string]> = [];
+    const streams = [0, 1, 2].map(() => createControlledStream({ [CODEX_RESUME_HEADER]: '1' }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      calls.push([Math.round(performance.now()), url.split('/').pop()!]);
+      return streams[calls.length - 1].response;
+    }));
+
+    const left = new AbortController();
+    const right = new AbortController();
+    const a = modA.recoverCodexSessionRun({ ...params, detachSignal: left.signal });
+    await vi.advanceTimersByTimeAsync(0);
+    const b = modB.recoverCodexSessionRun({ ...params, detachSignal: right.signal });
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(calls.length).toBe(1);
+
+    const trySend = () => sendFromA(
+      'guest',
+      { id: 'transfer-x', code: '', messages: [], title: 'X', createdAt: 1, updatedAt: 1 },
+      async () => null,
+      async () => 'sent',
+      null,
+    ).catch(e => (e as TurnSubmissionError).code);
+
+    // 1) A detaches at 5100ms while record is still active -> ZERO empty-lease gap!
+    left.abort();
+    expect(await a).toEqual({ status: 'detached' });
+    expect(modA.isSessionRecovering(ids.sessionId)).toBe(true);
+    expect(modB.isSessionRecovering(ids.sessionId)).toBe(true);
+    expect(await trySend()).toBe('run_in_progress');
+
+    // 2) B wakes up and opens stream 2 -> still blocked during B's recovery
+    await vi.advanceTimersByTimeAsync(150);
+    expect(calls.length).toBe(2);
+    expect(await trySend()).toBe('run_in_progress');
+
+    // 3) B detaches as final holder -> lease & waiter cleared -> immediate send succeeds!
+    right.abort();
+    expect(await b).toEqual({ status: 'detached' });
+    expect(await trySend()).toBe('sent');
+
+    // 4) Edge case: B aborts IMMEDIATELY after A hands off lease (before B's poll timer wakes) -> zero leaked lease!
+    const left2 = new AbortController();
+    const right2 = new AbortController();
+    const a2 = modA.recoverCodexSessionRun({ ...params, detachSignal: left2.signal });
+    await vi.advanceTimersByTimeAsync(0);
+    const b2 = modB.recoverCodexSessionRun({ ...params, detachSignal: right2.signal });
+    await vi.advanceTimersByTimeAsync(50);
+    left2.abort();
+    expect(await a2).toEqual({ status: 'detached' });
+    expect(await trySend()).toBe('run_in_progress');
+    right2.abort();
+    expect(await b2).toEqual({ status: 'detached' });
+    expect(await trySend()).toBe('sent');
+  });
+
+  it('QA-buffered: queued Tab B explicit Stop cancels turn once, blocks delayed in-flight finished frame on Tab A, never affects new turns, and detachSignal never cancels Tab A', async () => {
+    const sharedStorage = makeMemoryStorage();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    // FIFO LockManager shared across two independent module instances (simulating 2 browser tabs)
+    interface LockWaiter {
+      name: string;
+      callback: LockGrantedCallback<unknown>;
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+      signal?: AbortSignal;
+      onAbort?: () => void;
+    }
+    const held = new Set<string>();
+    const queues = new Map<string, LockWaiter[]>();
+    const grantNext = (name: string) => {
+      if (held.has(name)) return;
+      const queue = queues.get(name);
+      if (!queue || queue.length === 0) return;
+      const next = queue.shift()!;
+      if (queue.length === 0) queues.delete(name);
+      if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort);
+      held.add(name);
+      Promise.resolve()
+        .then(() => next.callback({ name, mode: 'exclusive' }))
+        .then(
+          value => { held.delete(name); grantNext(name); next.resolve(value); },
+          err => { held.delete(name); grantNext(name); next.reject(err); },
+        );
+    };
+    const sharedLocks: Pick<LockManager, 'request'> = {
+      request: (name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+        if (options.signal?.aborted) {
+          return Promise.reject(new DOMException('Lock request aborted', 'AbortError'));
+        }
+        return new Promise((resolve, reject) => {
+          const waiter: LockWaiter = { name, callback, resolve, reject, signal: options.signal };
+          if (options.signal) {
+            waiter.onAbort = () => {
+              const q = queues.get(name);
+              if (q) {
+                const idx = q.indexOf(waiter);
+                if (idx >= 0) q.splice(idx, 1);
+                if (q.length === 0) queues.delete(name);
+              }
+              reject(new DOMException('Lock request aborted', 'AbortError'));
+            };
+            options.signal.addEventListener('abort', waiter.onAbort, { once: true });
+          }
+          const q = queues.get(name) ?? [];
+          q.push(waiter);
+          queues.set(name, q);
+          if (!held.has(name)) grantNext(name);
+        });
+      },
+    } as Pick<LockManager, 'request'>;
+
+    // 1) Queued B explicit Stop -> sends 1 cancel, clears matching turn record, writes 4-tuple stop marker;
+    // delayed in-flight `finished` frame arriving on A's open stream MUST be rejected as `interrupted`!
+    const ids1 = { sessionId, messageId: 'm-buf-1', webTurnId: 't-buf-1' };
+    const stream1 = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+    const calls: string[] = [];
+    saveRunRecovery({
+      ids: ids1,
+      ownerKey: owner,
+      resumeToken: 'qa-buf-1',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.split('/').pop()!;
+      calls.push(path);
+      if (path === 'run-stream') return stream1.response;
+      if (path === 'run-status') return Response.json({ state: { phase: 'interrupted' } });
+      return Response.json({ ok: true });
+    }));
+
+    const a1 = recoverCodexSessionRun({ ids: ids1, ownerKey: owner, locks: sharedLocks });
+    await vi.waitFor(() => expect(calls).toEqual(['run-stream']));
+
+    vi.resetModules();
+    const secondTab = await import('../src/services/codex-run-recovery');
+    const stopCtrl = new AbortController();
+    const b1 = secondTab.recoverCodexSessionRun({
+      ids: ids1,
+      ownerKey: owner,
+      locks: sharedLocks,
+      signal: stopCtrl.signal,
+    });
+    await vi.waitFor(() => expect(queues.get(sessionTurnLockName(sessionId))?.length).toBe(1));
+
+    // Queued B receives explicit Stop -> sends single cancel + publishes turn-scoped stop marker
+    stopCtrl.abort();
+    const stoppedB = await b1;
+    expect(stoppedB).toEqual({ status: 'stopped', localStopped: true, serverCancelConfirmed: true });
+    expect(readRunRecovery(sessionId, owner)).toBeNull();
+
+    // Delayed in-flight terminal `finished` frame arrives on A's still-open stream
+    stream1.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'late' }, ids1));
+    stream1.close();
+    const resA1 = await a1;
+    expect(resA1.status).toBe('interrupted');
+    expect('state' in resA1 ? resA1.state?.final : undefined).toBeUndefined();
+    expect(calls.filter(c => c === 'run-control')).toHaveLength(1);
+
+    // 2) Subsequent NEW turn on the same session is completely unaffected by old turn's stop marker
+    const ids2 = { sessionId, messageId: 'm-buf-2', webTurnId: 't-buf-2' };
+    const stream2 = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+    saveRunRecovery({
+      ids: ids2,
+      ownerKey: owner,
+      resumeToken: 'qa-buf-2',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const calls2: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.split('/').pop()!;
+      calls2.push(path);
+      if (path === 'run-stream') return stream2.response;
+      return Response.json({ ok: true });
+    }));
+    const a2 = recoverCodexSessionRun({ ids: ids2, ownerKey: owner, locks: sharedLocks });
+    await vi.waitFor(() => expect(calls2).toEqual(['run-stream']));
+    stream2.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '新轮不受旧停止影响' }, ids2));
+    stream2.close();
+    expect(await a2).toMatchObject({
+      status: 'finished',
+      state: { phase: 'finished', final: '新轮不受旧停止影响' },
+    });
+
+    // 3) Queued B exiting via detachSignal (navigation/close) NEVER sends cancel or stops A!
+    const ids3 = { sessionId, messageId: 'm-buf-3', webTurnId: 't-buf-3' };
+    const stream3 = createControlledStream({ [CODEX_RESUME_HEADER]: '1' });
+    saveRunRecovery({
+      ids: ids3,
+      ownerKey: owner,
+      resumeToken: 'qa-buf-3',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const calls3: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const path = url.split('/').pop()!;
+      calls3.push(path);
+      if (path === 'run-stream') return stream3.response;
+      return Response.json({ ok: true });
+    }));
+    const a3 = recoverCodexSessionRun({ ids: ids3, ownerKey: owner, locks: sharedLocks });
+    await vi.waitFor(() => expect(calls3).toEqual(['run-stream']));
+    const detachCtrl = new AbortController();
+    const b3 = secondTab.recoverCodexSessionRun({
+      ids: ids3,
+      ownerKey: owner,
+      locks: sharedLocks,
+      detachSignal: detachCtrl.signal,
+    });
+    await vi.waitFor(() => expect(queues.get(sessionTurnLockName(sessionId))?.length).toBe(1));
+    detachCtrl.abort();
+    expect(await b3).toEqual({ status: 'detached' });
+    expect(calls3).toEqual(['run-stream']); // ZERO run-control cancel!
+    expect(readRunRecovery(sessionId, owner)?.ids.webTurnId).toBe('t-buf-3');
+
+    stream3.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'B切页不影响A完成' }, ids3));
+    stream3.close();
+    expect(await a3).toMatchObject({
+      status: 'finished',
+      state: { phase: 'finished', final: 'B切页不影响A完成' },
+    });
+  });
 });

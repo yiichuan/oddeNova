@@ -19,7 +19,7 @@ export async function withSessionTurnLock<T>(
   session: Session | null,
   readStored: (id: string) => Promise<Session | null>,
   run: () => Promise<T>,
-  locks: Pick<LockManager, 'request'> | undefined = globalThis.navigator?.locks,
+  locks: Pick<LockManager, 'request'> | null | undefined = globalThis.navigator?.locks,
 ): Promise<T> {
   if (!session) return run();
   const codexId = JSON.stringify([ownerKey, session.id]);
@@ -40,7 +40,7 @@ export async function withSessionTurnLock<T>(
       // We hold the exclusive Web Lock now, so any cross-tab lease marked as
       // Web-Lock-backed belongs to a closed/crashed tab and can be cleared.
       clearStaleCrossTabRecoveryLease(codexId);
-      if (isSessionRecovering(codexId)) {
+      if (isSessionRecovering(codexId, { respectWebLock: true })) {
         throw new TurnSubmissionError('run_in_progress');
       }
       const stored = await readStored(session.id);
