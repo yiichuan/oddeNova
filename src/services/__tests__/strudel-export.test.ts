@@ -802,4 +802,506 @@ stack(
       expect(current?.state).toBe('running');
     });
   });
+
+  describe('monitor volume and mute decoupling regression', () => {
+    interface OfflineGainMock {
+      gain: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> };
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    }
+
+    interface LiveGainMock {
+      context: { currentTime: number };
+      gain: {
+        value: number;
+        cancelScheduledValues: ReturnType<typeof vi.fn>;
+        setTargetAtTime: ReturnType<typeof vi.fn>;
+      };
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    }
+
+    /**
+     * Installs an OfflineAudioContext + live AudioContext harness that actually applies
+     * offline destinationGain * masterGain to the rendered PCM samples, so any regression
+     * that feeds live monitor volume into offline masterGain immediately changes PCM bytes.
+     */
+    async function installMonitorDecouplingHarness() {
+      const offlineRenders: {
+        masterGainValue: number;
+        destGainValue: number;
+        lpfHz: number;
+        length: number;
+        sampleRate: number;
+      }[] = [];
+      let scheduledEvents: { startSec: number; durationSec: number; amp: number }[] = [];
+      let activeOfflineDestGain: OfflineGainMock | null = null;
+      let currentLiveDestGain: OfflineGainMock = {
+        gain: { value: 1, setTargetAtTime: vi.fn((v: number) => { currentLiveDestGain.gain.value = v; }) },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      };
+      const previewPlaybackRecords: {
+        bufferChannels: Float32Array[];
+        sourceConnects: unknown[];
+        gainNode: LiveGainMock;
+        gainConnects: unknown[];
+        initialGainAtStart: number;
+        sourceStop: ReturnType<typeof vi.fn>;
+      }[] = [];
+
+      const makeLiveCtx = () => {
+        const ctx = {
+          ...liveContext('running'),
+          currentTime: 0,
+          createBiquadFilter: () => {
+            const filter = {
+              type: 'lowpass',
+              frequency: {
+                value: 20000,
+                setTargetAtTime: vi.fn((hz: number) => { filter.frequency.value = hz; }),
+              },
+              connect: vi.fn(),
+            };
+            return filter;
+          },
+          resume: vi.fn(async () => {}),
+          createGain: vi.fn(() => {
+            const gainNode: LiveGainMock = {
+              context: ctx,
+              gain: {
+                value: 1,
+                cancelScheduledValues: vi.fn(),
+                setTargetAtTime: vi.fn((target: number) => {
+                  gainNode.gain.value = target;
+                }),
+              },
+              connect: vi.fn(),
+              disconnect: vi.fn(),
+            };
+            return gainNode;
+          }),
+          createBuffer: (channels: number, length: number, sampleRate: number) => {
+            const data = Array.from({ length: channels }, () => new Float32Array(length));
+            return { numberOfChannels: channels, length, sampleRate, getChannelData: (i: number) => data[i] };
+          },
+          createBufferSource: () => {
+            const sourceConnects: unknown[] = [];
+            const sourceStop = vi.fn();
+            const source = {
+              buffer: null as { numberOfChannels: number; getChannelData: (i: number) => Float32Array } | null,
+              onended: null as (() => void) | null,
+              connect: vi.fn((target: unknown) => { sourceConnects.push(target); }),
+              disconnect: vi.fn(),
+              start: vi.fn(() => {
+                const gainNode = sourceConnects[0] as LiveGainMock;
+                const channels: Float32Array[] = [];
+                if (source.buffer) {
+                  for (let i = 0; i < source.buffer.numberOfChannels; i += 1) {
+                    channels.push(new Float32Array(source.buffer.getChannelData(i)));
+                  }
+                }
+                previewPlaybackRecords.push({
+                  bufferChannels: channels,
+                  sourceConnects: [...sourceConnects],
+                  gainNode,
+                  gainConnects: gainNode ? gainNode.connect.mock.calls.map((c: unknown[]) => c[0]) : [],
+                  initialGainAtStart: gainNode?.gain.value ?? NaN,
+                  sourceStop,
+                });
+              }),
+              stop: sourceStop,
+            };
+            return source;
+          },
+        };
+        return ctx;
+      };
+
+      current = makeLiveCtx();
+
+      vi.stubGlobal('OfflineAudioContext', class extends OfflineContext {
+        readonly numberOfChannels: number;
+        readonly length: number;
+        readonly sampleRate: number;
+        private createdMasterGain: OfflineGainMock | null = null;
+        private createdLpf: { type: string; frequency: { value: number }; connect: ReturnType<typeof vi.fn> } | null = null;
+
+        constructor(channels: number, length: number, sampleRate: number) {
+          super();
+          this.numberOfChannels = channels;
+          this.length = length;
+          this.sampleRate = sampleRate;
+          scheduledEvents = [];
+          activeOfflineDestGain = {
+            gain: {
+              value: 1,
+              setTargetAtTime: vi.fn((v: number) => {
+                if (activeOfflineDestGain) activeOfflineDestGain.gain.value = v;
+              }),
+            },
+            connect: vi.fn(),
+            disconnect: vi.fn(),
+          };
+        }
+
+        createGain() {
+          const node: OfflineGainMock = {
+            gain: {
+              value: 1,
+              setTargetAtTime: vi.fn((v: number) => { node.gain.value = v; }),
+            },
+            connect: vi.fn(),
+            disconnect: vi.fn(),
+          };
+          this.createdMasterGain = node;
+          return node;
+        }
+
+        createBiquadFilter() {
+          const lpf = { type: 'lowpass', frequency: { value: 20000 }, connect: vi.fn() };
+          this.createdLpf = lpf;
+          return lpf;
+        }
+
+        async startRendering() {
+          const destGainVal = activeOfflineDestGain?.gain.value ?? 1;
+          const masterGainVal = this.createdMasterGain?.gain.value ?? 1;
+          const effectiveGain = destGainVal * masterGainVal;
+          offlineRenders.push({
+            masterGainValue: masterGainVal,
+            destGainValue: destGainVal,
+            lpfHz: this.createdLpf?.frequency.value ?? 20000,
+            length: this.length,
+            sampleRate: this.sampleRate,
+          });
+          const left = new Float32Array(this.length);
+          const right = new Float32Array(this.length);
+          for (const ev of scheduledEvents) {
+            const start = Math.max(0, Math.round(ev.startSec * this.sampleRate));
+            const end = Math.min(this.length, Math.round((ev.startSec + ev.durationSec) * this.sampleRate));
+            for (let i = start; i < end; i += 1) {
+              const phase = (i % 64) / 64;
+              const sample = (ev.amp * (0.5 + 0.5 * Math.sin(phase * Math.PI * 2))) * effectiveGain;
+              left[i] = Math.max(-1, Math.min(1, left[i] + sample));
+              right[i] = Math.max(-1, Math.min(1, right[i] + sample * 0.8));
+            }
+          }
+          this.state = 'closed';
+          return {
+            numberOfChannels: this.numberOfChannels,
+            length: this.length,
+            sampleRate: this.sampleRate,
+            getChannelData: (ch = 0) => (ch === 0 ? left : right),
+          };
+        }
+      });
+
+      const superdoughMod = await import('superdough');
+      vi.spyOn(superdoughMod, 'getAudioContext').mockImplementation(() => {
+        if (!current) {
+          current = makeLiveCtx();
+          currentLiveDestGain = {
+            gain: { value: 1, setTargetAtTime: vi.fn((v: number) => { currentLiveDestGain.gain.value = v; }) },
+            connect: vi.fn(),
+            disconnect: vi.fn(),
+          };
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return current as any;
+      });
+      vi.spyOn(superdoughMod, 'getSuperdoughAudioController').mockImplementation(() => (
+        current instanceof OfflineContext
+          ? { nodes: {}, output: { destinationGain: activeOfflineDestGain } }
+          : { nodes: {}, output: { destinationGain: currentLiveDestGain } }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ) as any);
+      vi.mocked(superdoughMod.superdough).mockImplementation(async (val: unknown, time: number, duration: number) => {
+        const gain = typeof (val as { gain?: number }).gain === 'number' ? (val as { gain: number }).gain : 0.5;
+        scheduledEvents.push({ startSec: time, durationSec: duration, amp: gain });
+      });
+
+      return {
+        offlineRenders,
+        previewPlaybackRecords,
+        getLiveDestGain: () => currentLiveDestGain,
+        getLiveDestination: () => (current && !(current instanceof OfflineContext) ? current.destination : null),
+      };
+    }
+
+    /** Extracts raw PCM bytes (after the 44-byte RIFF/WAVE header) and checks non-zero signal. */
+    async function extractWavPcmBytes(blob: Blob): Promise<Uint8Array> {
+      const ab = await blob.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      expect(new TextDecoder().decode(bytes.slice(0, 4))).toBe('RIFF');
+      expect(new TextDecoder().decode(bytes.slice(8, 12))).toBe('WAVE');
+      return bytes.slice(44);
+    }
+
+    function hasNonZeroPcm(pcmBytes: Uint8Array): boolean {
+      const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
+      for (let i = 0; i + 1 < pcmBytes.byteLength; i += 2) {
+        if (view.getInt16(i, true) !== 0) return true;
+      }
+      return false;
+    }
+
+    it('exports byte-for-byte identical non-zero PCM for mix WAV, single-stem WAV, and ZIP stems across mute, 0%, 25%, and 100% monitor volume', async () => {
+      const { evalScope, stack, s } = await import('@strudel/core');
+      await evalScope(import('@strudel/core'), import('@strudel/mini'));
+      const harness = await installMonitorDecouplingHarness();
+
+      const CODE = `setcps(0.5)
+stack(
+  /* @layer RH */
+  s("piano").gain(0.6),
+  /* @layer LH */
+  s("piano").gain(0.4).mask("<0 1>")
+)`;
+      const mix = stack(s('piano').gain(0.6), s('piano').gain(0.4).mask('<0 1>'));
+      const instance = await service((begin, end) => mix.queryArc(begin, end));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: CODE });
+      // Also set a non-default master LPF to confirm tonal effects stay intact while monitor volume is decoupled.
+      await instance.setMasterLPF(4200);
+
+      // Four monitor states: muted (toggle from 1.0 -> 0), explicit 0%, 25%, 100%.
+      const monitorStates: { label: string; apply: () => Promise<void> }[] = [
+        { label: 'muted', apply: async () => { await instance.setMasterVolume(1); await instance.setMasterVolume(0); } },
+        { label: 'vol-0', apply: async () => { await instance.setMasterVolume(0); } },
+        { label: 'vol-25', apply: async () => { await instance.setMasterVolume(0.25); } },
+        { label: 'vol-100', apply: async () => { await instance.setMasterVolume(1); } },
+      ];
+
+      const mixPcms: Uint8Array[] = [];
+      const singleStemPcms: Uint8Array[] = [];
+      const zipStemPcms: Record<string, Uint8Array>[] = [];
+      const { unzipSync } = await import('fflate');
+
+      for (const state of monitorStates) {
+        await state.apply();
+
+        // Force fresh offline render per state for mix by clearing cachedMixRender,
+        // proving offline render itself (not merely cache reuse) yields identical unity-gain PCM.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (instance as any).cachedMixRender = null;
+
+        await instance.exportAudio({
+          filename: `mix-${state.label}`,
+          startMs: 0,
+          endMs: 4000,
+          sampleRate: 48000,
+          format: 'wav',
+        });
+        const mixBlob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob;
+        const mixPcm = await extractWavPcmBytes(mixBlob);
+        expect(hasNonZeroPcm(mixPcm), `${state.label} mix PCM must be non-zero`).toBe(true);
+        mixPcms.push(mixPcm);
+
+        await instance.exportAudio({
+          filename: `single-${state.label}`,
+          startMs: 0,
+          endMs: 4000,
+          sampleRate: 48000,
+          format: 'wav',
+          stems: [{ name: 'RH', tracks: ['RH'], filename: `single-${state.label}_RH` }],
+        });
+        const singleBlob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob;
+        const singlePcm = await extractWavPcmBytes(singleBlob);
+        expect(hasNonZeroPcm(singlePcm), `${state.label} single-stem PCM must be non-zero`).toBe(true);
+        singleStemPcms.push(singlePcm);
+
+        await instance.exportAudio({
+          filename: `stems-${state.label}`,
+          startMs: 0,
+          endMs: 4000,
+          sampleRate: 48000,
+          format: 'wav',
+          stems: [
+            { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+            { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+          ],
+        });
+        const zipBlob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob;
+        const files = unzipSync(new Uint8Array(await zipBlob.arrayBuffer()));
+        expect(Object.keys(files)).toEqual(['01_RH.wav', '02_LH.wav']);
+        const rhPcm = await extractWavPcmBytes(new Blob([files['01_RH.wav']]));
+        const lhPcm = await extractWavPcmBytes(new Blob([files['02_LH.wav']]));
+        expect(hasNonZeroPcm(rhPcm), `${state.label} ZIP RH PCM must be non-zero`).toBe(true);
+        expect(hasNonZeroPcm(lhPcm), `${state.label} ZIP LH PCM must be non-zero`).toBe(true);
+        // LH enters at cycle 1 (2s): leading silence at sample 0 is still preserved!
+        expect(new DataView(lhPcm.buffer, lhPcm.byteOffset, lhPcm.byteLength).getInt16(0, true)).toBe(0);
+        zipStemPcms.push({ '01_RH.wav': rhPcm, '02_LH.wav': lhPcm });
+      }
+
+      // Every offline render MUST have used unity masterGain (1.0) and preserved LPF (4200 Hz).
+      expect(harness.offlineRenders.length).toBe(4 * 4); // 4 states * (1 mix + 1 single + 2 zip stems)
+      for (const render of harness.offlineRenders) {
+        expect(render.masterGainValue).toBe(1);
+        expect(render.destGainValue).toBe(1);
+        expect(render.lpfHz).toBe(4200);
+      }
+
+      // Byte-for-byte exact equality across muted, 0%, 25%, and 100%!
+      for (let i = 1; i < monitorStates.length; i += 1) {
+        expect(mixPcms[i]).toEqual(mixPcms[0]);
+        expect(singleStemPcms[i]).toEqual(singleStemPcms[0]);
+        expect(zipStemPcms[i]['01_RH.wav']).toEqual(zipStemPcms[0]['01_RH.wav']);
+        expect(zipStemPcms[i]['02_LH.wav']).toEqual(zipStemPcms[0]['02_LH.wav']);
+      }
+      // Single-stem RH WAV matches ZIP's 01_RH.wav byte-for-byte as well.
+      expect(singleStemPcms[0]).toEqual(zipStemPcms[0]['01_RH.wav']);
+    });
+
+    it('keeps preview source PCM, waveform cache, and shared render cache key invariant across monitor mute/volume switches without re-rendering', async () => {
+      const harness = await installMonitorDecouplingHarness();
+      const instance = await service(() => [{
+        whole: { begin: 0 },
+        duration: 1,
+        hasOnset: () => true,
+        ensureObjectValue: () => {},
+        value: { s: 'piano', gain: 0.6 },
+      }]);
+      const CODE = 'setcps(0.5)\ns("piano").gain(0.6)';
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: CODE });
+
+      // Start muted -> first preview triggers 1 offline render at unity gain.
+      await instance.setMasterVolume(0);
+      const previewMuted = await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
+      expect(previewMuted).not.toBeNull();
+      expect(harness.offlineRenders).toHaveLength(1);
+      expect(harness.offlineRenders[0].masterGainValue).toBe(1);
+      expect(previewMuted!.channels[0].some((s) => Math.abs(s) > 0.1)).toBe(true);
+
+      const cachedAtMuted = instance.getCachedMixWaveform({ code: CODE, startMs: 0, endMs: 2000, sampleRate: 48000 });
+      expect(cachedAtMuted).not.toBeNull();
+
+      // Switch to 0%, 25%, 100%, and back to muted -> cache MUST stay hot (zero re-renders) and waveform PCM identical!
+      for (const vol of [0, 0.25, 1, 0]) {
+        await instance.setMasterVolume(vol);
+        const cached = instance.getCachedMixWaveform({ code: CODE, startMs: 0, endMs: 2000, sampleRate: 48000 });
+        expect(cached).not.toBeNull();
+        expect(cached!.fullChannels[0]).toEqual(cachedAtMuted!.fullChannels[0]);
+        expect(cached!.fullChannels[1]).toEqual(cachedAtMuted!.fullChannels[1]);
+
+        const preview = await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
+        expect(preview).not.toBeNull();
+        expect(preview!.channels[0]).toEqual(previewMuted!.channels[0]);
+        expect(preview!.fullChannels[0]).toEqual(previewMuted!.fullChannels[0]);
+      }
+
+      // Mix export at muted and 100% reuses the exact same cached render (still 1 offline render total!).
+      await instance.setMasterVolume(0);
+      await instance.exportAudio({ filename: 'cached-muted', startMs: 0, endMs: 2000, sampleRate: 48000, format: 'wav' });
+      const mutedWav = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
+
+      await instance.setMasterVolume(1);
+      await instance.exportAudio({ filename: 'cached-full', startMs: 0, endMs: 2000, sampleRate: 48000, format: 'wav' });
+      const fullWav = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
+
+      expect(harness.offlineRenders).toHaveLength(1);
+      expect(hasNonZeroPcm(mutedWav)).toBe(true);
+      expect(mutedWav).toEqual(fullWav);
+    });
+
+    it('applies monitor volume exactly once on playRangePreview output, tracks live volume changes, and never auto-unmutes', async () => {
+      const harness = await installMonitorDecouplingHarness();
+      const instance = await service(() => [{
+        whole: { begin: 0 },
+        duration: 1,
+        hasOnset: () => true,
+        ensureObjectValue: () => {},
+        value: { s: 'piano', gain: 0.6 },
+      }]);
+      const CODE = 'setcps(0.5)\ns("piano").gain(0.6)';
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: CODE });
+
+      // 1. Muted (0) -> preview buffer has full-scale PCM, output gain is 0, applied once, and player stays muted.
+      await instance.setMasterVolume(0);
+      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
+      const mutedPlayback = harness.previewPlaybackRecords.at(-1)!;
+      expect(mutedPlayback.initialGainAtStart).toBe(0);
+      expect(mutedPlayback.sourceConnects).toEqual([mutedPlayback.gainNode]);
+      expect(mutedPlayback.gainConnects).toEqual([harness.getLiveDestination()]);
+      expect(mutedPlayback.gainNode).not.toBe(harness.getLiveDestGain());
+      expect(mutedPlayback.bufferChannels[0].some((s) => Math.abs(s) > 0.1)).toBe(true);
+      // After offline render + rebuildMasterChain, live player destinationGain MUST remain muted (0), never auto-unmuted!
+      expect(harness.getLiveDestGain().gain.value).toBe(0);
+
+      // 2. 25% -> output gain is exactly 0.25 (NOT 0.0625 squared!), buffer PCM identical to muted preview.
+      await instance.setMasterVolume(0.25);
+      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
+      const quarterPlayback = harness.previewPlaybackRecords.at(-1)!;
+      expect(quarterPlayback.initialGainAtStart).toBe(0.25);
+      expect(quarterPlayback.sourceConnects).toEqual([quarterPlayback.gainNode]);
+      expect(quarterPlayback.gainConnects).toEqual([harness.getLiveDestination()]);
+      expect(quarterPlayback.bufferChannels[0]).toEqual(mutedPlayback.bufferChannels[0]);
+
+      // 3. 100% -> output gain is exactly 1.0, buffer PCM identical.
+      await instance.setMasterVolume(1);
+      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
+      const fullPlayback = harness.previewPlaybackRecords.at(-1)!;
+      expect(fullPlayback.initialGainAtStart).toBe(1);
+      expect(fullPlayback.bufferChannels[0]).toEqual(mutedPlayback.bufferChannels[0]);
+
+      // 4. Mid-playback monitor adjustment updates the active preview gain node live without restarting render.
+      await instance.setMasterVolume(0.25);
+      expect(fullPlayback.gainNode.gain.setTargetAtTime).toHaveBeenLastCalledWith(0.25, 0, 0.02);
+      expect(fullPlayback.gainNode.gain.value).toBe(0.25);
+      await instance.setMasterVolume(0);
+      expect(fullPlayback.gainNode.gain.setTargetAtTime).toHaveBeenLastCalledWith(0, 0, 0.02);
+      expect(fullPlayback.gainNode.gain.value).toBe(0);
+
+      // 5. Stopping preview disconnects the preview gain node so subsequent volume changes do not touch stale nodes.
+      instance.stopRangePreview();
+      expect(fullPlayback.gainNode.disconnect).toHaveBeenCalledOnce();
+      const callsBefore = fullPlayback.gainNode.gain.setTargetAtTime.mock.calls.length;
+      await instance.setMasterVolume(0.8);
+      expect(fullPlayback.gainNode.gain.setTargetAtTime.mock.calls.length).toBe(callsBefore);
+    });
+
+    it('ignores live setMasterVolume calls while an offline render is in flight so mid-render mute cannot zero the export', async () => {
+      const harness = await installMonitorDecouplingHarness();
+      let releaseRender!: () => void;
+      const renderGate = new Promise<void>((resolve) => { releaseRender = resolve; });
+      const origStart = OfflineAudioContext.prototype.startRendering;
+      vi.spyOn(OfflineAudioContext.prototype, 'startRendering').mockImplementationOnce(async function (this: OfflineAudioContext) {
+        await renderGate;
+        return origStart.call(this);
+      });
+
+      const instance = await service(() => [{
+        whole: { begin: 0 },
+        duration: 1,
+        hasOnset: () => true,
+        ensureObjectValue: () => {},
+        value: { s: 'piano', gain: 0.6 },
+      }]);
+
+      await instance.setMasterVolume(1);
+      const exportJob = instance.exportAudio({
+        filename: 'mid-render-mute',
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+        format: 'wav',
+      });
+      await vi.waitFor(() => expect(current).toBeInstanceOf(OfflineAudioContext));
+
+      // User clicks mute while export is rendering -> offline graph MUST stay at unity gain,
+      // and rebuilt live graph MUST pick up the new muted state (0) afterward.
+      await instance.setMasterVolume(0);
+      releaseRender();
+      await exportJob;
+
+      expect(harness.offlineRenders).toHaveLength(1);
+      expect(harness.offlineRenders[0].destGainValue).toBe(1);
+      expect(harness.offlineRenders[0].masterGainValue).toBe(1);
+      const wavPcm = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
+      expect(hasNonZeroPcm(wavPcm)).toBe(true);
+      expect(harness.getLiveDestGain().gain.value).toBe(0);
+    });
+  });
 });

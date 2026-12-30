@@ -252,6 +252,11 @@ function isOfflineAudioContext(ctx: BaseAudioContext): boolean {
   return typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext;
 }
 
+function normalizeMonitorVolume(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(0, Math.min(1, value));
+}
+
 // Touch devices (phones, tablets) report a coarse pointer. We use this rather
 // than a viewport-width breakpoint because the goal is to detect platforms that
 // suspend the AudioContext for backgrounded tabs — that maps to the device
@@ -432,14 +437,16 @@ export class StrudelService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getSuperdoughAudioController: () => any;
   } | null = null;
-  // Current UI master values, mirrored here so exportAudio can re-apply them on the
-  // OfflineAudioContext (the live masterLpfNode lives on the closed ctx after export).
+  // Live monitor volume (0..1) is applied ONLY to live playback and clip preview
+  // output — never baked into offline renders or shared render cache keys.
   private currentMasterVolume = 1;
+  // Live master LPF frequency is mirrored so offline renders reproduce tonal filtering.
   private currentMasterLpfHz = 20000;
   private cachedMixRender: CachedMixRender | null = null;
   private activeOfflineTask: Promise<void> = Promise.resolve();
   private activePreviewAbort: AbortController | null = null;
   private activePreviewSource: AudioBufferSourceNode | null = null;
+  private activePreviewGain: GainNode | null = null;
   private activePreviewTimer: ReturnType<typeof setInterval> | null = null;
   private activePreviewRaf: number | null = null;
   private previewPlaybackGeneration = 0;
@@ -891,13 +898,21 @@ export class StrudelService {
     try {
       const { getAudioContext, getSuperdoughAudioController } = await import('superdough');
       const ctx = getAudioContext();
+      if (isOfflineAudioContext(ctx)) {
+        this.masterChainSettingUp = false;
+        return;
+      }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const controller = getSuperdoughAudioController() as any;
       const destGain: GainNode = controller.output.destinationGain;
 
+      if (destGain.gain && 'value' in destGain.gain) {
+        destGain.gain.value = normalizeMonitorVolume(this.currentMasterVolume);
+      }
+
       const lpfNode = ctx.createBiquadFilter();
       lpfNode.type = 'lowpass';
-      lpfNode.frequency.value = 20000;
+      lpfNode.frequency.value = this.currentMasterLpfHz;
       this.masterLpfNode = lpfNode;
 
       safeDisconnect(destGain, ctx.destination);
@@ -1096,15 +1111,40 @@ export class StrudelService {
     return /AudioContext|AudioNode|InvalidAccessError|interrupted|suspended|closed/i.test(message);
   }
 
+  private applyPreviewGain(value: number): void {
+    const gainNode = this.activePreviewGain;
+    if (!gainNode) return;
+    const clamped = normalizeMonitorVolume(value);
+    const param = gainNode.gain;
+    const ctx = (gainNode as { context?: { currentTime?: number } }).context;
+    if (typeof param.setTargetAtTime === 'function' && typeof ctx?.currentTime === 'number') {
+      if (typeof param.cancelScheduledValues === 'function') {
+        param.cancelScheduledValues(ctx.currentTime);
+      }
+      param.setTargetAtTime(clamped, ctx.currentTime, 0.02);
+    } else if ('value' in param) {
+      param.value = clamped;
+    }
+  }
+
   setMasterVolume = async (value: number): Promise<void> => {
-    this.currentMasterVolume = value;
-    await this.setupMasterChain();
+    const clamped = normalizeMonitorVolume(value);
+    this.currentMasterVolume = clamped;
+    this.applyPreviewGain(clamped);
     const { getAudioContext, getSuperdoughAudioController } = await import('superdough');
+    if (isOfflineAudioContext(getAudioContext())) return;
+    await this.setupMasterChain();
+    const liveCtx = getAudioContext();
+    if (isOfflineAudioContext(liveCtx)) return;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const controller = getSuperdoughAudioController() as any;
     const destGain: GainNode | undefined = controller?.output?.destinationGain;
-    if (destGain) {
-      destGain.gain.setTargetAtTime(value, getAudioContext().currentTime, 0.05);
+    if (destGain?.gain) {
+      if (typeof destGain.gain.setTargetAtTime === 'function') {
+        destGain.gain.setTargetAtTime(clamped, liveCtx.currentTime ?? 0, 0.05);
+      } else {
+        destGain.gain.value = clamped;
+      }
     }
   };
 
@@ -1113,7 +1153,10 @@ export class StrudelService {
     await this.setupMasterChain();
     if (this.masterLpfNode) {
       const { getAudioContext } = await import('superdough');
-      this.masterLpfNode.frequency.setTargetAtTime(freq, getAudioContext().currentTime, 0.01);
+      const ctx = getAudioContext();
+      if (!isOfflineAudioContext(ctx)) {
+        this.masterLpfNode.frequency.setTargetAtTime(freq, ctx.currentTime, 0.01);
+      }
     }
   };
 
@@ -1814,7 +1857,6 @@ export class StrudelService {
       endMs,
       sampleRate,
       activeTracks: activeTracks?.length ? [...activeTracks] : null,
-      masterVolume: this.currentMasterVolume,
       masterLpfHz: this.currentMasterLpfHz,
     });
   }
@@ -1857,6 +1899,11 @@ export class StrudelService {
       source.onended = null;
       try { source.stop(); } catch { /* already stopped */ }
       try { source.disconnect(); } catch { /* already disconnected */ }
+    }
+    if (this.activePreviewGain) {
+      const gain = this.activePreviewGain;
+      this.activePreviewGain = null;
+      try { gain.disconnect(); } catch { /* already disconnected */ }
     }
   }
 
@@ -1945,7 +1992,17 @@ export class StrudelService {
         }
         const source = liveCtx.createBufferSource();
         source.buffer = audioBuffer;
-        source.connect(liveCtx.destination);
+        // Apply live monitor volume once on preview playback output; cached PCM
+        // stays unity-gain and never passes through superdough's destinationGain/LPF.
+        if (typeof liveCtx.createGain === 'function') {
+          const previewGain = liveCtx.createGain();
+          previewGain.gain.value = normalizeMonitorVolume(this.currentMasterVolume);
+          source.connect(previewGain);
+          previewGain.connect(liveCtx.destination);
+          this.activePreviewGain = previewGain;
+        } else {
+          source.connect(liveCtx.destination);
+        }
         this.activePreviewSource = source;
 
         const startedAt = liveCtx.currentTime;
@@ -2149,9 +2206,14 @@ export class StrudelService {
         const controller = getSuperdoughAudioController() as any;
         const destGain: GainNode | undefined = controller?.output?.destinationGain;
         if (destGain) {
+          if (destGain.gain && 'value' in destGain.gain) {
+            destGain.gain.value = 1;
+          }
           safeDisconnect(destGain, offlineCtx.destination);
           const masterGain = offlineCtx.createGain();
-          masterGain.gain.value = this.currentMasterVolume;
+          // Offline export and preview-source rendering are decoupled from live monitor
+          // volume/mute: deliverables always render at unity (1.0) master gain.
+          masterGain.gain.value = 1;
           const lpf = offlineCtx.createBiquadFilter();
           lpf.type = 'lowpass';
           lpf.frequency.value = this.currentMasterLpfHz;
@@ -2447,7 +2509,7 @@ export class StrudelService {
     } finally {
       try { if (!signal?.aborted) onProgress?.(1); } catch { /* user callback must not crash recovery */ }
     }
-    // Note: master volume / LPF are reset to defaults after rebuildMasterChain; the calling hook is responsible for re-applying current UI values.
+    // Note: rebuildMasterChain restores currentMasterVolume and currentMasterLpfHz on the live graph; calling hooks may still sync UI values if needed.
   };
 
   /**

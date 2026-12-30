@@ -18,6 +18,14 @@ vi.mock('../../../services/strudel', () => ({
     seekPlayback: vi.fn(),
     onSeek: vi.fn((listener: (cycle: number) => void) => { seekListeners.add(listener); return () => { seekListeners.delete(listener); }; }),
     sampleAudioSpectrum: vi.fn(() => null),
+    playRangePreview: vi.fn().mockResolvedValue({
+      sampleRate: 48000,
+      frameCount: 96000,
+      fullChannels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
+      channels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
+    }),
+    stopRangePreview: vi.fn(),
+    getCachedMixWaveform: vi.fn(() => null),
   },
 }));
 
@@ -1393,5 +1401,49 @@ describe('CodePanel editor focus reporting', () => {
     const overlayWithoutError = capsuleOf(withoutError.container)?.parentElement;
     expect(overlayWithoutError?.childElementCount).toBe(1);
     expect(overlayWithoutError?.className).toBe(overlay?.className);
+  });
+
+  it('keeps export buttons enabled and never auto-unmutes the player when previewing or exporting while muted', async () => {
+    installMatchMedia(false);
+    const onExport = vi.fn().mockResolvedValue(true);
+    const multiTrackCode = `setcps(0.5)
+stack(
+  /* @layer RH */
+  note("c4 d4").s("piano"),
+  /* @layer LH */
+  note("c3 g2").s("piano")
+)`;
+    const { container, root } = renderCodePanel({ code: multiTrackCode, onExport });
+    roots.push(root);
+
+    // Mute studio player.
+    const muteBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('mute')}"]`)!;
+    act(() => muteBtn.click());
+    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
+    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
+
+    // Open export popover while player is muted.
+    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+    act(() => exportButton.click());
+
+    const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-mix-button"]')!;
+    const stemsBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-stems-button"]')!;
+    expect(mixBtn.disabled).toBe(false);
+    expect(stemsBtn.disabled).toBe(false);
+
+    // Expand trim and click Preview clip -> player MUST stay muted.
+    act(() => { document.querySelector<HTMLButtonElement>('#export-trim-toggle')?.click(); });
+    const previewBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-preview-button"]')!;
+    expect(previewBtn.disabled).toBe(false);
+    await act(async () => { previewBtn.click(); });
+    expect(strudelService.playRangePreview).toHaveBeenCalled();
+    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
+    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
+
+    // Mix export while muted succeeds and restores muted monitor volume (0), never unmuting.
+    await act(async () => { mixBtn.click(); });
+    expect(onExport).toHaveBeenCalledOnce();
+    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
+    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
   });
 });

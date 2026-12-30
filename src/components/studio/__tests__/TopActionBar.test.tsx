@@ -842,4 +842,39 @@ _$: note("c3").s("piano")`;
     expect(dialog.firstElementChild?.className).toContain('backdrop-blur');
     expect(dialog.querySelector('[role="dialog"]')).not.toBeNull();
   });
+
+  it('keeps mix, stems, and preview enabled when studio monitor is muted and never calls setMasterVolume to unmute', async () => {
+    const { strudelService } = await import('../../../services/strudel');
+    const setMasterVolumeSpy = vi.spyOn(strudelService, 'setMasterVolume').mockResolvedValue(undefined);
+    const onExport = vi.fn().mockResolvedValue(true);
+    const onPreviewRange = vi.fn().mockResolvedValue({
+      sampleRate: 48000,
+      frameCount: 480000,
+      fullChannels: [new Float32Array(480000).fill(0.5), new Float32Array(480000).fill(0.5)],
+      channels: [new Float32Array(480000).fill(0.5), new Float32Array(480000).fill(0.5)],
+    });
+
+    // Simulate studio player muted before opening ExportPopover.
+    await strudelService.setMasterVolume(0);
+    setMasterVolumeSpy.mockClear();
+
+    const { container } = renderPopover(PIANO_15S, { onExport, onPreviewRange });
+    const mixBtn = getTestId<HTMLButtonElement>(container, 'export-mix-button');
+    const stemsBtn = getTestId<HTMLButtonElement>(container, 'export-stems-button');
+    expect(mixBtn.disabled).toBe(false);
+    expect(stemsBtn.disabled).toBe(false);
+
+    click(container.querySelector<HTMLButtonElement>('#export-trim-toggle')!);
+    const previewBtn = getTestId<HTMLButtonElement>(container, 'export-preview-button');
+    expect(previewBtn.disabled).toBe(false);
+
+    await act(async () => { previewBtn.click(); });
+    expect(onPreviewRange).toHaveBeenCalledOnce();
+    expect(setMasterVolumeSpy).not.toHaveBeenCalled();
+
+    await act(async () => { mixBtn.click(); });
+    await act(async () => { stemsBtn.click(); });
+    expect(onExport).toHaveBeenCalledTimes(2);
+    expect(setMasterVolumeSpy).not.toHaveBeenCalled();
+  });
 });
