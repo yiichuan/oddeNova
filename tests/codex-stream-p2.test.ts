@@ -1524,4 +1524,360 @@ describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation t
     expect(afterCrash).toBe('recovered-from-crash');
     expect(isSessionRecovering(guestSessionId)).toBe(false);
   });
+
+  it('QA-handover: dual-tab concurrent recovery enforces sole exclusive lock holder, atomic handoff, reverse-order lease isolation, completed-record exit, and non-Web-Lock owner isolation', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const sharedStorage = makeMemoryStorage();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    // W3C-faithful FIFO LockManager supporting both `{ ifAvailable: true }` and blocking `{ signal }`.
+    interface LockWaiter {
+      name: string;
+      callback: LockGrantedCallback<unknown>;
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+      signal?: AbortSignal;
+      onAbort?: () => void;
+    }
+    const held = new Set<string>();
+    const queues = new Map<string, LockWaiter[]>();
+    const grantNext = (name: string) => {
+      if (held.has(name)) return;
+      const queue = queues.get(name);
+      if (!queue || queue.length === 0) return;
+      const next = queue.shift()!;
+      if (queue.length === 0) queues.delete(name);
+      if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort);
+      held.add(name);
+      Promise.resolve()
+        .then(() => next.callback({ name, mode: 'exclusive' }))
+        .then(
+          value => {
+            held.delete(name);
+            grantNext(name);
+            next.resolve(value);
+          },
+          err => {
+            held.delete(name);
+            grantNext(name);
+            next.reject(err);
+          },
+        );
+    };
+    const fifoLocks: Pick<LockManager, 'request'> = {
+      request: (name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+        const queued = queues.get(name);
+        const busy = held.has(name) || Boolean(queued && queued.length > 0);
+        if (options.ifAvailable) {
+          if (busy) return Promise.resolve(callback(null));
+          held.add(name);
+          return Promise.resolve()
+            .then(() => callback({ name, mode: 'exclusive' }))
+            .finally(() => {
+              held.delete(name);
+              grantNext(name);
+            });
+        }
+        if (options.signal?.aborted) {
+          return Promise.reject(new DOMException('Lock request aborted', 'AbortError'));
+        }
+        return new Promise((resolve, reject) => {
+          const waiter: LockWaiter = { name, callback, resolve, reject, signal: options.signal };
+          if (options.signal) {
+            waiter.onAbort = () => {
+              const q = queues.get(name);
+              if (q) {
+                const idx = q.indexOf(waiter);
+                if (idx >= 0) q.splice(idx, 1);
+                if (q.length === 0) queues.delete(name);
+              }
+              reject(new DOMException('Lock request aborted', 'AbortError'));
+            };
+            options.signal.addEventListener('abort', waiter.onAbort, { once: true });
+          }
+          const q = queues.get(name) ?? [];
+          q.push(waiter);
+          queues.set(name, q);
+          if (!held.has(name)) grantNext(name);
+        });
+      },
+    } as Pick<LockManager, 'request'>;
+
+    const guestOwner = 'guest';
+    const guestSong = 'song-handover';
+    const guestSessionId = JSON.stringify([guestOwner, guestSong]);
+    const leaseKey = 'oddenova:codex-run-recovering:' + guestSessionId;
+    const lockName = sessionTurnLockName(guestSessionId);
+    const sessionObj: Session = {
+      id: guestSong, code: 's("bd")', messages: [], title: 'Handover', createdAt: 1, updatedAt: 1,
+    };
+    const readLease = () => {
+      const raw = sharedStorage.getItem(leaseKey);
+      return raw ? JSON.parse(raw) as { owner: string; expiresAt: number; hasWebLock: boolean } : null;
+    };
+
+    // === Scenario 1 & 2: A starts recovery, 2s later B starts recovery (no parallel stream!),
+    // A detaches mid-recovery -> atomic handoff to B -> A send blocked with codexBusy -> B finishes -> send succeeds ===
+    const ids1 = { sessionId: guestSessionId, messageId: 'msg-ho-1', webTurnId: 'turn-ho-1' };
+    saveRunRecovery({
+      ids: ids1,
+      ownerKey: guestOwner,
+      resumeToken: 'rt-ho-1',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const streamA1 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    const streamB1 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let runStreamCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) {
+        runStreamCalls += 1;
+        return runStreamCalls === 1 ? streamA1.response : streamB1.response;
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const detachA1 = new AbortController();
+    const recA1 = recoverCodexSessionRun({
+      ids: ids1,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      detachSignal: detachA1.signal,
+      locks: fifoLocks,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.has(lockName)).toBe(true);
+    expect(runStreamCalls).toBe(1);
+    const leaseOwnerA1 = readLease()?.owner;
+    expect(typeof leaseOwnerA1).toBe('string');
+    expect(readLease()?.hasWebLock).toBe(true);
+
+    // 2s later B attempts recovery on the SAME session: B MUST wait on lock (0 extra /run-stream, A's lease untouched!)
+    await vi.advanceTimersByTimeAsync(2_000);
+    const recB1 = recoverCodexSessionRun({
+      ids: ids1,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      locks: fifoLocks,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(runStreamCalls).toBe(1);
+    expect(readLease()?.owner).toBe(leaseOwnerA1);
+
+    // A's 5s heartbeat refreshes A's own lease; still only 1 /run-stream
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(runStreamCalls).toBe(1);
+    expect(readLease()?.owner).toBe(leaseOwnerA1);
+
+    // A detaches mid-recovery (record still active!) -> atomic handoff to B!
+    detachA1.abort();
+    expect(await recA1).toEqual({ status: 'detached' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // B is now the sole exclusive holder with B's own ownerId and opened stream 2
+    expect(held.has(lockName)).toBe(true);
+    expect(runStreamCalls).toBe(2);
+    const leaseOwnerB1 = readLease()?.owner;
+    expect(typeof leaseOwnerB1).toBe('string');
+    expect(leaseOwnerB1).not.toBe(leaseOwnerA1);
+    expect(readLease()?.hasWebLock).toBe(true);
+
+    // Immediately while B is still recovering, Tab A attempts to send -> strictly blocked with codexBusy, 0 decision!
+    const sendAWhileBRecovers = vi.fn(async () => 'decision-dispatched');
+    const errWhileB = await withSessionTurnLock(
+      guestOwner,
+      sessionObj,
+      async () => sessionObj,
+      sendAWhileBRecovers,
+      fifoLocks,
+    ).catch(err => err);
+    expect(errWhileB).toBeInstanceOf(TurnSubmissionError);
+    expect((errWhileB as TurnSubmissionError).code).toBe('run_in_progress');
+    expect(mapTurnSubmissionErrorKey(errWhileB)).toBe('codexBusy');
+    expect(t(mapTurnSubmissionErrorKey(errWhileB) as 'codexBusy', 'zh')).toBe('上一项操作尚未结束，请稍候。');
+    expect(sendAWhileBRecovers).not.toHaveBeenCalled();
+
+    // B finishes -> clears record, releases lease & Web Lock -> first send succeeds immediately!
+    streamB1.push(JSON.stringify({ type: 'resume_init', generation: 3, latestSeq: 2 }) + '\n');
+    streamB1.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'B接管完成' }, ids1));
+    streamB1.close();
+    expect((await recB1).status).toBe('finished');
+    expect(held.has(lockName)).toBe(false);
+    expect(readLease()).toBeNull();
+    expect(await withSessionTurnLock(guestOwner, sessionObj, async () => sessionObj, async () => 'sent-after-B', fifoLocks))
+      .toBe('sent-after-B');
+
+    // === Scenario 3: A finishes cleanly (clears record) while B is queued -> B exits without reopening stream ===
+    const ids2 = { sessionId: guestSessionId, messageId: 'msg-ho-2', webTurnId: 'turn-ho-2' };
+    saveRunRecovery({
+      ids: ids2,
+      ownerKey: guestOwner,
+      resumeToken: 'rt-ho-2',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const streamA2 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let calls2 = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream') || url.endsWith('/run-status')) {
+        calls2 += 1;
+        return streamA2.response;
+      }
+      return Response.json({ ok: true });
+    }));
+    const recA2 = recoverCodexSessionRun({ ids: ids2, ownerKey: guestOwner, uiLanguage: 'zh', locks: fifoLocks });
+    await vi.advanceTimersByTimeAsync(0);
+    const recB2 = recoverCodexSessionRun({ ids: ids2, ownerKey: guestOwner, uiLanguage: 'zh', locks: fifoLocks });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls2).toBe(1);
+
+    streamA2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2 }) + '\n');
+    streamA2.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'A完成无需B重读' }, ids2));
+    streamA2.close();
+    expect((await recA2).status).toBe('finished');
+    expect(await recB2).toEqual({ status: 'detached' });
+    expect(calls2).toBe(1); // B NEVER opened a second stream or polled /run-status!
+    expect(held.has(lockName)).toBe(false);
+    expect(readLease()).toBeNull();
+    expect(await withSessionTurnLock(guestOwner, sessionObj, async () => sessionObj, async () => 'sent-after-A-done', fifoLocks))
+      .toBe('sent-after-A-done');
+
+    // === Scenario 4: Reverse order (B exits/detaches FIRST while A is still recovering) -> A's lock & lease untouched ===
+    const ids3 = { sessionId: guestSessionId, messageId: 'msg-ho-3', webTurnId: 'turn-ho-3' };
+    saveRunRecovery({
+      ids: ids3,
+      ownerKey: guestOwner,
+      resumeToken: 'rt-ho-3',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const streamA3 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let calls3 = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) {
+        calls3 += 1;
+        return streamA3.response;
+      }
+      return Response.json({ ok: true });
+    }));
+    const recA3 = recoverCodexSessionRun({ ids: ids3, ownerKey: guestOwner, uiLanguage: 'zh', locks: fifoLocks });
+    await vi.advanceTimersByTimeAsync(0);
+    const leaseOwnerA3 = readLease()?.owner;
+    const detachB3 = new AbortController();
+    const recB3 = recoverCodexSessionRun({
+      ids: ids3,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      detachSignal: detachB3.signal,
+      locks: fifoLocks,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // B exits FIRST -> A's lock & lease MUST remain 100% intact!
+    detachB3.abort();
+    expect(await recB3).toEqual({ status: 'detached' });
+    expect(held.has(lockName)).toBe(true);
+    expect(readLease()?.owner).toBe(leaseOwnerA3);
+    expect(calls3).toBe(1);
+
+    // Send while A still recovers -> strictly codexBusy (NOT busy_in_another_tab!)
+    const errAfterBExits = await withSessionTurnLock(
+      guestOwner,
+      sessionObj,
+      async () => sessionObj,
+      async () => 'blocked',
+      fifoLocks,
+    ).catch(err => err);
+    expect(errAfterBExits).toBeInstanceOf(TurnSubmissionError);
+    expect((errAfterBExits as TurnSubmissionError).code).toBe('run_in_progress');
+    expect(mapTurnSubmissionErrorKey(errAfterBExits)).toBe('codexBusy');
+
+    streamA3.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2 }) + '\n');
+    streamA3.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: 'A最终完成' }, ids3));
+    streamA3.close();
+    expect((await recA3).status).toBe('finished');
+    expect(held.has(lockName)).toBe(false);
+    expect(readLease()).toBeNull();
+    expect(await withSessionTurnLock(guestOwner, sessionObj, async () => sessionObj, async () => 'sent-after-A3', fifoLocks))
+      .toBe('sent-after-A3');
+
+    // === Scenario 5: Non-Web-Lock environment (locks=undefined) owner isolation & safe wait/cleanup ===
+    const ids4 = { sessionId: guestSessionId, messageId: 'msg-ho-4', webTurnId: 'turn-ho-4' };
+    saveRunRecovery({
+      ids: ids4,
+      ownerKey: guestOwner,
+      resumeToken: 'rt-ho-4',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const streamA4 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    const streamB4 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    let calls4 = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) {
+        calls4 += 1;
+        return calls4 === 1 ? streamA4.response : streamB4.response;
+      }
+      return Response.json({ ok: true });
+    }));
+    const detachA4 = new AbortController();
+    const recA4 = recoverCodexSessionRun({
+      ids: ids4,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      detachSignal: detachA4.signal,
+      locks: null,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const ownerA4 = readLease()?.owner;
+    expect(readLease()?.hasWebLock).toBe(false);
+    expect(calls4).toBe(1);
+
+    // Second recovery without Web Locks waits without overwriting A4's lease or opening a 2nd stream
+    const detachB4Wait = new AbortController();
+    const recB4Abort = recoverCodexSessionRun({
+      ids: ids4,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      detachSignal: detachB4Wait.signal,
+      locks: null,
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(calls4).toBe(1);
+    expect(readLease()?.owner).toBe(ownerA4);
+
+    // B4 aborts while waiting -> A4's lease is NOT deleted!
+    detachB4Wait.abort();
+    expect(await recB4Abort).toEqual({ status: 'detached' });
+    expect(readLease()?.owner).toBe(ownerA4);
+
+    // Another B4 waits and takes over cleanly when A4 detaches
+    const recB4Takeover = recoverCodexSessionRun({
+      ids: ids4,
+      ownerKey: guestOwner,
+      uiLanguage: 'zh',
+      locks: null,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls4).toBe(1);
+    detachA4.abort();
+    expect(await recA4).toEqual({ status: 'detached' });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(calls4).toBe(2);
+    expect(readLease()?.owner).not.toBe(ownerA4);
+
+    streamB4.push(JSON.stringify({ type: 'resume_init', generation: 3, latestSeq: 2 }) + '\n');
+    streamB4.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '无锁交接完成' }, ids4));
+    streamB4.close();
+    expect((await recB4Takeover).status).toBe('finished');
+    expect(readLease()).toBeNull();
+  });
 });

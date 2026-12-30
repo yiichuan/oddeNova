@@ -18,6 +18,16 @@ const RECOVERY_LEASE_TTL_MS = 15_000;
 const RECOVERY_LEASE_HEARTBEAT_MS = 5_000;
 
 const RECOVERY_TAB_OWNER = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+let recoveryLeaseSeq = 0;
+
+function nextRecoveryLeaseOwner(): string {
+  recoveryLeaseSeq += 1;
+  return `${RECOVERY_TAB_OWNER}:${recoveryLeaseSeq}`;
+}
+
+function isOwnTabLeaseOwner(owner: string): boolean {
+  return owner === RECOVERY_TAB_OWNER || owner.startsWith(`${RECOVERY_TAB_OWNER}:`);
+}
 
 interface RecoveryLeaseRecord {
   owner: string;
@@ -139,8 +149,8 @@ export function clearRunRecovery(sessionId: string, webTurnId?: string): void {
 // same-session sends (in this tab or any other tab) are intercepted cleanly
 // (preserving draft + showing codexBusy) without affecting any other session.
 const recoveringSessions = new Map<string, number>();
-const recoveryLeaseTimers = new Map<string, ReturnType<typeof setInterval>>();
-const recoveryLeaseWebLockHeld = new Map<string, boolean>();
+const standaloneLeaseReleases = new Map<string, () => void>();
+const activeOwnLeaseOwners = new Map<string, Set<string>>();
 const recoveryListeners = new Set<() => void>();
 let unloadListenerRegistered = false;
 
@@ -148,12 +158,12 @@ function recoveringLeaseKey(sessionId: string): string {
   return RECOVERING_LEASE_PREFIX + sessionId;
 }
 
-function writeRecoveryLease(sessionId: string, hasWebLock: boolean): void {
+function writeRecoveryLeaseForOwner(sessionId: string, ownerId: string, hasWebLock: boolean): void {
   const storage = getStorage();
   if (!storage) return;
   try {
     const record: RecoveryLeaseRecord = {
-      owner: RECOVERY_TAB_OWNER,
+      owner: ownerId,
       expiresAt: Date.now() + RECOVERY_LEASE_TTL_MS,
       hasWebLock,
     };
@@ -193,14 +203,14 @@ function readRecoveryLease(sessionId: string, now = Date.now()): RecoveryLeaseRe
   }
 }
 
-function removeOwnRecoveryLease(sessionId: string): void {
+function removeOwnRecoveryLease(sessionId: string, ownerId: string): void {
   const storage = getStorage();
   if (!storage) return;
   try {
     const raw = storage.getItem(recoveringLeaseKey(sessionId));
     if (!raw) return;
     const parsed = JSON.parse(raw) as Partial<RecoveryLeaseRecord>;
-    if (parsed.owner === RECOVERY_TAB_OWNER) {
+    if (parsed.owner === ownerId) {
       storage.removeItem(recoveringLeaseKey(sessionId));
     }
   } catch {
@@ -213,7 +223,7 @@ export function clearStaleCrossTabRecoveryLease(sessionId: string): void {
   if (!storage) return;
   try {
     const lease = readRecoveryLease(sessionId);
-    if (lease && lease.owner !== RECOVERY_TAB_OWNER && lease.hasWebLock) {
+    if (lease && !isOwnTabLeaseOwner(lease.owner) && lease.hasWebLock) {
       storage.removeItem(recoveringLeaseKey(sessionId));
     }
   } catch {
@@ -225,18 +235,64 @@ function ensureUnloadCleanupRegistered(): void {
   if (unloadListenerRegistered || typeof window === 'undefined') return;
   unloadListenerRegistered = true;
   const clearAllOwnLeases = () => {
-    for (const sessionId of Array.from(recoveringSessions.keys())) {
-      removeOwnRecoveryLease(sessionId);
+    for (const [sessionId, owners] of Array.from(activeOwnLeaseOwners.entries())) {
+      for (const ownerId of Array.from(owners)) {
+        removeOwnRecoveryLease(sessionId, ownerId);
+      }
     }
   };
   window.addEventListener('pagehide', clearAllOwnLeases);
   window.addEventListener('beforeunload', clearAllOwnLeases);
 }
 
-function setRecoveryLeaseWebLockHeld(sessionId: string, held: boolean): void {
-  if ((recoveringSessions.get(sessionId) ?? 0) <= 0) return;
-  recoveryLeaseWebLockHeld.set(sessionId, held);
-  writeRecoveryLease(sessionId, held);
+/**
+ * Acquires lease ownership in localStorage for `ownerId` and keeps it renewed
+ * via a 5s heartbeat that NEVER overwrites a foreign owner's active lease.
+ * Calling the returned release function stops the heartbeat and deletes the
+ * lease ONLY if `ownerId` still owns it.
+ */
+function startOwnedRecoveryLease(
+  sessionId: string,
+  ownerId: string,
+  hasWebLock: boolean,
+): { stopHeartbeat: () => void; release: () => void } {
+  ensureUnloadCleanupRegistered();
+  let owners = activeOwnLeaseOwners.get(sessionId);
+  if (!owners) {
+    owners = new Set();
+    activeOwnLeaseOwners.set(sessionId, owners);
+  }
+  owners.add(ownerId);
+  writeRecoveryLeaseForOwner(sessionId, ownerId, hasWebLock);
+  let heartbeatActive = true;
+  let released = false;
+  const timer = setInterval(() => {
+    if (!heartbeatActive) return;
+    const current = readRecoveryLease(sessionId);
+    if (current && current.owner !== ownerId) return;
+    writeRecoveryLeaseForOwner(sessionId, ownerId, hasWebLock);
+  }, RECOVERY_LEASE_HEARTBEAT_MS);
+  (timer as { unref?: () => void }).unref?.();
+
+  const stopHeartbeat = () => {
+    if (!heartbeatActive) return;
+    heartbeatActive = false;
+    clearInterval(timer);
+  };
+
+  const release = () => {
+    stopHeartbeat();
+    if (released) return;
+    released = true;
+    const set = activeOwnLeaseOwners.get(sessionId);
+    if (set) {
+      set.delete(ownerId);
+      if (set.size === 0) activeOwnLeaseOwners.delete(sessionId);
+    }
+    removeOwnRecoveryLease(sessionId, ownerId);
+  };
+
+  return { stopHeartbeat, release };
 }
 
 function notifyRecoveryListeners() {
@@ -249,38 +305,44 @@ function notifyRecoveryListeners() {
   }
 }
 
-export function beginSessionRecovery(sessionId: string): void {
+function incrementLocalRecoveryCount(sessionId: string): number {
   const nextCount = (recoveringSessions.get(sessionId) ?? 0) + 1;
   recoveringSessions.set(sessionId, nextCount);
-  if (nextCount === 1) {
-    ensureUnloadCleanupRegistered();
-    recoveryLeaseWebLockHeld.set(sessionId, false);
-    writeRecoveryLease(sessionId, false);
-    const timer = setInterval(() => {
-      if ((recoveringSessions.get(sessionId) ?? 0) <= 0) return;
-      writeRecoveryLease(sessionId, Boolean(recoveryLeaseWebLockHeld.get(sessionId)));
-    }, RECOVERY_LEASE_HEARTBEAT_MS);
-    (timer as { unref?: () => void }).unref?.();
-    recoveryLeaseTimers.set(sessionId, timer);
-  }
   notifyRecoveryListeners();
+  return nextCount;
+}
+
+function decrementLocalRecoveryCount(sessionId: string): number {
+  const current = recoveringSessions.get(sessionId) ?? 0;
+  const nextCount = current <= 1 ? 0 : current - 1;
+  if (nextCount === 0) recoveringSessions.delete(sessionId);
+  else recoveringSessions.set(sessionId, nextCount);
+  notifyRecoveryListeners();
+  return nextCount;
+}
+
+export function beginSessionRecovery(sessionId: string): void {
+  const nextCount = incrementLocalRecoveryCount(sessionId);
+  if (nextCount === 1 && !standaloneLeaseReleases.has(sessionId)) {
+    const existing = readRecoveryLease(sessionId);
+    if (!existing || existing.owner === RECOVERY_TAB_OWNER) {
+      standaloneLeaseReleases.set(
+        sessionId,
+        startOwnedRecoveryLease(sessionId, RECOVERY_TAB_OWNER, false).release,
+      );
+    }
+  }
 }
 
 export function endSessionRecovery(sessionId: string): void {
-  const current = recoveringSessions.get(sessionId) ?? 0;
-  if (current <= 1) {
-    recoveringSessions.delete(sessionId);
-    recoveryLeaseWebLockHeld.delete(sessionId);
-    const timer = recoveryLeaseTimers.get(sessionId);
-    if (timer) {
-      clearInterval(timer);
-      recoveryLeaseTimers.delete(sessionId);
+  const nextCount = decrementLocalRecoveryCount(sessionId);
+  if (nextCount === 0) {
+    const release = standaloneLeaseReleases.get(sessionId);
+    if (release) {
+      standaloneLeaseReleases.delete(sessionId);
+      release();
     }
-    removeOwnRecoveryLease(sessionId);
-  } else {
-    recoveringSessions.set(sessionId, current - 1);
   }
-  notifyRecoveryListeners();
 }
 
 export function isSessionRecovering(
@@ -290,7 +352,7 @@ export function isSessionRecovering(
   if ((recoveringSessions.get(sessionId) ?? 0) > 0) return true;
   const lease = readRecoveryLease(sessionId);
   if (!lease) return false;
-  if (options?.respectWebLock && lease.hasWebLock && lease.owner !== RECOVERY_TAB_OWNER) {
+  if (options?.respectWebLock && lease.hasWebLock && !isOwnTabLeaseOwner(lease.owner)) {
     // Defer to Web Lock acquisition in withSessionTurnLock so a crashed tab
     // whose Web Lock was already released by the browser never blocks sends.
     return false;
@@ -305,20 +367,36 @@ export function subscribeSessionRecovery(listener: () => void): () => void {
   };
 }
 
-async function acquireRecoveryWebLock(
+/**
+ * Waits to become the sole exclusive Web Lock holder for `oddenova:agent-turn:${sessionId}`.
+ * - Never uses `ifAvailable: true` so a second recovering tab NEVER reads `/run-stream`
+ *   in parallel without holding the exclusive lock.
+ * - Invokes `onGranted()` synchronously inside the lock grant callback so the new
+ *   sole owner's `localStorage` lease is written immediately upon atomic handoff.
+ * - Respects `waitSignal` while queued; aborting before grant exits cleanly without
+ *   invoking `onGranted()` or touching the current holder's lease.
+ */
+async function acquireExclusiveRecoveryWebLock(
   sessionId: string,
+  waitSignal: AbortSignal | undefined,
+  onGranted: () => void,
   locks: Pick<LockManager, 'request'> | undefined = globalThis.navigator?.locks,
 ): Promise<{ held: boolean; release: () => Promise<void> }> {
   if (!locks?.request) return { held: false, release: async () => {} };
+  if (waitSignal?.aborted) return { held: false, release: async () => {} };
+
   let releaseLock: (() => void) | undefined;
   const holdPromise = new Promise<void>(resolve => { releaseLock = resolve; });
   let settled = false;
+  let granted = false;
+  let abortedBeforeGrant = false;
   let requestPromise: Promise<unknown> = Promise.resolve();
+
   return await new Promise<{ held: boolean; release: () => Promise<void> }>(resolve => {
-    let acquired = false;
     const finish = (held: boolean) => {
       if (settled) return;
       settled = true;
+      waitSignal?.removeEventListener('abort', onWaitAbort);
       resolve({
         held,
         release: async () => {
@@ -327,21 +405,61 @@ async function acquireRecoveryWebLock(
         },
       });
     };
+    const onWaitAbort = () => {
+      if (granted) return;
+      abortedBeforeGrant = true;
+      finish(false);
+    };
+    waitSignal?.addEventListener('abort', onWaitAbort, { once: true });
+
+    const options: LockOptions = waitSignal ? { signal: waitSignal } : {};
     requestPromise = Promise.resolve(
-      locks.request(sessionTurnLockName(sessionId), { ifAvailable: true }, async lock => {
-        if (!lock) {
-          finish(false);
+      locks.request(sessionTurnLockName(sessionId), options, async lock => {
+        if (!lock || abortedBeforeGrant) {
+          if (!abortedBeforeGrant) finish(false);
           return;
         }
-        acquired = true;
+        granted = true;
+        onGranted();
         finish(true);
         await holdPromise;
       }),
     );
     void requestPromise.catch(() => {
-      if (!acquired) finish(false);
+      if (!granted) finish(false);
     });
   });
+}
+
+async function waitForNonWebLockLeaseOwnership(
+  sessionId: string,
+  ownerId: string,
+  remainingMs: () => number,
+  waitSignal: AbortSignal | undefined,
+): Promise<{ stopHeartbeat: () => void; release: () => void } | null> {
+  while (true) {
+    if (waitSignal?.aborted || remainingMs() <= 0) return null;
+    const existing = readRecoveryLease(sessionId);
+    if (!existing || existing.owner === ownerId) {
+      return startOwnedRecoveryLease(sessionId, ownerId, false);
+    }
+    const waitMs = Math.min(250, Math.max(10, existing.expiresAt - Date.now()), remainingMs());
+    if (waitMs <= 0) return null;
+    const completed = await waitAbortable(waitMs, waitSignal);
+    if (!completed) return null;
+  }
+}
+
+function findMatchingStoredRecovery(ids: RunIds, ownerKey: string): StoredRunRecovery | null {
+  const stored = readRunRecovery(ids.sessionId, ownerKey);
+  if (
+    stored
+    && stored.ids.webTurnId === ids.webTurnId
+    && stored.ids.messageId === ids.messageId
+  ) {
+    return stored;
+  }
+  return null;
 }
 
 function hasMismatchedOptionalIds(frame: object, ids: RunIds): boolean {
@@ -460,7 +578,7 @@ export async function recoverCodexSessionRun(params: {
   maxWaitMs?: number;
   pollIntervalMs?: number;
   preferredToken?: string;
-  locks?: Pick<LockManager, 'request'>;
+  locks?: Pick<LockManager, 'request'> | null;
 }): Promise<SessionRecoveryResult> {
   const { ids, ownerKey, uiLanguage, signal, detachSignal, onProgress, preferredToken, locks } = params;
   const maxWaitMs = Math.max(1, Math.min(params.maxWaitMs ?? DISCONNECT_GRACE_MS, DISCONNECT_GRACE_MS));
@@ -471,13 +589,71 @@ export async function recoverCodexSessionRun(params: {
   const combinedSignals = [signal, detachSignal, recoveryBudget.signal].filter((s): s is AbortSignal => Boolean(s));
   const combinedSignal = combinedSignals.length > 1 ? AbortSignal.any(combinedSignals) : combinedSignals[0];
 
-  beginSessionRecovery(ids.sessionId);
+  const resolvedLocks = locks === undefined ? globalThis.navigator?.locks : locks;
+  const leaseOwnerId = nextRecoveryLeaseOwner();
+  const hadMatchingStoredBeforeLock = Boolean(findMatchingStoredRecovery(ids, ownerKey));
+
+  // Mark local recovery presence immediately (blocks same-tab sends while queued),
+  // but NEVER touch the shared localStorage lease or open /run-stream until we
+  // become the sole exclusive holder.
+  incrementLocalRecoveryCount(ids.sessionId);
+  let leaseHandle: { stopHeartbeat: () => void; release: () => void } = {
+    stopHeartbeat: () => {},
+    release: () => {},
+  };
   let releaseWebLock: () => Promise<void> = async () => {};
   try {
-    const lockHandle = await acquireRecoveryWebLock(ids.sessionId, locks);
-    releaseWebLock = lockHandle.release;
-    if (lockHandle.held) {
-      setRecoveryLeaseWebLockHeld(ids.sessionId, true);
+    if (signal?.aborted) {
+      clearRunRecovery(ids.sessionId, ids.webTurnId);
+      const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
+      return { status: 'stopped', ...cancelResult };
+    }
+    if (detachSignal?.aborted) {
+      return { status: 'detached' };
+    }
+
+    if (resolvedLocks && typeof resolvedLocks.request === 'function') {
+      const lockHandle = await acquireExclusiveRecoveryWebLock(
+        ids.sessionId,
+        combinedSignal,
+        () => {
+          // Synchronously claim lease ownership the instant the exclusive Web Lock
+          // is granted, closing any handoff race before a concurrent tab can send.
+          leaseHandle = startOwnedRecoveryLease(ids.sessionId, leaseOwnerId, true);
+        },
+        resolvedLocks,
+      );
+      releaseWebLock = lockHandle.release;
+      if (!lockHandle.held) {
+        if (signal?.aborted) {
+          clearRunRecovery(ids.sessionId, ids.webTurnId);
+          const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
+          return { status: 'stopped', ...cancelResult };
+        }
+        if (detachSignal?.aborted) {
+          return { status: 'detached' };
+        }
+        return { status: 'unconfirmed' };
+      }
+    } else {
+      const acquiredLeaseHandle = await waitForNonWebLockLeaseOwnership(
+        ids.sessionId,
+        leaseOwnerId,
+        remainingMs,
+        combinedSignal,
+      );
+      if (!acquiredLeaseHandle) {
+        if (signal?.aborted) {
+          clearRunRecovery(ids.sessionId, ids.webTurnId);
+          const cancelResult = await sendExplicitCancel(ids, uiLanguage, preferredToken);
+          return { status: 'stopped', ...cancelResult };
+        }
+        if (detachSignal?.aborted) {
+          return { status: 'detached' };
+        }
+        return { status: 'unconfirmed' };
+      }
+      leaseHandle = acquiredLeaseHandle;
     }
 
     if (signal?.aborted) {
@@ -489,12 +665,13 @@ export async function recoverCodexSessionRun(params: {
       return { status: 'detached' };
     }
 
-    const stored = readRunRecovery(ids.sessionId, ownerKey);
-    const matchingStored = stored
-      && stored.ids.webTurnId === ids.webTurnId
-      && stored.ids.messageId === ids.messageId
-      ? stored
-      : null;
+    // Re-read the latest persisted recovery record AFTER acquiring sole ownership.
+    // If a prior holder already completed this turn and cleared the record while
+    // we were queued, exit cleanly without opening a duplicate stream.
+    const matchingStored = findMatchingStoredRecovery(ids, ownerKey);
+    if (hadMatchingStoredBeforeLock && !matchingStored) {
+      return { status: 'detached' };
+    }
 
     // 1) If we have a valid owner-scoped resumeToken and server declared resume support,
     // attempt live resume(seq) first.
@@ -671,7 +848,12 @@ export async function recoverCodexSessionRun(params: {
     }
   } finally {
     recoveryBudget.clear();
+    // Stop our heartbeat first, release the Web Lock so any queued successor tab
+    // atomically takes the lock and overwrites the lease with its own ownerId,
+    // and THEN remove our lease ONLY if we still own it (zero-gap handoff).
+    leaseHandle.stopHeartbeat();
     await releaseWebLock();
-    endSessionRecovery(ids.sessionId);
+    leaseHandle.release();
+    decrementLocalRecoveryCount(ids.sessionId);
   }
 }
