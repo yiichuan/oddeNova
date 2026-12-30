@@ -9,6 +9,7 @@ import {
   reconcileDelivered,
   reduceCreation,
   shouldAutoInviteCreation,
+  shouldGrantGuestOnboardingEligibility,
   writeCreationProgress,
   type CreationEvent,
   type CreationProgress,
@@ -160,5 +161,37 @@ describe('first-creation state', () => {
 
     storage.setItem(creationProgressKey('user:b'), JSON.stringify({ ...started(), guideVersion: 2 }));
     expect(readCreationProgress('user:b', fallback, storage)).toBe(fallback);
+  });
+
+  it('grants guest onboarding eligibility only on a first top-level non-share visit', () => {
+    expect(shouldGrantGuestOnboardingEligibility({
+      isTopWindow: true,
+      hasSeenWelcome: false,
+      pathname: '/',
+    })).toBe(true);
+
+    expect(shouldGrantGuestOnboardingEligibility({
+      isTopWindow: true,
+      hasSeenWelcome: true,
+      pathname: '/',
+    })).toBe(false);
+
+    expect(shouldGrantGuestOnboardingEligibility({
+      isTopWindow: false,
+      hasSeenWelcome: false,
+      pathname: '/',
+    })).toBe(false);
+
+    expect(shouldGrantGuestOnboardingEligibility({
+      isTopWindow: true,
+      hasSeenWelcome: false,
+      pathname: '/s/share123',
+    })).toBe(false);
+
+    expect(shouldGrantGuestOnboardingEligibility({
+      isTopWindow: true,
+      hasSeenWelcome: false,
+      pathname: '/explore',
+    })).toBe(true);
   });
 });

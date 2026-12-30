@@ -56,7 +56,6 @@ import ConversationView from './components/conversation/ConversationView';
 import ChatInput, { type PendingDrafts } from './components/conversation/ChatInput';
 import { ExportPopover, ShareButton } from './components/studio/TopActionBar';
 import { useExportPopoverController } from './hooks/useExportPopoverController';
-import WelcomeModal from './components/overlays/WelcomeModal';
 import OddeNovaImportNotice from './components/overlays/OddeNovaImportNotice';
 import OddeNovaBridgeNotice from './components/overlays/OddeNovaBridgeNotice';
 import { type FavoriteActionKind } from './components/overlays/FavoriteActionDialog';
@@ -65,7 +64,7 @@ import MobileNavDrawer from './components/nav/MobileNavDrawer';
 import { isNewSessionTitle, t } from './lib/i18n';
 import { useLanguage } from './hooks/useLanguage';
 import { getEngineUnavailableMessage } from './lib/engine-status';
-import { hasSeenWelcome, markWelcomeSeen, shouldAutoOpenWelcomeModal } from './lib/welcome-modal';
+import { hasSeenWelcome, markWelcomeSeen } from './lib/welcome-modal';
 import type { AgentEntryPoint } from './lib/analytics';
 import type { ChatEntryPoint } from './hooks/useChat';
 import { useAccountActivity } from './hooks/useAccountActivity';
@@ -86,7 +85,11 @@ import FirstCreationTour, { type TourTarget } from './onboarding/FirstCreationTo
 import MobileFirstCreationTour from './onboarding/MobileFirstCreationTour';
 import OnboardingExitHint from './onboarding/OnboardingExitHint';
 import { visibleRectOf } from './onboarding/tour-geometry';
-import { isOnboardingEligible, markOnboardingEligible } from './onboarding/first-creation-state';
+import {
+  isOnboardingEligible,
+  markOnboardingEligible,
+  shouldGrantGuestOnboardingEligibility,
+} from './onboarding/first-creation-state';
 import { ODDENOVA_BRIDGE_BOOTSTRAP_KEY } from './lib/oddenova-bridge';
 import { ODDENOVA_IMPORT_HASH_PREFIX } from './lib/oddenova-import';
 import { featuredSessionDraft } from './lib/featured-session';
@@ -499,10 +502,8 @@ export default function App() {
      lost by not going through CodePanel's volume-aware wrapper. */
   const mobileExport = useExportPopoverController(strudel.exportAudio, strudel.resetExportState);
 
-  // Read once, before the auth session has had a chance to resolve: this is the
-  // very first paint of a first visit, and the flag is what decides it. Waiting
-  // for `auth.loading` would let the studio show through first and then have the
-  // window drop on top of it.
+  // Read once on mount so first-time top-level non-share visitors receive
+  // guest onboarding eligibility without auto-opening any login modal.
   const [isTopWindow] = useState(() => {
     try {
       return window.self === window.top;
@@ -511,16 +512,14 @@ export default function App() {
       return false;
     }
   });
-  const [welcomeAutoOpened] = useState(() =>
-    shouldAutoOpenWelcomeModal({
+  const [firstVisitOnboardingEligible] = useState(() =>
+    shouldGrantGuestOnboardingEligibility({
       isTopWindow,
       hasSeenWelcome: hasSeenWelcome(),
       pathname: window.location.pathname,
     }));
-  const [welcomeOpen, setWelcomeOpen] = useState(welcomeAutoOpened);
-  const welcomeVisible = welcomeOpen && !auth.oauthErrorKey && !auth.user;
   // Only guests use browser eligibility. Signed-in users have account progress.
-  const [guestOnboardingEligible] = useState(() => welcomeAutoOpened || isOnboardingEligible());
+  const [guestOnboardingEligible] = useState(() => firstVisitOnboardingEligible || isOnboardingEligible());
   // Arriving to do something else — open a shared piece, take in an import or
   // a bridge pairing — is not the moment for a practice. Read off the URL
   // before anything consumes it.
@@ -535,16 +534,13 @@ export default function App() {
   });
   const [importErrorDismissed, setImportErrorDismissed] = useState(false);
 
-  const closeWelcomeModal = useCallback(() => setWelcomeOpen(false), []);
-
-  // Seen means shown, not dismissed. Continuing with Google hands the page over
-  // to the provider and returns through a reload, so a flag written on the way
-  // out is a flag that never gets written.
+  // Mark the browser's first visit immediately so refreshing before finishing
+  // onboarding keeps guest eligibility without re-running first-visit detection.
   useEffect(() => {
-    if (!welcomeOpen) return;
+    if (!firstVisitOnboardingEligible) return;
     markWelcomeSeen();
     markOnboardingEligible();
-  }, [welcomeOpen]);
+  }, [firstVisitOnboardingEligible]);
 
   // Each settings entry carries the value it is currently set to, so the column
   // still answers "what am I on?" without opening the section.
@@ -890,12 +886,6 @@ export default function App() {
 
   const accountOverlays = (
     <>
-      {/* The first-entry window stands down for anyone the session already
-          knows, and for a failed Google return — that one has its own window to
-          report itself in. */}
-      {welcomeVisible && (
-        <WelcomeModal configured={auth.configured} onClose={closeWelcomeModal} />
-      )}
       {(accountOpen || auth.oauthErrorKey) && (
         <FeatureLoadBoundary fallback={null}>
           <LazyAccountModal
@@ -2235,7 +2225,6 @@ export default function App() {
   // Anything else that needs the screen — a sign-in, the guest import, a
   // settings dialog — takes it; the tour steps back and returns after.
   const guideStudioActive = primaryNavItem === 'home'
-    && !welcomeVisible
     && !auth.oauthErrorKey
     && !accountOpen
     && !guestImportSessions
@@ -2658,7 +2647,7 @@ export default function App() {
      scrim — which as a `fixed inset-0` backdrop can only ever reach the
      document — is mixed in by hand so the phone's own notch and toolbar strips
      go dark with the rest of the page instead of staying lit. */
-  const browserChromeOverlay = guestImportSessions || welcomeVisible || accountOpen || auth.oauthErrorKey
+  const browserChromeOverlay = guestImportSessions || accountOpen || auth.oauthErrorKey
     ? 'auth'
     : codeSheetOpen || favoritesCodeOpen
       ? 'code'

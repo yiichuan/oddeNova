@@ -264,11 +264,32 @@ export function writeCreationProgress(ownerKey: string, progress: CreationProgre
   }
 }
 
+export interface GuestFirstVisitEligibilityInput {
+  isTopWindow: boolean;
+  hasSeenWelcome: boolean;
+  pathname: string;
+}
+
 /**
- * Set on the very first visit a browser makes after the guide shipped — the
- * same first paint that opens the welcome window. Browsers that were already
- * using the app before that never get it, so returning guests reach the guide
- * from the menu. Signed-in users use account progress instead.
+ * True on a browser's first top-level non-share visit. Browsers that already
+ * used the app before the guide shipped carry `oddenova_welcome_seen` without
+ * `ONBOARDING_ELIGIBLE_KEY`, so returning pre-guide guests stay ineligible for
+ * auto-invitation and reach the guide from the menu instead.
+ */
+export function shouldGrantGuestOnboardingEligibility({
+  isTopWindow,
+  hasSeenWelcome,
+  pathname,
+}: GuestFirstVisitEligibilityInput): boolean {
+  if (!isTopWindow || /^\/s\/[^/]+$/.test(pathname)) return false;
+  return !hasSeenWelcome;
+}
+
+/**
+ * Set on a browser's first top-level non-share visit after the guide shipped.
+ * Browsers that were already using the app before that never get it, so
+ * returning guests reach the guide from the menu. Signed-in users use account
+ * progress instead.
  */
 export const ONBOARDING_ELIGIBLE_KEY = 'oddenova_onboarding_eligible';
 
