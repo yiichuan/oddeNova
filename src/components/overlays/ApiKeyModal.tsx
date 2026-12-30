@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { type ProviderType, PROVIDER_PRESETS, getSelectedModel } from '../../services/llm-config';
-import qrCode from '../../assets/oddeNova音乐制作社区二维码.png';
+import { useLanguage } from '../../hooks/useLanguage';
 import { t, zh } from '../../lib/i18n';
-import { getCommunityInviteText, isApiKeyRequiredForProvider } from './apiKeyModalUtils';
+import CommunityInviteCard from './CommunityInviteCard';
+import { isApiKeyRequiredForProvider } from './apiKeyModalUtils';
 
 interface ApiKeyModalProps {
   onClose: () => void;
@@ -17,6 +18,7 @@ function getProviderKey(p: ProviderType): string {
 }
 
 export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiKeyModalProps) {
+  useLanguage();
   const providerOrder: ProviderType[] = zh
     ? ['official', 'deepseek', 'glm', 'kimi', 'anthropic', 'openai']
     : ['official', 'anthropic', 'openai', 'deepseek', 'glm', 'kimi'];
@@ -33,7 +35,6 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
     providerOrder.includes(savedProvider) ? savedProvider : 'official'
   ));
   const apiKeyRequired = isApiKeyRequiredForProvider(provider);
-  const communityInvite = getCommunityInviteText();
 
   const handleProviderChange = (p: ProviderType) => {
     if (apiKey.trim()) {
@@ -157,13 +158,8 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
           )}
         </div>
 
-        {/* QR code banner */}
-        <div className="flex items-center gap-3 mt-5 pt-5 border-t border-border">
-          <img src={qrCode} alt={communityInvite.alt} className="qr-plate w-16 h-16 rounded-lg p-1 shrink-0 object-contain" />
-          <div>
-            <p className="text-sm font-medium text-text-secondary">{communityInvite.title}</p>
-          </div>
-        </div>
+        {/* Community invite banner */}
+        <CommunityInviteCard variant="inline" />
 
         <div className="flex gap-3 mt-5">
           {!required && (
