@@ -5,8 +5,11 @@ export function isApiKeyRequiredForProvider(p: ProviderType): boolean {
   return p !== 'official';
 }
 
-export function getCommunityInviteText(): { alt: string; title: string } {
-  return zh
+export function getCommunityInviteText(language?: string): { alt: string; title: string } {
+  const isChinese = language !== undefined
+    ? language.toLowerCase().startsWith('zh')
+    : zh;
+  return isChinese
     ? { alt: '欢迎加入 oddeNova 音乐制作社群', title: '欢迎加入我们的音乐制作社群' }
-    : { alt: 'Join the oddeNova music community', title: 'Join our music creation community' };
+    : { alt: 'Join us on Discord QR code', title: 'Join us on Discord' };
 }
