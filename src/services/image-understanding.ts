@@ -1,5 +1,5 @@
 import { userContent, type ImageAttachment } from '../lib/image-attachments';
-import { isZh } from '../lib/i18n';
+import { t } from '../lib/i18n';
 import { getAccessToken } from './auth-service';
 
 const observations = new WeakMap<ImageAttachment, { key: string; text: string }>();
@@ -32,14 +32,14 @@ export async function describeImages(
   if (!content.some(block => block.type === 'image_url')) return { missing };
 
   const accessToken = await getAccessToken();
-  if (!accessToken) throw new Error(isZh() ? '请登录后使用图片' : 'Sign in to use images');
+  if (!accessToken) throw new Error(t('imageUnderstandingSignInRequired'));
   signal?.throwIfAborted();
 
   const key = JSON.stringify([focus, images.map(image => [image.id, image.path, image.publicUrl]), missing]);
   const cached = observations.get(firstImage);
   if (cached?.key === key) return { observation: cached.text, missing };
 
-  const errorMessage = isZh() ? '图片识别失败，请重试。' : 'Image analysis failed. Please try again.';
+  const errorMessage = t('imageUnderstandingFailed');
   let status: number;
   let result: {
     code?: unknown;
@@ -61,16 +61,16 @@ export async function describeImages(
   }
   if (status < 200 || status >= 300) {
     if (result?.code === 'VISION_AUTH_UNAVAILABLE') {
-      throw new Error(isZh() ? '暂时无法验证登录状态，请稍后重试。' : 'Sign-in verification is unavailable. Please try again.');
+      throw new Error(t('imageUnderstandingAuthUnavailable'));
     }
     if (status === 401 && result?.error === 'Unauthorized') {
-      throw new Error(isZh() ? '登录已失效，请重新登录后重试。' : 'Sign in again to analyze your image.');
+      throw new Error(t('imageUnderstandingSessionExpired'));
     }
     if (result?.code === 'VISION_LIMIT_REACHED') {
-      throw new Error(isZh() ? '今日图片分析额度已用完。' : 'Your daily image analysis limit has been reached.');
+      throw new Error(t('imageUnderstandingLimitReached'));
     }
     if (result?.code === 'VISION_UPSTREAM_UNAVAILABLE') {
-      throw new Error(isZh() ? '图片分析服务暂不可用，请稍后重试。' : 'Image analysis is temporarily unavailable. Please try again.');
+      throw new Error(t('imageUnderstandingUnavailable'));
     }
     throw new Error(errorMessage);
   }

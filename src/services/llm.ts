@@ -61,7 +61,7 @@ import {
 } from '../demo/demo-config';
 import { createDemoLLMCaller, createDemoMoodLLMCaller } from '../demo/demo-llm';
 import { getActivePersonaSync } from '../lib/persona-storage';
-import { isDefaultHummingInstruction, isZh } from '../lib/i18n';
+import { isDefaultHummingInstruction, isZh, t } from '../lib/i18n';
 import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
@@ -824,7 +824,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
-        ? (locale === 'zh' ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
+        ? t('auditionNoSuggestions', locale)
         : answer);
       if (onProgress) {
         onProgress({ kind: 'router_reply_complete', text: reply });
@@ -1202,9 +1202,7 @@ export async function runConversationTurn(request: ConversationRequest): Promise
     const candidate = resolvedCandidateId ? await findCandidateSound(resolvedCandidateId).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if (candidateId && !candidate) {
-      return { kind: 'reply', route: 'reply', text: locale === 'zh'
-        ? '这个候选音色暂时无法确认。你想用刚才提到的哪一个音色？'
-        : 'I couldn’t verify that sound. Which of the earlier sounds did you want to use?' };
+      return { kind: 'reply', route: 'reply', text: t('auditionCandidateUnavailable', locale) };
     }
     let plannedSampleSearch = false;
     let repairingCode = false;

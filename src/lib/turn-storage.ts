@@ -6,7 +6,7 @@ import { imageOwner } from './image-owner';
 import { hummingTakes, projectHummingAttachment } from './humming-transfer';
 import { isImageAttachments } from './image-types';
 import { isTranscribedHumming } from '../types/humming';
-import { t } from './i18n';
+import { TurnSubmissionError } from './errors';
 
 export interface Submission {
   /** Capture the fallback before any lock, upload, or recording preparation. */
@@ -46,23 +46,23 @@ export async function acceptTurn({ ownerKey, base, next, draft, retry, mode, req
   const check = () => {
     login.signal.throwIfAborted();
     signal.throwIfAborted();
-    if (!current()) throw new Error(t('agentTurnChangedInAnotherTab'));
+    if (!current()) throw new TurnSubmissionError('changed_in_another_tab');
   };
   check();
   const user = next.messages.at(-1);
   if (base.id !== next.id || !next.localTurnId || !user || user.role !== 'user'
-    || user.id !== next.pendingAgentMessageId) throw new Error('invalid_turn');
+    || user.id !== next.pendingAgentMessageId) throw new TurnSubmissionError('invalid_turn');
   const uid = mode === 'workflow' ? login.uid : ownerKey.startsWith('user:') ? ownerKey.slice(5) : null;
-  if (login.uid !== undefined && uid !== login.uid) throw new Error(t('agentTurnChangedInAnotherTab'));
+  if (login.uid !== undefined && uid !== login.uid) throw new TurnSubmissionError('changed_in_another_tab');
   if (user.images?.length && (!uid || !isImageAttachments(user.images) || user.images.some(image => !image.path.startsWith(uid + '/')))) {
-    throw new Error(t('chatImageOwnerChanged'));
+    throw new TurnSubmissionError('image_owner_changed');
   }
   const takes = hummingTakes(projectHummingAttachment(user.humming) ?? undefined);
-  if (user.humming && (!takes.length || (!retry && !draft))) throw new Error('invalid_attachment');
+  if (user.humming && (!takes.length || (!retry && !draft))) throw new TurnSubmissionError('invalid_attachment');
   const requiredAudio = retry ? takes.filter(take => !isTranscribedHumming(take)) : takes;
   if (mode !== 'persistent' && !requiredAudio.length) return;
   const db = getStorageDb();
-  if (!db || mode === 'memory') throw new Error(t('chatStorageUnavailable'));
+  if (!db || mode === 'memory') throw new TurnSubmissionError('storage_unavailable');
   const tx = db.transaction(requiredAudio.length
     ? [SESSION_STORE_NAME, HUMMING_DRAFT_STORE_NAME, HUMMING_ASSET_STORE_NAME]
     : [SESSION_STORE_NAME], 'readwrite');
@@ -74,19 +74,19 @@ export async function acceptTurn({ ownerKey, base, next, draft, retry, mode, req
     const sessions = tx.objectStore(SESSION_STORE_NAME);
     if (mode === 'persistent') {
       const stored = await sessions.get(key) as Session | undefined;
-      if (stored ? !sameTurnBase(stored, base) : requireExisting) throw new Error(t('agentTurnChangedInAnotherTab'));
+      if (stored ? !sameTurnBase(stored, base) : requireExisting) throw new TurnSubmissionError('changed_in_another_tab');
     }
     if (requiredAudio.length) {
       const assets = tx.objectStore(HUMMING_ASSET_STORE_NAME);
       const present = await Promise.all(requiredAudio.map(take => assets.get([ownerKey, take.id])));
-      if (present.some(asset => !asset?.blob || asset.blob.size === 0)) throw new Error('recording_unavailable');
+      if (present.some(asset => !asset?.blob || asset.blob.size === 0)) throw new TurnSubmissionError('recording_unavailable');
       if (draft && !retry) {
         const drafts = tx.objectStore(HUMMING_DRAFT_STORE_NAME);
         const row = await drafts.get(key) as StoredHummingDraft | undefined;
         checkDraftVersion(row, draft);
         const refs = referencesFor(row);
         if (refs.length !== takes.length || refs.some((ref, i) =>
-          ref.id !== takes[i].id || ref.durationSeconds !== takes[i].recordingDurationSeconds)) throw new Error('draft_changed');
+          ref.id !== takes[i].id || ref.durationSeconds !== takes[i].recordingDurationSeconds)) throw new TurnSubmissionError('draft_changed');
         await drafts.put(emptyDraft(ownerKey, next.id, draft.next));
       }
     }

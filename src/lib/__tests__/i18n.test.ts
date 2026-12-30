@@ -41,12 +41,52 @@ describe('i18n', () => {
     expect(ui.zh).toBe(false);
   });
 
-  it('shows the network retry message in Chinese', async () => {
+  it('shows the unified fallback failure message in Chinese and English', async () => {
     vi.stubGlobal('navigator', { language: 'zh-CN' });
     vi.resetModules();
 
     const { t } = await import('../i18n');
 
-    expect(t('agentResponseFailed')).toBe('网络发生错误，请重试');
+    expect(t('agentResponseFailed', 'zh')).toBe('请求未能完成，请稍后重试。');
+    expect(t('agentResponseFailed', 'en')).toBe('Something went wrong. Please try again.');
+  });
+
+  it('keeps cycle wording in export cycle copy and strips internal jargon from user-facing copy', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const source = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/i18n.ts'), 'utf8');
+    const {
+      t,
+      FAVORITES_EMPTY_ZH,
+      THEME_SONG_INTRO_ZH,
+      FEATURED_OPENED_INTRO_ZH,
+      ONBOARDING_PRACTICE_INTRO_ZH,
+    } = await import('../i18n');
+
+    expect(t('startCycle', 'zh')).toContain('cycle');
+    expect(t('endCycle', 'zh')).toContain('cycle');
+    expect(t('cycleError', 'zh')).toContain('cycle');
+    expect(t('startCycle', 'en').toLowerCase()).toContain('cycle');
+    expect(t('endCycle', 'en').toLowerCase()).toContain('cycle');
+    expect(t('cycleError', 'en').toLowerCase()).toContain('cycle');
+
+    expect(FAVORITES_EMPTY_ZH).toBeTruthy();
+    expect(THEME_SONG_INTRO_ZH).toBeTruthy();
+    expect(FEATURED_OPENED_INTRO_ZH).toBeTruthy();
+    expect(ONBOARDING_PRACTICE_INTRO_ZH).toBeTruthy();
+
+    const dictMatch = source.match(/const S: Record<string, readonly \[string, string\]> = \{([\s\S]*?)\n\};/);
+    expect(dictMatch).not.toBeNull();
+    const keys = [...dictMatch![1].matchAll(/^\s*([a-zA-Z0-9_]+)\s*:/gm)].map(m => m[1]);
+    expect(keys.length).toBeGreaterThan(50);
+
+    const forbidden = /千问|\bqwen\b|supabase|oddenova-strudel|桥接\s*helper|previousBindingId|\boutbox\b|\bcheckpoint\b|\bpaperang\b|对话\s*Agent|chat\s*agent|\bagent\b|\bMiB\b/i;
+    for (const key of keys) {
+      if (key.startsWith('agentTrace')) continue;
+      for (const lang of ['zh', 'en'] as const) {
+        const value = t(key, lang);
+        expect(value, `key "${key}" (${lang}) leaked internal jargon: ${value}`).not.toMatch(forbidden);
+      }
+    }
   });
 });

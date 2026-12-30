@@ -1,6 +1,12 @@
 import type { Submission } from '../../lib/turn-storage';
+import { mapTurnSubmissionErrorKey } from '../../lib/errors';
 import { imageOwner } from '../../lib/image-owner';
-import { uploadImage, SIGN_IN_REQUIRED_MESSAGE, type ImageAttachment } from '../../lib/image-attachments';
+import {
+  isImageAttachmentError,
+  mapImageAttachmentErrorKey,
+  uploadImage,
+  type ImageAttachment,
+} from '../../lib/image-attachments';
 import MessageImages from './MessageImages';
 import { rememberUploadedImagePreview } from '../../lib/image-preview-memory';
 import { MAX_MESSAGE_IMAGES } from '../../lib/image-types';
@@ -304,7 +310,10 @@ export default function ChatInput({
   const addImages = async (files: File[]) => {
     if (login.aborted || sendBusy || sendingImages || humming?.isSubmitting || isLoading || presetLock || isVideoMode || !files.length) return;
     if (!signedIn) { setImageError(''); setImageNeedsSignIn(true); return; }
-    if (files.length + imageCountRef.current > MAX_MESSAGE_IMAGES) { setImageError(`每条消息最多 ${MAX_MESSAGE_IMAGES} 张图片`); return; }
+    if (files.length + imageCountRef.current > MAX_MESSAGE_IMAGES) {
+      setImageError(t('chatImageLimit').replace('{max}', String(MAX_MESSAGE_IMAGES)));
+      return;
+    }
     setImageError('');
     setImageNeedsSignIn(false);
     pendingDrafts?.delete(recordingScope);
@@ -331,9 +340,10 @@ export default function ChatInput({
         } catch (error) {
           if (queue.disposed) return;
           imageCountRef.current -= 1;
-          if (error instanceof Error && error.message === SIGN_IN_REQUIRED_MESSAGE) { setImageNeedsSignIn(true); return; }
-          const reason = error instanceof Error ? error.message : '图片上传失败';
-          setImageError(previous => [previous, `${item.file.name}: ${reason}`].filter(Boolean).join('；'));
+          if (isImageAttachmentError(error, 'sign_in_required')) { setImageNeedsSignIn(true); return; }
+          const reason = t(mapImageAttachmentErrorKey(error));
+          const sep = zh ? '；' : '; ';
+          setImageError(previous => [previous, `${item.file.name}: ${reason}`].filter(Boolean).join(sep));
         } finally {
           if (!queue.disposed) setPendingImages(previous => previous.filter(image => image.id !== item.id));
         }
@@ -725,7 +735,7 @@ export default function ChatInput({
         }
       } catch (error) {
         if (received || signal.aborted || generation !== prefillGeneration.current) return;
-        setSendError(error instanceof Error ? error.message : t('chatStorageUnavailable'));
+        setSendError(t(mapTurnSubmissionErrorKey(error, 'chatStorageUnavailable')));
       } finally {
         finishSend();
       }
@@ -924,13 +934,16 @@ export default function ChatInput({
                 )}
               </div>
             </div>
-            {imageNeedsSignIn && (
-              <p role="alert" className="px-4 pb-2 text-xs leading-relaxed text-error">
-                请{' '}{onRequestSignIn ? (
-                  <button type="button" onClick={onRequestSignIn} className="cursor-pointer text-[14px] font-bold underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-accent">登录</button>
-                ) : <span className="text-[14px] font-bold underline underline-offset-2">登录</span>}{' '}后添加图片
-              </p>
-            )}
+            {imageNeedsSignIn && (() => {
+              const [beforeSignIn, afterSignIn = ''] = t('chatImageSignInPrompt').split('{signIn}');
+              return (
+                <p role="alert" className="px-4 pb-2 text-xs leading-relaxed text-error">
+                  {beforeSignIn}{onRequestSignIn ? (
+                    <button type="button" onClick={onRequestSignIn} className="cursor-pointer text-[14px] font-bold underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-accent">{t('signIn')}</button>
+                  ) : <span className="text-[14px] font-bold underline underline-offset-2">{t('signIn')}</span>}{afterSignIn}
+                </p>
+              );
+            })()}
             {imageError && <p role="alert" className="px-4 pb-2 text-xs leading-relaxed text-error">{imageError}</p>}
           </>
         )}
