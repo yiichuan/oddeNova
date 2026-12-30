@@ -19,12 +19,22 @@ export type Entry = {
   baseRevisionId: string | null;
   revisionId: string | null;
 };
+export type PersistedRunRecord = {
+  webTurnId: string;
+  messageId: string;
+  fingerprint: string;
+  confirmation?: string;
+  state: import('../../shared/codex-run').RunState;
+  updatedAt: number;
+};
+
 export type Ledger = {
   agent?: CodexAgentConfig;
   threadId?: string;
   /** Earlier snapshots have no corresponding turns in this Codex thread. */
   threadStart?: number;
   entries: Entry[];
+  runs?: PersistedRunRecord[];
   pending?: { before: string; turnId?: string; keep: number };
 };
 

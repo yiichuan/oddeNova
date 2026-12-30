@@ -1,12 +1,26 @@
 import { codexSessionId } from '../../shared/codex-files';
 import { bindReadDeadline } from '../../shared/codex-decision';
 import {
+  CODEX_CLAIM_TIMEOUT_MS,
+  CODEX_RESUME_HEADER,
   CODEX_RUN_TOTAL_BUDGET_MS,
+  DISCONNECT_GRACE_MS,
+  HEADER_TIMEOUT_MS,
   RUN_STATUS_PROBE_TIMEOUT_MS,
   awaitWithSignal,
   createTimeoutSignal,
+  parseResumeCapabilityHeader,
 } from '../../shared/codex-stream';
-import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunState } from '../../shared/codex-run';
+import type {
+  RunControl,
+  RunEvent,
+  RunFrame,
+  RunIds,
+  RunInput,
+  RunReceipt,
+  RunState,
+  RunStreamControlFrame,
+} from '../../shared/codex-run';
 import type { ConversationRequest, ConversationResult } from './conversation';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { resolvePersonaBlock } from '../prompts/build-system-prompt';
@@ -27,7 +41,15 @@ import {
   type ReadEventsOptions,
 } from './codex-client';
 import { ClientStreamTracker } from './codex-stream-telemetry';
+import {
+  clearRunRecovery,
+  recoverCodexSessionRun,
+  saveRunRecovery,
+  updateRunRecoverySeq,
+} from './codex-run-recovery';
 import type { CodexResearch } from './codex-research';
+
+export { recoverCodexSessionRun };
 
 export type ServiceRun = {
   routed: ConversationResult;
@@ -57,30 +79,220 @@ export async function queryCodexRun(
   }
 }
 
-// The gateway limits each HTTP stream. Connect its successor while the old
-// one is still live, drain the old frames in order, and keep the same seq.
+class ResumeStreamTrigger extends Error {
+  readonly keepStreamOpen = true;
+  constructor() {
+    super('resume_stream');
+    this.name = 'ResumeStreamTrigger';
+  }
+}
+
+function waitReconnectDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isResumableStreamFailure(error: unknown): boolean {
+  if (error instanceof ResumeStreamTrigger) return true;
+  if (error instanceof CodexStreamError) {
+    return error.streamKind === 'read_error'
+      || error.streamKind === 'empty_stream'
+      || error.streamKind === 'progress_only_eof'
+      || error.streamKind === 'truncated_line'
+      || error.streamKind === 'read_idle_timeout';
+  }
+  if (error instanceof TypeError) return true;
+  return false;
+}
+
+interface RunFramesControl {
+  resumeSupported: boolean;
+  getLastSeq: () => number;
+  onResumeInit: (resumeToken: string | undefined, generation: number) => void;
+  onReplayGap: (state?: RunState) => void;
+  onResumeCancelled: () => void;
+  shouldStopFollow: () => boolean;
+  canResume: () => boolean;
+  remainingTotalBudgetMs: () => number;
+  getPreferredToken: () => string | undefined;
+  onToken: (token: string) => void;
+  userSignal: AbortSignal;
+  lifetimeSignal: AbortSignal;
+  uiLanguage?: string;
+  trace?: ConversationRequest['trace'];
+}
+
+// Unified stream reader supporting:
+// - P2 planned handoff (210s) without waiting for old stream EOF
+// - P2 unexpected disconnect reconnect via resume(afterSeq) within 60s grace
+// - Strict seq deduplication and out-of-order discard
+// - Graceful P1 fallback for legacy snapshots without X-Codex-Resume: 1
 async function* runFrames(
   first: Response,
   ids: RunIds,
-  signal: AbortSignal,
+  fetchSignal: AbortSignal,
   readOptions: ReadEventsOptions,
-  shouldStopFollow: () => boolean,
+  control: RunFramesControl,
 ) {
+  let resumeToken: string | undefined;
   let response: Response | undefined = first;
+
+  const reconnect = async (ticket?: string): Promise<Response | undefined> => {
+    if (!control.resumeSupported || !resumeToken || !control.canResume()) return undefined;
+    const disconnectStartedAt = performance.now();
+    let delayMs = 200;
+    let firstAttempt = true;
+    while (control.canResume()) {
+      const graceLeft = DISCONNECT_GRACE_MS - (performance.now() - disconnectStartedAt);
+      const budgetLeft = control.remainingTotalBudgetMs();
+      const remaining = Math.min(graceLeft, budgetLeft);
+      if (remaining <= 0) return undefined;
+      if (!firstAttempt) {
+        const waited = await waitReconnectDelay(Math.min(delayMs, remaining), control.lifetimeSignal);
+        if (!waited || !control.canResume()) return undefined;
+        delayMs = Math.min(4_000, delayMs * 2);
+      }
+      firstAttempt = false;
+      const attemptRemaining = Math.min(
+        DISCONNECT_GRACE_MS - (performance.now() - disconnectStartedAt),
+        control.remainingTotalBudgetMs(),
+      );
+      if (attemptRemaining <= 0) return undefined;
+      const attemptBudget = createTimeoutSignal(Math.min(HEADER_TIMEOUT_MS, attemptRemaining));
+      try {
+        const attemptSignal = AbortSignal.any([fetchSignal, control.lifetimeSignal, attemptBudget.signal]);
+        const nextRes = await post(
+          'run-stream',
+          {
+            ...ids,
+            resumeToken,
+            ...(ticket ? { ticket } : {}),
+            afterSeq: control.getLastSeq(),
+          },
+          attemptSignal,
+          control.trace,
+          {
+            traceId: readOptions.traceId,
+            uiLanguage: control.uiLanguage,
+            userSignal: control.userSignal,
+            headerTimeoutMs: Math.min(HEADER_TIMEOUT_MS, attemptRemaining),
+            preferredToken: control.getPreferredToken(),
+            onToken: control.onToken,
+          },
+        );
+        return nextRes;
+      } catch (err) {
+        if (control.userSignal.aborted) throw err;
+        if (err instanceof CodexHttpError) {
+          if (err.status === 409) {
+            control.onResumeCancelled();
+            return undefined;
+          }
+          if (err.status >= 400 && err.status < 500) {
+            return undefined;
+          }
+        }
+        // Only consume one-time ticket on the initial handoff attempt; subsequent
+        // retries resume using the persistent resumeToken + afterSeq.
+        ticket = undefined;
+      } finally {
+        attemptBudget.clear();
+      }
+    }
+    return undefined;
+  };
+
   while (response) {
     let follow: Promise<Response | undefined> | undefined;
-    for await (const frame of readEvents<RunFrame | { ticket: string }>(response, readOptions)) {
-      if ('ticket' in frame) {
-        if (follow || typeof frame.ticket !== 'string') throw Error('invalid_stream');
-        follow = post('run-stream', { ...ids, ticket: frame.ticket }, signal, undefined, {
-          traceId: readOptions.traceId,
-          uiLanguage: readOptions.uiLanguage,
-          userSignal: readOptions.userSignal,
-        }).catch(() => undefined);
-      } else yield frame;
+    let switchedEarly = false;
+    let streamFailed: unknown;
+    try {
+      for await (const frame of readEvents<RunFrame | RunStreamControlFrame>(response, readOptions)) {
+        if ('type' in frame && frame.type === 'resume_init') {
+          if (typeof frame.resumeToken === 'string' && frame.resumeToken) {
+            resumeToken = frame.resumeToken;
+          }
+          control.onResumeInit(frame.resumeToken, frame.generation);
+          continue;
+        }
+        if ('type' in frame && frame.type === 'replay_gap') {
+          control.onReplayGap(frame.state);
+          return;
+        }
+        if ('ticket' in frame) {
+          if (typeof frame.ticket !== 'string') throw Error('invalid_stream');
+          if (control.resumeSupported && resumeToken) {
+            // Planned 210s handoff: immediately establish successor stream and
+            // switch without waiting for the old stream's EOF.
+            const nextRes = await reconnect(frame.ticket);
+            if (!nextRes) {
+              if (control.shouldStopFollow()) return;
+              throw new CodexStreamError('read_error', {
+                uiLanguage: control.uiLanguage,
+                traceId: readOptions.traceId,
+                uncertainOutcome: true,
+              });
+            }
+            response = nextRes;
+            switchedEarly = true;
+            break;
+          }
+          if (follow) throw Error('invalid_stream');
+          follow = post('run-stream', { ...ids, ticket: frame.ticket }, fetchSignal, undefined, {
+            traceId: readOptions.traceId,
+            uiLanguage: readOptions.uiLanguage,
+            userSignal: readOptions.userSignal,
+            preferredToken: control.getPreferredToken(),
+            onToken: control.onToken,
+          }).catch(() => undefined);
+          continue;
+        }
+        // Strict deduplication & out-of-order guard: discard any seq already processed.
+        if (frame.seq <= control.getLastSeq()) continue;
+        yield frame;
+      }
+    } catch (err) {
+      streamFailed = err;
     }
-    if (shouldStopFollow()) break;
-    response = await follow;
+
+    if (switchedEarly) continue;
+
+    if (!streamFailed && follow) {
+      if (control.shouldStopFollow()) break;
+      response = await follow;
+      continue;
+    }
+
+    const canAttemptResume = control.resumeSupported
+      && Boolean(resumeToken)
+      && control.canResume()
+      && (!streamFailed || isResumableStreamFailure(streamFailed));
+
+    if (canAttemptResume) {
+      const resumed = await reconnect();
+      if (resumed) {
+        response = resumed;
+        continue;
+      }
+      if (streamFailed instanceof ResumeStreamTrigger) {
+        throw noticeError('codexResultUnconfirmed', control.uiLanguage, { keepStreamOpen: true });
+      }
+    }
+
+    if (streamFailed) throw streamFailed;
+    break;
   }
 }
 
@@ -233,9 +445,14 @@ export async function runCodexConversation(request: ConversationRequest, researc
   let finished = false;
   let receivedError = false;
   let suppressCancel = false;
+  let suppressReceiptOnClose = false;
   let probeSettled = false;
   let keepStreamOpen = false;
+  let resumeSupported = false;
+  let activeResumeToken: string | undefined;
   let probeFinishedState: RunState | undefined;
+  let replayGapReceived = false;
+  let replayGapState: RunState | undefined;
   let seq = 0;
   const assists = new Set<string>();
   let materialFailure: CodexMaterialError | undefined;
@@ -254,13 +471,16 @@ export async function runCodexConversation(request: ConversationRequest, researc
   };
   const close = async (adopted: boolean) => {
     signal.removeEventListener('abort', cancel);
-    if (!finished && applied && !reported && candidate) {
+    if (!finished && applied && !reported && candidate && !suppressReceiptOnClose) {
       const receipt: RunReceipt = savedId ? { status: 'saved', revisionId: savedId, playback: 'unknown' }
         : adopted && candidate.changed
         ? { status: 'save_unknown', revisionId: 'rev-' + ref.turnId, playback: 'not_attempted' }
         : { status: candidate.changed ? 'not_applied' : 'no_change', playback: 'not_attempted' };
       await sendReceipt(receipt).catch(() => {});
     } else if (!finished && !applied && !receivedError && (!suppressCancel || signal.aborted)) cancel();
+    if (finished || receivedError || signal.aborted) {
+      clearRunRecovery(ids.sessionId, ids.webTurnId);
+    }
     totalBudget.clear();
     if (!keepStreamOpen || signal.aborted) {
       fetchAbort.abort();
@@ -285,6 +505,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       suppressCancel = true;
       probeSettled = true;
       keepStreamOpen = true;
+      suppressReceiptOnClose = true;
       throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
     }
     const probeTimeoutMs = Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, remaining);
@@ -296,6 +517,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       suppressCancel = true;
       probeSettled = true;
       keepStreamOpen = true;
+      suppressReceiptOnClose = true;
       throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
     }
     if (probeSignal.aborted || signal.aborted) return 'continue';
@@ -305,6 +527,12 @@ export async function runCodexConversation(request: ConversationRequest, researc
       data: { turnId: ref.turnId, phase: state?.phase, accepted: Boolean(state?.accepted) },
     });
     if (state?.phase === 'running' || state?.phase === 'candidate' || state?.phase === 'accepted') {
+      // When P2 resume is negotiated, proactively switch to a fresh /run-stream
+      // (without cancelling the old reader first) so half-open TCP zombies
+      // recover immediately via atomic generation takeover.
+      if (resumeSupported && activeResumeToken) {
+        throw new ResumeStreamTrigger();
+      }
       return 'continue';
     }
     if (state?.phase === 'finished') {
@@ -321,6 +549,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
     suppressCancel = true;
     probeSettled = true;
     keepStreamOpen = true;
+    suppressReceiptOnClose = true;
     throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
   };
 
@@ -328,6 +557,41 @@ export async function runCodexConversation(request: ConversationRequest, researc
     while (events) {
       const { done, value } = await events.next();
       if (done) {
+        if (replayGapReceived) {
+          const state = replayGapState;
+          replayGapReceived = false;
+          replayGapState = undefined;
+          if (state?.phase === 'finished') {
+            if (applied && reported) {
+              return {
+                type: 'finished' as const,
+                route: state.route ?? 'execute',
+                text: state.final ?? '',
+                systemNotice: state.finalSystemNotice,
+                receipt: state.finalReceipt,
+              };
+            }
+            if (!applied && !state.accepted && (state.final || isSystemNoticeKey(state.finalSystemNotice))) {
+              finished = true;
+              tracker.markTerminalFrame('finished');
+              tracker.setCloseReason('idle_probe_resolved');
+              return {
+                type: 'finished' as const,
+                route: state.route ?? 'reply',
+                text: state.final ?? '',
+                systemNotice: state.finalSystemNotice,
+                receipt: state.finalReceipt,
+              };
+            }
+          }
+          // Replay gap without a safely confirmable terminal state: degrade to
+          // unconfirmed without re-issuing one-time claim or cancelling.
+          suppressCancel = true;
+          probeSettled = true;
+          keepStreamOpen = true;
+          suppressReceiptOnClose = true;
+          throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
+        }
         if (probeFinishedState) {
           const state = probeFinishedState;
           probeFinishedState = undefined;
@@ -359,6 +623,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       if (!active()) throw new DOMException('Superseded', 'AbortError');
       if (value.webTurnId !== ids.webTurnId || value.messageId !== ids.messageId ||
         value.sessionId !== ids.sessionId || value.seq !== ++seq) throw Error('invalid_frame');
+      if (resumeSupported) updateRunRecoverySeq(ids.sessionId, ids.webTurnId, seq);
       const { event } = value;
       switch (event.type) {
         case 'aligned':
@@ -432,20 +697,62 @@ export async function runCodexConversation(request: ConversationRequest, researc
             event.execution.status !== (candidate.changed ? 'candidate' : 'no_change')) throw Error('invalid_application');
           // A buffered apply frame can arrive long after the writer was
           // released. Claim it once while that same round still owns the lock.
-          // From here a lost claim reply must still report non-adoption.
-          // The browser cannot commit until the live owner is verified.
+          // Single combined budget for headers + JSON body capped by remaining
+          // total budget (never restarts a second 12s window).
+          const remainingForClaim = remainingTotalBudgetMs();
+          if (remainingForClaim <= 0 || totalBudget.signal.aborted) {
+            suppressCancel = true;
+            probeSettled = true;
+            keepStreamOpen = true;
+            suppressReceiptOnClose = true;
+            throw new CodexStreamError('total_timeout', {
+              uiLanguage,
+              traceId: tracker.traceId,
+              reason: 'result_unconfirmed',
+              uncertainOutcome: true,
+            });
+          }
           applied = true;
           const sent = performance.now();
-          const response = await control({ action: 'claim', token: event.token });
-          const claimBodyBudget = createTimeoutSignal(12_000);
+          const claimTimeoutMs = Math.min(CODEX_CLAIM_TIMEOUT_MS, remainingForClaim);
+          const claimBudget = createTimeoutSignal(claimTimeoutMs);
+          const claimSignal = AbortSignal.any([signal, lifetime, claimBudget.signal]);
           let remainingMs: number;
           try {
+            const response = await post(
+              'run-control',
+              { ...ids, control: { action: 'claim', token: event.token } },
+              claimSignal,
+              trace,
+              {
+                traceId: tracker.traceId,
+                uiLanguage,
+                headerTimeoutMs: claimTimeoutMs,
+                userSignal: signal,
+                ...(runAccessToken && { preferredToken: runAccessToken }),
+                onToken: rememberToken,
+              },
+            );
             ({ remainingMs } = await awaitWithSignal(
               response.json(),
-              AbortSignal.any([signal, lifetime, claimBodyBudget.signal]),
+              claimSignal,
             ) as { remainingMs: number });
+          } catch (claimError) {
+            if (totalBudget.signal.aborted && !signal.aborted) {
+              suppressCancel = true;
+              probeSettled = true;
+              keepStreamOpen = true;
+              suppressReceiptOnClose = true;
+              throw new CodexStreamError('total_timeout', {
+                uiLanguage,
+                traceId: tracker.traceId,
+                reason: 'result_unconfirmed',
+                uncertainOutcome: true,
+              });
+            }
+            throw claimError;
           } finally {
-            claimBodyBudget.clear();
+            claimBudget.clear();
           }
           if (!Number.isFinite(remainingMs)) throw Error('invalid_claim');
           applyUntil = sent + remainingMs;
@@ -491,6 +798,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       userSignal: signal,
       onToken: rememberToken,
     });
+    resumeSupported = parseResumeCapabilityHeader(response.headers?.get?.(CODEX_RESUME_HEADER));
     events = runFrames(
       response,
       ids,
@@ -504,7 +812,43 @@ export async function runCodexConversation(request: ConversationRequest, researc
         keepStreamOpenOnUncertain: true,
         onReadIdle,
       },
-      () => probeSettled || keepStreamOpen,
+      {
+        resumeSupported,
+        getLastSeq: () => seq,
+        onResumeInit: token => {
+          if (typeof token === 'string' && token) {
+            activeResumeToken = token;
+            if (resumeSupported) {
+              const now = Date.now();
+              saveRunRecovery({
+                ids,
+                ownerKey,
+                resumeToken: token,
+                lastSeq: seq,
+                resumeSupported: true,
+                startedAt: now,
+                updatedAt: now,
+              });
+            }
+          }
+        },
+        onReplayGap: state => {
+          replayGapReceived = true;
+          replayGapState = state;
+        },
+        onResumeCancelled: () => {
+          suppressCancel = true;
+        },
+        shouldStopFollow: () => probeSettled || keepStreamOpen,
+        canResume: () => !finished && !signal.aborted && !probeSettled && !totalBudget.signal.aborted && active(),
+        remainingTotalBudgetMs,
+        getPreferredToken: () => runAccessToken,
+        onToken: rememberToken,
+        userSignal: signal,
+        lifetimeSignal: lifetime,
+        uiLanguage,
+        trace,
+      },
     );
     const result = await next();
     if (result.type === 'finished') {
@@ -562,13 +906,16 @@ export async function runCodexConversation(request: ConversationRequest, researc
     if (!events && error instanceof CodexHttpError && error.status >= 400 && error.status < 500) receivedError = true;
     const isRevisionStale = (error instanceof CodexClientError && error.reason === 'revision_stale')
       || (error instanceof Error && (error as Error & { systemNotice?: unknown }).systemNotice === 'agentRevisionStale');
-    const isTotalTimeout = error instanceof CodexStreamError && error.streamKind === 'total_timeout';
+    const isTotalTimeout = (error instanceof CodexStreamError && error.streamKind === 'total_timeout')
+      || (totalBudget.signal.aborted && !signal.aborted);
     if (isTotalTimeout && !signal.aborted) {
-      // Total budget exhausted (including when racing with an in-flight /run-status probe):
-      // never issue a second /run-status, never send /run-control cancel, never abort the live HTTP stream.
+      // Total budget exhausted (including during claim or while racing an in-flight probe):
+      // never issue an extra /run-status, never send not_applied or /run-control cancel,
+      // and never abort the live HTTP stream.
       suppressCancel = true;
       probeSettled = true;
       keepStreamOpen = true;
+      suppressReceiptOnClose = true;
       failure = noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
     } else if (!receivedError && !finished && !probeSettled && active() && !isRevisionStale) {
       const state = await status();
@@ -586,7 +933,17 @@ export async function runCodexConversation(request: ConversationRequest, researc
         }
       }
       if (!state && error instanceof CodexHttpError) receivedError = true;
-      else failure = uncertain(state, uiLanguage);
+      else if (!state && applied && !reported) {
+        // Claim timed out and /run-status could not confirm state: never send
+        // not_applied, never abort the live stream, surface unconfirmed notice.
+        suppressCancel = true;
+        probeSettled = true;
+        keepStreamOpen = true;
+        suppressReceiptOnClose = true;
+        failure = noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
+      } else {
+        failure = uncertain(state, uiLanguage);
+      }
     }
     await close(false);
     throw failure;

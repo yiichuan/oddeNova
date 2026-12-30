@@ -15,6 +15,7 @@ export function getErrorStatus(error: unknown): number | undefined {
 
 export type TurnSubmissionErrorCode =
   | 'send_in_progress'
+  | 'run_in_progress'
   | 'busy_in_another_tab'
   | 'changed_in_another_tab'
   | 'session_switched'
@@ -39,6 +40,7 @@ export class TurnSubmissionError extends Error {
 
 const SUBMISSION_CODE_TO_I18N: Readonly<Record<string, string>> = {
   send_in_progress: 'chatSendInProgress',
+  run_in_progress: 'codexBusy',
   busy_in_another_tab: 'agentTurnBusyInAnotherTab',
   changed_in_another_tab: 'agentTurnChangedInAnotherTab',
   session_switched: 'chatSessionSwitched',

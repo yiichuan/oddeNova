@@ -5,7 +5,7 @@ import { codexSettings } from './codex/settings';
 import { homedir } from 'node:os';
 import { lstat } from 'node:fs/promises';
 import { codexSessionId } from '../shared/codex-files';
-import { CODEX_KEEPALIVE_MS_HEADER, CODEX_TRACE_ID_HEADER, sanitizeTraceId } from '../shared/codex-stream';
+import { CODEX_KEEPALIVE_MS_HEADER, CODEX_RESUME_HEADER, CODEX_TRACE_ID_HEADER, parseResumeCapabilityHeader, sanitizeTraceId } from '../shared/codex-stream';
 import { workspaceDir } from './codex/workspace';
 import { serveCodexFiles } from './codex-files';
 import { fork, type ChildProcess } from 'node:child_process';
@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import type { Plugin } from 'vite';
 
 type Target = { url: string; token: string };
-const runs = ['/run', '/run-control', '/run-status'];
+const runs = ['/run', '/run-stream', '/run-control', '/run-status'];
 const routes = new Set([...runs, '/router', '/turn', '/humming', '/accept', '/cancel', '/rewind', '/status', '/environment']);
 const prefix = '/api/local/codex';
 
@@ -112,6 +112,11 @@ export function codexProxy(target: () => Promise<Target>, project?: string, auth
           }
           if (typeof response.headers['x-codex-keepalive-ms'] === 'string') {
             headers[CODEX_KEEPALIVE_MS_HEADER] = response.headers['x-codex-keepalive-ms'];
+          }
+          if (parseResumeCapabilityHeader(
+            typeof response.headers['x-codex-resume'] === 'string' ? response.headers['x-codex-resume'] : undefined,
+          )) {
+            headers[CODEX_RESUME_HEADER] = '1';
           }
           const respTraceId = sanitizeTraceId(response.headers['x-codex-trace-id']) ?? traceId;
           if (respTraceId) headers[CODEX_TRACE_ID_HEADER] = respTraceId;

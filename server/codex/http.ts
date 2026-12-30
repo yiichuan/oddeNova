@@ -15,8 +15,10 @@ import { MissingProject } from './project';
 import { MusicService } from './service';
 import {
   CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_RESUME_HEADER,
   CODEX_SERVER_KEEPALIVE_MS,
   CODEX_TRACE_ID_HEADER,
+  DISCONNECT_GRACE_MS,
   createCodexTraceId,
   normalizeStreamRoute,
   sanitizeTraceId,
@@ -26,6 +28,7 @@ import {
   type CodexStreamTerminalType,
 } from '../../shared/codex-stream';
 import { monotonicMs, publishServerStreamTelemetry } from '../codex-stream-diagnostics';
+import { RunStreamRegistry, RunStreamSession } from './run-stream';
 
 function terminalTypeOf(data: unknown): CodexStreamTerminalType | undefined {
   if (!data || typeof data !== 'object') return undefined;
@@ -134,7 +137,13 @@ class NdjsonStreamWriter {
   private writing = false;
   private ended = false;
 
-  constructor(res: ServerResponse, traceId: string, metrics: HttpStreamMetrics, keepaliveMs: number) {
+  constructor(
+    res: ServerResponse,
+    traceId: string,
+    metrics: HttpStreamMetrics,
+    keepaliveMs: number,
+    extraHeaders?: Record<string, string>,
+  ) {
     this.res = res;
     this.metrics = metrics;
     res.writeHead(200, {
@@ -143,6 +152,7 @@ class NdjsonStreamWriter {
       'X-Accel-Buffering': 'no',
       [CODEX_KEEPALIVE_MS_HEADER]: String(keepaliveMs),
       [CODEX_TRACE_ID_HEADER]: traceId,
+      ...extraHeaders,
     });
     res.flushHeaders();
     metrics.markHeaders(200, keepaliveMs);
@@ -174,13 +184,14 @@ class NdjsonStreamWriter {
     }
   }
 
-  write(data: unknown) {
-    if (this.ended || this.res.destroyed || this.res.writableEnded) return;
+  write(data: unknown): boolean {
+    if (this.ended || this.res.destroyed || this.res.writableEnded) return false;
     const line = JSON.stringify(data) + '\n';
     this.writing = true;
     try {
       this.res.write(line);
       this.metrics.markFrame(data, Buffer.byteLength(line));
+      return true;
     } finally {
       this.writing = false;
     }
@@ -323,11 +334,12 @@ export async function listen(
   },
   streamWindowMs = 210_000,
   keepaliveMs = CODEX_SERVER_KEEPALIVE_MS,
+  disconnectGraceMs = DISCONNECT_GRACE_MS,
 ) {
   if (token.length < 32) throw Error('本机服务密钥过短');
-  // Rotate only a live cloud response before the relay's per-request limit.
-  // The old connection remains responsible for cancellation up to the swap.
-  const handoffs = new Map<string, (next: ServerResponse) => void>();
+  // Owns live Service Run streams: atomic generation takeover, bounded replay
+  // buffer (256 frames / 2 MiB), planned handoff, and 60s disconnect grace.
+  const streamRegistry = new RunStreamRegistry();
   const pendingReads = new Map<string, {
     owner: string;
     finish: (value: import('./rpc').ToolResponse) => void;
@@ -391,16 +403,65 @@ export async function listen(
         if (typeof admin !== 'string' || !admin || typeof rawId !== 'string' || !rawId.trim()
           || sessionId !== codexSessionId('user:' + admin, rawId)) return void res.writeHead(403).end();
         const ids = { sessionId, messageId: field('messageId'), webTurnId: field('webTurnId') };
-        const streamKey = (ticket: string) => JSON.stringify([sessionId, ids.messageId, ids.webTurnId, ticket]);
         if (req.url === '/run-stream') {
-          const follow = handoffs.get(streamKey(field('ticket')));
-          if (!follow) return void res.writeHead(409).end();
-          return follow(res);
+          const resumeToken = optional('resumeToken', 256);
+          const ticket = optional('ticket', 256);
+          const afterSeq = body.afterSeq;
+          const session = streamRegistry.get(ids);
+          if (!session) {
+            const rejected = streamRegistry.rejectMissingSession({ adminId: admin, ids, resumeToken });
+            res.statusCode = rejected.status;
+            return void send({ error: rejected.error, ...(rejected.reason && { reason: rejected.reason }) });
+          }
+          const resumeMetrics = new HttpStreamMetrics(traceId, 'run-stream');
+          const result = await session.attachResume(
+            res,
+            { adminId: admin, ids, resumeToken, ticket, afterSeq },
+            targetRes => new NdjsonStreamWriter(targetRes, traceId, resumeMetrics, keepaliveMs, { [CODEX_RESUME_HEADER]: '1' }),
+            () => {
+              resumeMetrics.markClose('client_close', 'client_disconnect');
+              resumeMetrics.publish();
+            },
+          );
+          if (!result.ok) {
+            res.statusCode = result.status;
+            return void send({ error: result.error, ...(result.reason && { reason: result.reason }) });
+          }
+          res.once('close', () => resumeMetrics.publish());
+          return;
         }
         if (req.url === '/run-status') return void send({ state: await service.runStatus(ids) });
         if (req.url === '/run-control') {
-          const result = await service.control(ids, body.control);
-          return void send({ ok: true, ...result });
+          const action = body.control?.action;
+          if (action === 'cancel') {
+            // Explicit Stop skips the 60s disconnect grace immediately and
+            // marks the stream session non-revivable.
+            try {
+              const controlResult = service.control(ids, body.control);
+              streamRegistry.markExplicitCancel(ids);
+              const resolved = await controlResult;
+              return void send({ ok: true, ...(resolved && typeof resolved === 'object' ? resolved : {}) });
+            } catch (error) {
+              const cancelledStream = streamRegistry.markExplicitCancel(ids);
+              if (cancelledStream) return void send({ ok: true });
+              throw error;
+            }
+          }
+          try {
+            const result = await service.control(ids, body.control);
+            return void send({ ok: true, ...(result && typeof result === 'object' ? result : {}) });
+          } catch (error) {
+            if (
+              action === 'confirm'
+              && error instanceof Error
+              && error.message === 'stale_run'
+              && typeof service.confirmColdCandidate === 'function'
+            ) {
+              const coldResult = await service.confirmColdCandidate(ids, body.control);
+              return void send({ ok: true, ...coldResult });
+            }
+            throw error;
+          }
         }
         const { context, voices, revisionIds, removed, removedTurns, requireClaim } = body as RunInput;
         checkedIds(removed);
@@ -420,52 +481,37 @@ export async function listen(
         const input: RunInput = { ...ids, researchScope, revisionId: revision(), context, voices,
           previousTurnId: optional('previousTurnId'), cancelledWriterId: optional('cancelledWriterId'),
           revisionIds, removed, removedTurns, requireClaim, sessionTitle: optional('sessionTitle', 512) };
-        const controller = new AbortController();
         const metrics = new HttpStreamMetrics(traceId, 'run');
-        let writer: NdjsonStreamWriter | undefined;
-        let expiry: ReturnType<typeof setTimeout> | undefined;
-        let pending: string | undefined;
-        const write = (data: unknown) => {
-          writer?.write(data);
-        };
-        const attach = (next: ServerResponse) => {
-          if (pending) handoffs.delete(pending);
-          if (controller.signal.aborted || writer?.destroyed || next.destroyed) return void next.writeHead(409).end();
-          const prior = writer;
-          const nextWriter = new NdjsonStreamWriter(next, traceId, metrics, keepaliveMs);
-          writer = nextWriter;
-          next.on('close', () => {
-            if (writer === nextWriter && !next.writableEnded) {
-              metrics.markClose('client_close', 'client_disconnect');
-              controller.abort();
-            }
-          });
-          if (prior && prior !== nextWriter) prior.end();
-          if (requireClaim && req.headers['x-nova-relay'] === '1') expiry = setTimeout(() => {
-            if (controller.signal.aborted) return;
-            const ticket = randomUUID();
-            pending = streamKey(ticket);
-            handoffs.set(pending, attach);
-            write({ ticket });
-          }, streamWindowMs);
-        };
-        attach(res);
+        const streamSession = new RunStreamSession({
+          ids,
+          adminId: admin,
+          requireClaim: Boolean(requireClaim),
+          enableHandoff: req.headers['x-nova-relay'] === '1',
+          streamWindowMs,
+          disconnectGraceMs,
+          readStatus: () => service.runStatus(ids),
+          onSettled: meta => streamRegistry.markSettled(meta),
+        });
+        streamRegistry.register(streamSession);
+        streamSession.attachInitial(
+          res,
+          targetRes => new NdjsonStreamWriter(targetRes, traceId, metrics, keepaliveMs, { [CODEX_RESUME_HEADER]: '1' }),
+          () => metrics.markClose('client_close', 'client_disconnect'),
+        );
         let seq = 0;
         try {
           await service.run(input, admin, frame => {
             seq = frame.seq;
-            write(frame);
-          }, controller.signal, deepSeekKey);
+            streamSession.pushFrame(frame);
+          }, streamSession.controller.signal, deepSeekKey);
         } catch (error) {
           const code = codexServerErrorCode(error, 'run_failed');
           const raw = error instanceof Error && error.name === 'TimeoutError' ? 'run_timeout'
             : error instanceof Error ? error.message : 'run_failed';
-          write({ ...ids, seq: ++seq, event: { type: 'error', error: raw, code } });
+          streamSession.pushFrame({ ...ids, seq: ++seq, event: { type: 'error', error: raw, code } });
           if (metrics.streamClose === 'eof') metrics.markClose('error', 'upstream_error');
         } finally {
-          clearTimeout(expiry);
-          if (pending) handoffs.delete(pending);
-          writer?.end();
+          streamSession.markCompleted();
           metrics.publish();
         }
         return;
@@ -685,6 +731,7 @@ export async function listen(
     url: 'http://' + host,
     token,
     async close() {
+      streamRegistry.disposeAll();
       const closed = once(server, 'close');
       server.close();
       server.closeAllConnections();

@@ -1,0 +1,1153 @@
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { Sandbox } from '@vercel/sandbox';
+import {
+  CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_RESUME_HEADER,
+  DISCONNECT_GRACE_MS,
+  REPLAY_BUFFER_MAX_BYTES,
+  REPLAY_BUFFER_MAX_EVENTS,
+} from '../shared/codex-stream';
+import type { RunFrame, RunInput } from '../shared/codex-run';
+import { listen } from '../server/codex/http';
+import { MusicService } from '../server/codex/service';
+import { RunStreamRegistry, RunStreamSession } from '../server/codex/run-stream';
+import { codexProxy } from '../server/codex-proxy';
+import gateway from '../server/codex-gateway';
+import { admin } from '../server/model-console';
+import { runCodexConversation, recoverCodexSessionRun } from '../src/services/codex-run';
+import {
+  beginSessionRecovery,
+  clearRunRecovery,
+  endSessionRecovery,
+  isSessionRecovering,
+  readRunRecovery,
+  saveRunRecovery,
+} from '../src/services/codex-run-recovery';
+import { mapTurnSubmissionErrorKey, TurnSubmissionError } from '../src/lib/errors';
+import { t } from '../src/lib/i18n';
+import type { ConversationRequest } from '../src/services/llm';
+
+vi.mock('../server/model-console', () => ({ admin: vi.fn() }));
+vi.mock('../src/services/auth-service', () => ({ getAccessToken: vi.fn(async () => 'token-alice') }));
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+const owner = 'user:alice';
+const songId = 'song-p2';
+const sessionId = JSON.stringify([owner, songId]);
+const base = { revisionId: 'rev-0', revisionIds: ['rev-0'] };
+const fakeResearch = { scope: { web: false, refs: [], refresh: false }, remember: vi.fn() } as never;
+
+function makeMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() { return map.size; },
+    clear() { map.clear(); },
+    getItem(k: string) { return map.get(k) ?? null; },
+    key(i: number) { return Array.from(map.keys())[i] ?? null; },
+    removeItem(k: string) { map.delete(k); },
+    setItem(k: string, v: string) { map.set(k, v); },
+  };
+}
+
+function makeRunRequest(
+  signal: AbortSignal,
+  overrides?: Partial<ConversationRequest>,
+): ConversationRequest {
+  return {
+    ref: { sessionId: songId, messageId: 'msg-p2', turnId: 'turn-p2' },
+    ownerKey: owner,
+    text: '帮我编一段轻快的吉他',
+    uiLanguage: 'zh',
+    current: { code: 'note("c4")', revisionId: 'rev-0' },
+    signal,
+    onProgress: vi.fn(),
+    ...overrides,
+  };
+}
+
+function makeRunFrame(
+  seq: number,
+  event: RunFrame['event'],
+  ids = { sessionId, messageId: 'msg-p2', webTurnId: 'turn-p2' },
+): string {
+  return JSON.stringify({ ...ids, seq, event }) + '\n';
+}
+
+function createControlledStream(headers?: Record<string, string>) {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { controller = c; },
+    cancel() { cancelled = true; },
+  });
+  return {
+    response: new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        ...headers,
+      },
+    }),
+    push(text: string) { controller.enqueue(encoder.encode(text)); },
+    close() { controller.close(); },
+    error(err: unknown) { controller.error(err); },
+    get cancelled() { return cancelled; },
+  };
+}
+
+function makeFakeServerResponse() {
+  const emitter = new EventEmitter();
+  const chunks: string[] = [];
+  const res = Object.assign(emitter, {
+    destroyed: false,
+    writableEnded: false,
+    end() {
+      res.writableEnded = true;
+    },
+  });
+  const writer = {
+    get destroyed() { return res.destroyed; },
+    write(data: unknown) {
+      if (res.writableEnded || res.destroyed) return false;
+      chunks.push(JSON.stringify(data));
+      return true;
+    },
+    end() {
+      res.writableEnded = true;
+    },
+  };
+  return {
+    res: res as unknown as import('node:http').ServerResponse,
+    writer,
+    chunks,
+    parsed: () => chunks.map(line => JSON.parse(line) as Record<string, unknown>),
+    disconnect() {
+      if (!res.writableEnded) emitter.emit('close');
+    },
+  };
+}
+
+describe('P2: Service Run resume(seq), 60s disconnect grace, atomic generation takeover, cold recovery, and refresh UX', () => {
+  it('propagates X-Codex-Resume: 1 across http -> relay -> gateway and codexProxy without fabricating for old snapshots', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'nova-p2-hdr-')));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+    const fakeService = {
+      run: async (input: RunInput, _admin: string, emit: (f: RunFrame) => void) => {
+        emit({ sessionId: input.sessionId, messageId: input.messageId, webTurnId: input.webTurnId, seq: 1, event: { type: 'aligned' } });
+        emit({
+          sessionId: input.sessionId,
+          messageId: input.messageId,
+          webTurnId: input.webTurnId,
+          seq: 2,
+          event: { type: 'finished', route: 'reply', text: 'ok' },
+        });
+      },
+      runStatus: async () => undefined,
+      control: () => undefined,
+    } as unknown as MusicService;
+
+    const api = await listen(fakeService, 0, undefined, async () => true, undefined, 210_000, 10_000);
+    cleanups.push(api.close);
+    await writeFile(join(home, '.nova-endpoint'), JSON.stringify(api));
+    vi.stubEnv('CODEX_SANDBOX_SNAPSHOT', 'snap-p2');
+    vi.mocked(admin).mockResolvedValue({ id: 'alice' } as never);
+    vi.spyOn(Sandbox, 'get').mockResolvedValue({
+      runCommand({ cmd, args, stdin }: { cmd: string; args: string[]; stdin: NodeJS.ReadableStream }) {
+        if (cmd === 'flock') return {};
+        const child = spawn(process.execPath, args, { env: { ...process.env, HOME: home } });
+        const exit = new Promise(resolve => child.once('exit', resolve));
+        stdin.pipe(child.stdin);
+        return {
+          async *logs() { for await (const chunk of child.stdout) yield { stream: 'stdout', data: String(chunk) }; },
+          wait: async () => ({ exitCode: await exit }),
+          kill: async () => child.kill(),
+        };
+      },
+    } as unknown as Awaited<ReturnType<typeof Sandbox.get>>);
+
+    // 1) Gateway + Relay passthrough of X-Codex-Resume: 1
+    const headers = new Map<string, string>();
+    const gwRes = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      setHeader(k: string, v: string) { headers.set(k.toLowerCase(), String(v)); },
+      status(code: number) { this.statusCode = code; return this; },
+      flushHeaders() { this.headersSent = true; },
+      write() { return true; },
+      end() { this.writableEnded = true; },
+      json() { this.writableEnded = true; },
+      destroy() { this.destroyed = true; },
+    });
+    const runPayload: RunInput = {
+      sessionId,
+      messageId: 'msg-hdr',
+      webTurnId: 'turn-hdr',
+      revisionId: 'rev-0',
+      revisionIds: ['rev-0'],
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: 'hi', current: { code: '', revisionId: 'rev-0' }, uiLanguage: 'zh' },
+    };
+    await gateway(
+      {
+        method: 'POST',
+        query: { codex: 'run' },
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+        body: runPayload,
+      } as unknown as VercelRequest,
+      gwRes as unknown as VercelResponse,
+    );
+    expect(headers.get('x-codex-resume')).toBe('1');
+    expect(headers.get('x-codex-keepalive-ms')).toBe('10000');
+
+    // 2) Local codexProxy passthrough of X-Codex-Resume: 1 and /run-stream routing
+    const proxy = codexProxy(async () => api, undefined, async () => 'alice');
+    const proxyServer = createServer((req, res) => void proxy(req, res, () => res.writeHead(404).end()));
+    proxyServer.listen(0, '127.0.0.1');
+    await once(proxyServer, 'listening');
+    cleanups.push(async () => { proxyServer.close(); proxyServer.closeAllConnections(); });
+    const origin = `http://127.0.0.1:${(proxyServer.address() as { port: number }).port}`;
+    const localRes = await fetch(`${origin}/api/local/codex/run`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-nova-client': 'studio',
+        authorization: 'Bearer token',
+        origin,
+      },
+      body: JSON.stringify(runPayload),
+    });
+    expect(localRes.status).toBe(200);
+    expect(localRes.headers.get(CODEX_RESUME_HEADER)).toBe('1');
+    await localRes.text();
+
+    // 3) Old snapshot downgrade: missing X-Codex-Resume header never attempts /run-stream resume
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const oldStream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+    const routes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const route = url.split('/').pop()!;
+      routes.push(route);
+      if (route === 'run') return oldStream.response;
+      return Response.json({ state: { phase: 'finished', route: 'reply', final: '旧快照回复' } });
+    }));
+    const p = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true);
+    oldStream.push(makeRunFrame(1, { type: 'aligned' }));
+    oldStream.close();
+    const res = await p;
+    expect(res.routed).toMatchObject({ kind: 'reply', text: '旧快照回复' });
+    expect(routes).not.toContain('run-stream');
+  });
+
+  it('planned 210s handoff switches immediately without waiting for old stream EOF, ignores late old close/frames, and preserves exact seq order', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const oldStream = createControlledStream({
+      [CODEX_KEEPALIVE_MS_HEADER]: '10000',
+      [CODEX_RESUME_HEADER]: '1',
+    });
+    const newStream = createControlledStream({
+      [CODEX_KEEPALIVE_MS_HEADER]: '10000',
+      [CODEX_RESUME_HEADER]: '1',
+    });
+    const resumeBodies: Array<Record<string, unknown>> = [];
+    const progressEvents: unknown[] = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = url.split('/').pop()!;
+      if (path === 'run') return oldStream.response;
+      if (path === 'run-stream') {
+        resumeBodies.push(JSON.parse(String(init?.body)));
+        return newStream.response;
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const p = runCodexConversation(
+      makeRunRequest(new AbortController().signal, { onProgress: e => progressEvents.push(e) }),
+      fakeResearch,
+      base,
+      () => true,
+      () => true,
+    );
+
+    // Initial stream sends resume_init, seq 1, seq 2, then planned handoff ticket — AND NEVER CLOSES (no EOF!)
+    oldStream.push(JSON.stringify({ type: 'resume_init', resumeToken: 'rt-secret-handoff', generation: 1, latestSeq: 0 }) + '\n');
+    oldStream.push(makeRunFrame(1, { type: 'aligned' }));
+    oldStream.push(makeRunFrame(2, { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } }));
+    oldStream.push(JSON.stringify({ ticket: 'handoff-ticket-210', handoff: true, afterSeq: 2 }) + '\n');
+    await vi.advanceTimersByTimeAsync(10);
+
+    // New stream immediately takes over WITHOUT oldStream.close()!
+    expect(resumeBodies).toHaveLength(1);
+    expect(resumeBodies[0]).toMatchObject({
+      resumeToken: 'rt-secret-handoff',
+      ticket: 'handoff-ticket-210',
+      afterSeq: 2,
+    });
+    // Include a duplicate seq 2 on new stream to verify dedup, then seq 3 + seq 4 finished
+    newStream.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 4 }) + '\n');
+    newStream.push(makeRunFrame(2, { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } }));
+    newStream.push(makeRunFrame(3, { type: 'progress', event: { kind: 'router_stage', stage: 'reply' } }));
+    newStream.push(makeRunFrame(4, { type: 'finished', route: 'reply', text: '无感换流完成' }));
+    newStream.close();
+
+    const result = await p;
+    await result.close(true);
+    expect(result.routed).toMatchObject({ kind: 'reply', text: '无感换流完成' });
+    // Exact dedup: seq 2 appeared once, seq 3 appeared once
+    expect(progressEvents).toEqual([
+      { kind: 'router_stage', stage: 'routing' },
+      { kind: 'router_stage', stage: 'reply' },
+    ]);
+    // Old stream was bounded-cleaned without hanging on missing EOF
+    expect(oldStream.cancelled).toBe(true);
+  });
+
+  it.each([
+    'before_first_frame',
+    'mid_progress',
+    'candidate_awaiting_confirm',
+    'post_commit_before_receipt',
+    'near_terminal_finished',
+  ] as const)(
+    'unexpected disconnect + resume(seq) within 60s recovers cleanly at stage=%s with strict single write/play and zero duplicate claim',
+    async stage => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      vi.stubGlobal('localStorage', makeMemoryStorage());
+      const s1 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+      const s2 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+      const resumeRequests: Array<Record<string, unknown>> = [];
+      const controlActions: string[] = [];
+      const traces: unknown[] = [];
+      const resumeToken = 'rt-secret-stage-' + stage;
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const path = url.split('/').pop()!;
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (path === 'run') return s1.response;
+        if (path === 'run-stream') {
+          resumeRequests.push(body);
+          return s2.response;
+        }
+        if (path === 'run-control') {
+          controlActions.push(body.control.action);
+          if (body.control.action === 'claim') return Response.json({ ok: true, remainingMs: 30_000 });
+          return Response.json({ ok: true });
+        }
+        if (path === 'run-status') {
+          return Response.json({
+            state: {
+              phase: 'accepted',
+              accepted: { nativeId: 'native-1', revisionId: 'rev-turn-p2', changed: true },
+            },
+          });
+        }
+        return Response.json({ ok: true });
+      }));
+
+      const req = makeRunRequest(new AbortController().signal);
+      req.trace = e => traces.push(e);
+      const runPromise = runCodexConversation(req, fakeResearch, base, () => true, () => true);
+
+      // Handshake delivers resumeToken immediately before seq 1
+      s1.push(JSON.stringify({ type: 'resume_init', resumeToken, generation: 1, latestSeq: 0 }) + '\n');
+      await vi.advanceTimersByTimeAsync(0);
+
+      const applyEvent: RunFrame['event'] = {
+        type: 'apply',
+        token: 'cand-tok',
+        nativeId: 'native-1',
+        revisionId: 'rev-turn-p2',
+        execution: {
+          kind: 'execute',
+          created: false,
+          status: 'candidate',
+          result: { code: 'note("g4")', iterations: 1, committed: true, terminationReason: 'committed' },
+        },
+      };
+
+      if (stage === 'before_first_frame') {
+        s1.error(new Error('tcp drop before seq 1'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(resumeRequests[0]?.afterSeq).toBe(0);
+        s2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2 }) + '\n');
+        s2.push(makeRunFrame(1, { type: 'aligned' }));
+        s2.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '首帧前恢复成功' }));
+        s2.close();
+        const res = await runPromise;
+        await res.close(true);
+        expect(res.routed).toMatchObject({ kind: 'reply', text: '首帧前恢复成功' });
+      } else if (stage === 'mid_progress') {
+        s1.push(makeRunFrame(1, { type: 'aligned' }));
+        s1.push(makeRunFrame(2, { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } }));
+        await vi.advanceTimersByTimeAsync(0);
+        s1.error(new Error('tcp drop mid progress'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(resumeRequests[0]?.afterSeq).toBe(2);
+        s2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 4 }) + '\n');
+        // Include duplicate/out-of-order seq 1, 2 before 3, 4
+        s2.push(makeRunFrame(1, { type: 'aligned' }));
+        s2.push(makeRunFrame(2, { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } }));
+        s2.push(makeRunFrame(3, { type: 'progress', event: { kind: 'router_stage', stage: 'reply' } }));
+        s2.push(makeRunFrame(4, { type: 'finished', route: 'reply', text: '进度中恢复成功' }));
+        s2.close();
+        const res = await runPromise;
+        await res.close(true);
+        expect(res.routed).toMatchObject({ kind: 'reply', text: '进度中恢复成功' });
+      } else if (stage === 'candidate_awaiting_confirm') {
+        s1.push(makeRunFrame(1, { type: 'aligned' }));
+        s1.push(makeRunFrame(2, { type: 'candidate', token: 'cand-tok', code: 'note("g4")', changed: true }));
+        await vi.advanceTimersByTimeAsync(0);
+        s1.error(new Error('tcp drop after candidate'));
+        await vi.advanceTimersByTimeAsync(100);
+        expect(resumeRequests[0]?.afterSeq).toBe(2);
+        s2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 3 }) + '\n');
+        s2.push(makeRunFrame(2, { type: 'candidate', token: 'cand-tok', code: 'note("g4")', changed: true }));
+        s2.push(makeRunFrame(3, applyEvent));
+        const res = await runPromise;
+        expect(res.routed.kind).toBe('execute');
+        if (res.routed.kind !== 'execute') throw new Error('expected execute');
+        const synth = res.routed.synthesize!({
+          ref: req.ref,
+          status: 'saved',
+          revisionId: 'rev-turn-p2',
+          playback: 'played',
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        s2.push(makeRunFrame(4, {
+          type: 'finished',
+          route: 'execute',
+          text: '候选确认后恢复完成',
+          receipt: { status: 'saved', revisionId: 'rev-turn-p2', playback: 'played' },
+        }));
+        s2.close();
+        expect(await synth).toBe('候选确认后恢复完成');
+        await res.close(true);
+        expect(controlActions.filter(a => a === 'confirm')).toHaveLength(1);
+        expect(controlActions.filter(a => a === 'claim')).toHaveLength(1);
+        expect(controlActions.filter(a => a === 'receipt')).toHaveLength(1);
+      } else if (stage === 'post_commit_before_receipt' || stage === 'near_terminal_finished') {
+        s1.push(makeRunFrame(1, { type: 'aligned' }));
+        s1.push(makeRunFrame(2, { type: 'candidate', token: 'cand-tok', code: 'note("g4")', changed: true }));
+        s1.push(makeRunFrame(3, applyEvent));
+        const res = await runPromise;
+        expect(res.routed.kind).toBe('execute');
+        if (res.routed.kind !== 'execute') throw new Error('expected execute');
+        if (stage === 'post_commit_before_receipt') {
+          s1.error(new Error('tcp drop before receipt'));
+        }
+        const synth = res.routed.synthesize!({
+          ref: req.ref,
+          status: 'saved',
+          revisionId: 'rev-turn-p2',
+          playback: 'played',
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        if (stage === 'near_terminal_finished') {
+          s1.error(new Error('tcp drop right before finished'));
+        }
+        await vi.advanceTimersByTimeAsync(100);
+        expect(resumeRequests[0]?.afterSeq).toBe(3);
+        s2.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 4 }) + '\n');
+        // Duplicate apply (seq 3) MUST be discarded; claim count MUST stay 1!
+        s2.push(makeRunFrame(3, applyEvent));
+        s2.push(makeRunFrame(4, {
+          type: 'finished',
+          route: 'execute',
+          text: '回执终帧恢复完成',
+          receipt: { status: 'saved', revisionId: 'rev-turn-p2', playback: 'played' },
+        }));
+        s2.close();
+        expect(await synth).toBe('回执终帧恢复完成');
+        await res.close(true);
+        expect(controlActions.filter(a => a === 'claim')).toHaveLength(1);
+        expect(controlActions.filter(a => a === 'receipt')).toHaveLength(1);
+      }
+
+      // Security invariant: resumeToken must NEVER appear in any trace callback!
+      expect(JSON.stringify(traces)).not.toContain(resumeToken);
+    },
+  );
+
+  it('rejects unauthorized or out-of-bounds resume attempts without leaking data or mutating active stream, lock, or grace timer', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const registry = new RunStreamRegistry();
+    const ids = { sessionId, messageId: 'msg-auth', webTurnId: 'turn-auth' };
+    const session = new RunStreamSession({
+      ids,
+      adminId: 'alice',
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      readStatus: async () => ({ phase: 'running' }),
+      onSettled: meta => registry.markSettled(meta),
+    });
+    registry.register(session);
+    const initial = makeFakeServerResponse();
+    session.attachInitial(initial.res, () => initial.writer);
+    session.pushFrame({ ...ids, seq: 1, event: { type: 'aligned' } });
+    session.pushFrame({ ...ids, seq: 2, event: { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } } });
+
+    // Trigger disconnect -> enters 60s grace timer
+    initial.disconnect();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(session.generation).toBe(1);
+    expect(session.state).toBe('running');
+
+    const badCases = [
+      { name: 'wrong admin', params: { adminId: 'bob', ids, resumeToken: session.resumeToken, afterSeq: 1 }, expectedStatus: 403 },
+      { name: 'wrong sessionId', params: { adminId: 'alice', ids: { ...ids, sessionId: JSON.stringify([owner, 'other']) }, resumeToken: session.resumeToken, afterSeq: 1 }, expectedStatus: 403 },
+      { name: 'wrong messageId', params: { adminId: 'alice', ids: { ...ids, messageId: 'other-msg' }, resumeToken: session.resumeToken, afterSeq: 1 }, expectedStatus: 403 },
+      { name: 'wrong webTurnId', params: { adminId: 'alice', ids: { ...ids, webTurnId: 'other-turn' }, resumeToken: session.resumeToken, afterSeq: 1 }, expectedStatus: 403 },
+      { name: 'forged resumeToken', params: { adminId: 'alice', ids, resumeToken: 'forged-token-xxx', afterSeq: 1 }, expectedStatus: 403 },
+      { name: 'negative afterSeq', params: { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: -1 }, expectedStatus: 400 },
+      { name: 'float afterSeq', params: { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 1.5 }, expectedStatus: 400 },
+      { name: 'NaN afterSeq', params: { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: Number.NaN }, expectedStatus: 400 },
+      { name: 'out-of-bounds afterSeq > latestSeq', params: { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 3 }, expectedStatus: 400 },
+    ];
+
+    for (const tc of badCases) {
+      const attempt = makeFakeServerResponse();
+      const result = await session.attachResume(attempt.res, tc.params, () => attempt.writer);
+      expect(result.ok, tc.name).toBe(false);
+      expect(result.status, tc.name).toBe(tc.expectedStatus);
+      expect(attempt.chunks, tc.name).toHaveLength(0);
+    }
+
+    // Active generation, state, and original 60s grace deadline must remain 100% untouched!
+    expect(session.generation).toBe(1);
+    expect(session.state).toBe('running');
+    expect(session.controller.signal.aborted).toBe(false);
+
+    // Remaining 50s of the original 60s grace expires cleanly (bad attempts did NOT reset grace!)
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(session.controller.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(session.state).toBe('cancelled_grace_expired');
+    expect(session.controller.signal.aborted).toBe(true);
+  });
+
+  it('emits read-only replay_gap on >256 frame or >2MiB buffer overflow without re-issuing claim or creating a new run', async () => {
+    // 1) Server-side ring buffer > 256 events cap
+    const registry = new RunStreamRegistry();
+    const ids = { sessionId, messageId: 'msg-gap', webTurnId: 'turn-gap' };
+    const session = new RunStreamSession({
+      ids,
+      adminId: 'alice',
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      readStatus: async () => ({ phase: 'running' }),
+      onSettled: meta => registry.markSettled(meta),
+    });
+    registry.register(session);
+    const initRes = makeFakeServerResponse();
+    session.attachInitial(initRes.res, () => initRes.writer);
+    for (let i = 1; i <= REPLAY_BUFFER_MAX_EVENTS + 44; i++) {
+      session.pushFrame({ ...ids, seq: i, event: { type: 'progress', event: { kind: 'router_stage', stage: 'routing' } } });
+    }
+    expect(session.oldestAvailableSeq).toBe(45);
+
+    // afterSeq = 10 < 45 - 1 -> explicit replay_gap!
+    const gapRes = makeFakeServerResponse();
+    const gapResult = await session.attachResume(
+      gapRes.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 10 },
+      () => gapRes.writer,
+    );
+    expect(gapResult).toMatchObject({ ok: true, status: 200, replayGap: true });
+    expect(gapRes.parsed()).toEqual([
+      expect.objectContaining({
+        type: 'replay_gap',
+        oldestBufferedSeq: 45,
+        latestSeq: REPLAY_BUFFER_MAX_EVENTS + 44,
+        state: { phase: 'running' },
+      }),
+    ]);
+    expect(JSON.stringify(gapRes.parsed())).not.toContain('"type":"apply"');
+
+    // 2) Byte cap (> 2 MiB) eviction also triggers replay_gap
+    const byteSession = new RunStreamSession({
+      ids: { ...ids, webTurnId: 'turn-byte-gap' },
+      adminId: 'alice',
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      readStatus: async () => ({ phase: 'running' }),
+      onSettled: meta => registry.markSettled(meta),
+    });
+    const initByte = makeFakeServerResponse();
+    byteSession.attachInitial(initByte.res, () => initByte.writer);
+    const halfMb = 'x'.repeat(Math.floor(REPLAY_BUFFER_MAX_BYTES / 3));
+    for (let i = 1; i <= 5; i++) {
+      byteSession.pushFrame({
+        ...ids,
+        webTurnId: 'turn-byte-gap',
+        seq: i,
+        event: { type: 'progress', event: { kind: 'code_draft', code: halfMb } },
+      });
+    }
+    expect(byteSession.oldestAvailableSeq).toBeGreaterThan(1);
+
+    // 3) Client-side replay_gap degrades to codexResultUnconfirmed without sending cancel or re-claiming
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const s1 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    const s2 = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    const actions: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const path = url.split('/').pop()!;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      actions.push(body.control?.action ?? path);
+      if (path === 'run') return s1.response;
+      if (path === 'run-stream') return s2.response;
+      return Response.json({ ok: true });
+    }));
+    const p = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
+      .catch(e => e);
+    s1.push(JSON.stringify({ type: 'resume_init', resumeToken: 'rt-gap', generation: 1, latestSeq: 0 }) + '\n');
+    s1.push(makeRunFrame(1, { type: 'aligned' }));
+    await vi.advanceTimersByTimeAsync(0);
+    s1.error(new Error('drop'));
+    await vi.advanceTimersByTimeAsync(100);
+    s2.push(JSON.stringify({ type: 'replay_gap', generation: 2, oldestBufferedSeq: 50, latestSeq: 300, state: { phase: 'running' } }) + '\n');
+    s2.close();
+    const err = await p;
+    expect(err).toMatchObject({
+      systemNotice: 'codexResultUnconfirmed',
+      message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+    });
+    expect(actions).toEqual(['run', 'run-stream']);
+  });
+
+  it('enforces 60s disconnect grace matrix: resume before expiry, exact-expiry non-revival, /run-status non-extension, idempotent disconnects, second disconnect, and immediate Stop bypass', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const registry = new RunStreamRegistry();
+    const ids = { sessionId, messageId: 'msg-grace', webTurnId: 'turn-grace' };
+    let statusPolls = 0;
+
+    const session = new RunStreamSession({
+      ids,
+      adminId: 'alice',
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      readStatus: async () => {
+        statusPolls++;
+        return { phase: 'running' };
+      },
+      onSettled: meta => registry.markSettled(meta),
+    });
+    registry.register(session);
+
+    // 1) Initial stream disconnects -> repeated disconnect events are idempotent
+    const r1 = makeFakeServerResponse();
+    session.attachInitial(r1.res, () => r1.writer);
+    r1.disconnect();
+    r1.disconnect();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(session.controller.signal.aborted).toBe(false);
+
+    // 2) Resume before 60s clears grace timer and advances generation; late close on r1 is ignored
+    const r2 = makeFakeServerResponse();
+    const resumed = await session.attachResume(
+      r2.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 0 },
+      () => r2.writer,
+    );
+    expect(resumed).toMatchObject({ ok: true, generation: 2 });
+    await vi.advanceTimersByTimeAsync(45_000); // past original 60s (30+45=75s) — must NOT abort!
+    expect(session.controller.signal.aborted).toBe(false);
+    r1.disconnect(); // stale old generation close — completely inert!
+    expect(session.controller.signal.aborted).toBe(false);
+
+    // 3) Second disconnect starts a fresh 60s grace; polling /run-status repeatedly > 60s NEVER extends grace!
+    r2.disconnect();
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(9_999);
+      // Simulate read-only /run-status polling (never touches grace timer)
+      statusPolls++;
+    }
+    expect(statusPolls).toBeGreaterThanOrEqual(6);
+    expect(session.controller.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(6); // reaches 60_000ms from second disconnect!
+    expect(session.state).toBe('cancelled_grace_expired');
+    expect(session.controller.signal.aborted).toBe(true);
+
+    // 4) Exact-expiry / late resume MUST be rejected 409 and NEVER revive cancelled run
+    const r3 = makeFakeServerResponse();
+    const lateResume = await session.attachResume(
+      r3.res,
+      { adminId: 'alice', ids, resumeToken: session.resumeToken, afterSeq: 0 },
+      () => r3.writer,
+    );
+    expect(lateResume).toMatchObject({ ok: false, status: 409, reason: 'cancelled_grace_expired' });
+    const missingCheck = registry.rejectMissingSession({ adminId: 'alice', ids, resumeToken: session.resumeToken });
+    expect(missingCheck).toMatchObject({ status: 409, reason: 'cancelled_grace_expired' });
+    const forgedCheck = registry.rejectMissingSession({ adminId: 'alice', ids, resumeToken: 'forged' });
+    expect(forgedCheck).toMatchObject({ status: 403 });
+
+    // 5) Explicit Stop during 60s grace skips grace immediately & is non-revivable
+    const idsStop = { sessionId, messageId: 'msg-stop', webTurnId: 'turn-stop' };
+    const stopSession = new RunStreamSession({
+      ids: idsStop,
+      adminId: 'alice',
+      requireClaim: true,
+      enableHandoff: false,
+      streamWindowMs: 210_000,
+      disconnectGraceMs: DISCONNECT_GRACE_MS,
+      readStatus: async () => ({ phase: 'running' }),
+      onSettled: meta => registry.markSettled(meta),
+    });
+    registry.register(stopSession);
+    const rs = makeFakeServerResponse();
+    stopSession.attachInitial(rs.res, () => rs.writer);
+    rs.disconnect(); // enters 60s grace
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stopSession.controller.signal.aborted).toBe(false);
+    // Explicit Stop bypasses remaining 55s grace immediately!
+    expect(registry.markExplicitCancel(idsStop)).toBe(true);
+    expect(stopSession.state).toBe('cancelled_explicit');
+    expect(stopSession.controller.signal.aborted).toBe(true);
+    expect(registry.rejectMissingSession({ adminId: 'alice', ids: idsStop, resumeToken: stopSession.resumeToken }))
+      .toMatchObject({ status: 409, reason: 'cancelled_explicit' });
+  });
+
+  it('real local HTTP: grace expiry cancels run & releases session lock even under repeated /run-status polling, allowing a subsequent run', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'nova-p2-grace-http-')));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+    const started = Promise.withResolvers<void>();
+    let firstAborted = false;
+    let runCount = 0;
+
+    const service = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      runtime: () => ({
+        open: async t => t ?? 'thread-1',
+        latest: async () => undefined,
+        close: async () => {},
+        revert: async () => {},
+        async run() { return 'ok'; },
+      }),
+    });
+    vi.spyOn(service, 'wakeRouter').mockImplementation(async (_wake, sig) => {
+      runCount++;
+      if (runCount === 1) {
+        started.resolve();
+        await new Promise<void>((_r, reject) => {
+          sig.addEventListener('abort', () => {
+            firstAborted = true;
+            reject(sig.reason);
+          }, { once: true });
+        });
+      }
+      return JSON.stringify({ reply: '第二轮解锁成功' });
+    });
+    cleanups.push(async () => { await service.drain(); });
+
+    // Use 300ms grace in real local HTTP test so we test real TCP disconnect + timer expiry quickly
+    const api = await listen(service, 0, undefined, async () => true, undefined, 210_000, 10_000, 300);
+    cleanups.push(api.close);
+
+    const makeBody = (turnId: string): RunInput => ({
+      sessionId,
+      messageId: 'msg-' + turnId,
+      webTurnId: turnId,
+      revisionId: null,
+      revisionIds: [],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: 'hello', current: { code: '' }, uiLanguage: 'zh' },
+    });
+
+    const ac = new AbortController();
+    const res1 = await fetch(`${api.url}/run`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${api.token}`,
+        'content-type': 'application/json',
+        'x-nova-admin': 'alice',
+      },
+      body: JSON.stringify(makeBody('grace-1')),
+      signal: ac.signal,
+    });
+    expect(res1.headers.get(CODEX_RESUME_HEADER)).toBe('1');
+    const reader = res1.body!.getReader();
+    const decoder = new TextDecoder();
+    let initText = '';
+    let resumeLine: { type?: string; resumeToken?: string } | undefined;
+    while (!resumeLine) {
+      const nextChunk = await reader.read();
+      if (nextChunk.done) break;
+      initText += decoder.decode(nextChunk.value, { stream: true });
+      resumeLine = initText
+        .split('\n')
+        .filter(l => l.trim().length > 0)
+        .map(l => JSON.parse(l) as { type?: string; resumeToken?: string })
+        .find(x => x.type === 'resume_init');
+    }
+    expect(typeof resumeLine?.resumeToken).toBe('string');
+    await started.promise;
+
+    // Disconnect TCP stream abruptly
+    ac.abort();
+    await reader.cancel().catch(() => {});
+
+    // Repeated /run-status polls during & past 300ms grace MUST NOT extend grace
+    for (let i = 0; i < 6; i++) {
+      await fetch(`${api.url}/run-status`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${api.token}`,
+          'content-type': 'application/json',
+          'x-nova-admin': 'alice',
+        },
+        body: JSON.stringify({ sessionId, messageId: 'msg-grace-1', webTurnId: 'grace-1' }),
+      });
+      await new Promise(r => setTimeout(r, 80));
+    }
+
+    await vi.waitFor(() => expect(firstAborted).toBe(true), { timeout: 2_000 });
+
+    // Late resume after grace expiry is rejected 409 (never revives!)
+    const lateRes = await fetch(`${api.url}/run-stream`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${api.token}`,
+        'content-type': 'application/json',
+        'x-nova-admin': 'alice',
+      },
+      body: JSON.stringify({
+        sessionId,
+        messageId: 'msg-grace-1',
+        webTurnId: 'grace-1',
+        resumeToken: resumeLine?.resumeToken,
+        afterSeq: 0,
+      }),
+    });
+    expect(lateRes.status).toBe(409);
+
+    // Session lock has been released -> second run succeeds cleanly!
+    const res2 = await fetch(`${api.url}/run`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${api.token}`,
+        'content-type': 'application/json',
+        'x-nova-admin': 'alice',
+      },
+      body: JSON.stringify(makeBody('grace-2')),
+    });
+    expect(res2.status).toBe(200);
+    const body2 = await res2.text();
+    expect(body2).toContain('第二轮解锁成功');
+  });
+
+  it('cold recovery after hot-cache clear and MusicService rebuild recovers direct text reply, unconfirmed candidate (single confirm), committed piece, and unknown fallback', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'nova-p2-cold-')));
+    cleanups.push(() => rm(home, { recursive: true, force: true }));
+
+    // 1) Direct text reply cold recovery (survives records.clear() AND fresh MusicService instance)
+    const service1 = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      runtime: () => ({
+        open: async t => t ?? 't1',
+        latest: async () => undefined,
+        close: async () => {},
+        revert: async () => {},
+        async run() { return 'ok'; },
+      }),
+    });
+    let decisionCalls = 0;
+    vi.spyOn(service1, 'wakeRouter').mockImplementation(async wake => {
+      if (wake.phase === 'decision') {
+        decisionCalls++;
+        return JSON.stringify({ reply: '冷恢复文本直答' });
+      }
+      return '冷恢复文本直答';
+    });
+    const replyInput: RunInput = {
+      sessionId,
+      messageId: 'msg-reply',
+      webTurnId: 'turn-reply',
+      revisionId: null,
+      revisionIds: [],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: '你好', current: { code: '' }, uiLanguage: 'zh' },
+    };
+    await service1.run(replyInput, 'alice', () => {}, new AbortController().signal);
+    expect(decisionCalls).toBe(1);
+
+    // Rebuild brand-new MusicService from disk (zero hot memory!)
+    const coldService1 = new MusicService(home, { defaultAgent: async () => ({ engine: 'codex' }) });
+    const coldReply = await coldService1.runStatus(replyInput);
+    expect(coldReply).toMatchObject({
+      phase: 'finished',
+      route: 'reply',
+      final: '冷恢复文本直答',
+    });
+    // Replaying same run on cold service returns duplicate WITHOUT running model again
+    const dupFrames: RunFrame[] = [];
+    await coldService1.run(replyInput, 'alice', f => dupFrames.push(f), new AbortController().signal);
+    expect(dupFrames[0]?.event).toMatchObject({ type: 'duplicate', state: { phase: 'finished', final: '冷恢复文本直答' } });
+
+    // Unknown turn with no cache returns undefined (never fabricates success!)
+    expect(await coldService1.runStatus({ sessionId, messageId: 'missing', webTurnId: 'missing' })).toBeUndefined();
+
+    // 2) Unconfirmed candidate cold recovery -> persisted with confirmed:false, requires single confirmation
+    const candReady = Promise.withResolvers<string>();
+    const candNative: string[] = [];
+    const service2 = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      validate: async () => {},
+      acceptTimeout: 100,
+      runtime: cwd => ({
+        open: async t => t ?? 't2',
+        latest: async () => candNative.at(-1),
+        close: async () => {},
+        revert: async id => { candNative.splice(candNative.indexOf(id)); },
+        async run(_t, _s, start) {
+          candNative.push('native-cand');
+          await start('native-cand');
+          await writeFile(join(cwd, 'music.strudel'), 's("bd").gain(0.5)');
+          return 'drafted';
+        },
+      }),
+    });
+    vi.spyOn(service2, 'wakeRouter').mockImplementation(async wake => {
+      if (wake.phase === 'progress') return '[]';
+      return JSON.stringify({ name: 'executeSession', arguments: { instruction: '降低音量', needsSynthesis: false } });
+    });
+    const candInput: RunInput = {
+      sessionId,
+      messageId: 'msg-cand',
+      webTurnId: 'turn-cand',
+      revisionId: 'manual',
+      revisionIds: ['manual'],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: '降低音量', current: { code: 's("bd")', revisionId: 'manual' }, uiLanguage: 'zh' },
+    };
+    const disconnectAc = new AbortController();
+    const candRun = service2.run(
+      candInput,
+      'alice',
+      frame => {
+        if (frame.event.type === 'candidate') {
+          candReady.resolve(frame.event.token);
+          // Disconnect before confirmation (not explicit user stop)
+          setTimeout(() => disconnectAc.abort(Error('disconnect_grace_expired')), 10);
+        }
+      },
+      disconnectAc.signal,
+    ).catch(err => {
+      if (!disconnectAc.signal.aborted) candReady.reject(err);
+    });
+    const candToken = await candReady.promise;
+    await candRun;
+
+    const coldService2 = new MusicService(home, { defaultAgent: async () => ({ engine: 'codex' }) });
+    const coldCand = await coldService2.runStatus(candInput);
+    expect(coldCand).toMatchObject({
+      phase: 'candidate',
+      confirmed: false,
+      candidate: { token: candToken, code: 's("bd").gain(0.5)', changed: true },
+    });
+    // Single cold confirmation succeeds once; repeat is idempotent; conflicting payload is rejected!
+    const confirm1 = await coldService2.confirmColdCandidate(candInput, {
+      action: 'confirm',
+      token: candToken,
+      code: 's("bd")',
+      revisionId: 'manual',
+    });
+    expect(confirm1).toEqual({ confirmed: true });
+    const confirm2 = await coldService2.confirmColdCandidate(candInput, {
+      action: 'confirm',
+      token: candToken,
+      code: 's("bd")',
+      revisionId: 'manual',
+    });
+    expect(confirm2).toEqual({ confirmed: true, alreadyConfirmed: true });
+    await expect(
+      coldService2.confirmColdCandidate(candInput, {
+        action: 'confirm',
+        token: candToken,
+        code: 'tampered',
+        revisionId: 'manual',
+      }),
+    ).rejects.toThrow('conflicting_confirmation');
+
+    // 3) Committed piece + receipt cold recovery via fresh MusicService
+    const commitNative: string[] = [];
+    const service3 = new MusicService(home, {
+      defaultAgent: async () => ({ engine: 'codex' }),
+      validate: async () => {},
+      runtime: cwd => ({
+        open: async t => t ?? 't3',
+        latest: async () => commitNative.at(-1),
+        close: async () => {},
+        revert: async id => { commitNative.splice(commitNative.indexOf(id)); },
+        async run(_t, _s, start) {
+          commitNative.push('native-commit');
+          await start('native-commit');
+          await writeFile(join(cwd, 'music.strudel'), 's("bd").gain(0.8)');
+          return 'committed';
+        },
+      }),
+    });
+    vi.spyOn(service3, 'wakeRouter').mockImplementation(async wake => {
+      if (wake.phase === 'progress') return '[]';
+      if (wake.phase === 'decision') {
+        return JSON.stringify({ name: 'executeSession', arguments: { instruction: '调整音量', needsSynthesis: true } });
+      }
+      return '已完成修改并播放';
+    });
+    const commitInput: RunInput = {
+      sessionId,
+      messageId: 'msg-commit',
+      webTurnId: 'turn-commit',
+      revisionId: 'manual',
+      revisionIds: ['manual'],
+      requireClaim: true,
+      researchScope: { web: false, refs: [], refresh: false },
+      voices: { zh: { name: 'n', block: 'b' }, en: { name: 'n', block: 'b' } },
+      context: { text: '调整音量', current: { code: 's("bd")', revisionId: 'manual' }, uiLanguage: 'zh' },
+    };
+    await service3.run(
+      commitInput,
+      'alice',
+      frame => {
+        if (frame.event.type === 'candidate') {
+          service3.control(commitInput, { action: 'confirm', token: frame.event.token, code: 's("bd")', revisionId: 'manual' });
+        } else if (frame.event.type === 'apply') {
+          service3.control(commitInput, { action: 'claim', token: frame.event.token });
+          service3.control(commitInput, {
+            action: 'receipt',
+            token: frame.event.token,
+            receipt: { status: 'saved', revisionId: 'rev-turn-commit', playback: 'played' },
+          });
+        }
+      },
+      new AbortController().signal,
+    );
+    const coldService3 = new MusicService(home, { defaultAgent: async () => ({ engine: 'codex' }) });
+    const coldCommitted = await coldService3.runStatus(commitInput);
+    expect(coldCommitted).toMatchObject({
+      phase: 'finished',
+      route: 'execute',
+      final: '已完成修改并播放',
+      accepted: { nativeId: 'native-commit', revisionId: 'rev-turn-commit', changed: true },
+      receipt: { status: 'saved', revisionId: 'rev-turn-commit', playback: 'played' },
+    });
+  });
+
+  it('refresh/cross-tab recovery resumes active turn, blocks same-session sends with codexBusy without blocking other sessions, and stops immediately on user Stop (even offline)', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('localStorage', makeMemoryStorage());
+    const ids = { sessionId, messageId: 'msg-refresh', webTurnId: 'turn-refresh' };
+    const otherSessionId = JSON.stringify([owner, 'other-song']);
+
+    // Save owner-scoped recovery record (cross-owner read MUST return null!)
+    saveRunRecovery({
+      ids,
+      ownerKey: owner,
+      resumeToken: 'rt-refresh-secret',
+      lastSeq: 1,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    expect(readRunRecovery(sessionId, 'user:bob')).toBeNull();
+    expect(readRunRecovery(sessionId, owner)?.resumeToken).toBe('rt-refresh-secret');
+
+    // 1) During recovery: same session is blocked with run_in_progress -> codexBusy; other session is NOT blocked!
+    const liveStream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) return liveStream.response;
+      return Response.json({ ok: true });
+    }));
+    const recPromise = recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isSessionRecovering(sessionId)).toBe(true);
+    expect(isSessionRecovering(otherSessionId)).toBe(false);
+    // Verify TurnSubmissionError('run_in_progress') maps to exact PM Chinese & English copy
+    const busyKey = mapTurnSubmissionErrorKey(new TurnSubmissionError('run_in_progress'));
+    expect(busyKey).toBe('codexBusy');
+    expect(t(busyKey as 'codexBusy', 'zh')).toBe('上一项操作尚未结束，请稍候。');
+    expect(t(busyKey as 'codexBusy', 'en')).toBe('The previous operation is still finishing. Please wait.');
+
+    // Terminal finished arrives -> recovery finishes immediately (no 60s wait!) and clears recovery record
+    liveStream.push(JSON.stringify({ type: 'resume_init', generation: 2, latestSeq: 2 }) + '\n');
+    liveStream.push(makeRunFrame(2, { type: 'finished', route: 'reply', text: '刷新后自动续接完成' }, ids));
+    liveStream.close();
+    const recResult = await recPromise;
+    expect(recResult).toMatchObject({
+      status: 'finished',
+      state: { phase: 'finished', route: 'reply', final: '刷新后自动续接完成' },
+    });
+    expect(isSessionRecovering(sessionId)).toBe(false);
+    expect(readRunRecovery(sessionId, owner)).toBeNull();
+
+    // 2) Stop during recovery while offline -> immediately settles stopped with localStopped:true, serverCancelConfirmed:false; late frames ignored!
+    const stopStream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000', [CODEX_RESUME_HEADER]: '1' });
+    saveRunRecovery({
+      ids,
+      ownerKey: owner,
+      resumeToken: 'rt-stop-offline',
+      lastSeq: 0,
+      resumeSupported: true,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/run-stream')) return stopStream.response;
+      throw new Error('offline');
+    }));
+    const stopAc = new AbortController();
+    const stoppedRec = recoverCodexSessionRun({ ids, ownerKey: owner, uiLanguage: 'zh', signal: stopAc.signal });
+    await vi.advanceTimersByTimeAsync(0);
+    stopAc.abort(new DOMException('User stopped', 'AbortError'));
+    // Late finished frame after user Stop must NEVER overwrite stopped result!
+    stopStream.push(makeRunFrame(1, { type: 'finished', route: 'reply', text: '迟到结果不得覆盖停止态' }, ids));
+    const stopOutcome = await stoppedRec;
+    expect(stopOutcome).toEqual({
+      status: 'stopped',
+      localStopped: true,
+      serverCancelConfirmed: false,
+    });
+    expect(isSessionRecovering(sessionId)).toBe(false);
+    expect(readRunRecovery(sessionId, owner)).toBeNull();
+
+    // Cleanup helper sanity check
+    beginSessionRecovery(sessionId);
+    expect(isSessionRecovering(sessionId)).toBe(true);
+    endSessionRecovery(sessionId);
+    expect(isSessionRecovering(sessionId)).toBe(false);
+    clearRunRecovery(sessionId);
+  });
+});

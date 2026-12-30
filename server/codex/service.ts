@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { AppRuntime, type Runtime, type Progress } from './runtime';
 import { RunHistory, runMetrics } from './run-history';
 import { NativeRouter } from './native-router';
-import { MissingProject, Project } from './project';
+import { MissingProject, Project, type PersistedRunRecord } from './project';
 import { removeWorkspaceDir } from './workspace';
 
 const turnTimeout = 15 * 60_000;
@@ -284,18 +284,78 @@ export class MusicService {
   }
   private runKey(ids: RunIds) { return JSON.stringify([ids.sessionId, ids.webTurnId]); }
 
+  private async persistRunSnapshot(project: Project, ids: RunIds, record: RecordOfRun): Promise<void> {
+    const runs = project.state.runs ?? (project.state.runs = []);
+    const clonedState = structuredClone(record.state);
+    // Keep pending candidate metadata only while awaiting confirmation; once
+    // accepted/finished/interrupted, strip any transient candidate token.
+    if (clonedState.phase !== 'candidate') {
+      delete clonedState.candidate;
+    }
+    const next: PersistedRunRecord = {
+      webTurnId: ids.webTurnId,
+      messageId: ids.messageId,
+      fingerprint: record.fingerprint,
+      ...(record.confirmation && { confirmation: record.confirmation }),
+      state: clonedState,
+      updatedAt: Date.now(),
+    };
+    const idx = runs.findIndex(r => r.webTurnId === ids.webTurnId && r.messageId === ids.messageId);
+    if (idx >= 0) runs[idx] = next;
+    else runs.push(next);
+    if (runs.length > 64) runs.splice(0, runs.length - 64);
+    await project.save();
+  }
+
   async runStatus(ids: RunIds): Promise<RunState | undefined> {
     const record = this.records.get(this.runKey(ids));
     if (record) return record.messageId === ids.messageId ? record.state : undefined;
     if (this.deletions.has(ids.sessionId)) return;
     try {
       const project = await this.project(ids.sessionId);
+      const persisted = project.state.runs?.find(
+        r => r.webTurnId === ids.webTurnId && r.messageId === ids.messageId,
+      );
+      if (persisted) return persisted.state;
       const found = project.state.entries.find(e => e.round?.id === ids.webTurnId && e.messageId === ids.messageId);
       if (found) return { phase: 'interrupted', receipt: found.round?.receipt, accepted: { nativeId: found.turnId,
         changed: found.revisionId !== found.baseRevisionId, revisionId: found.revisionId } };
     } catch (error) {
       if (!(error instanceof MissingProject)) throw error;
     }
+  }
+
+  /**
+   * Cold single-confirmation for an unconfirmed candidate persisted in
+   * `ledger.json` after hot cache eviction or service restart. Never
+   * auto-applies or starts a new run; enforces idempotent single confirmation.
+   */
+  async confirmColdCandidate(
+    ids: RunIds,
+    control: Extract<RunControl, { action: 'confirm' }>,
+  ): Promise<{ confirmed: true; alreadyConfirmed?: true }> {
+    if (this.deletions.has(ids.sessionId)) throw Error('stale_run');
+    const project = await this.project(ids.sessionId).catch(error => {
+      if (error instanceof MissingProject) throw Error('stale_run');
+      throw error;
+    });
+    const persisted = project.state.runs?.find(
+      r => r.webTurnId === ids.webTurnId && r.messageId === ids.messageId,
+    );
+    if (!persisted || persisted.state.phase !== 'candidate' || !persisted.state.candidate) {
+      throw Error('stale_run');
+    }
+    const confirmDigest = digest(JSON.stringify([control.token, control.code, control.revisionId]));
+    if (persisted.confirmation) {
+      if (persisted.confirmation !== confirmDigest) throw Error('conflicting_confirmation');
+      return { confirmed: true, alreadyConfirmed: true };
+    }
+    if (control.token !== persisted.state.candidate.token) throw Error('stale_candidate');
+    persisted.state.confirmed = true;
+    persisted.confirmation = confirmDigest;
+    persisted.updatedAt = Date.now();
+    await project.save();
+    return { confirmed: true };
   }
 
   control(ids: RunIds, control: RunControl) {
@@ -387,20 +447,33 @@ export class MusicService {
     const record: RecordOfRun = { fingerprint, messageId, state: { phase: 'running' } };
     const channel = entry.channel = new RunChannel(ids, signal, record, send);
     const diagnostics = entry.diagnostics = RunDiagnostics.begin();
+    let activeProject: Project | undefined;
+    let shouldPersistOnExit = false;
+    let persistedFinished = false;
     try {
       const project = await this.project(sessionId, true);
+      activeProject = project;
       await this.recover(project);
       signal.throwIfAborted();
       const { entries } = project.state;
       const previous = entries.find(e => e.round?.id === webTurnId);
       if (previous) {
         if (previous.round?.fingerprint !== fingerprint) throw Error('conflicting_run');
-        record.state = { phase: 'interrupted', receipt: previous.round.receipt, accepted: { nativeId: previous.turnId, revisionId: previous.revisionId,
+        const persisted = project.state.runs?.find(r => r.webTurnId === webTurnId && r.messageId === messageId);
+        record.state = persisted?.state ?? { phase: 'interrupted', receipt: previous.round.receipt, accepted: { nativeId: previous.turnId, revisionId: previous.revisionId,
           changed: previous.revisionId !== previous.baseRevisionId } };
         diagnostics?.finish(signal);
         return channel.emit({ type: 'duplicate', state: record.state });
       }
+      const persistedRun = project.state.runs?.find(r => r.webTurnId === webTurnId);
+      if (persistedRun) {
+        if (persistedRun.fingerprint !== fingerprint) throw Error('conflicting_run');
+        record.state = persistedRun.state;
+        diagnostics?.finish(signal);
+        return channel.emit({ type: 'duplicate', state: record.state });
+      }
       this.records.set(id, record);
+      shouldPersistOnExit = true;
       if (input.removed?.length) {
         const removed = new Set(input.removed);
         const first = entries.findIndex(e => removed.has(e.messageId));
@@ -417,27 +490,47 @@ export class MusicService {
         diagnostics, wakeRouter: this.wakeRouter.bind(this), finishHumming: this.finishHumming.bind(this),
         compose: (task, emit) => this.compose(task, emit, entry, signal, key, input.revisionIds),
         receiptTimeout: this.acceptTimeout,
+        persistState: async () => {
+          // Always save through `entry.committed` once compose has committed
+          // so `entries`, `head.round.receipt`, and `runs` stay atomic in one
+          // ledger.json write without stale Project instances overwriting each other.
+          const target = entry.committed ?? project;
+          const head = target.state.entries.at(-1);
+          if (entry.committed && head?.round?.id === webTurnId && record.state.receipt) {
+            head.round.receipt = record.state.receipt;
+          }
+          await this.persistRunSnapshot(target, ids, record);
+          if (record.state.phase === 'finished') persistedFinished = true;
+        },
       }, channel, input, adminId, research, key);
       diagnostics?.finish(signal);
     } catch (error) {
       diagnostics?.finish(signal, error, true);
-      record.state.phase = 'interrupted';
+      if (entry.stop.signal.aborted || record.state.phase !== 'candidate' || !record.state.candidate) {
+        record.state.phase = 'interrupted';
+        delete record.state.candidate;
+      }
       throw error;
     } finally {
       entry.stop.abort();
       // A dropped stream cannot authorize a new write. Preserve the observed
       // disposition in the existing journal while this run still owns the lock.
-      const project = entry.committed;
+      const project = entry.committed ?? activeProject;
       const head = project?.state.entries.at(-1);
-      if (project && head?.round?.id === webTurnId) {
+      if (entry.committed && head?.round?.id === webTurnId) {
         if (input.requireClaim && !channel.claimed && head.revisionId !== head.baseRevisionId && !record.state.receipt)
           record.state.receipt = { status: 'not_applied', playback: 'not_attempted' };
         if (record.state.receipt) {
           head.round.receipt = record.state.receipt;
-          // If storage is unavailable, a future cold read must treat this
-          // round as unresolved. It must never infer rejection from absence.
-          await project.save().catch(() => {});
         }
+      }
+      if (project && shouldPersistOnExit && !persistedFinished) {
+        // Persist cold-recoverable state (candidate awaiting confirmation,
+        // interrupted disposition, or late receipt). Finished turns were
+        // already persisted atomically (with both `entries` and `runs`) prior
+        // to emitting the terminal `finished` frame so releasing `this.active`
+        // has zero disk-I/O lag for rapid next turns.
+        await this.persistRunSnapshot(project, ids, record).catch(() => {});
       }
       this.active.delete(sessionId);
       entry.released.resolve();

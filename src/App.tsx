@@ -39,6 +39,8 @@ import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/dem
 import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
 import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
 import { isCodexMode } from './lib/codex-mode';
+import { codexSessionId } from '../shared/codex-files';
+import { isSessionRecovering } from './services/codex-run-recovery';
 import { isLoopbackHost } from './lib/routes';
 import { chatOnce } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
@@ -1537,6 +1539,9 @@ export default function App() {
     const session = sessions.currentSession;
     if (!id || !session || session.id !== id || !sessions.isReadyForOwner) return false;
     const scope = imageScope;
+    if (codexMode && isSessionRecovering(codexSessionId(ownerKey, id))) {
+      throw new TurnSubmissionError('run_in_progress');
+    }
     if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new TurnSubmissionError('send_in_progress');
     const controller = new AbortController();
     const login = imageOwner().signal;
@@ -1577,7 +1582,7 @@ export default function App() {
         return next;
       });
     }
-  }, [imageScope, language, ownerKey, readCachedDetail, sessions]);
+  }, [codexMode, imageScope, language, ownerKey, readCachedDetail, sessions]);
 
   const handleChatInstruction = useCallback(
     (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment, input?: Submission) =>

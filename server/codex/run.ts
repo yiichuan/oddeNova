@@ -22,6 +22,7 @@ type Host = Pick<MusicService, 'wakeRouter' | 'finishHumming'> & {
   compose: MusicService['turn'];
   receiptTimeout: number;
   diagnostics?: RunDiagnostics;
+  persistState?: () => Promise<void>;
 };
 
 function researchReaders(research: Research, channel: RunChannel): NonNullable<ConversationRequest['codexResearch']> {
@@ -210,12 +211,22 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
           candidate = event;
           record.token = event.token;
           record.state.phase = 'candidate';
+          record.state.confirmed = false;
+          record.state.candidate = {
+            token: event.token,
+            code: event.code,
+            changed: event.changed,
+            revisionId: event.changed ? 'rev-' + webTurnId : revisionId,
+          };
+          void host.persistState?.().catch(() => {});
           channel.emit({ type: 'candidate', token: event.token, changed: event.changed, code: event.code });
         }
       }, signal, key).finally(() => onProgress?.({ kind: 'code_draft' }));
       if (!candidate || completed.changed !== candidate.changed) throw Error('invalid_candidate');
       record.state.accepted = { nativeId: completed.turnId, revisionId: completed.revisionId, changed: completed.changed };
       record.state.phase = 'accepted';
+      delete record.state.candidate;
+      void host.persistState?.().catch(() => {});
       const { code, scoreSource, layerNotes, intent, suggestions, changed } = candidate;
       const explanation = keepCandidateSoundMarkers(withoutMusicPreviewLinks(candidate.answer));
       return { code, scoreSource, layerNotes, intent, suggestions, explanation, iterations: 1, committed: changed,
@@ -311,6 +322,8 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
   if (systemNotice) record.state.finalSystemNotice = systemNotice;
   record.state.route = routed.kind === 'reply' ? routed.route : 'execute';
   record.state.phase = 'finished';
+  delete record.state.candidate;
+  await host.persistState?.().catch(() => {});
   channel.emit({
     type: 'finished',
     receipt: record.state.finalReceipt,

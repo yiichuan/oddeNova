@@ -5,10 +5,12 @@ import { Readable } from 'node:stream';
 import { admin } from './model-console.js';
 import {
   CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_RESUME_HEADER,
   CODEX_TRACE_ID_HEADER,
   createCodexTraceId,
   normalizeStreamRoute,
   parseKeepaliveMsHeader,
+  parseResumeCapabilityHeader,
   sanitizeTraceId,
   type CodexStreamCloseKind,
   type CodexStreamCloseReason,
@@ -204,6 +206,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (parsedKeepalive !== undefined) {
               keepaliveMs = parsedKeepalive;
               res.setHeader(CODEX_KEEPALIVE_MS_HEADER, String(parsedKeepalive));
+            }
+            if (parseResumeCapabilityHeader(upstreamHeaders?.['x-codex-resume'])) {
+              res.setHeader(CODEX_RESUME_HEADER, '1');
             }
           }
           res.flushHeaders();
