@@ -1201,16 +1201,18 @@ describe('CodePanel editor focus reporting', () => {
     expect(strudelService.setAutocompletionEnabled).toHaveBeenCalledWith(false);
   });
 
-  it('updates autocompletion when the layout crosses the mobile breakpoint', () => {
+  it('updates autocompletion and line wrapping when crossing the mobile breakpoint both ways', () => {
     const setMobile = installMatchMedia(false);
     const { root } = renderCodePanel();
     roots.push(root);
 
     act(() => setMobile(true));
     expect(strudelService.setAutocompletionEnabled).toHaveBeenLastCalledWith(false);
+    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(true);
 
     act(() => setMobile(false));
     expect(strudelService.setAutocompletionEnabled).toHaveBeenLastCalledWith(true);
+    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(false);
   });
 
   it('wraps long lines on mobile but not on desktop', () => {
@@ -1339,18 +1341,6 @@ describe('CodePanel editor focus reporting', () => {
     rerender({ vizCollapsed: true });
     expect(toggle?.querySelector('.lucide-minimize-2')).not.toBeNull();
     expect(toggle?.getAttribute('aria-label')).toBe(t('expandViz'));
-  });
-
-  it('updates line wrapping when the layout crosses the mobile breakpoint', () => {
-    const setMobile = installMatchMedia(false);
-    const { root } = renderCodePanel();
-    roots.push(root);
-
-    act(() => setMobile(true));
-    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(true);
-
-    act(() => setMobile(false));
-    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(false);
   });
 
   it.each([true, false])('stays silent while cloud sync is healthy (mobile: %s)', (mobile) => {

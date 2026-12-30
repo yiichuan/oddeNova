@@ -472,17 +472,12 @@ stack(
     .gain(0.6)
 )`;
 
-  it('设置完整代码后 ctx.state.code 更新', async () => {
+  it('写入完整代码，并返回 layers 数量（2）和 bpm（120）', async () => {
     const ctx = makeCtx('');
     const result = await setCode({ code: FULL_CODE }, ctx);
+
     expect(result.ok).toBe(true);
     expect(ctx.state.code).toBe(FULL_CODE.trim());
-  });
-
-  it('返回正确的 layers 数量（2）和 bpm（120）', async () => {
-    const ctx = makeCtx('');
-    const result = await setCode({ code: FULL_CODE }, ctx);
-    expect(result.ok).toBe(true);
     const data = result.data as { layers: number; bpm: number };
     expect(data.layers).toBe(2);
     expect(data.bpm).toBe(120);

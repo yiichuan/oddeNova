@@ -103,11 +103,6 @@ describe('ShareDialog', () => {
     expect(upload).toHaveBeenCalledTimes(1);
   });
 
-  it('uploads straight away when there are no images to ask about', async () => {
-    await mount();
-    expect(upload).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps the full title editable in a single-line field and resets its scroll after editing', async () => {
     await mount();
     const title = '特别长的中文作品标题'.repeat(8);
@@ -119,8 +114,10 @@ describe('ShareDialog', () => {
     expect(editor.value).toBe(title);
     expect(rendered).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.objectContaining({ title }));
   });
-  it('edits the receipt title without uploading again or changing the source snapshot', async () => {
+  it('uploads the image-free snapshot on mount and edits its receipt title without re-uploading', async () => {
     await mount();
+    expect(upload).toHaveBeenCalledTimes(1);
+
     const editor = await editTitle('Night mix');
     expect(rendered).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.objectContaining({ title: 'Night mix' }));
     expect(editor.value).toBe('Night mix');

@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../../../hooks/useChat';
 import type { Session } from '../../../hooks/useSessions';
-import { MOBILE_TOP_ACTIONS } from '../mobileTopActions';
+import { t } from '../../../lib/i18n';
 import TopActionBar, { ExportPopover, ShareButton } from '../TopActionBar';
 import '../../overlays/ShareDialog';
 import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../../lib/strudel-timing';
@@ -123,22 +123,23 @@ describe('TopActionBar mobile menu', () => {
     Reflect.deleteProperty(navigator, 'share');
   });
 
-  it('uses the GitHub brand mark in the mobile menu', () => {
+  function openMobileMenu() {
     viewport.mobile = true;
     const { root, container } = renderShareBar(makeSession());
     roots.push(root);
     act(() => container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!.click());
-    const github = container.querySelector<HTMLAnchorElement>('[role="menuitem"][href*="github.com"]')!;
+    return container.querySelector<HTMLElement>('[role="menu"]')!;
+  }
+
+  it('uses the GitHub brand mark in the mobile menu', () => {
+    const github = openMobileMenu().querySelector<HTMLAnchorElement>('[role="menuitem"][href*="github.com"]')!;
     expect(github.querySelector('.primary-nav-github-logo')).not.toBeNull();
   });
 
-  it('keeps the requested mobile menu actions in order', () => {
-    expect(MOBILE_TOP_ACTIONS.map((action) => action.labelZh)).toEqual([
-      '设置',
-      '分享',
-      '导出',
-      '学习',
-      'GitHub',
+  it('keeps the rendered mobile menu actions in order, including the share button', () => {
+    const actions = openMobileMenu().querySelectorAll('button, a');
+    expect(Array.from(actions, action => action.textContent?.trim())).toEqual([
+      'Account', t('settings'), t('share'), t('export'), t('learn'), 'GitHub',
     ]);
   });
 
@@ -568,9 +569,10 @@ stack(
   });
 
   it('rounds a fractional display range up to an integer export boundary', () => {
-    const { container } = renderPopover('setcps(0.5)\nn("<0 1>*4")');
+    const code = 'setcps(0.5)\nn("<0 1>*4")';
+    const { container } = renderPopover(code);
 
-    expect(getStrudelLoopCycles('n("<0 1>*4")')).toBe(0.5);
+    expect(getStrudelLoopCycles(code)).toBe(0.5);
     expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '1']);
     expect(container.textContent).toContain('2.0s');
   });

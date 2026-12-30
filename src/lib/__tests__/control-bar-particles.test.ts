@@ -85,14 +85,10 @@ describe('resolveParticleColors', () => {
 describe('resolveParticleField', () => {
   it('matches the light field box — inset -18px -3% in index.css', () => {
     expect(FIELD.left).toBeCloseTo(-27, 6);
+    // The extra 18px on both edges lets falling particles wrap out of sight.
     expect(FIELD.top).toBe(-18);
     expect(FIELD.width).toBeCloseTo(954, 6);
     expect(FIELD.height).toBe(84);
-  });
-
-  it('overhangs the bar top and bottom, so the fall wraps out of sight', () => {
-    expect(FIELD.top).toBeLessThan(0);
-    expect(FIELD.top + FIELD.height).toBeGreaterThan(BAR_HEIGHT);
   });
 });
 

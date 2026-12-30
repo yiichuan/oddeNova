@@ -3,7 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CustomPersona } from '../../../lib/persona-storage';
+import { deletePersona, type CustomPersona } from '../../../lib/persona-storage';
 import { t } from '../../../lib/i18n';
 import PersonaModal from '../PersonaModal';
 
@@ -63,6 +63,7 @@ describe('PersonaModal', () => {
   const roots: Root[] = [];
 
   beforeEach(() => {
+    vi.mocked(deletePersona).mockClear();
     personas.splice(0);
     activePersonaId = 'oddenova';
     vi.useFakeTimers();
@@ -153,11 +154,16 @@ describe('PersonaModal', () => {
     roots.push(root);
     await flush();
 
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(`button[aria-label="${t('delete')} Nocturne"]`)?.click();
-    });
+    const selectedPersona = () => container.querySelector('.lucide-check')?.closest('button')?.textContent;
+    expect(selectedPersona()).toBe('Nocturne');
+    const remove = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('delete')} Nocturne"]`);
+    expect(remove).not.toBeNull();
+    await act(async () => { remove!.click(); });
 
-    expect(personas).toEqual([]);
-    expect(activePersonaId).toBe('oddenova');
+    expect(deletePersona).toHaveBeenCalledTimes(1);
+    expect(deletePersona).toHaveBeenCalledWith('persona-1');
+    expect(container.textContent).not.toContain('Nocturne');
+    expect(container.textContent).toContain(t('noCustomPersonas'));
+    expect(selectedPersona()).toBe('oddeNova');
   });
 });
