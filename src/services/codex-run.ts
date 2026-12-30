@@ -142,12 +142,25 @@ export async function runCodexConversation(request: ConversationRequest, researc
   const fetchAbort = new AbortController();
   const totalBudget = createTimeoutSignal(CODEX_RUN_TOTAL_BUDGET_MS);
   const lifetime = AbortSignal.any([closed.signal, totalBudget.signal]);
-  const control = (control: RunControl, timeout = 12_000) =>
-    post('run-control', { ...ids, control }, AbortSignal.timeout(timeout), trace, {
-      traceId: tracker.traceId,
-      uiLanguage,
-      headerTimeoutMs: timeout,
-    });
+  // Remember the verified access token obtained for this run so an explicit
+  // Stop (/run-control cancel) can dispatch immediately without being blocked
+  // by a hung singleflight token refresh shared with /run-status probes.
+  let runAccessToken: string | undefined;
+  const rememberToken = (token: string) => { runAccessToken = token; };
+  const control = async (control: RunControl, timeout = 12_000, preferredToken?: string) => {
+    const budget = createTimeoutSignal(timeout);
+    try {
+      return await post('run-control', { ...ids, control }, budget.signal, trace, {
+        traceId: tracker.traceId,
+        uiLanguage,
+        headerTimeoutMs: timeout,
+        ...(preferredToken && { preferredToken }),
+        onToken: rememberToken,
+      });
+    } finally {
+      budget.clear();
+    }
+  };
   const status = async () => {
     const state = await queryCodexRun(ids, Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, Math.max(1, remainingTotalBudgetMs())), undefined, tracker.traceId)
       .catch(() => undefined);
@@ -162,7 +175,14 @@ export async function runCodexConversation(request: ConversationRequest, researc
       stopped.set(ids.sessionId, { turn: ref.turnId, writer });
       if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
     }
-    cancelled ??= control({ action: 'cancel' }, 5000).catch(() => {});
+    cancelled ??= control({ action: 'cancel' }, 5000, runAccessToken).then(
+      () => {
+        trace?.({ from: 'client', label: '停止请求已送达服务端', data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: true } });
+      },
+      () => {
+        trace?.({ from: 'client', label: '本地已停止但未确认服务端取消', failed: true, data: { turnId: ref.turnId, localStopped: true, serverCancelConfirmed: false } });
+      },
+    );
     fetchAbort.abort();
     closed.abort();
   };
@@ -423,6 +443,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       tracker,
       uiLanguage,
       userSignal: signal,
+      onToken: rememberToken,
     });
     events = runFrames(
       response,
@@ -466,6 +487,16 @@ export async function runCodexConversation(request: ConversationRequest, researc
           if (notice) return { text: turnStatus(notice, uiLanguage), systemNotice: notice };
           return stripLegacyReplyLanguageHeader(event.text);
         } catch (error) {
+          const isTotalTimeout = error instanceof CodexStreamError && error.streamKind === 'total_timeout';
+          if (isTotalTimeout && !signal.aborted) {
+            // Post-receipt total budget expiry (whether racing a 1015s probe or pure keepalives to 17m):
+            // never issue an extra /run-status query, never abort the live HTTP stream, never send cancel,
+            // and never surface a retry-inducing timeout message.
+            suppressCancel = true;
+            probeSettled = true;
+            keepStreamOpen = true;
+            throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
+          }
           if (active() && !probeSettled) {
             const state = await status();
             if (state?.phase === 'finished' && state.finalReceipt?.status === receipt.status &&

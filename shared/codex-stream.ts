@@ -8,6 +8,8 @@ export const READ_IDLE_TIMEOUT_MS = 35_000;
 export const RUN_STATUS_PROBE_TIMEOUT_MS = 8_000;
 export const CODEX_TURN_TOTAL_BUDGET_MS = 17 * 60_000;
 export const CODEX_RUN_TOTAL_BUDGET_MS = 17 * 60_000;
+export const DETACHED_DRAIN_MAX_MS = 20 * 60_000;
+export const DETACHED_DRAIN_MAX_BYTES = 16 * 1024 * 1024;
 
 export const CODEX_STREAM_ROUTES = new Set([
   'router',
@@ -81,6 +83,7 @@ export type CodexStreamHop = 'client' | 'gateway' | 'relay' | 'http';
 export interface ClientStreamTelemetry {
   traceId: string;
   hop: 'client';
+  telemetryStage?: 'service' | 'ui';
   route: CodexStreamRoute;
   phase?: CodexStreamPhase;
   requestStartMs: 0;
@@ -96,6 +99,7 @@ export interface ClientStreamTelemetry {
   readerCancelMs?: number;
   readerCancelTimedOut?: boolean;
   serviceFinishedAtMs?: number;
+  uiStateSettledAtMs?: number;
   uiFinishedAtMs?: number;
   closeReason: CodexStreamCloseReason;
   keepaliveNegotiatedMs?: number;
@@ -247,6 +251,9 @@ export function sanitizeClientStreamTelemetry(input: ClientStreamTelemetry): Cli
     frameCount: nonNegativeInt(input.frameCount),
     byteCount: nonNegativeInt(input.byteCount),
   };
+  if (input.telemetryStage === 'service' || input.telemetryStage === 'ui') {
+    out.telemetryStage = input.telemetryStage;
+  }
   if (input.phase && ALLOWED_PHASES.has(input.phase)) out.phase = input.phase;
   const headersAtMs = roundMs(input.headersAtMs);
   if (headersAtMs !== undefined) out.headersAtMs = headersAtMs;
@@ -273,6 +280,8 @@ export function sanitizeClientStreamTelemetry(input: ClientStreamTelemetry): Cli
   if (typeof input.readerCancelTimedOut === 'boolean') out.readerCancelTimedOut = input.readerCancelTimedOut;
   const serviceFinishedAtMs = roundMs(input.serviceFinishedAtMs);
   if (serviceFinishedAtMs !== undefined) out.serviceFinishedAtMs = serviceFinishedAtMs;
+  const uiStateSettledAtMs = roundMs(input.uiStateSettledAtMs);
+  if (uiStateSettledAtMs !== undefined) out.uiStateSettledAtMs = uiStateSettledAtMs;
   const uiFinishedAtMs = roundMs(input.uiFinishedAtMs);
   if (uiFinishedAtMs !== undefined) out.uiFinishedAtMs = uiFinishedAtMs;
   const keepaliveNegotiatedMs = roundMs(input.keepaliveNegotiatedMs);
@@ -323,6 +332,31 @@ export function sanitizeServerStreamTelemetry(input: ServerStreamTelemetry): Ser
   const httpStatus = optionalHttpStatus(input.httpStatus);
   if (httpStatus !== undefined) out.httpStatus = httpStatus;
   return out;
+}
+
+/**
+ * Checks whether a cached Bearer token is usable without waiting on an
+ * in-flight refresh. Non-JWT opaque tokens are treated as valid; JWTs with a
+ * numeric `exp` claim are rejected once within 5s of expiry so callers refresh.
+ */
+export function isCachedAccessTokenUsable(token: string | null | undefined, nowMs = Date.now()): boolean {
+  if (typeof token !== 'string' || !token.trim()) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return true;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const decoded = typeof atob === 'function'
+      ? atob(padded)
+      : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000 > nowMs + 5_000;
+    }
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 /**

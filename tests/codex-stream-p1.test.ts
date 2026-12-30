@@ -11,6 +11,7 @@ import {
   CODEX_RUN_TOTAL_BUDGET_MS,
   CODEX_SERVER_KEEPALIVE_MS,
   CODEX_TRACE_ID_HEADER,
+  DETACHED_DRAIN_MAX_MS,
   HEADER_TIMEOUT_MS,
   READ_IDLE_TIMEOUT_MS,
   RUN_STATUS_PROBE_TIMEOUT_MS,
@@ -1118,6 +1119,210 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
         systemNotice: 'codexResultUnconfirmed',
         message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
       });
+    });
+
+    it.each(['pure', 'remaining', 'timeout'] as const)(
+      'F2-ext (post-receipt synthesize %s): never issues extra /run-status at 1020s, never aborts live HTTP /run signal, never sends cancel, and returns codexResultUnconfirmed',
+      async mode => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+        const queries: number[] = [];
+        const runSignals: AbortSignal[] = [];
+        const controls: RunControl[] = [];
+        let statusPhase: RunState = {
+          phase: 'accepted',
+          accepted: { nativeId: 'native-1', revisionId: 'rev-turn-1', changed: true },
+        };
+
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          const route = url.split('/').pop()!;
+          if (route === 'run') {
+            if (init?.signal) runSignals.push(init.signal);
+            return stream.response;
+          }
+          if (route === 'run-control') {
+            const ctrl = JSON.parse(String(init?.body)).control as RunControl;
+            controls.push(ctrl);
+            if (ctrl.action === 'claim') return Response.json({ remainingMs: 60_000 });
+            if (ctrl.action === 'receipt') {
+              statusPhase = {
+                phase: 'finished',
+                route: 'execute',
+                accepted: { nativeId: 'native-1', revisionId: 'rev-turn-1', changed: true },
+                receipt: ctrl.receipt,
+                finalReceipt: ctrl.receipt,
+                final: '已保存并完成润色',
+              };
+            }
+            return Response.json({ ok: true });
+          }
+          if (route === 'run-status') {
+            const now = Math.round(performance.now());
+            queries.push(now);
+            if (now === 0) return Response.json({ state: statusPhase });
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+            });
+          }
+          return Response.json({});
+        }));
+
+        const stop = new AbortController();
+        const runPromise = runCodexConversation(makeRunRequest(stop.signal), fakeResearch, base, () => true, () => true);
+        stream.push(makeRunFrame(1, { type: 'aligned' }));
+        stream.push(makeRunFrame(2, { type: 'candidate', token: 'tok-1', code: 'note("e4")', changed: true }));
+        stream.push(makeRunFrame(3, {
+          type: 'apply',
+          token: 'tok-1',
+          nativeId: 'native-1',
+          revisionId: 'rev-turn-1',
+          execution: {
+            kind: 'execute',
+            created: false,
+            status: 'candidate',
+            result: { code: 'note("e4")', iterations: 1, committed: true, terminationReason: 'committed' },
+          },
+        }));
+        const serviceRun = await runPromise;
+        expect(serviceRun.routed.kind).toBe('execute');
+        if (serviceRun.routed.kind !== 'execute') throw new Error('expected execute');
+        serviceRun.saved('rev-turn-1');
+
+        let synthErr: unknown;
+        const synthPromise = serviceRun.routed.synthesize!({
+          ref: { sessionId: 'song-1', messageId: 'msg-1', turnId: 'turn-1' },
+          status: 'saved',
+          revisionId: 'rev-turn-1',
+          playback: 'played',
+        }).catch(e => { synthErr = e; });
+        await vi.advanceTimersByTimeAsync(0);
+
+        if (mode !== 'timeout') {
+          const keepalives = mode === 'pure' ? 101 : 98;
+          for (let i = 0; i < keepalives; i++) {
+            await vi.advanceTimersByTimeAsync(10_000);
+            stream.push('\n');
+            await vi.advanceTimersByTimeAsync(0);
+          }
+        }
+        await vi.advanceTimersByTimeAsync(mode === 'pure' ? 10_002 : mode === 'remaining' ? 40_002 : 43_002);
+        await synthPromise;
+        await serviceRun.close(true);
+
+        expect(synthErr).toMatchObject({
+          systemNotice: 'codexResultUnconfirmed',
+          message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+        });
+        // queries[0] is the initial claim verification at t=0.
+        // pure: no extra probe at 1020s (len=1); remaining: only 1015s probe (len=2); timeout: only 35s probe (len=2).
+        expect(queries).toHaveLength(mode === 'pure' ? 1 : 2);
+        expect(controls.map(c => c.action)).toEqual(['confirm', 'claim', 'receipt']);
+        expect(runSignals[0]?.aborted).toBe(false);
+        expect(stream.cancelled).toBe(false);
+      },
+    );
+
+    it.each(['shared', 'sharedHang', 'initial', 'probe'] as const)(
+      'F3-ext (explicit Stop %s): immediately dispatches /run-control cancel using run token without blocking on hung shared getAccessToken Promise',
+      async mode => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        const gate = Promise.withResolvers<string>();
+        const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+        const events: Array<[number, string]> = [];
+        const ctrl = new AbortController();
+
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          const path = url.split('/').pop()!;
+          events.push([Math.round(performance.now()), path]);
+          if (path === 'run') return stream.response;
+          if (path === 'run-control') {
+            events.push([Math.round(performance.now()), JSON.parse(String(init?.body)).control.action]);
+            return Response.json({});
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              events.push([Math.round(performance.now()), 'probeAborted']);
+              reject(init.signal!.reason);
+            }, { once: true });
+          });
+        }));
+
+        if (mode === 'initial') {
+          vi.mocked(getAccessToken).mockImplementationOnce(() => gate.promise);
+        }
+        let end: [number, string] | undefined;
+        const promise = runCodexConversation(makeRunRequest(ctrl.signal), fakeResearch, base, () => true, () => true)
+          .catch(e => { end = [Math.round(performance.now()), (e as Error).name]; });
+        await vi.advanceTimersByTimeAsync(0);
+
+        if (mode === 'probe' || mode.startsWith('shared')) {
+          vi.mocked(getAccessToken).mockImplementationOnce(() => gate.promise);
+        }
+        if (mode.startsWith('shared')) {
+          vi.mocked(getAccessToken).mockImplementationOnce(() => gate.promise);
+        }
+        if (mode !== 'initial') {
+          await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
+        }
+
+        const stopAt = Math.round(performance.now());
+        ctrl.abort(new DOMException('User stopped', 'AbortError'));
+        await vi.advanceTimersByTimeAsync(0);
+        const immediateEnd = end;
+        await vi.advanceTimersByTimeAsync(mode === 'sharedHang' ? 5_100 : 750);
+        gate.resolve('fixture');
+        await vi.advanceTimersByTimeAsync(50);
+        await promise;
+
+        // Explicit Stop MUST settle IMMEDIATELY at stopAt with AbortError AND dispatch cancel at stopAt!
+        expect(immediateEnd).toEqual([stopAt, 'AbortError']);
+        expect(events.filter(e => e[1] === 'cancel')).toEqual([[stopAt, 'cancel']]);
+      },
+    );
+
+    it('detached background drain releases reader lock on late EOF and enforces 20m zombie-socket backstop without aborting server early', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+      // 1) Late EOF at 1135s (before 20m backstop): releases lock cleanly without cancelling early
+      const streamEof = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      let runSignalEof: AbortSignal | undefined;
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/run')) {
+          runSignalEof = init?.signal ?? undefined;
+          return streamEof.response;
+        }
+        return Response.json({});
+      }));
+      let errEof: unknown;
+      const pEof = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
+        .catch(e => { errEof = e; });
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
+      await pEof;
+      expect(errEof).toMatchObject({ systemNotice: 'codexResultUnconfirmed' });
+      await vi.advanceTimersByTimeAsync(1_100_000);
+      expect(streamEof.response.body!.locked).toBe(true);
+      expect(runSignalEof?.aborted).toBe(false);
+      streamEof.push(makeRunFrame(1, { type: 'candidate', token: 'late', changed: true, code: 'late' }));
+      streamEof.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(streamEof.response.body!.locked).toBe(false);
+      expect(runSignalEof?.aborted).toBe(false);
+
+      // 2) Zombie stream that NEVER sends EOF -> backstop cancels and releases lock at DETACHED_DRAIN_MAX_MS (20m)
+      const streamZombie = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url.endsWith('/run')) return streamZombie.response;
+        return Response.json({});
+      }));
+      const pZombie = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
+        .catch(e => e);
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
+      await pZombie;
+      expect(streamZombie.response.body!.locked).toBe(true);
+      await vi.advanceTimersByTimeAsync(DETACHED_DRAIN_MAX_MS);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(streamZombie.cancelled).toBe(true);
+      expect(streamZombie.response.body!.locked).toBe(false);
     });
   });
 });

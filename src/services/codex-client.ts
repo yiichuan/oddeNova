@@ -14,12 +14,15 @@ import {
   CODEX_KEEPALIVE_MS_HEADER,
   CODEX_TRACE_ID_HEADER,
   CODEX_TURN_TOTAL_BUDGET_MS,
+  DETACHED_DRAIN_MAX_BYTES,
+  DETACHED_DRAIN_MAX_MS,
   HEADER_TIMEOUT_MS,
   READER_CANCEL_TIMEOUT_MS,
   READ_IDLE_TIMEOUT_MS,
   awaitWithSignal,
   createCodexTraceId,
   createTimeoutSignal,
+  isCachedAccessTokenUsable,
   parseKeepaliveMsHeader,
 } from '../../shared/codex-stream';
 import { ClientStreamTracker, subscribeCodexStreamTelemetry } from './codex-stream-telemetry';
@@ -122,6 +125,8 @@ export interface PostOptions {
   uiLanguage?: string;
   headerTimeoutMs?: number;
   userSignal?: AbortSignal;
+  preferredToken?: string;
+  onToken?: (token: string) => void;
 }
 
 export async function post(
@@ -135,8 +140,7 @@ export async function post(
   const headerTimeoutMs = options?.headerTimeoutMs ?? HEADER_TIMEOUT_MS;
   const owner = !cloudCodex && ['turn', 'router', 'run', 'run-control', 'run-status'].includes(route) && 'sessionId' in body && typeof body.sessionId === 'string'
     ? JSON.parse(body.sessionId)[0] : undefined;
-  let token: string | null = null;
-  if (typeof owner === 'string' && owner.startsWith('user:')) {
+  const resolveLocalToken = async (uid: string): Promise<string | null> => {
     const authBound = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
       ? createTimeoutSignal(headerTimeoutMs)
       : undefined;
@@ -146,10 +150,12 @@ export async function post(
         import('./auth-service'),
         authSignals.length ? AbortSignal.any(authSignals) : undefined,
       );
-      token = await awaitWithSignal(
-        auth.getAccessToken(owner.slice(5)),
+      const fresh = await awaitWithSignal(
+        auth.getAccessToken(uid),
         authSignals.length ? AbortSignal.any(authSignals) : undefined,
       );
+      if (fresh) options?.onToken?.(fresh);
+      return fresh;
     } catch (error) {
       if (options?.userSignal?.aborted) {
         options?.tracker?.markStreamClose('aborted', 'user_abort');
@@ -177,6 +183,16 @@ export async function post(
     } finally {
       authBound?.clear();
     }
+  };
+  let token: string | null = null;
+  let usedPreferredToken = false;
+  if (typeof owner === 'string' && owner.startsWith('user:')) {
+    if (isCachedAccessTokenUsable(options?.preferredToken)) {
+      token = options!.preferredToken!;
+      usedPreferredToken = true;
+    } else {
+      token = await resolveLocalToken(owner.slice(5));
+    }
   }
   let response: Response;
   if (cloudCodex) {
@@ -186,6 +202,8 @@ export async function post(
         headerTimeoutMs,
         uiLanguage: options?.uiLanguage,
         userSignal: options?.userSignal,
+        preferredToken: options?.preferredToken,
+        onToken: options?.onToken,
       });
     } catch (error) {
       if (options?.userSignal?.aborted) {
@@ -206,44 +224,53 @@ export async function post(
       throw error;
     }
   } else {
-    const headerController = new AbortController();
-    let headerTimedOut = false;
-    const headerTimer = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
-      ? setTimeout(() => {
-        headerTimedOut = true;
-        headerController.abort(new DOMException('Header timeout', 'TimeoutError'));
-      }, headerTimeoutMs)
-      : undefined;
-    try {
-      const fetchSignal = headerTimer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
-      response = await fetch('/api/local/codex/' + route, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Nova-Client': 'studio',
-          [CODEX_TRACE_ID_HEADER]: traceId,
-          ...(token && { Authorization: 'Bearer ' + token }),
-        },
-        body: JSON.stringify(body),
-        signal: fetchSignal,
-      });
-    } catch (error) {
-      if (options?.userSignal?.aborted) {
-        options?.tracker?.markStreamClose('aborted', 'user_abort');
-        throw createUserAbortError(options.userSignal.reason);
-      }
-      if (headerTimedOut && !signal.aborted) {
-        options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
-        throw new CodexStreamError('header_timeout', {
-          uiLanguage: options?.uiLanguage,
-          traceId,
-          reason: 'reply_timeout',
-          uncertainOutcome: false,
+    const fetchLocal = async (activeToken: string | null): Promise<Response> => {
+      const headerController = new AbortController();
+      let headerTimedOut = false;
+      const headerTimer = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+        ? setTimeout(() => {
+          headerTimedOut = true;
+          headerController.abort(new DOMException('Header timeout', 'TimeoutError'));
+        }, headerTimeoutMs)
+        : undefined;
+      try {
+        const fetchSignal = headerTimer !== undefined ? AbortSignal.any([signal, headerController.signal]) : signal;
+        return await fetch('/api/local/codex/' + route, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Nova-Client': 'studio',
+            [CODEX_TRACE_ID_HEADER]: traceId,
+            ...(activeToken && { Authorization: 'Bearer ' + activeToken }),
+          },
+          body: JSON.stringify(body),
+          signal: fetchSignal,
         });
+      } catch (error) {
+        if (options?.userSignal?.aborted) {
+          options?.tracker?.markStreamClose('aborted', 'user_abort');
+          throw createUserAbortError(options.userSignal.reason);
+        }
+        if (headerTimedOut && !signal.aborted) {
+          options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
+          throw new CodexStreamError('header_timeout', {
+            uiLanguage: options?.uiLanguage,
+            traceId,
+            reason: 'reply_timeout',
+            uncertainOutcome: false,
+          });
+        }
+        throw error;
+      } finally {
+        if (headerTimer !== undefined) clearTimeout(headerTimer);
       }
-      throw error;
-    } finally {
-      if (headerTimer !== undefined) clearTimeout(headerTimer);
+    };
+    response = await fetchLocal(token);
+    // If a cached preferred token was rejected with 401, fall back to a fresh token once.
+    if (response.status === 401 && usedPreferredToken && typeof owner === 'string' && owner.startsWith('user:')) {
+      usedPreferredToken = false;
+      const refreshed = await resolveLocalToken(owner.slice(5));
+      if (refreshed) response = await fetchLocal(refreshed);
     }
   }
   const keepaliveMs = parseKeepaliveMsHeader(response.headers?.get?.(CODEX_KEEPALIVE_MS_HEADER));
@@ -306,28 +333,74 @@ export interface ReadEventsOptions {
   cancelTimeoutMs?: number;
   readIdleTimeoutMs?: number;
   keepStreamOpenOnUncertain?: boolean;
+  detachedDrainMaxMs?: number;
+  detachedDrainMaxBytes?: number;
   onReadIdle?: (probeSignal: AbortSignal) => Promise<'continue' | 'stop'>;
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.byteLength === 0) return b;
+  if (b.byteLength === 0) return a;
+  const merged = new Uint8Array(a.byteLength + b.byteLength);
+  merged.set(a, 0);
+  merged.set(b, a.byteLength);
+  return merged;
+}
+
+function isAsciiWhitespaceOnly(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i];
+    if (b !== 0x20 && b !== 0x09 && b !== 0x0d && b !== 0x0a) return false;
+  }
+  return true;
 }
 
 function detachReaderWithoutCancel(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null,
+  options?: { maxMs?: number; maxBytes?: number; cancelTimeoutMs?: number },
 ) {
   // Keep the underlying HTTP connection open when exiting on an uncertain
   // outcome (e.g. probe timeout or total budget exhaustion) so we never send a
   // TCP FIN/RST that triggers a server-side disconnect abort. Passively drain
-  // until server EOF to avoid backpressure stalls.
+  // and discard bytes (O(1) memory) until server EOF, bounded by a zombie-socket
+  // backstop strictly beyond the server/client max run lifetime (20m) and a
+  // runaway-byte cap (16 MiB).
+  const maxMs = options?.maxMs ?? DETACHED_DRAIN_MAX_MS;
+  const maxBytes = options?.maxBytes ?? DETACHED_DRAIN_MAX_BYTES;
+  const cancelTimeoutMs = options?.cancelTimeoutMs ?? READER_CANCEL_TIMEOUT_MS;
   void (async () => {
+    let drainedBytes = 0;
+    let closedByBackstop = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stopAndCancel = () => {
+      if (closedByBackstop) return;
+      closedByBackstop = true;
+      void cancelReaderBounded(reader, cancelTimeoutMs);
+    };
+    if (maxMs > 0 && Number.isFinite(maxMs)) {
+      timer = setTimeout(stopAndCancel, maxMs);
+      (timer as { unref?: () => void }).unref?.();
+    }
     try {
       let next = pendingRead ?? reader.read();
-      while (true) {
-        const { done } = await next;
+      while (!closedByBackstop) {
+        const { done, value } = await next;
         if (done) break;
+        if (value && value.byteLength > 0) {
+          drainedBytes += value.byteLength;
+          if (drainedBytes > maxBytes) {
+            stopAndCancel();
+            break;
+          }
+        }
+        if (closedByBackstop) break;
         next = reader.read();
       }
     } catch {
       // Ignore late transport errors on detached streams.
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
       try {
         reader.releaseLock();
       } catch {
@@ -431,8 +504,8 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
     : undefined;
   const signals = [options?.userSignal, options?.totalSignal].filter((s): s is AbortSignal => Boolean(s));
   const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let pending = '';
+  const lineDecoder = new TextDecoder('utf-8', { fatal: true });
+  let pendingBytes: Uint8Array = new Uint8Array(0);
   let reachedEof = false;
   let failed = false;
   let probeStopped = false;
@@ -552,25 +625,33 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
       const { value, done } = chunk;
       if (value && value.byteLength > 0) {
         tracker?.markBytes(value.byteLength);
+        pendingBytes = concatBytes(pendingBytes, value);
       }
-      try {
-        pending += decoder.decode(value, { stream: !done });
-      } catch {
-        failed = true;
-        tracker?.markStreamClose('error', 'read_error');
-        throw new CodexStreamError('read_error', { uiLanguage, traceId, uncertainOutcome: true });
-      }
-      const lines = pending.split('\n');
-      pending = lines.pop()!;
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) {
+      // Split complete NDJSON lines at raw 0x0a ('\n') byte boundaries BEFORE
+      // fatal UTF-8 decoding so trailing corrupt bytes after a complete valid
+      // terminal frame in the same chunk cannot poison the valid frame.
+      let lineStart = 0;
+      while (lineStart < pendingBytes.byteLength) {
+        const nlIndex = pendingBytes.indexOf(0x0a, lineStart);
+        if (nlIndex < 0) break;
+        const lineEnd = nlIndex > lineStart && pendingBytes[nlIndex - 1] === 0x0d ? nlIndex - 1 : nlIndex;
+        const lineBytes = pendingBytes.subarray(lineStart, lineEnd);
+        lineStart = nlIndex + 1;
+        if (isAsciiWhitespaceOnly(lineBytes)) {
           tracker?.markKeepalivePing();
           continue;
         }
+        let decoded: string;
+        try {
+          decoded = lineDecoder.decode(lineBytes);
+        } catch {
+          failed = true;
+          tracker?.markStreamClose('error', 'read_error');
+          throw new CodexStreamError('read_error', { uiLanguage, traceId, uncertainOutcome: true });
+        }
         let parsed: T;
         try {
-          parsed = JSON.parse(trimmed) as T;
+          parsed = JSON.parse(decoded.trim()) as T;
         } catch {
           failed = true;
           tracker?.markStreamClose('error', 'invalid_json');
@@ -579,13 +660,26 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
         tracker?.markFrame();
         yield parsed;
       }
+      if (lineStart > 0) {
+        pendingBytes = lineStart >= pendingBytes.byteLength
+          ? new Uint8Array(0)
+          : pendingBytes.slice(lineStart);
+      }
       if (done) {
         reachedEof = true;
         break;
       }
     }
-    if (!probeStopped) {
-      const trailing = pending.trim();
+    if (!probeStopped && pendingBytes.byteLength > 0 && !isAsciiWhitespaceOnly(pendingBytes)) {
+      let decoded: string;
+      try {
+        decoded = lineDecoder.decode(pendingBytes);
+      } catch {
+        failed = true;
+        tracker?.markStreamClose('error', 'read_error');
+        throw new CodexStreamError('read_error', { uiLanguage, traceId, uncertainOutcome: true });
+      }
+      const trailing = decoded.trim();
       if (trailing) {
         let parsed: T;
         try {
@@ -601,7 +695,11 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
     }
   } finally {
     if (detachStream && !reachedEof && !options?.userSignal?.aborted) {
-      detachReaderWithoutCancel(reader, pendingRead);
+      detachReaderWithoutCancel(reader, pendingRead, {
+        maxMs: options?.detachedDrainMaxMs,
+        maxBytes: options?.detachedDrainMaxBytes,
+        cancelTimeoutMs: options?.cancelTimeoutMs,
+      });
     } else if (reachedEof) {
       if (pendingRead) void pendingRead.catch(() => {});
       if (!failed) tracker?.markStreamClose('eof', 'eof');

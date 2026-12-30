@@ -289,37 +289,72 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       systemNotice: 'codexResultUnconfirmed',
     });
 
-    // E) F6: Invalid UTF-8 byte sequence (0xFF) inside NDJSON payload -> rejected as read_error (noRetry), never U+FFFD success!
-    const invalidUtf8 = new Uint8Array([
-      ...encoder.encode('{"type":"result","text":"'),
-      0xff,
-      ...encoder.encode('"}\n'),
-    ]);
-    await expect(async () => {
-      for await (const _ of readEvents(ndjsonResponse([invalidUtf8]))) {
-        // consume
-      }
-    }).rejects.toMatchObject({
-      name: 'CodexStreamError',
-      streamKind: 'read_error',
-      noRetry: true,
-      systemNotice: 'codexResultUnconfirmed',
-    });
-
-    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([invalidUtf8])));
-    const routerUtf = createCodexRouter({
+    // E) F6 + F6-ext: Invalid UTF-8 inside a frame is rejected as read_error (noRetry),
+    // while valid terminal result + '\n' + trailing 0xFF in the SAME chunk MUST still
+    // succeed because line framing splits on raw 0x0a before per-line fatal UTF-8 decoding!
+    const validLineBytes = encoder.encode(JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '好😀' }) }) + '\n');
+    const sameChunkTrailingCorrupt = new Uint8Array([...validLineBytes, 0xff]);
+    const fetchTrailing = vi.fn(async () => ndjsonResponse([sameChunkTrailingCorrupt]));
+    vi.stubGlobal('fetch', fetchTrailing);
+    const onRetryUtf = vi.fn();
+    const routerAfter = createCodexRouter({
       ref: { sessionId: 's', messageId: 'm', turnId: 't' },
-      text: 'corrupt utf8',
+      text: 'same chunk trailing corrupt',
       uiLanguage: 'zh',
       signal: AbortSignal.timeout(5000),
       current: { code: '' },
     });
-    await expect(routerUtf('delivery').chatWithTools([{ role: 'system', content: 'sys' }], [])).rejects.toMatchObject({
-      name: 'CodexStreamError',
-      streamKind: 'read_error',
-      noRetry: true,
-      systemNotice: 'codexResultUnconfirmed',
-    });
+    const afterDecision = await routeConversation(
+      routerAfter('decision'),
+      [],
+      'test',
+      { hasCode: false, hasHumming: false, uiLanguage: 'zh' },
+      { onRetry: onRetryUtf, locale: 'zh' },
+    );
+    expect(afterDecision).toEqual({ kind: 'reply', text: '好😀' });
+    expect(fetchTrailing).toHaveBeenCalledTimes(1);
+    expect(onRetryUtf).not.toHaveBeenCalled();
+
+    // Byte-by-byte split valid UTF-8 (Chinese + 4-byte emoji) succeeds
+    const byteByByteChunks = Array.from(validLineBytes, b => Uint8Array.from([b]));
+    const parsedByteByByte: Array<{ type: string; text?: string }> = [];
+    for await (const frame of readEvents<{ type: string; text?: string }>(ndjsonResponse(byteByByteChunks))) {
+      parsedByteByByte.push(frame);
+    }
+    expect(parsedByteByByte).toEqual([{ type: 'result', text: JSON.stringify({ reply: '好😀' }) }]);
+
+    // Frame-internal corrupt UTF-8 (single 0xFF, mid-sequence 0xe4 0xb8 0x20, truncated tail 0xe4 0xb8 at EOF) -> read_error, noRetry!
+    const invalidUtf8Cases: Array<Uint8Array[]> = [
+      [new Uint8Array([...encoder.encode('{"type":"result","text":"'), 0xff, ...encoder.encode('"}\n')])],
+      [encoder.encode('{"type":"result","text":"'), Uint8Array.from([0xe4]), Uint8Array.from([0xb8]), Uint8Array.from([0x20])],
+      [encoder.encode('{"type":"result","text":"'), Uint8Array.from([0xe4]), Uint8Array.from([0xb8])],
+    ];
+    for (const chunks of invalidUtf8Cases) {
+      const fetchBad = vi.fn(async () => ndjsonResponse(chunks));
+      vi.stubGlobal('fetch', fetchBad);
+      const retryBad = vi.fn();
+      const routerUtf = createCodexRouter({
+        ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+        text: 'corrupt utf8',
+        uiLanguage: 'zh',
+        signal: AbortSignal.timeout(5000),
+        current: { code: '' },
+      });
+      await expect(routeConversation(
+        routerUtf('decision'),
+        [],
+        'test',
+        { hasCode: false, hasHumming: false, uiLanguage: 'zh' },
+        { onRetry: retryBad, locale: 'zh' },
+      )).rejects.toMatchObject({
+        name: 'CodexStreamError',
+        streamKind: 'read_error',
+        noRetry: true,
+        systemNotice: 'codexResultUnconfirmed',
+      });
+      expect(fetchBad).toHaveBeenCalledTimes(1);
+      expect(retryBad).not.toHaveBeenCalled();
+    }
   });
 
   it.each([
@@ -662,14 +697,18 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       );
       expect(outcome).toBe('sent');
       expect(finalized).toEqual(['页面真正结算的回复']);
-      // First event: serviceFinishedAtMs only (uiFinishedAtMs NOT set yet)
-      // Second event: stamped at real UI endLoading settlement with uiFinishedAtMs >= serviceFinishedAtMs
-      expect(events).toHaveLength(2);
+      // First event: serviceFinishedAtMs only (telemetryStage: 'service', uiFinishedAtMs NOT set yet)
+      // Second event: stamped after browser paint frame following endLoading (telemetryStage: 'ui')
+      await vi.waitFor(() => expect(events).toHaveLength(2));
+      expect(events[0].telemetryStage).toBe('service');
       expect(events[0].serviceFinishedAtMs).toBeGreaterThanOrEqual(0);
+      expect(events[0].uiStateSettledAtMs).toBeUndefined();
       expect(events[0].uiFinishedAtMs).toBeUndefined();
+      expect(events[1].telemetryStage).toBe('ui');
       expect(events[1].traceId).toBe(events[0].traceId);
       expect(events[1].serviceFinishedAtMs).toBe(events[0].serviceFinishedAtMs);
-      expect(events[1].uiFinishedAtMs).toBeGreaterThanOrEqual(events[1].serviceFinishedAtMs!);
+      expect(events[1].uiStateSettledAtMs).toBeGreaterThanOrEqual(events[1].serviceFinishedAtMs!);
+      expect(events[1].uiFinishedAtMs).toBeGreaterThanOrEqual(events[1].uiStateSettledAtMs!);
       expect(JSON.stringify(events)).not.toContain('页面真正结算的回复');
     } finally {
       unsubscribe();

@@ -25,8 +25,8 @@ export function subscribeCodexStreamTelemetry(listener: CodexStreamTelemetryList
 
 /**
  * Registers an active UI turn scope (called from useAgentRunner) so stream
- * trackers created during this turn receive the real UI settlement timestamp
- * (`uiFinishedAtMs`) after chat state and loading indicator settle.
+ * trackers created during this turn receive the real UI settlement timestamps
+ * (`uiStateSettledAtMs` after `endLoading` and `uiFinishedAtMs` after paint).
  */
 export function beginTurnUiTelemetry(turnId: string): void {
   activeTurnTrackers.set(turnId, []);
@@ -37,7 +37,22 @@ export function finishTurnUiTelemetry(turnId: string): void {
   if (!trackers) return;
   activeTurnTrackers.delete(turnId);
   for (const tracker of trackers) {
-    tracker.finishUi();
+    tracker.markUiStateSettled();
+  }
+  const emitUiFinished = () => {
+    for (const tracker of trackers) {
+      tracker.finishUi();
+    }
+  };
+  // Defer `uiFinishedAtMs` until after the next animation frame + macrotask in
+  // browser environments so React DOM updates (removing the Stop button and
+  // re-enabling input) have committed before stamping render completion.
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => {
+      setTimeout(emitUiFinished, 0);
+    });
+  } else {
+    emitUiFinished();
   }
 }
 
@@ -73,6 +88,7 @@ export class ClientStreamTracker {
   private readerCancelMs?: number;
   private readerCancelTimedOut?: boolean;
   private serviceFinishedAtMs?: number;
+  private uiStateSettledAtMs?: number;
   private uiFinishedAtMs?: number;
   private closeReason: CodexStreamCloseReason = 'unknown';
   private keepaliveNegotiatedMs?: number;
@@ -151,14 +167,19 @@ export class ClientStreamTracker {
     if (this.serviceFinishedAtMs === undefined) this.serviceFinishedAtMs = this.elapsed();
   }
 
+  markUiStateSettled() {
+    if (this.uiStateSettledAtMs === undefined) this.uiStateSettledAtMs = this.elapsed();
+  }
+
   markUiFinished() {
     if (this.uiFinishedAtMs === undefined) this.uiFinishedAtMs = this.elapsed();
   }
 
-  snapshot(): ClientStreamTelemetry {
+  snapshot(telemetryStage?: 'service' | 'ui'): ClientStreamTelemetry {
     return sanitizeClientStreamTelemetry({
       traceId: this.traceId,
       hop: 'client',
+      telemetryStage,
       route: this.route,
       phase: this.phase,
       requestStartMs: 0,
@@ -174,6 +195,7 @@ export class ClientStreamTracker {
       readerCancelMs: this.readerCancelMs,
       readerCancelTimedOut: this.readerCancelTimedOut,
       serviceFinishedAtMs: this.serviceFinishedAtMs,
+      uiStateSettledAtMs: this.uiStateSettledAtMs,
       uiFinishedAtMs: this.uiFinishedAtMs,
       closeReason: this.closeReason,
       keepaliveNegotiatedMs: this.keepaliveNegotiatedMs,
@@ -187,7 +209,7 @@ export class ClientStreamTracker {
   /** Marks service-layer completion (without fabricating UI completion). */
   finish(): ClientStreamTelemetry {
     this.markServiceFinished();
-    const snap = this.snapshot();
+    const snap = this.snapshot('service');
     if (!this.publishedService) {
       this.publishedService = true;
       return publishClientStreamTelemetry(snap);
@@ -195,11 +217,12 @@ export class ClientStreamTracker {
     return snap;
   }
 
-  /** Called by the UI runner once user-facing state and loading indicator settle. */
+  /** Called after React DOM commit/paint once user-facing UI has settled. */
   finishUi(): ClientStreamTelemetry {
     this.markServiceFinished();
+    this.markUiStateSettled();
     this.markUiFinished();
-    const snap = this.snapshot();
+    const snap = this.snapshot('ui');
     if (!this.publishedUi) {
       this.publishedUi = true;
       return publishClientStreamTelemetry(snap);
