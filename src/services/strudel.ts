@@ -125,6 +125,22 @@ interface ExportMeasurements {
   recovery_outcome: 'not_required' | 'success' | 'failed';
 }
 
+export type AudioExportErrorCode =
+  | 'engine_unavailable'
+  | 'invalid_cycle'
+  | 'parse_failed'
+  | 'track_missing';
+
+export class AudioExportError extends Error {
+  readonly code: AudioExportErrorCode;
+
+  constructor(code: AudioExportErrorCode, message: string) {
+    super(message);
+    this.name = 'AudioExportError';
+    this.code = code;
+  }
+}
+
 export type PlaybackMode = 'loop' | 'once';
 
 const PLAYBACK_MODE_STORAGE_KEY = 'vibe_playback_mode';
@@ -594,10 +610,10 @@ export class StrudelService {
       this.isAudioInitialized = true;
       this.notify({ engineReady: true, engineStatus: 'ready', error: null });
     } catch (error) {
-      const message = getErrorMessage(error);
+      console.error('[strudel] Audio engine initialization failed', error);
       this.isAudioInitialized = false;
       this.engineFailureCode = analyticsError(error).error_code;
-      this.notify({ engineReady: false, engineStatus: 'failed', error: message });
+      this.notify({ engineReady: false, engineStatus: 'failed', error: t('engineFailedRetry') });
       throw error;
     }
   };
@@ -816,10 +832,10 @@ export class StrudelService {
       // Sync REPL internal state with initial code
       this.editorInstance?.repl.setCode(currentCode);
     } catch (error) {
-      const message = getErrorMessage(error);
+      console.error('[strudel] Audio engine attachment failed', error);
       this.isAudioInitialized = false;
       this.engineFailureCode = analyticsError(error).error_code;
-      this.notify({ engineReady: false, engineStatus: 'failed', error: message });
+      this.notify({ engineReady: false, engineStatus: 'failed', error: t('engineFailedRetry') });
       throw error;
     } finally {
       this.isInitializing = false;
@@ -1791,8 +1807,8 @@ export class StrudelService {
   }, measurements: ExportMeasurements): Promise<void> => {
     const { filename, beginCycle, endCycle, sampleRate, format = 'wav', stems, onProgress, signal } = params;
     signal?.throwIfAborted();
-    if (!this.editorInstance) throw new Error('Engine not initialized');
-    if (endCycle <= beginCycle) throw new Error(t('cycleError'));
+    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
+    if (endCycle <= beginCycle) throw new AudioExportError('invalid_cycle', t('cycleError'));
 
     this.editorInstance.repl.stop();
     // evaluate() defaults to autostart=true which kicks the scheduler back on
@@ -1806,7 +1822,7 @@ export class StrudelService {
     const replAny = this.editorInstance.repl as any;
     const pattern = replAny.scheduler?.pattern;
     const cps = replAny.scheduler?.cps ?? 0.5;
-    if (!pattern) throw new Error('Code failed to parse — cannot export');
+    if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
 
     // What to render, one file each: the whole piece, or every chosen stem.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2980,7 +2996,7 @@ async function evaluateOutsideRepl(
  */
 export async function compileTracks(code: string, tracks: readonly string[]): Promise<QueryablePattern> {
   const isolated = isolateTracks(code, tracks);
-  if (isolated === null) throw new Error(t('exportTrackMissing'));
+  if (isolated === null) throw new AudioExportError('track_missing', t('exportTrackMissing'));
   const { stack } = await import('@strudel/core');
   type Transform = (pattern: unknown) => unknown;
   const allTransforms: Transform[] = [];
@@ -3006,7 +3022,7 @@ export async function compileTracks(code: string, tracks: readonly string[]): Pr
     ? stack(...sounding.map(item => (eachTransform ? eachTransform(item) : item)))
     : eachTransform ? eachTransform(returned) : returned;
   for (const transform of allTransforms) pattern = transform(pattern);
-  if (typeof (pattern as QueryablePattern | undefined)?.queryArc !== 'function') throw new Error(t('exportTrackMissing'));
+  if (typeof (pattern as QueryablePattern | undefined)?.queryArc !== 'function') throw new AudioExportError('track_missing', t('exportTrackMissing'));
   return pattern as QueryablePattern;
 }
 

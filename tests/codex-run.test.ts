@@ -478,7 +478,12 @@ describe('Codex service-owned rounds', () => {
     expect(h.routes).toContain('run-status');
     expect(h.deps.play).toHaveBeenCalledOnce();
     expect(h.phases.filter(p => p === 'compose')).toHaveLength(1);
-    expect((await h.service.runStatus(h.requests[0]))?.phase).toBe('finished');
+    const finalState = await h.service.runStatus(h.requests[0]);
+    expect(finalState?.phase).toBe('finished');
+    expect(finalState?.finalSystemNotice).toBe('agentRevisionSaved');
+    expect(vi.mocked(h.deps.router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({
+      systemNotice: 'agentRevisionSaved',
+    });
   });
 
   it('discards a hung progress call before delivery without holding up play', async () => {
@@ -535,7 +540,10 @@ describe('Codex service-owned rounds', () => {
     expect(h.deps.play).not.toHaveBeenCalled();
     const result = JSON.stringify(vi.mocked(h.deps.finalizeLastAssistantMessage).mock.calls);
     expect(result).not.toMatch(/待核对|unconfirmed/i);
-    if (reject === 401) expect(result).toContain('/console');
+    if (reject === 401) {
+      expect(result).toMatch(/尚未就绪|isn’t ready/);
+      expect(result).not.toContain('/console');
+    }
   });
 
   it.each([true, false])('checks for acceptance before reporting a proxy 502 (accepted=%s)', async accepted => {
@@ -563,14 +571,16 @@ describe('Codex service-owned rounds', () => {
     await h.execute();
     expect(h.phases).not.toContain('compose');
     expect(h.deps.play).not.toHaveBeenCalled();
-    expect(JSON.stringify(vi.mocked(h.deps.finalizeLastAssistantMessage).mock.calls)).toMatch(/Flash/);
+    const calls = JSON.stringify(vi.mocked(h.deps.finalizeLastAssistantMessage).mock.calls);
+    expect(calls).toMatch(/不支持图片|doesn’t support images/);
+    expect(calls).not.toMatch(/Flash|DeepSeek/i);
   });
 
   it('keeps the actionable attachment error on the device', async () => {
     const h = await studio({ read: 'image' });
     await h.execute();
-    expect(JSON.stringify(vi.mocked(h.deps.finalizeLastAssistantMessage).mock.calls)).toMatch(/attach the image again|重新上传/);
-    expect(JSON.stringify(h.controls)).not.toMatch(/missing-image|alice\/image|attach the image again|重新上传/);
+    expect(JSON.stringify(vi.mocked(h.deps.finalizeLastAssistantMessage).mock.calls)).toMatch(/upload it again|重新上传/);
+    expect(JSON.stringify(h.controls)).not.toMatch(/missing-image|alice\/image|upload it again|重新上传/);
     expect(h.native).toHaveLength(0);
   });
 
@@ -797,7 +807,8 @@ describe('Codex service-owned rounds', () => {
     const { receipt } = await drive(service, input, true);
     const state = await service.runStatus(input);
     expect(state).toMatchObject({ accepted: { changed: true }, phase: 'finished' });
-    expect(state?.final).toContain('待核对');
+    expect(state?.finalSystemNotice).toBe('codexCandidateUnconfirmed');
+    expect(state?.final).toContain('未核实');
     service.control(input, receipt);
     expect((await service.runStatus(input))?.receipt).toMatchObject(sample.receipt);
     expect(phases).not.toContain('delivery');

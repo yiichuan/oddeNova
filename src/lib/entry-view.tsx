@@ -60,3 +60,18 @@ export function entryErrorView(_error: unknown): ReactNode {
     </div>
   );
 }
+
+/** Shown when studio access cannot be confirmed (hidden 404, timeout, or unavailable). */
+export function studioAccessDeniedView(): ReactNode {
+  return (
+    <main className="p-8" data-studio-unavailable>
+      {isZh()
+        ? '暂时无法打开工作室，请稍后重试。'
+        : 'The studio is temporarily unavailable. Please try again later.'}
+      {' '}
+      <a className="underline" href="/">
+        {isZh() ? '回到首页' : 'Home'}
+      </a>
+    </main>
+  );
+}

@@ -1,4 +1,5 @@
 import type { ConversationRequest, ConversationResult, ExecutionReceipt } from '../src/services/conversation';
+import type { SystemNoticeKey } from '../src/lib/system-notice';
 import type { ResearchScope } from './codex-research';
 
 export interface RunIds {
@@ -43,6 +44,7 @@ export type RunState = {
   accepted?: { nativeId: string; revisionId: string | null; changed: boolean };
   receipt?: RunReceipt;
   final?: string;
+  finalSystemNotice?: SystemNoticeKey;
   finalReceipt?: RunReceipt;
 };
 
@@ -65,8 +67,8 @@ export type RunEvent =
   | { type: 'candidate'; token: string; code: string; changed: boolean }
   | { type: 'apply'; token: string; nativeId: string; revisionId: string | null;
       execution: Omit<Extract<ConversationResult, { kind: 'execute' }>, 'synthesize'> }
-  | { type: 'finished'; receipt?: RunReceipt; text: string; route: 'reply' | 'inspect' | 'execute' }
+  | { type: 'finished'; receipt?: RunReceipt; text: string; route: 'reply' | 'inspect' | 'execute'; systemNotice?: SystemNoticeKey }
   | { type: 'duplicate'; state: RunState }
-  | { type: 'error'; error: string };
+  | { type: 'error'; error: string; code?: string };
 
 export type RunFrame = RunIds & { seq: number; event: RunEvent };

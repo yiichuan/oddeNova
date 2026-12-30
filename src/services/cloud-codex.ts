@@ -1,10 +1,12 @@
 import { getAccessToken } from './auth-service';
+import { CodexClientError } from './codex-error';
 
 export async function cloudPost(route: string, body: object, signal: AbortSignal) {
   let owner: string | undefined;
   if ('sessionId' in body) {
     const [key] = JSON.parse(String(body.sessionId));
-    if (typeof key !== 'string' || !key.startsWith('user:') || !key.slice(5)) throw Error('Sign in required');
+    if (typeof key !== 'string' || !key.startsWith('user:') || !key.slice(5))
+      throw new CodexClientError('sign_in_required', { status: 401 });
     owner = key.slice(5);
   }
   const token = await getAccessToken(owner);

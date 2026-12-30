@@ -45,13 +45,23 @@ import type {
   OddeNovaBridgeRebindInput,
 } from './useSessions';
 
+export type BridgeNoticeReason =
+  | 'session_deleted'
+  | 'credentials_expired'
+  | 'reconnecting'
+  | 'queue_retrying'
+  | 'recovery_required'
+  | 'ambiguous_session'
+  | 'browser_lock_unsupported'
+  | 'connection_failed';
+
 export type OddeNovaBridgeStatus =
   | { status: 'idle' | 'connecting' | 'connected' | 'recovering' }
   | { status: 'queued'; revision: number }
   | { status: 'applied'; revision: number; outcome: OddeNovaBridgeImportResult['outcome']; persistent: boolean }
-  | { status: 'error'; message: string }
-  | { status: 'recovery-required'; message: string }
-  | { status: 'disconnected'; message?: string }
+  | { status: 'error'; reason: BridgeNoticeReason }
+  | { status: 'recovery-required'; reason: BridgeNoticeReason }
+  | { status: 'disconnected'; reason?: BridgeNoticeReason }
   | { status: 'occupied' | 'owner-changed' };
 
 export interface UseOddeNovaBridgeResult {
@@ -125,6 +135,12 @@ interface PendingPresentation {
 
 class BridgeRecoveryRequiredError extends Error {
   readonly code = 'recovery-required';
+  readonly reason: BridgeNoticeReason;
+
+  constructor(detail: string, reason: BridgeNoticeReason = 'recovery_required') {
+    super(detail);
+    this.reason = reason;
+  }
 }
 
 function connectionQuery(connection: StoredOddeNovaBridgeConnection): string {
@@ -305,7 +321,8 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
           // Queueing must not lose the local change: keep it in the page and
           // surface a retryable error. A generation guard rejection means this
           // page's binding no longer exists and the page stays fail-closed.
-          setStatus({ status: 'error', message: statusMessage(error, '本机连接排队失败，正在重试。') });
+          console.warn('[bridge] failed to queue page change', error);
+          setStatus({ status: 'error', reason: 'queue_retrying' });
         })
         .finally(() => activePollController.current?.abort());
     }, delay);
@@ -668,8 +685,9 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
             throw new Error('待同步的本地消息尚未进入 outbox，当前读取未确认。');
           }
         } catch (error) {
+          console.warn('[bridge] failed to queue pending local messages', error);
           if (stillCurrent()) {
-            setStatus({ status: 'error', message: statusMessage(error, '本机连接排队失败，正在重试。') });
+            setStatus({ status: 'error', reason: 'queue_retrying' });
           }
           throw error;
         }
@@ -914,7 +932,7 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
       setStatus({ status: 'recovering' });
       let pageResolution = resolvePage(connection);
       if (pageResolution.status === 'ambiguous') {
-        throw new BridgeRecoveryRequiredError('当前作品存在多个候选会话，已停止同步，请显式重新配对。');
+        throw new BridgeRecoveryRequiredError('Multiple local sessions match the same bridge binding', 'ambiguous_session');
       }
       if (pageResolution.status === 'missing' && connection.sessionId) {
         try {
@@ -928,7 +946,7 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
         } finally {
           await deleteBridgeCheckpoint(connection.ownerKey, oddeNovaBridgeProjectKey(connection.baseUrl, connection.projectId), connection.bindingId ?? '');
           clearConnection();
-          setStatus({ status: 'disconnected', message: '绑定会话已删除，本机连接已停止，未重新绑定其他会话。' });
+          setStatus({ status: 'disconnected', reason: 'session_deleted' });
         }
         return;
       }
@@ -980,7 +998,7 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
             }
             await deleteBridgeCheckpoint(connection.ownerKey, projectKey, connection.bindingId);
             clearConnection();
-            setStatus({ status: 'disconnected', message: '绑定会话已删除，本机连接已停止，未重新绑定其他会话。' });
+            setStatus({ status: 'disconnected', reason: 'session_deleted' });
             return;
           }
           if (checkpoint.editorPresentation?.status === 'pending') {
@@ -1123,16 +1141,18 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
                 activeRefreshRequestIds = [];
               }
               if (error instanceof BridgeRecoveryRequiredError) {
-                setStatus({ status: 'recovery-required', message: error.message });
+                console.warn('[bridge] recovery required:', error.message);
+                setStatus({ status: 'recovery-required', reason: error.reason });
                 return;
               }
               if ((error as { status?: number }).status === 409) { setStatus({ status: 'occupied' }); return; }
               if ((error as { status?: number }).status === 401) {
                 clearConnection();
-                setStatus({ status: 'error', message: '本机连接凭据已失效，请从 skill 显式重新打开。' });
+                setStatus({ status: 'error', reason: 'credentials_expired' });
                 return;
               }
-              setStatus({ status: 'error', message: '本机连接中断，正在重试。' });
+              console.warn('[bridge] poll error, retrying:', error);
+              setStatus({ status: 'error', reason: 'reconnecting' });
               leaseReady.current = false;
               await sleep(retryMs);
               retryMs = Math.min(retryMs * 2, 30_000);
@@ -1147,15 +1167,19 @@ export function useOddeNovaBridge(options: UseOddeNovaBridgeOptions): UseOddeNov
       if (lockResult === 'occupied') {
         setStatus({ status: 'occupied' });
       } else if (lockResult === 'unsupported') {
-        throw new BridgeRecoveryRequiredError('当前浏览器不支持安全的跨标签页接收锁，已停止本机同步。');
+        throw new BridgeRecoveryRequiredError('Browser does not support cross-tab receiver lock', 'browser_lock_unsupported');
       }
     };
 
     void run().catch((error: unknown) => {
       if (!cancelled) {
-        setStatus(error instanceof BridgeRecoveryRequiredError
-          ? { status: 'recovery-required', message: error.message }
-          : { status: 'error', message: statusMessage(error, '本机连接失败') });
+        if (error instanceof BridgeRecoveryRequiredError) {
+          console.warn('[bridge] recovery required:', error.message);
+          setStatus({ status: 'recovery-required', reason: error.reason });
+        } else {
+          console.warn('[bridge] connection failed:', error);
+          setStatus({ status: 'error', reason: 'connection_failed' });
+        }
       }
     });
 

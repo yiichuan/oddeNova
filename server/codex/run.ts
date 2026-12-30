@@ -6,7 +6,8 @@ import type { AuditionRequest, CodexAudition } from '../../shared/codex-audition
 import type { WebPage } from '../../shared/web-reader';
 import type { LLMCaller } from '../../src/agent/loop';
 import type { RouterReader } from '../../src/agent/router';
-import { formatExecutionReceipt, turnMessage } from '../../src/agent/router-presentation';
+import { executionReceiptKey, formatExecutionReceipt, turnMessage } from '../../src/agent/router-presentation';
+import type { SystemNoticeKey } from '../../src/lib/system-notice';
 import { conductConversation, numberConversationImages, numberHummingTakes, type ConversationRequest, type ExecutionReceipt } from '../../src/services/conversation';
 import { createProgress } from '../../src/services/codex-progress';
 import { candidateSoundIds, formatScoreVoiceSound, keepCandidateSoundMarkers, type CandidateSound } from '../../src/lib/conversation-sounds';
@@ -262,8 +263,11 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
   });
   signal.throwIfAborted();
   let answer: string;
-  if (routed.kind === 'reply') answer = routed.text;
-  else {
+  let systemNotice: SystemNoticeKey | undefined;
+  if (routed.kind === 'reply') {
+    answer = routed.text;
+    systemNotice = routed.systemNotice;
+  } else {
     const { synthesize, ...execution } = routed;
     const { accepted } = record.state;
     if (!accepted || !record.token) throw Error('candidate_missing');
@@ -280,23 +284,38 @@ export async function conductRun(host: Host, channel: RunChannel, input: RunInpu
     record.state.finalReceipt = receipt;
     signal.throwIfAborted();
     if (!receipt || receipt.status === 'save_unknown' || receipt.playback === 'unknown') {
-      answer = receipt?.status === 'saved'
-        ? (locale === 'zh' ? '修订已保存，播放状态待核对。' : 'Revision saved. Playback is unconfirmed.')
-        : (locale === 'zh' ? '候选已确认，保存和播放状态待核对。' : 'Candidate accepted. Save and playback are unconfirmed.');
-    } else if (receipt.status === 'not_applied') answer = turnMessage('agentRevisionStale', locale);
-    else {
+      systemNotice = receipt?.status === 'saved' ? 'codexPlaybackUnconfirmed' : 'codexCandidateUnconfirmed';
+      answer = turnMessage(systemNotice, locale);
+    } else if (receipt.status === 'not_applied') {
+      systemNotice = 'agentRevisionStale';
+      answer = turnMessage(systemNotice, locale);
+    } else {
       const facts: ExecutionReceipt = { ref, status: receipt.status, revisionId: receipt.revisionId, playback: receipt.playback };
       try {
-        answer = await synthesize!(facts);
+        const synthesized = await synthesize!(facts);
+        if (typeof synthesized === 'string') {
+          answer = synthesized;
+        } else {
+          answer = synthesized.text;
+          systemNotice = synthesized.systemNotice;
+        }
       } catch {
         signal.throwIfAborted();
+        systemNotice = executionReceiptKey(routed.created, facts);
         answer = formatExecutionReceipt(routed.created, facts, locale);
       }
     }
   }
   signal.throwIfAborted();
   record.state.final = answer;
+  if (systemNotice) record.state.finalSystemNotice = systemNotice;
   record.state.route = routed.kind === 'reply' ? routed.route : 'execute';
   record.state.phase = 'finished';
-  channel.emit({ type: 'finished', receipt: record.state.finalReceipt, text: answer, route: record.state.route });
+  channel.emit({
+    type: 'finished',
+    receipt: record.state.finalReceipt,
+    text: answer,
+    route: record.state.route,
+    ...(systemNotice && { systemNotice }),
+  });
 }

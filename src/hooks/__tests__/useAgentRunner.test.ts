@@ -547,7 +547,7 @@ describe('runAgentTurn', () => {
       await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), depsError)).resolves.toBe('failed');
       consoleError.mockRestore();
       expect(depsError.finalizeLastAssistantMessage).toHaveBeenCalledWith(
-        'A network error occurred. Please retry',
+        'Something went wrong. Please try again.',
         'S1',
         expect.any(String),
         undefined,
@@ -557,6 +557,67 @@ describe('runAgentTurn', () => {
     } finally {
       setLanguagePreference('system');
     }
+  });
+
+  it.each([
+    ['401 auth', Object.assign(new Error('Unauthorized'), { status: 401 }), 'agentAuthRequired', '登录状态已失效，请重新登录后重试。'],
+    ['429 rate limit', Object.assign(new Error('Too Many Requests'), { status: 429 }), 'agentRateLimited', '请求过于频繁，请稍后再试。'],
+    ['429 per-minute token limit', Object.assign(new Error('Per-minute token limit exceeded. Please retry in 30 seconds.'), { status: 429 }), 'agentRateLimited', '请求过于频繁，请稍后再试。'],
+    ['context too long', Object.assign(new Error('maximum context length exceeded'), { status: 400 }), 'agentContextTooLong', '当前对话内容过长，请新建会话后继续。'],
+    ['context too long with TPM remaining metadata', Object.assign(new Error('Maximum context length exceeded. TPM remaining: 50000.'), { status: 400, error: { code: 'context_length_exceeded', message: 'Maximum context length exceeded. TPM remaining: 50000.' } }), 'agentContextTooLong', '当前对话内容过长，请新建会话后继续。'],
+    ['timeout', Object.assign(new Error('Gateway Timeout'), { status: 504 }), 'agentTimeout', '响应超时，请稍后重试。'],
+    ['network', Object.assign(new Error('Connection closed'), { name: 'APIConnectionError' }), 'agentNetworkError', '网络连接失败，请检查网络后重试。'],
+  ] as const)('classifies %s failures into specific SystemNoticeKey values', async (_label, err, expectedKey, expectedZh) => {
+    setLanguagePreference('zh');
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const deps = makeDeps({
+        router: makeRouter({ run: vi.fn(async () => { throw err; }) }),
+      });
+      await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), deps)).resolves.toBe('failed');
+      expect(deps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+        expectedZh,
+        'S1',
+        expect.any(String),
+        undefined,
+        expect.objectContaining({ kind: 'agent' }),
+        expectedKey,
+      );
+    } finally {
+      consoleError.mockRestore();
+      setLanguagePreference('system');
+    }
+  });
+
+  it('uses agentRouterCreateFailed instead of agentRouterExecutionFailed when a blank piece fails to create', async () => {
+    const failedResult = makeResult({ committed: false, terminationReason: 'validation_failed' });
+    const createRouter = makeRouter({
+      run: vi.fn().mockResolvedValue({ kind: 'execute', created: true, status: 'failed', result: failedResult }),
+    });
+    const createDeps = makeDeps({ router: createRouter });
+    await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), createDeps)).resolves.toBe('failed');
+    expect(createDeps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+      '这次没能完成创作，请重试。',
+      'S1',
+      expect.any(String),
+      undefined,
+      undefined,
+      'agentRouterCreateFailed',
+    );
+
+    const editRouter = makeRouter({
+      run: vi.fn().mockResolvedValue({ kind: 'execute', created: false, status: 'failed', result: failedResult }),
+    });
+    const editDeps = makeDeps({ router: editRouter });
+    await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' } }), editDeps)).resolves.toBe('failed');
+    expect(editDeps.finalizeLastAssistantMessage).toHaveBeenCalledWith(
+      '本轮未能完成改动，已保留当前版本。',
+      'S1',
+      expect.any(String),
+      undefined,
+      undefined,
+      'agentRouterExecutionFailed',
+    );
   });
 
   it.each(['off', 'failed', 'on'])('persists client receipt in uiLanguage with playback failure and synthesis %s', async mode => {
@@ -575,11 +636,11 @@ describe('runAgentTurn', () => {
     });
     await expect(runAgentTurn(makeInput({ submission: { uiLanguage: 'zh' }, onFirstTurnCompleted: title }), deps)).resolves.toBe('sent');
     expect(router.commit).toHaveBeenCalledWith(
-      expect.objectContaining({ summary: '已保存音乐修改', systemNotice: 'agentRevisionSaved' }),
+      expect.objectContaining({ summary: '已保存音乐修改。', systemNotice: 'agentRevisionSaved' }),
       expect.any(Function),
     );
     expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[3]).toBe(
-      (mode === 'on' ? '已调低鼓声。' : '已保存音乐修改') + '\n\n修改已保存，播放失败。');
+      (mode === 'on' ? '已调低鼓声。' : '已保存音乐修改。') + '\n\n修改已保存，播放失败。');
     if (mode === 'on') {
       expect(vi.mocked(router.updateReceipt).mock.calls.at(-1)?.[4]).toMatchObject({ systemNotice: null, playbackFailedNotice: true });
       expect(title).toHaveBeenCalledWith(expect.objectContaining({ firstReply: '已调低鼓声。' }));

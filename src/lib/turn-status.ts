@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import type { SystemNoticeKey } from './system-notice';
+import { isSystemNoticeKey, type SystemNoticeKey } from './system-notice';
 
 // All static stage, tool, humming-field and section labels follow uiLanguage
 // (zh / en, falling back to en for any other interface locale).
@@ -61,11 +61,12 @@ const PLAYBACK_FAILED_SUFFIXES = [
  * Never rewrites unmarked assistant prose based on bare text suffixes.
  */
 export function resolveAssistantNoticeContent(
-  message: { content: string; systemNotice?: SystemNoticeKey; playbackFailedNotice?: true },
+  message: { content: string; systemNotice?: SystemNoticeKey; playbackFailedNotice?: true; manualEdit?: true },
   uiLanguage?: string,
 ): string {
-  if (message.systemNotice) {
-    const base = turnStatus(message.systemNotice, uiLanguage);
+  const noticeKey = message.systemNotice ?? (message.manualEdit ? 'manualEditSaved' : undefined);
+  if (noticeKey && isSystemNoticeKey(noticeKey)) {
+    const base = turnStatus(noticeKey, uiLanguage);
     return message.playbackFailedNotice
       ? `${base}\n\n${turnStatus('agentRevisionPlaybackFailed', uiLanguage)}`
       : base;

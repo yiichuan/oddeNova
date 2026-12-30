@@ -205,7 +205,7 @@ it.each([true, false])('correlates concurrent reads once through malformed decis
     const router = createCodexRouter({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' }, text: '江南', signal, trace, current: { code: '' } });
     const result = routeConversation(router('decision'), [], '江南', { hasCode: false, hasHumming: false }, { signal, readWebPage, onRetry });
     if (recovered) await expect(result).resolves.toMatchObject({ kind: 'reply', text: '找到了' });
-    else await expect(result).rejects.toThrow(/暂时无法完成请求|could not complete/);
+    else await expect(result).rejects.toThrow(/没能生成回复|couldn’t generate a reply/);
     expect(fetch).toHaveBeenCalledTimes(3);
     const duplicate = await fetch('', fetch.mock.calls[1][1]);
     expect(duplicate.ok).toBe(false);

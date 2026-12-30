@@ -396,7 +396,8 @@ describe('ShareDialog', () => {
     await press('Print receipt');
     await press('Connect');
     await press('Print receipt');
-    expect(document.body.textContent).toContain('did not answer a supported Paperang print protocol');
+    expect(document.body.textContent).toContain('did not respond to a supported print protocol');
+    expect(document.body.textContent).not.toContain('Paperang');
     expect(document.body.textContent).not.toContain('Classic Bluetooth (SPP)');
     expect(document.body.textContent).not.toContain('P1S');
     expect(document.body.textContent).not.toContain('Sending interrupted');
@@ -424,7 +425,9 @@ describe('ShareDialog', () => {
     expect(printer.print).toHaveBeenCalledTimes(1);
     expect(printFinished).toHaveBeenCalledWith({ outcome: 'failed' });
     expect(document.body.textContent).toContain('some paper may have printed');
-    expect(document.body.textContent).toContain('Sending details: lost');
+    expect(document.body.textContent).not.toContain('Sending details');
+    expect(document.body.textContent).not.toContain('lost');
+    expect(document.body.textContent).not.toContain('Device reply');
     expect(document.querySelector('img')).toBeTruthy();
     await press('Copy link');
     expect(copy).toHaveBeenCalledWith('https://oddenova.com/s/qr123', '[oddeNova] Test', true);
@@ -442,9 +445,11 @@ describe('ShareDialog', () => {
     await mount();
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
-    expect(document.body.textContent).toContain('does not expose the supported P1 print service');
-    expect(document.body.textContent).toContain('NotFoundError: No Services matching UUID found');
+    expect(document.body.textContent).toContain('does not expose a supported print service');
+    expect(document.body.textContent).not.toContain('NotFoundError');
+    expect(document.body.textContent).not.toContain('No Services matching UUID found');
     expect(document.body.textContent).not.toContain('Turn on P1');
+    expect(document.body.textContent).not.toContain('P1');
     expect(upload).toHaveBeenCalledTimes(1);
     expect(printer.print).not.toHaveBeenCalled();
   });
@@ -454,7 +459,8 @@ describe('ShareDialog', () => {
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
     expect(document.body.textContent).toContain('The browser denied Bluetooth access');
-    expect(document.body.textContent).toContain('SecurityError: Access denied');
+    expect(document.body.textContent).not.toContain('SecurityError');
+    expect(document.body.textContent).not.toContain('Access denied');
     expect(document.body.textContent).not.toContain('does not expose');
   });
   it('explains unsupported GATT devices without suggesting a power or permission fix', async () => {
@@ -462,9 +468,10 @@ describe('ShareDialog', () => {
     await mount();
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
-    expect(document.body.textContent).toContain('Confirm that you selected a P1');
-    expect(document.body.textContent).toContain('NetworkError: Unsupported device.');
-    expect(document.body.textContent).not.toContain('Turn on P1');
+    expect(document.body.textContent).toContain('Make sure you selected a supported printer');
+    expect(document.body.textContent).not.toContain('NetworkError');
+    expect(document.body.textContent).not.toContain('Unsupported device.');
+    expect(document.body.textContent).not.toContain('Turn on');
     expect(printer.print).not.toHaveBeenCalled();
   });
   it('prevents repeated print clicks while a job is running', async () => {

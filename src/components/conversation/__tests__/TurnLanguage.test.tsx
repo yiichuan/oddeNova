@@ -200,9 +200,15 @@ it.each([false, true])('shows static stage updates immediately without prose bat
 it.each([false, true])('re-renders static notices live when uiLanguage switches while keeping AI prose unchanged (archive: %s)', archive => {
   const turns: Array<Omit<ChatMessage, 'role' | 'timestamp'>> = [
     { id: 'a-stop', content: 'Interrupted', systemNotice: 'interrupted' },
-    { id: 'a-err', content: '网络发生错误，请重试', systemNotice: 'agentResponseFailed' },
-    { id: 'a-saved', content: '已保存音乐修改\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved', playbackFailedNotice: true },
+    { id: 'a-err', content: '请求未能完成，请稍后重试。', systemNotice: 'agentResponseFailed' },
+    { id: 'a-auth', content: 'Your session has expired. Please sign in and try again.', systemNotice: 'agentAuthRequired' },
+    { id: 'a-rate', content: 'Too many requests. Please wait a moment and try again.', systemNotice: 'agentRateLimited' },
+    { id: 'a-long', content: 'This conversation is too long. Start a new session to continue.', systemNotice: 'agentContextTooLong' },
+    { id: 'a-timeout', content: 'The request timed out. Please try again.', systemNotice: 'agentTimeout' },
+    { id: 'a-net', content: 'Connection failed. Check your network and try again.', systemNotice: 'agentNetworkError' },
+    { id: 'a-saved', content: '已保存音乐修改。\n\n修改已保存，播放失败。', systemNotice: 'agentRevisionSaved', playbackFailedNotice: true },
     { id: 'a-created', content: 'New composition saved.', systemNotice: 'agentRouterCreated' },
+    { id: 'a-create-failed', content: 'I couldn’t finish the piece. Please try again.', systemNotice: 'agentRouterCreateFailed' },
     { id: 'a-nochange', content: '本轮没有产生新的作品改动。', systemNotice: 'agentRouterNoChange' },
     { id: 'a-failed', content: '本轮未能完成改动，已保留当前版本。', systemNotice: 'agentRouterExecutionFailed' },
     { id: 'a-stale', content: '作品在处理期间已更新，请基于当前版本重试。', systemNotice: 'agentRevisionStale' },
@@ -211,6 +217,9 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
     { id: 'a-codex-save', content: '已采用修订，保存状态待核对。', systemNotice: 'codexSaveUnconfirmed' },
     { id: 'a-codex-playback', content: '修订已保存，播放状态待核对。', systemNotice: 'codexPlaybackUnconfirmed' },
     { id: 'a-codex-candidate', content: '候选已确认，未核实本机保存和播放结果。', systemNotice: 'codexCandidateUnconfirmed' },
+    { id: 'a-manual', content: '已在编辑器中手动修改代码。', systemNotice: 'manualEditSaved', manualEdit: true },
+    { id: 'a-manual-legacy', content: '已在编辑器中手动修改代码', manualEdit: true },
+    { id: 'a-unknown-key', content: 'Readable legacy fallback text', systemNotice: 'futureUnknownNotice' as ChatMessage['systemNotice'] },
     { id: 'a-synth-playback-failed', content: '已调低鼓声。\n\n修改已保存，播放失败。', playbackFailedNotice: true },
     { id: 'a-quoted-prose', content: '这是原文：\n\n修改已保存，播放失败。' },
     { id: 'a-prose', content: '已为你保留温和的电钢琴铺底。' },
@@ -232,10 +241,16 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   renderView();
   expect(node.textContent).toContain('已中断');
   expect(node.textContent).not.toContain('Interrupted');
-  expect(node.textContent).toContain('网络发生错误，请重试');
-  expect(node.textContent).toContain('已保存音乐修改');
+  expect(node.textContent).toContain('请求未能完成，请稍后重试。');
+  expect(node.textContent).toContain('登录状态已失效，请重新登录后重试。');
+  expect(node.textContent).toContain('请求过于频繁，请稍后再试。');
+  expect(node.textContent).toContain('当前对话内容过长，请新建会话后继续。');
+  expect(node.textContent).toContain('响应超时，请稍后重试。');
+  expect(node.textContent).toContain('网络连接失败，请检查网络后重试。');
+  expect(node.textContent).toContain('已保存音乐修改。');
   expect(node.textContent).toContain('修改已保存，播放失败。');
   expect(node.textContent).toContain('已保存新作品。');
+  expect(node.textContent).toContain('这次没能完成创作，请重试。');
   expect(node.textContent).toContain('本轮没有产生新的作品改动。');
   expect(node.textContent).toContain('本轮未能完成改动，已保留当前版本。');
   expect(node.textContent).toContain('作品在处理期间已更新，请基于当前版本重试。');
@@ -244,6 +259,9 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   expect(node.textContent).toContain('已采用修订，保存状态待核对。');
   expect(node.textContent).toContain('修订已保存，播放状态待核对。');
   expect(node.textContent).toContain('候选已确认，未核实本机保存和播放结果。');
+  if (archive) expect(node.textContent).toContain('已在编辑器中手动修改代码。');
+  expect(node.textContent).toContain('Readable legacy fallback text');
+  expect(node.textContent).not.toContain('futureUnknownNotice');
   expect(node.textContent).toContain('已调低鼓声。');
   expect(node.textContent).toContain('这是原文：');
   expect(node.textContent).toContain('已为你保留温和的电钢琴铺底。');
@@ -252,11 +270,17 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   renderView();
   expect(node.textContent).toContain('Interrupted');
   expect(node.textContent).not.toContain('已中断');
-  expect(node.textContent).toContain('A network error occurred. Please retry');
-  expect(node.textContent).not.toContain('网络发生错误，请重试');
-  expect(node.textContent).toContain('Music revision saved');
+  expect(node.textContent).toContain('Something went wrong. Please try again.');
+  expect(node.textContent).not.toContain('请求未能完成，请稍后重试。');
+  expect(node.textContent).toContain('Your session has expired. Please sign in and try again.');
+  expect(node.textContent).toContain('Too many requests. Please wait a moment and try again.');
+  expect(node.textContent).toContain('This conversation is too long. Start a new session to continue.');
+  expect(node.textContent).toContain('The request timed out. Please try again.');
+  expect(node.textContent).toContain('Connection failed. Check your network and try again.');
+  expect(node.textContent).toContain('Music revision saved.');
   expect(node.textContent).toContain('Changes saved. Playback failed.');
   expect(node.textContent).toContain('New composition saved.');
+  expect(node.textContent).toContain('I couldn’t finish the piece. Please try again.');
   expect(node.textContent).toContain('This turn produced no changes to the composition.');
   expect(node.textContent).toContain('The edit could not be completed. Your current version is preserved.');
   expect(node.textContent).toContain('The composition changed during this turn. Retry from the current version.');
@@ -265,6 +289,9 @@ it.each([false, true])('re-renders static notices live when uiLanguage switches 
   expect(node.textContent).toContain('Revision applied. Save status is unconfirmed.');
   expect(node.textContent).toContain('Revision saved. Playback is unconfirmed.');
   expect(node.textContent).toContain('Candidate accepted. Local save and playback are unconfirmed.');
+  if (archive) expect(node.textContent).toContain('Edited the code in the editor.');
+  expect(node.textContent).toContain('Readable legacy fallback text');
+  expect(node.textContent).not.toContain('futureUnknownNotice');
   // Real playback-failed notice on synthesized prose switches while prose stays original.
   expect(node.textContent).toContain('已调低鼓声。');
   // Unmarked normal AI prose quoting the exact phrase must NEVER be rewritten.
@@ -302,4 +329,50 @@ it('renders Codex stages (scoring, adjusting, mixing, preview) and initial submi
     expect(activeStatus()).toBe(enLabel);
     expect(activeStatus()).not.toBe('…');
   }
+});
+
+it('distinguishes blank new piece failure from existing piece failure and validates transfer allowlist for all new SystemNoticeKeys', () => {
+  expect(formatExecutionReceipt(true, { ref: { sessionId: 's', messageId: 'm', turnId: 't' }, status: 'failed', playback: 'not_attempted' }, 'zh'))
+    .toBe('这次没能完成创作，请重试。');
+  expect(formatExecutionReceipt(true, { ref: { sessionId: 's', messageId: 'm', turnId: 't' }, status: 'failed', playback: 'not_attempted' }, 'en'))
+    .toBe('I couldn’t finish the piece. Please try again.');
+  expect(formatExecutionReceipt(false, { ref: { sessionId: 's', messageId: 'm', turnId: 't' }, status: 'failed', playback: 'not_attempted' }, 'zh'))
+    .toBe('本轮未能完成改动，已保留当前版本。');
+
+  for (const key of [
+    'agentRouterCreateFailed',
+    'agentAuthRequired',
+    'agentRateLimited',
+    'agentContextTooLong',
+    'agentTimeout',
+    'agentNetworkError',
+    'manualEditSaved',
+    'codexTurnUnconfirmed',
+    'codexSaveUnconfirmed',
+    'codexPlaybackUnconfirmed',
+    'codexCandidateUnconfirmed',
+    'codexTurnFailed',
+    'codexServiceUnavailable',
+    'codexSignInRequired',
+    'codexPermissionDenied',
+    'codexUsageLimitExceeded',
+    'codexServiceNotReady',
+    'codexModelUnavailable',
+    'codexReplyFailed',
+    'codexReplyTimeout',
+    'codexRequestTooLarge',
+    'codexImageReadFailed',
+    'codexImageUnsupported',
+    'codexRecordingNotFound',
+    'codexHummingFailed',
+    'codexHummingSettingsChanged',
+    'codexMaterialUnavailable',
+    'codexBusy',
+    'codexUpdatedInAnotherTab',
+    'codexCheckPreviousResult',
+    'codexSessionDeleted',
+  ] as const) {
+    expect(isSafeChatMessageTransfer({ ...user, role: 'assistant', systemNotice: key })).toBe(true);
+  }
+  expect(isSafeChatMessageTransfer({ ...user, role: 'assistant', systemNotice: 'unknownFutureKey' })).toBe(false);
 });

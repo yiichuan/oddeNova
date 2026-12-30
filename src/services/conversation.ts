@@ -27,7 +27,9 @@ import { earlierWebResearch } from '../lib/web-research';
 import type { ScoreSource } from '../agent/score-source';
 import { earlierImageReadings, type ImageReading } from '../lib/image-readings';
 import type { WebSearchResult } from './web-search';
-import { isDefaultHummingInstruction, isZh } from '../lib/i18n';
+import { isDefaultHummingInstruction, isZh, t } from '../lib/i18n';
+import type { SystemNoticeKey } from '../lib/system-notice';
+import { CodexClientError } from './codex-error';
 import { visibleReplyText } from './suggestions';
 import {
   type CandidateSound,
@@ -112,12 +114,12 @@ const ROUTER_OPENING_NOTES = 64;
 /** The most of an image reading Router sees; the full reading goes to Session with the brief. */
 const ROUTER_IMAGE_READING_CHARS = 4000;
 
-function previewReply(preview: CodexAudition, zh: boolean) {
+function previewReply(preview: CodexAudition, locale: 'zh' | 'en') {
   if (!preview.candidates.length) return preview.status === 'empty'
-    ? (zh ? '这次没有找到符合要求的音色。' : 'No matching sounds were found.')
-    : (zh ? '这次没能完成音色检索，请再试一次。' : 'Sound search was unavailable. Please try again.');
+    ? t('auditionEmptyResult', locale)
+    : t('auditionSearchUnavailable', locale);
   return preview.candidates.map(({ variantId, sound, label: name, reason, description }, i) => {
-    const label = (name || sound).replace(/[{}@\n]/g, '').slice(0, 48) || (zh ? '音色' : 'Sound') + (i + 1);
+    const label = (name || sound).replace(/[{}@\n]/g, '').slice(0, 48) || t('auditionSoundFallbackLabel', locale) + (i + 1);
     const detail = (reason || description || '').replace(/[{}\r\n]/g, ' ').slice(0, 240);
     return (i + 1) + '. {' + label + '@sample:' + variantId + '}' + (detail ? ' — ' + detail : '');
   }).join('\n');
@@ -185,15 +187,17 @@ export interface ExecutionReceipt {
   playback: 'played' | 'failed' | 'not_attempted';
 }
 
+export type SynthesizedReply = string | { text: string; systemNotice?: SystemNoticeKey };
+
 export type ConversationResult =
-  | { kind: 'reply'; route: 'reply' | 'inspect'; text: string }
+  | { kind: 'reply'; route: 'reply' | 'inspect'; text: string; systemNotice?: SystemNoticeKey }
   | {
       kind: 'execute';
       /** The turn wrote the first version of an empty score. */
       created: boolean;
       status: Exclude<ExecutionStatus, 'saved'> | 'candidate';
       result: Omit<RunAgentResult, 'explanation'>;
-      synthesize?: (receipt: ExecutionReceipt) => Promise<string>;
+      synthesize?: (receipt: ExecutionReceipt) => Promise<SynthesizedReply>;
     };
 
 /** Longest program reading of a page's jianpu that Router sees. */
@@ -300,7 +304,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
       const body = auditionMode ? visibleReplyText(answer) : answer;
       const stripped = keepCandidateSoundMarkers(body, options?.auditionSoundIds).trim();
       const reply = stripped || (auditionMode
-        ? (locale === 'zh' ? '这次没有生成可试听的音色建议。' : 'I didn’t get any sound suggestions to audition this time.')
+        ? t('auditionNoSuggestions', locale)
         : answer);
       if (onProgress) {
         onProgress({ kind: 'router_reply_complete', text: reply });
@@ -895,7 +899,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
       stage(decision.includeSoundCandidates ? 'search' : 'analysis');
       const inspectionStarted = performance.now();
       if (decision.includeSoundCandidates && request.nativeRouter && !request.auditionSession)
-        throw Error(locale === 'zh' ? '未连接 Codex Agent 的选音服务。' : 'Sound selection is unavailable for Codex Agent.');
+        throw new CodexClientError('service_unavailable', { uiLanguage: locale });
       if (decision.includeSoundCandidates && request.auditionSession) {
         await finishProgress();
         const query = decision.audition ?? {};
@@ -915,7 +919,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
             ...(briefResearch.length && { webResearch: briefResearch.map(summarizeResearch) }) },
         });
         signal.throwIfAborted();
-        const answer = previewReply(preview, locale === 'zh');
+        const answer = previewReply(preview, locale);
         const durationMs = performance.now() - inspectionStarted;
         onProgress?.({ kind: 'router_request', durationMs });
         stage('reply');
@@ -963,9 +967,7 @@ export async function conductConversation(request: ConversationRequest, env: Con
     const candidate = resolvedCandidateId ? await findCandidateSound(resolvedCandidateId).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if (candidateId && !candidate) {
-      return { kind: 'reply', route: 'reply', text: locale === 'zh'
-        ? '这个候选音色暂时无法确认。你想用刚才提到的哪一个音色？'
-        : 'I couldn’t verify that sound. Which of the earlier sounds did you want to use?' };
+      return { kind: 'reply', route: 'reply', text: t('auditionCandidateUnavailable', locale) };
     }
     let plannedSampleSearch = false;
     let repairingCode = false;

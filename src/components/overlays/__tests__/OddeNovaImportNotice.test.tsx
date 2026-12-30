@@ -11,7 +11,7 @@ const copy: Record<string, string> = {
   importSucceeded: '导入成功',
   importUpdated: '已更新',
   importBranched: '当前版本已保留，新导入的更新已创建为新分支',
-  importUnsupported: '导入链接版本不受支持，请更新 oddeNova 或 oddenova-strudel skill',
+  importUnsupported: '不支持的导入链接版本，请更新 oddeNova 或本地同步工具。',
   importInvalid: '导入链接无效',
   importMemoryWarning: '当前无法持久保存，刷新后可能丢失',
 };
@@ -59,7 +59,7 @@ describe('OddeNovaImportNotice', () => {
   });
 
   it.each([
-    ['unsupported-version', '导入链接版本不受支持，请更新 oddeNova 或 oddenova-strudel skill'],
+    ['unsupported-version', '不支持的导入链接版本，请更新 oddeNova 或本地同步工具。'],
     ['invalid', '导入链接无效'],
   ] as const)('shows the localized %s error', (reason, expected) => {
     const rendered = renderNotice({ status: 'error', reason });

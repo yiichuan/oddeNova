@@ -12,7 +12,7 @@ export function turnMessage(key: TurnMessageKey, uiLanguage?: string): string {
 
 export function executionReceiptKey(created: boolean, receipt: ExecutionReceipt): TurnMessageKey {
   switch (receipt.status) {
-    case 'failed': return 'agentRouterExecutionFailed';
+    case 'failed': return created ? 'agentRouterCreateFailed' : 'agentRouterExecutionFailed';
     case 'no_change': return 'agentRouterNoChange';
     case 'saved': return created ? 'agentRouterCreated' : 'agentRevisionSaved';
   }

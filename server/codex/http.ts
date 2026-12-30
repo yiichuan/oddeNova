@@ -14,6 +14,61 @@ import { once } from 'node:events';
 import { MissingProject } from './project';
 import { MusicService } from './service';
 
+const KNOWN_SERVER_ERROR_CODES = new Set([
+  'codex_unavailable',
+  'chatgpt_required',
+  'deepseek_unavailable',
+  'deepseek_admin_required',
+  'router_admin_required',
+  'admin_required',
+  'model_unavailable',
+  'humming_agent_changed',
+  'deepseek_material',
+  'material_unavailable',
+  'invalid_media',
+  'invalid_image',
+  'unknown_take',
+  'decision_invalid',
+  'router_timeout',
+  'router_failed',
+  'run_timeout',
+  'run_failed',
+  'conflicting_run',
+  'stale_run',
+  'stale_candidate',
+  'conflicting_confirmation',
+  'stale_receipt',
+  'conflicting_receipt',
+  'stale_humming',
+  'stale_router_read',
+  'busy',
+  'humming_busy',
+  'session_deleted',
+  'request_too_large',
+  'revision_stale',
+  'usage_limit_exceeded',
+  'rate_limited',
+  'sign_in_required',
+]);
+
+function codexServerErrorCode(error: unknown, fallback: 'run_failed' | 'router_failed'): string {
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError') return fallback === 'router_failed' ? 'router_timeout' : 'run_timeout';
+    const message = error.message;
+    if (KNOWN_SERVER_ERROR_CODES.has(message)) return message;
+    if (/usage_limit_exceeded|usageLimitExceeded|hit your usage limit/i.test(message)) return 'usage_limit_exceeded';
+    if (message === '消息过长') return 'request_too_large';
+    if (message === '当前作品正在处理另一项操作') return 'busy';
+    if (message === '会话已删除') return 'session_deleted';
+    if (message === '无效的 JPEG') return 'invalid_image';
+    if (['无效的附件类型', '无效的附件数据', '无效的素材', '无效的哼唱采样格式'].includes(message)) return 'invalid_media';
+    if (/编辑器版本已变化|确认标识已失效|消息已处理|回滚目标不存在或版本已变化|待确认的轮次不存在|校验期间作品已变化|Codex 历史/.test(message)) {
+      return 'revision_stale';
+    }
+  }
+  return fallback;
+}
+
 async function read(req: IncomingMessage) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw Error('需要 application/json');
   const buffers: Buffer[] = [];
@@ -203,9 +258,10 @@ export async function listen(
             write(frame);
           }, controller.signal, deepSeekKey);
         } catch (error) {
-          write({ ...ids, seq: ++seq, event: { type: 'error',
-            error: error instanceof Error && error.name === 'TimeoutError' ? 'run_timeout'
-              : error instanceof Error ? error.message : 'run_failed' } });
+          const code = codexServerErrorCode(error, 'run_failed');
+          const raw = error instanceof Error && error.name === 'TimeoutError' ? 'run_timeout'
+            : error instanceof Error ? error.message : 'run_failed';
+          write({ ...ids, seq: ++seq, event: { type: 'error', error: raw, code } });
         } finally {
           clearTimeout(expiry);
           if (pending) handoffs.delete(pending);
@@ -307,9 +363,8 @@ export async function listen(
           }, deepSeekKey);
           send({ type: 'result', text, deepSeekSession });
         } catch (error) {
-          const reason = error instanceof Error && ['deepseek_unavailable', 'router_admin_required', 'decision_invalid'].includes(error.message)
-            ? error.message : error instanceof Error && error.name === 'TimeoutError' ? 'router_timeout' : 'router_failed';
-          if (!res.destroyed) send({ type: 'error', error: reason });
+          const reason = codexServerErrorCode(error, 'router_failed');
+          if (!res.destroyed) send({ type: 'error', error: reason, code: reason });
         } finally {
           controller.abort();
           for (const token of requestReadTokens) {
@@ -387,8 +442,9 @@ export async function listen(
       }
     } catch (e) {
       if (res.destroyed) return;
-      if (!res.headersSent) res.statusCode = 400;
-      send({ type: 'error', error: e instanceof Error ? e.message : '请求失败' });
+      const code = codexServerErrorCode(e, 'run_failed');
+      if (!res.headersSent) res.statusCode = code === 'request_too_large' ? 413 : 400;
+      send({ type: 'error', error: e instanceof Error ? e.message : 'run_failed', code });
     }
   });
   server.listen(port, '127.0.0.1');

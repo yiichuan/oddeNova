@@ -15,7 +15,7 @@ import type { RouterStage } from '../agent/progress';
 import { traceError, type AgentTraceSink } from '../lib/agent-trace';
 import type { LocalAgentTrace } from '../lib/local-agent-trace';
 import { executionReceiptKey, formatExecutionReceipt, turnMessage } from '../agent/router-presentation';
-import type { SystemNoticeKey } from '../lib/system-notice';
+import { isSystemNoticeKey, type SystemNoticeKey } from '../lib/system-notice';
 import type { ConversationRequest, ConversationResult, EarlierHumming, SessionExecutionTask } from '../services/llm';
 import type { ConversationTurn, ProgressEvent } from '../services/llm-loader';
 import type { ChatMessage, InputMode, MessageFindings } from './useChat';
@@ -30,12 +30,13 @@ import {
   type AgentTurnOutcome,
 } from '../lib/analytics';
 import { t } from '../lib/i18n';
+import { turnStatus } from '../lib/turn-status';
 import { getLanguageSnapshot, type InterfaceLanguage } from '../lib/language-preferences';
 import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import { summarizeHummingTake } from '../lib/humming-context';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
-import { isAbortError } from '../lib/errors';
+import { classifyAgentResponseError, isAbortError, TurnSubmissionError } from '../lib/errors';
 import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
 import { isTranscribedHumming, type HummingAttachment } from '../types/humming';
 import type { Submission } from '../lib/turn-storage';
@@ -250,9 +251,20 @@ async function applyRoutedExecution(
     trace?.({ from: 'router', label: '结束执行 · 未产生修订', data: receipt, failed: status !== 'no_change' });
     if (synthesize && ownsTurn() && !signal.aborted) {
       try {
-        answer = await synthesize(receipt);
-        modelReply = stripNextSteps(answer);
-        noticeKey = undefined;
+        const synthesized = await synthesize(receipt);
+        if (typeof synthesized === 'string') {
+          answer = synthesized;
+          modelReply = stripNextSteps(synthesized);
+          noticeKey = undefined;
+        } else if (isSystemNoticeKey(synthesized.systemNotice)) {
+          noticeKey = synthesized.systemNotice;
+          answer = turnStatus(noticeKey, getUiLanguage());
+          modelReply = undefined;
+        } else {
+          answer = synthesized.text;
+          modelReply = stripNextSteps(synthesized.text);
+          noticeKey = undefined;
+        }
       } catch (error) {
         trace?.({ from: 'router', label: '使用标准回执', data: traceError(error), failed: !signal.aborted });
       }
@@ -261,7 +273,7 @@ async function applyRoutedExecution(
       if (signal.aborted) {
         publishRouterAnswer(deps, turnMessage('interrupted', getUiLanguage()), ref, 'interrupted');
       } else {
-        const finalText = noticeKey ? turnMessage(noticeKey, getUiLanguage()) : answer;
+        const finalText = noticeKey ? turnStatus(noticeKey, getUiLanguage()) : answer;
         publishRouterAnswer(deps, finalText, ref, noticeKey);
       }
     }
@@ -374,17 +386,37 @@ async function applyRoutedExecution(
   if (synthesize && ownsTurn() && !signal.aborted) {
     try {
       trace?.({ from: 'client', to: 'router', label: '交给对话 Agent 综合回复', data: receipt });
-      const answer = await synthesize(receipt);
+      const synthesized = await synthesize(receipt);
       if (ownsTurn() && !signal.aborted) {
-        trace?.({ from: 'router', to: 'client', label: '返回综合回复', data: { answer, revisionId } });
-        const answerSteps = parseNextSteps(answer);
-        const suggestions = answerSteps.length ? answerSteps : nextSteps;
-        const inputMode = isStepwiseChoice(answer) ? 'choice' : 'normal';
-        synthesizedReply = stripNextSteps(answer);
-        router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(synthesizedReply), {
-          inputMode, suggestions, systemNotice: null, ...(playbackFailed ? { playbackFailedNotice: true } : {}),
-        });
-        if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
+        const rawAnswer = typeof synthesized === 'string' ? synthesized : synthesized.text;
+        const synthesizedNotice = typeof synthesized === 'string'
+          ? undefined
+          : (isSystemNoticeKey(synthesized.systemNotice) ? synthesized.systemNotice : undefined);
+        trace?.({ from: 'router', to: 'client', label: '返回综合回复', data: { answer: rawAnswer, revisionId, systemNotice: synthesizedNotice } });
+        if (synthesizedNotice) {
+          router.updateReceipt(
+            ref.sessionId,
+            revisionId,
+            playback,
+            appendPlaybackNote(turnStatus(synthesizedNotice, getUiLanguage())),
+            {
+              inputMode: 'normal',
+              suggestions: nextSteps,
+              systemNotice: synthesizedNotice,
+              ...(playbackFailed ? { playbackFailedNotice: true } : {}),
+            },
+          );
+          if (nextSteps.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(nextSteps, ref, revisionId);
+        } else {
+          const answerSteps = parseNextSteps(rawAnswer);
+          const suggestions = answerSteps.length ? answerSteps : nextSteps;
+          const inputMode = isStepwiseChoice(rawAnswer) ? 'choice' : 'normal';
+          synthesizedReply = stripNextSteps(rawAnswer);
+          router.updateReceipt(ref.sessionId, revisionId, playback, appendPlaybackNote(synthesizedReply), {
+            inputMode, suggestions, systemNotice: null, ...(playbackFailed ? { playbackFailedNotice: true } : {}),
+          });
+          if (suggestions.length && deps.isCurrentSession(ref.sessionId)) deps.setCommitSuggestions(suggestions, ref, revisionId);
+        }
       }
     } catch (error) {
       trace?.({ from: 'router', to: 'client', label: '保留原执行回执', data: traceError(error), failed: !signal.aborted });
@@ -437,7 +469,8 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
           id: recorded.revisionId, beforeCode: lastTake!, afterCode: editorCode, playbackStatus: 'not_attempted', createdAt: now,
         }],
         messages: [...snapshot.messages, {
-          id: recorded.messageId, role: 'assistant', content: t('manualEditReceipt'), code: editorCode,
+          id: recorded.messageId, role: 'assistant', content: turnStatus('manualEditSaved', submissionUiLanguage),
+          systemNotice: 'manualEditSaved', code: editorCode,
           revisionId: recorded.revisionId, manualEdit: true, timestamp: now,
         }],
       };
@@ -467,7 +500,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   let insertion;
   try {
     submission?.signal?.throwIfAborted();
-    if (input.skipAddMessage && !input.messageId) throw new Error('invalid_target');
+    if (input.skipAddMessage && !input.messageId) throw new TurnSubmissionError('invalid_target');
     const draft = await submission?.prepare?.(signal);
     signal.throwIfAborted();
     insertion = await deps.acceptTurn(input.text, {
@@ -709,9 +742,10 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       routerMetrics.first_answer_ms = Date.now() - startedAt;
       outcome = 'answered';
       terminationReason = routed.route === 'inspect' ? 'session_inspection' : 'text_reply';
-      publishRouterAnswer(deps, routed.text, ref);
+      const replyNotice = isSystemNoticeKey(routed.systemNotice) ? routed.systemNotice : undefined;
+      publishRouterAnswer(deps, replyNotice ? turnStatus(replyNotice, liveUiLanguage()) : routed.text, ref, replyNotice);
       acceptedLocally = true;
-      notifyFirstTurnCompleted(stripNextSteps(routed.text));
+      notifyFirstTurnCompleted(replyNotice ? undefined : stripNextSteps(routed.text));
       return 'sent';
     }
     const { result } = routed;
@@ -768,34 +802,29 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
       terminationReason = 'exception';
       failure = { failure_stage: stage, ...analyticsError(e) };
       const errMsg = e instanceof Error ? e.message : t('requestFailed');
+      const classified = classifyAgentResponseError(e);
+      const explicitNotice = e instanceof Error ? (e as Error & { systemNotice?: unknown }).systemNotice : undefined;
+      const finalNotice: SystemNoticeKey = isSystemNoticeKey(explicitNotice)
+        ? explicitNotice
+        : (deps.codex && classified === 'agentResponseFailed' ? 'codexTurnFailed' : classified);
       console.error('[agent] Request failed', {
         provider,
         model,
         errorName: e instanceof Error ? e.name : typeof e,
         errorMessage: errMsg,
       });
-      const codexNotice: SystemNoticeKey | undefined = deps.codex
-        ? (e instanceof Error ? (e as Error & { systemNotice?: SystemNoticeKey }).systemNotice : 'agentResponseFailed')
-        : 'agentResponseFailed';
-      deps.finalizeLastAssistantMessage(
-        deps.codex ? errMsg : turnMessage('agentResponseFailed', liveUiLanguage()),
+      deps.finalizeLastAssistantMessage(turnStatus(finalNotice, liveUiLanguage()), sessionId, context.turn_id, undefined, {
+        kind: 'agent',
+        stage,
+        errorCode: failure.error_code,
+        errorName: e instanceof Error ? e.name : typeof e,
+        errorMessage: errMsg.slice(0, 1000),
+        provider,
+        model,
+        turnId: context.turn_id,
         sessionId,
-        context.turn_id,
-        undefined,
-        {
-          kind: 'agent',
-          stage,
-          errorCode: failure.error_code,
-          errorName: e instanceof Error ? e.name : typeof e,
-          errorMessage: errMsg.slice(0, 1000),
-          provider,
-          model,
-          turnId: context.turn_id,
-          sessionId,
-          at: Date.now(),
-        },
-        codexNotice,
-      );
+        at: Date.now(),
+      }, finalNotice);
     }
   } finally {
     signal.removeEventListener('abort', onAbortProgress);
@@ -806,7 +835,16 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
         await codexResult.undo();
       } catch (error) {
         trace?.({ from: 'client', label: 'Codex 回退失败', failed: true, data: traceError(error) });
-        if (ownsTurn()) deps.finalizeLastAssistantMessage(t('agentTurnChangedInAnotherTab'), sessionId, context.turn_id);
+        if (ownsTurn()) {
+          deps.finalizeLastAssistantMessage(
+            turnMessage('codexUpdatedInAnotherTab', liveUiLanguage()),
+            sessionId,
+            context.turn_id,
+            undefined,
+            undefined,
+            'codexUpdatedInAnotherTab',
+          );
+        }
       }
     }
     trace?.({ from: 'client', label: '回合结束', durationMs: Date.now() - startedAt,

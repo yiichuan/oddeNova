@@ -10,7 +10,7 @@ import { initializeAnalytics } from './lib/analytics';
 import { cloudCodex, isCodexMode } from './lib/codex-mode';
 import { subscribeLanguage, zh } from './lib/language-preferences';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
-import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
+import { mountEntryRoot, entryLoadingView, entryErrorView, studioAccessDeniedView } from './lib/entry-view';
 
 // Restore user preferences before rendering to avoid layout shift. Appearance
 // goes first: it paints the app theme the editor falls back to when the user
@@ -108,10 +108,7 @@ if (modelConsole) {
   void Promise.all([personaReady, appReady, access])
     .then(([, appModule, allowed]) => {
       if (!allowed) {
-        root.render(<main className="p-8">
-          {zh ? '请先使用管理员账号登录，并检查云端 Codex Agent 是否已启用。' : 'Sign in as an administrator and check that the cloud Codex Agent is enabled.'}
-          {' '}<a className="underline" href="/">{zh ? '回到首页' : 'Home'}</a>
-        </main>);
+        root.render(studioAccessDeniedView());
         return;
       }
       root.render(<appModule.default />)

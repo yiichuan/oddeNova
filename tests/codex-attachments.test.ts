@@ -88,5 +88,5 @@ it('sends no WAV for DeepSeek and reads only requested takes through the existin
   } as ConversationRequest, { code: '', revisionId: null }, () => true, 'brief', read);
   expect(getHummingAsset).not.toHaveBeenCalled();
   expect(read.mock.calls).toEqual([[undefined], [[2]]]);
-  expect(replies).toMatchObject([{ token: 'first', failed: 'yes', result: expect.stringMatching(/转写失败|transcription failed/) }, { token: 'second', result: '{"takes":[2]}' }]);
+  expect(replies).toMatchObject([{ token: 'first', failed: 'yes', result: expect.stringMatching(/未能识别哼唱|couldn’t transcribe the humming/) }, { token: 'second', result: '{"takes":[2]}' }]);
 });

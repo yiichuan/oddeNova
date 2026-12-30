@@ -4,14 +4,13 @@ import type { RunControl, RunEvent, RunFrame, RunIds, RunInput, RunReceipt, RunS
 import type { ConversationRequest, ConversationResult } from './conversation';
 import { getActivePersonaSync } from '../lib/persona-storage';
 import { resolvePersonaBlock } from '../prompts/build-system-prompt';
-import { t } from '../lib/i18n';
 import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
-import type { SystemNoticeKey } from '../lib/system-notice';
+import { isSystemNoticeKey, type SystemNoticeKey } from '../lib/system-notice';
 import { turnStatus } from '../lib/turn-status';
 import { pendingCodexRollback } from './codex-rollback';
 import { CodexMaterialError } from './codex-materials';
 import { assistRun } from './codex-assistance';
-import { CodexHttpError, forgetConfirmedHead, localError, post, readEvents } from './codex-client';
+import { CodexClientError, CodexHttpError, forgetConfirmedHead, localError, post, readEvents } from './codex-client';
 import type { CodexResearch } from './codex-research';
 
 export type ServiceRun = {
@@ -63,7 +62,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
 }, owns: () => boolean, matches: () => boolean | Promise<boolean>): Promise<ServiceRun> {
   const { ref, ownerKey, signal, trace, text, uiLanguage, current, previous, lastReceipt,
     entryPoint, moodContext, earlierHumming, humming, images, history } = request;
-  if (!ownerKey?.startsWith('user:')) throw Error('Sign in required');
+  if (!ownerKey?.startsWith('user:')) throw new CodexClientError('sign_in_required', { status: 401, uiLanguage });
   const ids = { sessionId: codexSessionId(ownerKey, ref.sessionId), messageId: ref.messageId, webTurnId: ref.turnId };
   const prior = stopped.get(ids.sessionId);
   // No frame can mean either an unregistered request or a buffered response.
@@ -175,7 +174,17 @@ export async function runCodexConversation(request: ConversationRequest, researc
           // browser resolves the account's local media and signed web requests.
           void assistRun({ ...request, signal: assistSignal }, event.request, input.researchScope.web)
             .then(data => localTimeout?.aborted ? { failed: true } : { data }, error => {
-              if (!localTimeout?.aborted && error instanceof CodexMaterialError) materialFailure = error;
+              if (!localTimeout?.aborted) {
+                if (error instanceof CodexMaterialError) materialFailure = error;
+                else if (event.request.kind === 'take') {
+                  materialFailure = new CodexMaterialError(
+                    error instanceof Error && error.message === 'unknown_take' ? 'unknown_take' : 'humming_failed',
+                    uiLanguage,
+                  );
+                } else if (error instanceof Error && error.message === 'unknown_image') {
+                  materialFailure = new CodexMaterialError('invalid_image', uiLanguage);
+                }
+              }
               return { failed: true };
             })
             .then(reply => {
@@ -233,11 +242,11 @@ export async function runCodexConversation(request: ConversationRequest, researc
         case 'duplicate':
           // A retransmission is an observation, never a second application lease.
           finished = true;
-          throw Error(t('agentTurnChangedInAnotherTab'));
+          throw new CodexClientError('updated_in_another_tab', { uiLanguage });
         case 'error':
           receivedError = event.error !== 'run_timeout';
           if (event.error === 'material_unavailable' && materialFailure) throw materialFailure;
-          throw localError(event.error);
+          throw localError(event.error, event.code, uiLanguage);
         default: throw Error('invalid_event');
       }
     }
@@ -252,8 +261,13 @@ export async function runCodexConversation(request: ConversationRequest, researc
     events = runFrames(response, ids, lifetime);
     const result = await next();
     if (result.type === 'finished') {
-      return { saved, close, canApply, routed: { kind: 'reply', route: result.route === 'inspect' ? 'inspect' : 'reply',
-        text: stripLegacyReplyLanguageHeader(result.text) } };
+      const notice = isSystemNoticeKey(result.systemNotice) ? result.systemNotice : undefined;
+      return { saved, close, canApply, routed: {
+        kind: 'reply',
+        route: result.route === 'inspect' ? 'inspect' : 'reply',
+        text: notice ? turnStatus(notice, uiLanguage) : stripLegacyReplyLanguageHeader(result.text),
+        ...(notice && { systemNotice: notice }),
+      } };
     }
     return {
       saved, close, canApply,
@@ -267,13 +281,18 @@ export async function runCodexConversation(request: ConversationRequest, researc
           if (event.type !== 'finished' || event.receipt?.status !== receipt.status ||
             event.receipt.revisionId !== receipt.revisionId || event.receipt.playback !== receipt.playback)
             throw Error('missing_final');
+          const notice = isSystemNoticeKey(event.systemNotice) ? event.systemNotice : undefined;
+          if (notice) return { text: turnStatus(notice, uiLanguage), systemNotice: notice };
           return stripLegacyReplyLanguageHeader(event.text);
         } catch (error) {
           if (active()) {
             const state = await status();
             if (state?.phase === 'finished' && state.finalReceipt?.status === receipt.status &&
-              state.finalReceipt.revisionId === receipt.revisionId && state.finalReceipt.playback === receipt.playback && state.final)
+              state.finalReceipt.revisionId === receipt.revisionId && state.finalReceipt.playback === receipt.playback && state.final) {
+              const notice = isSystemNoticeKey(state.finalSystemNotice) ? state.finalSystemNotice : undefined;
+              if (notice) return { text: turnStatus(notice, uiLanguage), systemNotice: notice };
               return stripLegacyReplyLanguageHeader(state.final);
+            }
           }
           throw error;
         }
@@ -282,14 +301,21 @@ export async function runCodexConversation(request: ConversationRequest, researc
   } catch (error) {
     let failure = error;
     if (!events && error instanceof CodexHttpError && error.status >= 400 && error.status < 500) receivedError = true;
-    if (!receivedError && !finished && active() && !(error instanceof Error && error.message === t('agentRevisionStale'))) {
+    const isRevisionStale = (error instanceof CodexClientError && error.reason === 'revision_stale')
+      || (error instanceof Error && (error as Error & { systemNotice?: unknown }).systemNotice === 'agentRevisionStale');
+    if (!receivedError && !finished && active() && !isRevisionStale) {
       const state = await status();
       if (state?.phase === 'finished' && state.final && !state.accepted) {
+        const notice = isSystemNoticeKey(state.finalSystemNotice) ? state.finalSystemNotice : undefined;
         const cleaned = stripLegacyReplyLanguageHeader(state.final).trim();
-        if (cleaned) {
+        if (notice || cleaned) {
           finished = true;
-          return { saved, close, canApply, routed: { kind: 'reply', route: state.route === 'inspect' ? 'inspect' : 'reply',
-            text: cleaned } };
+          return { saved, close, canApply, routed: {
+            kind: 'reply',
+            route: state.route === 'inspect' ? 'inspect' : 'reply',
+            text: notice ? turnStatus(notice, uiLanguage) : cleaned,
+            ...(notice && { systemNotice: notice }),
+          } };
         }
       }
       if (!state && error instanceof CodexHttpError) receivedError = true;

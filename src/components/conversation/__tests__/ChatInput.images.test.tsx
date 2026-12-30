@@ -4,7 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import ChatInput, { type PendingDrafts } from '../ChatInput';
 import { changeImageOwner } from '../../../lib/image-owner';
-import { uploadImage } from '../../../lib/image-attachments';
+import { ImageAttachmentError, uploadImage } from '../../../lib/image-attachments';
+import { TurnSubmissionError } from '../../../lib/errors';
+import { t } from '../../../lib/i18n';
 import { rememberUploadedImagePreview } from '../../../lib/image-preview-memory';
 import { isImageAttachments } from '../../../lib/image-types';
 
@@ -101,14 +103,31 @@ it('shows local blurred previews while uploading ten images, then retains thumbn
 it('rejects eleven images before uploading', async () => {
   await add(11);
   expect(uploadImage).not.toHaveBeenCalled();
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain('10');
+  const alertText = container.querySelector('[role="alert"]')?.textContent ?? '';
+  expect(alertText).toContain('10');
+  expect(alertText).toBe(t('chatImageLimit', 'en').replace('{max}', '10'));
+  expect(alertText).not.toMatch(/[\u4e00-\u9fff]/);
 });
-it('clears pending thumbnails and releases previews when upload fails', async () => {
-  vi.mocked(uploadImage).mockRejectedValue(new Error('Upload failed'));
+it('clears pending thumbnails and releases previews when upload fails without exposing raw storage errors', async () => {
+  vi.mocked(uploadImage).mockRejectedValue(new Error('Supabase Storage internal bucket failure'));
   await add(1);
   expect(container.querySelectorAll('img')).toHaveLength(0);
-  expect(container.querySelector('[role="alert"]')?.textContent).toBe('0.png: Upload failed');
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(`0.png: ${t('chatImageUploadFailed', 'en')}`);
+  expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('Supabase');
   expect(URL.revokeObjectURL).toHaveBeenCalled();
+});
+it('shows a localized clickable sign-in link in English UI when sign-in is required for image uploads', async () => {
+  const onRequestSignIn = vi.fn();
+  act(() => root.render(<ChatInput isLoading={false} engineReady engineStatus="ready" onSendText={vi.fn()} onReinitEngine={vi.fn()} onRequestSignIn={onRequestSignIn} />));
+  vi.mocked(uploadImage).mockRejectedValueOnce(new ImageAttachmentError('sign_in_required'));
+  await add(1);
+  const alert = container.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('Sign in');
+  expect(alert?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+  const signInButton = alert?.querySelector<HTMLButtonElement>('button');
+  expect(signInButton).not.toBeNull();
+  act(() => signInButton!.click());
+  expect(onRequestSignIn).toHaveBeenCalledOnce();
 });
 it('accepts ten persisted attachments and rejects eleven', () => {
   expect(isImageAttachments(Array.from({ length: 10 }, (_, i) => attachment(String(i))))).toBe(true);
@@ -127,9 +146,24 @@ it('clears attachments immediately while the send is pending and restores them o
   expect(container.querySelector('button[aria-haspopup="dialog"]')).toBeNull();
   expect(container.querySelector('button[title^="Remove"]')).toBeNull();
   expect(URL.revokeObjectURL).toHaveBeenCalled();
-  await act(async () => rejectSend(new Error('Send failed')));
+  await act(async () => rejectSend(new TurnSubmissionError('draft_changed')));
   expect(container.querySelector('button[title^="Remove"]')).not.toBeNull();
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain('Send failed');
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(t('agentTurnChangedInAnotherTab', 'en'));
+  expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('draft_changed');
+});
+
+it('never leaks raw submission codes or DOMException text when sending fails', async () => {
+  const onSendText = vi.fn()
+    .mockRejectedValueOnce(new TurnSubmissionError('invalid_turn'))
+    .mockRejectedValueOnce(new DOMException('Quota exceeded for IndexedDB', 'QuotaExceededError'));
+  act(() => root.render(<ChatInput isLoading={false} engineReady engineStatus="ready" onSendText={onSendText} onReinitEngine={vi.fn()} prefill="hello" />));
+  await act(async () => { container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(t('chatStorageUnavailable', 'en'));
+  expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('invalid_turn');
+
+  await act(async () => { container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(t('chatStorageUnavailable', 'en'));
+  expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('QuotaExceededError');
 });
 
 it.each([false, true])('a delayed rejection cannot restore attachments after editing back to empty (mobile: %s)', async mobile => {
@@ -189,7 +223,8 @@ it('limits all batches to three uploads, preserves selection order, and continue
   expect(Array.from(container.querySelectorAll('[data-image-thumbnail]')).map(node => node.getAttribute('data-image-thumbnail'))).toEqual(['first', 'second']);
   await act(async () => uploads[2].reject(new Error('Failed third image')));
   expect(uploadImage).toHaveBeenCalledTimes(6);
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain('2.png: Failed third image');
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(`2.png: ${t('chatImageUploadFailed', 'en')}`);
+  expect(container.querySelector('[role="alert"]')?.textContent).not.toContain('Failed third image');
   await add(1); // Only the failed slot is available again; the queue remains capped.
   expect(uploadImage).toHaveBeenCalledTimes(6);
   expect(container.querySelectorAll('img')).toHaveLength(10);

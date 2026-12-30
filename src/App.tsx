@@ -8,7 +8,7 @@ import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
 import { chordNotes, noteNameOf, soundForLayer, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
 import type { CandidateSound } from './lib/conversation-sounds';
-import { isAbortError } from './lib/errors';
+import { isAbortError, mapTurnSubmissionErrorKey, TurnSubmissionError } from './lib/errors';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
@@ -1342,12 +1342,12 @@ export default function App() {
       const owner = imageOwner();
       signal?.throwIfAborted();
       if (!codexMode && source && (options?.images?.length || sessions.currentSession?.messages.some(message => message.images?.length))) {
-        if (!source.baseUrl) throw new Error('请升级桥接 helper 后使用图片输入');
+        if (!source.baseUrl) throw new TurnSubmissionError('bridge_image_unsupported');
         const response = await fetch(`${source.baseUrl.replace(/\/$/, '')}/v2/health`, { signal });
         const health = response.ok ? await response.json() as { capabilities?: string[] } : undefined;
-        if (!health?.capabilities?.includes('image-attachments')) throw new Error('请升级桥接 helper 后使用图片输入');
+        if (!health?.capabilities?.includes('image-attachments')) throw new TurnSubmissionError('bridge_image_unsupported');
       }
-      if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
+      if (scope !== imageScopeRef.current) throw new TurnSubmissionError('session_switched');
       const sessionId = sessions.currentId;
       const sessionBeforeMessage = sessions.sessions.find((session) => session.id === sessionId);
       const hasTitleMaterial = Boolean(text.trim() || options?.images?.length || options?.humming);
@@ -1382,7 +1382,7 @@ export default function App() {
         if (!replacements.has(image.id)) replacements.set(image.id, await ownImage(image, owner));
       }
       signal?.throwIfAborted();
-      if (scope !== imageScopeRef.current) throw new Error('会话已切换，请重新发送');
+      if (scope !== imageScopeRef.current) throw new TurnSubmissionError('session_switched');
       const history = (options?.history ?? (replacements.size ? conversationHistoryFromMessages(sessions.currentSession?.messages ?? []) : undefined));
       return runTurn({
         text,
@@ -1537,7 +1537,7 @@ export default function App() {
     const session = sessions.currentSession;
     if (!id || !session || session.id !== id || !sessions.isReadyForOwner) return false;
     const scope = imageScope;
-    if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new Error(t('chatSendInProgress'));
+    if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new TurnSubmissionError('send_in_progress');
     const controller = new AbortController();
     const login = imageOwner().signal;
     const cancel = () => controller.abort();
@@ -1709,7 +1709,7 @@ export default function App() {
           emitTelemetry('creation_action', { action, outcome: 'success' }, analyticsContext());
         } });
       } catch (error) {
-        if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+        if (scope === imageScopeRef.current) strudelRef.current.setError(t(mapTurnSubmissionErrorKey(error, 'agentResponseFailed')));
       }
     },
     [sessions, handleInstruction, withSubmission, ownerKey, codexMode]
@@ -1769,7 +1769,7 @@ export default function App() {
     // immediately; only the sandbox work needs to wait for cancellation.
     const restored = run ? restore() : withSessionTurnLock(ownerKey, session, readCachedDetail, restore);
     await restored.catch(error => {
-      if (scope === imageScopeRef.current) strudelRef.current.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+      if (scope === imageScopeRef.current) strudelRef.current.setError(t(mapTurnSubmissionErrorKey(error, 'agentResponseFailed')));
     });
   }, [applyRollback, codexMode, ownerKey, readCachedDetail, sessions.currentSession]);
 
@@ -1805,7 +1805,7 @@ export default function App() {
           moodContext: moodContext ?? undefined, includeHistory: false, submission });
       }, { onAccepted });
     } catch (error) {
-      strudel.setError(error instanceof Error ? error.message : t('agentResponseFailed'));
+      strudel.setError(t(mapTurnSubmissionErrorKey(error, 'agentResponseFailed')));
       return false;
     }
   }, [strudel, runTurn, withSubmission]);

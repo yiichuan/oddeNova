@@ -4,7 +4,8 @@ import { HUMMING_WAVEFORM_SAMPLE_RATE } from '../lib/humming-waveform';
 import { encodeWav16 } from '../lib/wav';
 import { isWebSearchEnabled } from '../lib/web-search-preference';
 import type { ConversationRequest } from './llm';
-import { zh } from '../lib/i18n';
+import { t } from '../lib/i18n';
+import type { SystemNoticeKey } from '../lib/system-notice';
 
 function dataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -15,10 +16,30 @@ function dataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export class CodexMaterialError extends Error {}
+export type CodexMaterialErrorCode = 'invalid_image' | 'unknown_take' | 'humming_failed' | 'material_unavailable';
+
+const MATERIAL_CODE_TO_NOTICE: Readonly<Record<CodexMaterialErrorCode, SystemNoticeKey>> = {
+  invalid_image: 'codexImageReadFailed',
+  unknown_take: 'codexRecordingNotFound',
+  humming_failed: 'codexHummingFailed',
+  material_unavailable: 'codexMaterialUnavailable',
+};
+
+export class CodexMaterialError extends Error {
+  readonly code: CodexMaterialErrorCode;
+  readonly systemNotice: SystemNoticeKey;
+
+  constructor(code: CodexMaterialErrorCode, uiLanguage?: string) {
+    const notice = MATERIAL_CODE_TO_NOTICE[code];
+    super(t(notice, uiLanguage));
+    this.name = 'CodexMaterialError';
+    this.code = code;
+    this.systemNotice = notice;
+  }
+}
 
 export async function codexMaterials(request: ConversationRequest, audioIds?: string[]) {
-  const { signal, ownerKey, onProgress } = request;
+  const { signal, ownerKey, onProgress, uiLanguage } = request;
   const web = isWebSearchEnabled();
   const images: string[] = [];
   const recordings: string[] = [];
@@ -27,9 +48,9 @@ export async function codexMaterials(request: ConversationRequest, audioIds?: st
     const { imageUrl } = await import('../lib/image-attachments');
     for (const image of request.images) {
       const response = await fetch(await imageUrl(image), { signal, credentials: 'omit' });
-      if (!response.ok) throw new CodexMaterialError(zh ? '无法读取图片，请重新上传。' : 'Please attach the image again.');
+      if (!response.ok) throw new CodexMaterialError('invalid_image', uiLanguage);
       const blob = await response.blob();
-      if (blob.size !== image.size) throw new CodexMaterialError(zh ? '图片大小不符。' : 'Unexpected image size.');
+      if (blob.size !== image.size) throw new CodexMaterialError('invalid_image', uiLanguage);
       images.push(await dataUrl(blob.slice(0, blob.size, 'image/jpeg')));
     }
   }
@@ -41,7 +62,7 @@ export async function codexMaterials(request: ConversationRequest, audioIds?: st
       if (audioIds && !audioIds.includes(take.id)) continue;
       const asset = ownerKey && await getHummingAsset(ownerKey, take.id);
       signal.throwIfAborted();
-      if (!asset) throw new CodexMaterialError(zh ? '此设备上找不到哼唱录音，请重新录制。' : 'Recording unavailable on this device. Please record again.');
+      if (!asset) throw new CodexMaterialError('unknown_take', uiLanguage);
       const pcm = await decodeHummingRecording(asset.blob);
       signal.throwIfAborted();
       const rate = HUMMING_WAVEFORM_SAMPLE_RATE;

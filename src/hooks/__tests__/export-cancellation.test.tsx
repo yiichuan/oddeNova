@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useExportPopoverController } from '../useExportPopoverController';
 import { useStrudel } from '../useStrudel';
+import { t } from '../../lib/i18n';
 
 const exportAudio = vi.hoisted(() => vi.fn());
 vi.mock('../../services/strudel', () => ({
@@ -80,5 +81,32 @@ describe('export cancellation state', () => {
     act(() => vi.advanceTimersByTime(800));
     expect(popover.exportOpen).toBe(true);
     expect(hook.exportState.status).toBe('idle');
+  });
+
+  it('maps known export error codes to localized copy and never exposes raw JS or WebAudio errors', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mount();
+
+      exportAudio.mockRejectedValueOnce(Object.assign(new Error('parse_failed'), { code: 'parse_failed' }));
+      await act(async () => { expect(await popover.handleExport(params)).toBe(false); });
+      expect(hook.exportState).toEqual({ status: 'error', progress: 0, error: t('exportParseFailed') });
+
+      exportAudio.mockRejectedValueOnce(Object.assign(new Error('track_missing'), { code: 'track_missing' }));
+      await act(async () => { expect(await popover.handleExport(params)).toBe(false); });
+      expect(hook.exportState).toEqual({ status: 'error', progress: 0, error: t('exportTrackMissing') });
+
+      exportAudio.mockRejectedValueOnce(Object.assign(new Error('invalid_cycle'), { code: 'invalid_cycle' }));
+      await act(async () => { expect(await popover.handleExport(params)).toBe(false); });
+      expect(hook.exportState).toEqual({ status: 'error', progress: 0, error: t('cycleError') });
+
+      exportAudio.mockRejectedValueOnce(new Error('InvalidAccessError: cannot connect to AudioNode'));
+      await act(async () => { expect(await popover.handleExport(params)).toBe(false); });
+      expect(hook.exportState).toEqual({ status: 'error', progress: 0, error: t('exportFailed') });
+      expect(hook.exportState.error).not.toContain('InvalidAccessError');
+      expect(hook.exportState.error).not.toContain('AudioNode');
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

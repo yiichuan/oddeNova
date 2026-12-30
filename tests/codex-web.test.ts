@@ -250,8 +250,8 @@ it.each([
     ).rejects.toThrow(
       new Error(
         language === 'zh-CN'
-          ? '当前账号的 Codex 额度已用完，请等额度恢复后重试。'
-          : 'This account has reached its Codex usage limit. Try again after the limit resets.',
+          ? '当前额度已用完，请在额度恢复后重试。'
+          : 'You’ve reached the usage limit. Try again when it resets.',
       ),
     );
   } finally {
@@ -419,7 +419,7 @@ it('traces Codex Agent calls and the original rejection independently of chat pr
   try {
     await expect(runCodexTurn({ ref: { sessionId: 's', messageId: 'm', turnId: 'w' },
       text: 'test', trace, signal: AbortSignal.timeout(3000) } as unknown as ConversationRequest,
-    { code: '', revisionId: null }, () => true)).rejects.toThrow(/Codex/);
+    { code: '', revisionId: null }, () => true)).rejects.toThrow(/这次没能完成|couldn’t finish this request/);
     expect(trace.mock.calls.map(([event]) => event)).toMatchObject([
       { data: { model: 'deepseek-flash', runId: 'run' } },
       { failed: true, data: { command: 'nova --help', exitCode: 1 } },

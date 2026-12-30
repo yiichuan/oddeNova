@@ -8,8 +8,25 @@ import { codexMaterials, playableAnswer } from './codex-materials';
 import { withoutMusicPreviewLinks } from '../lib/music-preview-links';
 import { type HummingWaveformEvent, type CodexActivity, type MusicStep, type ScoreEvent } from '../lib/codex-progress';
 import type { ConversationRequest, ConversationResult } from './llm';
-import { t, zh } from '../lib/i18n';
+import { isZh, t } from '../lib/i18n';
 import type { ChatMessage } from '../hooks/useChat';
+import {
+  CodexClientError,
+  CodexHttpError,
+  CODEX_REASON_TO_NOTICE,
+  localError,
+  resolveCodexErrorReason,
+  type CodexErrorReason,
+} from './codex-error';
+
+export {
+  CodexClientError,
+  CodexHttpError,
+  CODEX_REASON_TO_NOTICE,
+  localError,
+  resolveCodexErrorReason,
+  type CodexErrorReason,
+};
 
 type Progress =
   | HummingWaveformEvent
@@ -36,59 +53,11 @@ type Event =
   | { type: 'readHumming'; token: string; takes?: number[] }
   | Progress
   | Candidate
-  | { type: 'error'; error: string }
+  | { type: 'error'; error: string; code?: string }
   | { type: 'completed'; messageId: string; changed: boolean; turnId: string; revisionId: string | null };
 type Base = { code: string; revisionId: string | null; revisionIds?: string[] };
 export type CodexResult = { audition?: CodexAudition; routed: ConversationResult; summary?: string; undo: () => Promise<void> };
-const unavailable = () => cloudCodex
-  ? (zh ? '无法连接云端 Codex Agent，请在 /console 检查配置。' : 'Cloud Codex Agent is unavailable. Check its settings at /console.')
-  : zh
-    ? '无法连接本机 Codex Agent，请检查 codex login 和开发服务器终端。'
-    : 'Local Codex Agent is unavailable. Check codex login and the dev server terminal.';
-
-const busy = '当前作品正在处理另一项操作';
-export function localError(reason: unknown) {
-  if (
-    typeof reason === 'string' &&
-    /usage_limit_exceeded|usageLimitExceeded|hit your usage limit/i.test(reason)
-  )
-    return Error(
-      zh
-        ? '当前账号的 Codex 额度已用完，请等额度恢复后重试。'
-        : 'This account has reached its Codex usage limit. Try again after the limit resets.',
-    );
-  if (reason === 'deepseek_admin_required') return Error(zh ? '请使用管理员账号登录后再使用 DeepSeek。' : 'Sign in as an administrator to use DeepSeek.');
-  if (reason === 'deepseek_unavailable') return Error(zh ? '请检查服务端 DEEPSEEK_API_KEY。' : 'Check the server DEEPSEEK_API_KEY.');
-  if (reason === 'humming_agent_changed') return Error(zh ? '哼唱接收方式已变更，请刷新后重试。' : 'Humming input has changed. Refresh and retry.');
-  if (reason === 'deepseek_material') return Error(zh ? 'DeepSeek 仅 Flash 支持图片。' : 'DeepSeek images require Flash.');
-  if (reason === 'conflicting_run' || reason === 'stale_candidate') return Error(t('agentRevisionStale'));
-  if (reason === busy) return Error(t('agentTurnChangedInAnotherTab'));
-  if (typeof reason === 'string' && /编辑器版本已变化|确认标识已失效|消息已处理|回滚目标不存在或版本已变化/.test(reason))
-    return Error(t('agentRevisionStale'));
-  if (cloudCodex && reason === 'model_unavailable')
-    return Error(zh ? '当前 Codex 模型不可用，请到 /console 重新选择。' : 'Codex model unavailable. Choose another at /console.');
-  if (cloudCodex && reason === 'chatgpt_required')
-    return Error(zh ? '请在 /console 连接 ChatGPT 后再创作。' : 'Connect ChatGPT at /console before composing.');
-  if (cloudCodex && typeof reason === 'string' && reason !== 'codex_unavailable')
-    return Error(zh ? '云端 Codex Agent 未能完成本轮，请重试。' : 'Cloud Codex Agent could not complete this turn. Please retry.');
-  if (reason === 'codex_unavailable' || !reason) return Error(unavailable());
-  return Error(
-    zh ? '本机 Codex Agent 未能完成本轮，请重试。' : 'Local Codex Agent could not complete this turn. Please retry.',
-  );
-}
-
 class LegacyTurn extends Error {}
-
-export class CodexHttpError extends Error {
-  readonly status: number;
-  constructor(status: number, reason: unknown) {
-    super(status === 413 ? (zh ? '本次提交过大，请减少附件后重试。' : 'Request too large. Remove an attachment and retry.')
-      : (status === 401 || status === 403) && !reason
-        ? (zh ? '请登录有权限的账号后重试。' : 'Sign in with an authorized account and retry.')
-        : localError(reason).message);
-    this.status = status;
-  }
-}
 
 // The developer timeline is independent of the condensed music progress UI.
 // Never include candidate tokens, binary payloads, or shell scripts.
@@ -142,16 +111,15 @@ export async function post(route: string, body: object, signal = AbortSignal.tim
     if (route === 'turn' && 'rewind' in body && response.status === 400 && error?.error === '无效字段 revisionId')
       throw new LegacyTurn();
     trace?.({ from: 'client', label: 'Codex Agent HTTP · ' + route, failed: true,
-      data: { status: response.status, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
-    if (route === 'run') throw new CodexHttpError(response.status, error?.error);
-    throw localError(error?.error);
+      data: { status: response.status, code: typeof error?.code === 'string' ? error.code : undefined, error: typeof error?.error === 'string' ? error.error.slice(0, 2000) : undefined } });
+    throw new CodexHttpError(response.status, error?.error, error?.code);
   }
   return response;
 }
 
 export async function* readEvents<T = Event>(response: Response) {
   if (!response.body || !response.headers.get('content-type')?.includes('application/x-ndjson'))
-    throw Error(unavailable());
+    throw new CodexClientError('service_unavailable');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let pending = '';
@@ -203,7 +171,7 @@ export async function rewindRemovedTurns(owner: string, id: string, messageIds: 
   if (!target) return;
   const sessionId = codexSessionId(owner, id);
   const head = confirmedHeads.get(sessionId);
-  if (!stillCurrent()) throw Error(t('agentRevisionStale'));
+  if (!stillCurrent()) throw new CodexClientError('revision_stale');
   if (head?.messageId === target) {
     return (await rewind(sessionId, target, target, head.turnId, removedTurns)).code;
   }
@@ -215,8 +183,8 @@ export async function rewindRemovedTurns(owner: string, id: string, messageIds: 
   const removed = new Set(messageIds);
   const first = status.messageIds.find((mid) => removed.has(mid));
   if (!first) return;
-  if (!removed.has(status.latest.messageId)) throw Error(t('agentTurnChangedInAnotherTab'));
-  if (!stillCurrent()) throw Error(t('agentRevisionStale'));
+  if (!removed.has(status.latest.messageId)) throw new CodexClientError('updated_in_another_tab');
+  if (!stillCurrent()) throw new CodexClientError('revision_stale');
   const result = await rewind(sessionId, first, status.latest.messageId, status.latest.turnId, removedTurns);
   // An earlier non-Codex or cancelled message may be the actual rollback target.
   return first === target ? result.code : undefined;
@@ -232,6 +200,8 @@ export async function runCodexTurn(
   selectedId?: string,
 ): Promise<CodexResult> {
   const { ref, signal } = request;
+  const uiLanguage = request.uiLanguage ?? (isZh() ? 'zh' : 'en');
+  const isChinese = uiLanguage === 'zh';
   const ids = { sessionId: codexSessionId(request.ownerKey, ref.sessionId), messageId: ref.messageId };
   signal.throwIfAborted();
   const owner = request.ownerKey ?? 'guest';
@@ -250,7 +220,7 @@ export async function runCodexTurn(
     ...ids,
     ...base,
     sessionTitle: base.sessionTitle?.trim().slice(0, 100) || undefined,
-    locale: zh ? 'zh' : 'en',
+    locale: uiLanguage,
     intent: request.current?.intent,
     scoreSource: request.current?.scoreSource,
     webTurnId: ref.turnId,
@@ -274,7 +244,7 @@ export async function runCodexTurn(
     if (streamReady) cancel();
   };
   signal.addEventListener('abort', stop, { once: true });
-  const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition', zh);
+  const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition', isChinese);
   if (!sessionBrief) request.onProgress?.({ kind: 'router_stage', stage: media.recordings.length ? 'humming' : media.images.length ? 'image' : 'routing' });
   try {
     const streamSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(17 * 60_000)]);
@@ -305,22 +275,23 @@ export async function runCodexTurn(
       }
       if (event.type === 'readMaterial') {
         const reader = request.codexResearch?.reader;
-        if (!reader || candidate || !event.token || !['readResearch', 'readWebPage', 'readImage'].includes(event.tool)) throw Error(unavailable());
+        if (!reader || candidate || !event.token || !['readResearch', 'readWebPage', 'readImage'].includes(event.tool))
+          throw new CodexClientError('service_unavailable', { uiLanguage });
         const reply = await reader(event.tool, event.args).then(result => ({ result }), () => ({
-          failed: 'yes', result: zh ? '资料读取失败。' : 'Could not read this source.',
+          failed: 'yes', result: t('codexMaterialUnavailable', uiLanguage),
         }));
         signal.throwIfAborted();
         await post('humming', { ...ids, token: event.token, ...reply }, streamSignal, request.trace);
         continue;
       }
       if (event.type === 'readHumming') {
-        if (!readHumming || candidate || !event.token) throw Error(unavailable());
+        if (!readHumming || candidate || !event.token) throw new CodexClientError('service_unavailable', { uiLanguage });
         signal.throwIfAborted();
         const reply = await readHumming(event.takes).then(result => ({ result }), (error: unknown) => {
           // Only forward known reader errors. Provider diagnostics stay in the local trace.
           const reason = error instanceof Error ? error.message : '';
           const result = /^(No take #|This message has no hummed takes|The recording is no longer on this device)/.test(reason)
-            ? reason.slice(0, 1000) : zh ? '哼唱转写失败，可以重试。' : 'Humming transcription failed. You can retry.';
+            ? reason.slice(0, 1000) : t('codexHummingFailed', uiLanguage);
           return { failed: 'yes', result };
         });
         signal.throwIfAborted();
@@ -335,12 +306,12 @@ export async function runCodexTurn(
         }
         nativeId = event.turnId;
       }
-      if (event.type === 'error') throw localError(event.error);
+      if (event.type === 'error') throw localError(event.error, event.code, uiLanguage);
       if (event.type === 'candidate') {
-        if (candidate || !nativeId) throw Error(unavailable());
+        if (candidate || !nativeId) throw new CodexClientError('service_unavailable', { uiLanguage });
         if (sessionMode === 'audition' && (event.changed || event.code !== base.code || !event.audition)) {
           stop();
-          throw Error(unavailable());
+          throw new CodexClientError('service_unavailable', { uiLanguage });
         }
         candidate = { ...event, answer: await playableAnswer(withoutMusicPreviewLinks(event.answer)) };
         if (sessionMode === 'audition' && candidate.audition) {
@@ -371,7 +342,7 @@ export async function runCodexTurn(
           event.changed !== candidate.changed ||
           event.revisionId !== (event.changed ? 'rev-' + ref.turnId : base.revisionId)
         )
-          throw Error(unavailable());
+          throw new CodexClientError('service_unavailable', { uiLanguage });
         completed = true;
         const undo = async () => {
           await rewind(ids.sessionId, ids.messageId, ids.messageId, event.turnId, [ref.turnId]);
@@ -379,7 +350,7 @@ export async function runCodexTurn(
         const { answer, code, changed } = candidate;
         if (!canAccept() || signal.aborted) {
           await undo();
-          throw Error(t('agentRevisionStale'));
+          throw new CodexClientError('revision_stale', { uiLanguage });
         }
         confirmedHeads.delete(ids.sessionId);
         if (confirmedHeads.size >= 64) confirmedHeads.delete(confirmedHeads.keys().next().value!);
@@ -393,7 +364,12 @@ export async function runCodexTurn(
           return {
             undo,
             ...(candidate.audition && { audition: candidate.audition }),
-            routed: { kind: 'reply', route: inspected ? 'inspect' : 'reply', text: answer || t('agentRouterNoChange') },
+            routed: {
+              kind: 'reply',
+              route: inspected ? 'inspect' : 'reply',
+              text: answer || t('agentRouterNoChange', uiLanguage),
+              ...(!answer ? { systemNotice: 'agentRouterNoChange' as const } : {}),
+            },
           };
         }
         return {
@@ -410,7 +386,7 @@ export async function runCodexTurn(
       if (event.type === 'scoreRead' || (event.type === 'musicStep' && (event.action === 'inspect' || event.action === 'piece'))) inspected = true;
       if (!stopped) progress(event);
     }
-    throw Error(unavailable());
+    throw new CodexClientError('service_unavailable', { uiLanguage });
   } catch (error) {
     if (!completed && !stale && candidate && nativeId) {
       if (!accepted) stop();
@@ -425,16 +401,16 @@ export async function runCodexTurn(
         } catch (recovery) {
           if (
             attempt >= 4 ||
-            !(recovery instanceof Error) ||
-            recovery.message !== t('agentTurnChangedInAnotherTab')
+            !(recovery instanceof CodexClientError) ||
+            recovery.reason !== 'busy'
           )
-            throw Error(t('agentTurnChangedInAnotherTab'));
+            throw new CodexClientError('updated_in_another_tab', { uiLanguage });
           await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
         }
       }
     }
-    if (stale) throw Error(t('agentRevisionStale'));
-    if (error instanceof TypeError) throw Error(unavailable());
+    if (stale) throw new CodexClientError('revision_stale', { uiLanguage });
+    if (error instanceof TypeError) throw new CodexClientError('service_unavailable', { uiLanguage });
     throw error;
   } finally {
     if (sessionMode !== 'audition') request.onProgress?.({ kind: 'code_draft' });
