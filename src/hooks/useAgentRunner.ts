@@ -36,7 +36,8 @@ import { stripLegacyReplyLanguageHeader } from '../lib/legacy-reply-language';
 import { summarizeHummingTake } from '../lib/humming-context';
 import type { StrudelState } from '../services/strudel';
 import { analyticsContext, analyticsError, analyticsId, rememberAnalyticsTurn, type AnalyticsContext } from '../lib/analytics-context';
-import { classifyAgentResponseError, isAbortError, TurnSubmissionError } from '../lib/errors';
+import { isAbortError, classifyAgentResponseError, TurnSubmissionError } from '../lib/errors';
+import { beginTurnUiTelemetry, finishTurnUiTelemetry } from '../services/codex-stream-telemetry';
 import { hummingTakes, projectHummingAttachment } from '../lib/humming-transfer';
 import { isTranscribedHumming, type HummingAttachment } from '../types/humming';
 import type { Submission } from '../lib/turn-storage';
@@ -596,6 +597,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
   let disposeProgress: (() => void) | undefined;
   const onAbortProgress = () => disposeProgress?.();
   signal.addEventListener('abort', onAbortProgress, { once: true });
+  if (deps.codex) beginTurnUiTelemetry(turnId);
 
   try {
     signal.throwIfAborted();
@@ -871,6 +873,7 @@ export async function runAgentTurn(input: AgentTurnInput, deps: AgentTurnDeps): 
     // updater queued after every message this turn wrote, whenever it runs.
     const shouldCheckpoint = ownsTurn();
     deps.endLoading(sessionId, controller);
+    if (deps.codex) finishTurnUiTelemetry(turnId);
     if (shouldCheckpoint) {
       // The Codex workspace has already settled. Release the composer and
       // cross-tab turn lock after local persistence, even on a slow cloud save.

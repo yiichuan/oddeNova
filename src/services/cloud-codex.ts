@@ -1,4 +1,9 @@
-import { CODEX_TRACE_ID_HEADER, HEADER_TIMEOUT_MS } from '../../shared/codex-stream';
+import {
+  CODEX_TRACE_ID_HEADER,
+  HEADER_TIMEOUT_MS,
+  awaitWithSignal,
+  createTimeoutSignal,
+} from '../../shared/codex-stream';
 import { getAccessToken } from './auth-service';
 import { CodexClientError, CodexStreamError } from './codex-error';
 
@@ -6,7 +11,7 @@ export async function cloudPost(
   route: string,
   body: object,
   signal: AbortSignal,
-  options?: { traceId?: string; headerTimeoutMs?: number; uiLanguage?: string },
+  options?: { traceId?: string; headerTimeoutMs?: number; uiLanguage?: string; userSignal?: AbortSignal },
 ) {
   let owner: string | undefined;
   if ('sessionId' in body) {
@@ -15,9 +20,31 @@ export async function cloudPost(
       throw new CodexClientError('sign_in_required', { status: 401 });
     owner = key.slice(5);
   }
-  const token = await getAccessToken(owner);
-  if (!token) return new Response(null, { status: 401 });
   const headerTimeoutMs = options?.headerTimeoutMs ?? HEADER_TIMEOUT_MS;
+  const authBound = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+    ? createTimeoutSignal(headerTimeoutMs)
+    : undefined;
+  const authSignals = [signal, options?.userSignal, authBound?.signal].filter((s): s is AbortSignal => Boolean(s));
+  let token: string | null;
+  try {
+    token = await awaitWithSignal(
+      getAccessToken(owner),
+      authSignals.length ? AbortSignal.any(authSignals) : undefined,
+    );
+  } catch (error) {
+    if (authBound?.signal.aborted && !signal.aborted && !options?.userSignal?.aborted) {
+      throw new CodexStreamError('header_timeout', {
+        uiLanguage: options?.uiLanguage,
+        traceId: options?.traceId,
+        reason: 'reply_timeout',
+        uncertainOutcome: false,
+      });
+    }
+    throw error;
+  } finally {
+    authBound?.clear();
+  }
+  if (!token) return new Response(null, { status: 401 });
   const send = async (action: string, payload: string) => {
     const headerController = new AbortController();
     let headerTimedOut = false;

@@ -73,28 +73,77 @@ if (meta === true) {
 }
 let firstByteAtMs;
 let lastByteAtMs;
+let firstFrameAtMs;
+let lastFrameAtMs;
 let byteCount = 0;
-for await (const chunk of response.body) {
-  if (chunk.length > 0) {
-    const now = elapsedMs();
-    if (firstByteAtMs === undefined) firstByteAtMs = now;
-    lastByteAtMs = now;
-    byteCount += chunk.length;
+let chunkCount = 0;
+let frameCount = 0;
+let keepalivePings = 0;
+let lineHasNonWs = false;
+let streamClose = 'eof';
+let closeReason = 'eof';
+const isNdjson = response.status === 200 && (response.headers.get('content-type') || '').includes('application/x-ndjson');
+const scanLines = (chunk, now) => {
+  if (!isNdjson) return;
+  for (let i = 0; i < chunk.length; i++) {
+    const b = chunk[i];
+    if (b === 0x0a) {
+      if (lineHasNonWs) {
+        if (firstFrameAtMs === undefined) firstFrameAtMs = now;
+        lastFrameAtMs = now;
+        frameCount++;
+      } else {
+        keepalivePings++;
+      }
+      lineHasNonWs = false;
+    } else if (b !== 0x20 && b !== 0x09 && b !== 0x0d) {
+      lineHasNonWs = true;
+    }
   }
-  for (let offset = 0; offset < chunk.length; offset += 16384) send(chunk.subarray(offset, offset + 16384));
-}
-if (process.env.NOVA_CODEX_STREAM_LOG === '1') {
-  process.stderr.write('[codex.stream.relay] ' + JSON.stringify({
-    traceId: safeTraceId,
-    hop: 'relay',
-    route,
-    httpStatus: response.status,
-    requestStartMs: 0,
-    headersAtMs,
-    firstByteAtMs,
-    lastByteAtMs,
-    streamEndAtMs: elapsedMs(),
-    streamClose: 'eof',
-    byteCount,
-  }) + '\n');
+};
+try {
+  for await (const chunk of response.body) {
+    if (chunk.length > 0) {
+      const now = elapsedMs();
+      if (firstByteAtMs === undefined) firstByteAtMs = now;
+      lastByteAtMs = now;
+      byteCount += chunk.length;
+      chunkCount++;
+      scanLines(chunk, now);
+    }
+    for (let offset = 0; offset < chunk.length; offset += 16384) send(chunk.subarray(offset, offset + 16384));
+  }
+  if (isNdjson && lineHasNonWs) {
+    const now = elapsedMs();
+    if (firstFrameAtMs === undefined) firstFrameAtMs = now;
+    lastFrameAtMs = now;
+    frameCount++;
+    lineHasNonWs = false;
+  }
+} catch (error) {
+  streamClose = 'error';
+  closeReason = 'upstream_error';
+  throw error;
+} finally {
+  if (process.env.NOVA_CODEX_STREAM_LOG === '1') {
+    process.stderr.write('[codex.stream.relay] ' + JSON.stringify({
+      traceId: safeTraceId,
+      hop: 'relay',
+      route,
+      httpStatus: response.status,
+      requestStartMs: 0,
+      headersAtMs,
+      firstByteAtMs,
+      firstFrameAtMs,
+      lastByteAtMs,
+      lastFrameAtMs,
+      streamEndAtMs: elapsedMs(),
+      streamClose,
+      closeReason,
+      keepalivePings,
+      chunkCount,
+      frameCount,
+      byteCount,
+    }) + '\n');
+  }
 }

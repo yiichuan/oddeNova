@@ -140,10 +140,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let headersAtMs: number | undefined;
     let firstByteAtMs: number | undefined;
     let lastByteAtMs: number | undefined;
+    let firstFrameAtMs: number | undefined;
+    let lastFrameAtMs: number | undefined;
     let byteCount = 0;
+    let chunkCount = 0;
+    let frameCount = 0;
+    let keepalivePings = 0;
+    let lineHasNonWs = false;
     let keepaliveMs: number | undefined;
     let streamClose: CodexStreamCloseKind = 'error';
     let closeReason: CodexStreamCloseReason = 'upstream_error';
+    const isNdjsonStream = () => streams.has(route) && status === 200;
+    const scanChunkLines = (chunk: Buffer, nowMs: number) => {
+      if (!isNdjsonStream()) return;
+      for (let i = 0; i < chunk.length; i++) {
+        const b = chunk[i];
+        if (b === 0x0a) {
+          if (lineHasNonWs) {
+            if (firstFrameAtMs === undefined) firstFrameAtMs = nowMs;
+            lastFrameAtMs = nowMs;
+            frameCount++;
+          } else {
+            keepalivePings++;
+          }
+          lineHasNonWs = false;
+        } else if (b !== 0x20 && b !== 0x09 && b !== 0x0d) {
+          lineHasNonWs = true;
+        }
+      }
+    };
     try {
       for await (const chunk of frames(command.logs({ signal: abort.signal }), key)) {
         if (!status) {
@@ -188,11 +213,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             if (firstByteAtMs === undefined) firstByteAtMs = now;
             lastByteAtMs = now;
             byteCount += chunk.length;
+            chunkCount++;
+            scanChunkLines(chunk, now);
           }
           res.write(chunk);
         }
       }
       if (!status || (await command.wait()).exitCode !== 0) throw Error();
+      if (isNdjsonStream() && lineHasNonWs) {
+        const now = monotonicMs(startNs);
+        if (firstFrameAtMs === undefined) firstFrameAtMs = now;
+        lastFrameAtMs = now;
+        frameCount++;
+        lineHasNonWs = false;
+      }
       streamClose = 'eof';
       closeReason = 'eof';
       res.end();
@@ -211,13 +245,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           requestStartMs: 0,
           headersAtMs,
           firstByteAtMs,
+          firstFrameAtMs,
           lastByteAtMs,
+          lastFrameAtMs,
           streamEndAtMs: monotonicMs(startNs),
           streamClose,
           closeReason,
           keepaliveMs,
-          keepalivePings: 0,
-          frameCount: 0,
+          keepalivePings,
+          chunkCount,
+          frameCount,
           byteCount,
           httpStatus: status || undefined,
         });

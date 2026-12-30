@@ -8,6 +8,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Sandbox } from '@vercel/sandbox';
 import {
   CODEX_KEEPALIVE_MS_HEADER,
+  CODEX_RUN_TOTAL_BUDGET_MS,
   CODEX_SERVER_KEEPALIVE_MS,
   CODEX_TRACE_ID_HEADER,
   HEADER_TIMEOUT_MS,
@@ -19,6 +20,7 @@ import {
   readEvents,
   runCodexTurn,
 } from '../src/services/codex-client';
+import { cloudPost } from '../src/services/cloud-codex';
 import { createCodexRouter } from '../src/services/codex-router';
 import { runCodexConversation } from '../src/services/codex-run';
 import { routeConversation } from '../src/agent/router';
@@ -684,10 +686,11 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
       expect(probeAborted).toBe(false);
       expect(settledErr).toBeUndefined();
 
-      // 8_000ms -> probe times out, original stream closes cleanly WITHOUT /run-control cancel!
+      // 8_000ms -> probe times out, original stream stays open (not cancelled!) WITHOUT /run-control cancel!
       await vi.advanceTimersByTimeAsync(1);
       await promise;
       expect(probeAborted).toBe(true);
+      expect(runStream.cancelled).toBe(false);
       expect(statusCalls).toBe(1);
       expect(controls).toEqual([]);
       expect(settledErr).toMatchObject({
@@ -784,6 +787,337 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
       expect(probeAborted).toBe(true);
       expect(runStream.cancelled).toBe(true);
       expect(controls).toEqual([{ action: 'cancel' }]);
+    });
+
+    it('F1 (real local HTTP /run): probe 8s timeout settles with codexResultUnconfirmed while server business AbortSignal.aborted remains false and explicit control count is 0', async () => {
+      const gate = Promise.withResolvers<void>();
+      let serverSignal: AbortSignal | undefined;
+      let disconnectAborted = false;
+      let statusQueries = 0;
+      let controlCalls = 0;
+
+      const api = await listen(
+        {
+          run: async (_input: unknown, _admin: unknown, _send: unknown, disconnect: AbortSignal) => {
+            serverSignal = disconnect;
+            disconnect.addEventListener('abort', () => {
+              disconnectAborted = true;
+              gate.resolve();
+            }, { once: true });
+            await gate.promise;
+          },
+          runStatus: async () => {
+            statusQueries++;
+            await gate.promise;
+            return { phase: 'running' } satisfies RunState;
+          },
+          control: () => {
+            controlCalls++;
+          },
+        } as unknown as MusicService,
+        0,
+        undefined,
+        async () => true,
+        undefined,
+        210_000,
+        60_000, // Keepalive set to 60s so 35s read-idle fires naturally over real HTTP
+      );
+
+      const nativeFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        const path = url.split('/').pop()!;
+        return nativeFetch(api.url + '/' + path, {
+          ...init,
+          headers: {
+            ...(init?.headers as Record<string, string>),
+            Authorization: 'Bearer ' + api.token,
+            'x-nova-admin': 'alice',
+          },
+        });
+      });
+
+      try {
+        const stop = new AbortController();
+        const err = await runCodexConversation(
+          makeRunRequest(stop.signal),
+          fakeResearch,
+          base,
+          () => true,
+          () => true,
+        ).catch(e => e);
+
+        // Wait 300ms after client settles to ensure no delayed TCP FIN/RST arrives at http.ts
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        expect(err).toMatchObject({
+          systemNotice: 'codexResultUnconfirmed',
+          message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+        });
+        expect(statusQueries).toBe(1);
+        expect(controlCalls).toBe(0);
+        expect(serverSignal).toBeDefined();
+        expect(serverSignal!.aborted).toBe(false);
+        expect(disconnectAborted).toBe(false);
+      } finally {
+        gate.resolve();
+        await api.close();
+      }
+    }, 55_000);
+
+    it('F2 (980s -> 1015s -> 1020s total budget vs probe race and 1020s pure-keepalive total budget): strictly 1 /run-status on race, 0 cancel, stream stays uncancelled, exact codexResultUnconfirmed copy', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+      // A) Heartbeat every 10s until 980s -> 35s idle at 1015s starts probe (5s left) -> 1020s budget hits!
+      const streamA = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      const statusTimesA: number[] = [];
+      const controlsA: RunControl[] = [];
+      let probeAbortedAt: number | undefined;
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const route = url.split('/').pop()!;
+        if (route === 'run') return streamA.response;
+        if (route === 'run-status') {
+          statusTimesA.push(Math.round(performance.now()));
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              probeAbortedAt = Math.round(performance.now());
+              reject(init.signal!.reason);
+            }, { once: true });
+          });
+        }
+        if (route === 'run-control') {
+          controlsA.push(JSON.parse(String(init?.body)).control);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      }));
+
+      const stopA = new AbortController();
+      let errA: unknown;
+      const promiseA = runCodexConversation(makeRunRequest(stopA.signal), fakeResearch, base, () => true, () => true)
+        .catch(e => { errA = e; });
+
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 98; i++) {
+        await vi.advanceTimersByTimeAsync(10_000);
+        streamA.push('\n');
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      // 980s + 35s = 1015s -> triggers 1st and only /run-status with 5s remaining budget
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
+      expect(statusTimesA).toEqual([1_015_000]);
+      expect(errA).toBeUndefined();
+
+      // +5s = 1020s (total budget) -> probe aborts, NO 2nd /run-status, NO cancel, stream stays open!
+      await vi.advanceTimersByTimeAsync(5_002);
+      await promiseA;
+      expect(probeAbortedAt).toBe(CODEX_RUN_TOTAL_BUDGET_MS);
+      expect(statusTimesA).toEqual([1_015_000]);
+      expect(controlsA).toEqual([]);
+      expect(streamA.cancelled).toBe(false);
+      expect(errA).toMatchObject({
+        systemNotice: 'codexResultUnconfirmed',
+        message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+      });
+
+      // B) Pure 10s keepalive all the way to 17m (1_020_000ms) -> 0 /run-status, 0 cancel, exact codexResultUnconfirmed!
+      const streamB = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      const statusCallsB: number[] = [];
+      const controlsB: RunControl[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const route = url.split('/').pop()!;
+        if (route === 'run') return streamB.response;
+        if (route === 'run-status') {
+          statusCallsB.push(Math.round(performance.now()));
+          return Response.json({ state: { phase: 'running' } satisfies RunState });
+        }
+        if (route === 'run-control') {
+          controlsB.push(JSON.parse(String(init?.body)).control);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      }));
+
+      const stopB = new AbortController();
+      let errB: unknown;
+      const promiseB = runCodexConversation(makeRunRequest(stopB.signal), fakeResearch, base, () => true, () => true)
+        .catch(e => { errB = e; });
+      for (let i = 0; i < CODEX_RUN_TOTAL_BUDGET_MS; i += 10_000) {
+        streamB.push('\n');
+        await vi.advanceTimersByTimeAsync(Math.min(10_000, CODEX_RUN_TOTAL_BUDGET_MS - i - 1));
+      }
+      expect(errB).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await promiseB;
+      expect(statusCallsB).toEqual([]);
+      expect(controlsB).toEqual([]);
+      expect(streamB.cancelled).toBe(false);
+      expect(errB).toMatchObject({
+        systemNotice: 'codexResultUnconfirmed',
+        message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+      });
+    });
+
+    it('F3 (pending auth bounded by probe 8s, progress 20s, and cloudPost header timeout)', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+      // 1) /run-status probe getAccessToken hangs forever -> settles at 35s + 8s = 43s with codexResultUnconfirmed, 0 cancel!
+      const streamAuth = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      const controls: RunControl[] = [];
+      let statusFetchCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const route = url.split('/').pop()!;
+        if (route === 'run') return streamAuth.response;
+        if (route === 'run-status') {
+          statusFetchCalls++;
+          return Response.json({ state: { phase: 'running' } satisfies RunState });
+        }
+        if (route === 'run-control') {
+          controls.push(JSON.parse(String(init?.body)).control);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      }));
+
+      const stop = new AbortController();
+      let probeAuthErr: unknown;
+      const runPromise = runCodexConversation(makeRunRequest(stop.signal), fakeResearch, base, () => true, () => true)
+        .catch(e => { probeAuthErr = e; });
+      await vi.advanceTimersByTimeAsync(0);
+      // Next getAccessToken (for /run-status probe) hangs forever!
+      vi.mocked(getAccessToken).mockImplementationOnce(() => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS + RUN_STATUS_PROBE_TIMEOUT_MS - 1);
+      expect(probeAuthErr).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await runPromise;
+      expect(statusFetchCalls).toBe(0);
+      expect(controls).toEqual([]);
+      expect(streamAuth.cancelled).toBe(false);
+      expect(probeAuthErr).toMatchObject({
+        systemNotice: 'codexResultUnconfirmed',
+        message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+      });
+
+      // 2) progress initial getAccessToken hangs forever -> settles at 20s total budget!
+      vi.mocked(getAccessToken).mockImplementationOnce(() => new Promise(() => {}));
+      const router = createCodexRouter({
+        ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+        ownerKey: 'user:alice',
+        text: 'pending auth progress',
+        uiLanguage: 'zh',
+        signal: new AbortController().signal,
+        current: { code: '' },
+      });
+      let progressErr: unknown;
+      const progressPromise = router('progress').chatWithTools([], []).catch(e => { progressErr = e; });
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(progressErr).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await progressPromise;
+      expect(progressErr).toBeInstanceOf(CodexStreamError);
+      expect(progressErr).toMatchObject({ streamKind: 'total_timeout', noRetry: true });
+
+      // 3) cloudPost getAccessToken hangs forever -> bounded by HEADER_TIMEOUT_MS (35s)!
+      vi.mocked(getAccessToken).mockImplementationOnce(() => new Promise(() => {}));
+      let cloudErr: unknown;
+      const cloudPromise = cloudPost(
+        'router',
+        { sessionId: JSON.stringify(['user:alice', 'song']) },
+        new AbortController().signal,
+        { uiLanguage: 'zh' },
+      ).catch(e => { cloudErr = e; });
+      await vi.advanceTimersByTimeAsync(HEADER_TIMEOUT_MS - 1);
+      expect(cloudErr).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await cloudPromise;
+      expect(cloudErr).toBeInstanceOf(CodexStreamError);
+      expect(cloudErr).toMatchObject({ streamKind: 'header_timeout', noRetry: true });
+    });
+
+    it('F4 (terminal business error at 19_999ms with hanging reader.cancel colliding with 20_000ms progress budget): preserves exact business error instead of timeout', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+
+      for (const kind of ['error', 'result'] as const) {
+        let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) { ctrl = c; },
+          cancel() { return new Promise(() => {}); }, // Permanently hangs for 1s cleanup
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        })));
+
+        const router = createCodexRouter({
+          ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+          text: 'near deadline ' + kind,
+          uiLanguage: 'zh',
+          signal: new AbortController().signal,
+          current: { code: '' },
+        });
+
+        let settled: string | undefined;
+        const promise = router('progress').chatWithTools([], []).then(
+          res => { settled = res.content ?? ''; },
+          err => { settled = (err as Error).message; },
+        );
+
+        await vi.advanceTimersByTimeAsync(19_999);
+        ctrl.enqueue(new TextEncoder().encode(JSON.stringify({ type: kind, text: 'ok', error: 'busy' }) + '\n'));
+        // 1_000ms bounded cancel crosses the 20_000ms progress deadline!
+        await vi.advanceTimersByTimeAsync(1_000);
+        await promise;
+        expect(settled).toBe(kind === 'error' ? '上一项操作尚未结束，请稍候。' : 'ok');
+      }
+    });
+
+    it('F5 (synthetic 0-byte chunk during in-flight /run-status probe): strictly ignores empty Uint8Array(0) and does not cancel probe', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const runStream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      const controls: RunControl[] = [];
+      let probeAbortedAt: number | undefined;
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        const route = url.split('/').pop()!;
+        if (route === 'run') return runStream.response;
+        if (route === 'run-status') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              probeAbortedAt = Math.round(performance.now());
+              reject(init.signal!.reason);
+            }, { once: true });
+          });
+        }
+        if (route === 'run-control') {
+          controls.push(JSON.parse(String(init?.body)).control);
+          return Response.json({ ok: true });
+        }
+        return Response.json({});
+      }));
+
+      const stop = new AbortController();
+      let err: unknown;
+      const promise = runCodexConversation(makeRunRequest(stop.signal), fakeResearch, base, () => true, () => true)
+        .catch(e => { err = e; });
+
+      // 35s read-idle fires -> probe starts
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS);
+      // Inject synthetic 0-byte non-EOF chunk while probe is in flight!
+      runStream.pushBytes(new Uint8Array(0));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probeAbortedAt).toBeUndefined();
+      expect(err).toBeUndefined();
+
+      // Probe MUST still time out at 35s + 8s = 43s!
+      await vi.advanceTimersByTimeAsync(RUN_STATUS_PROBE_TIMEOUT_MS);
+      await promise;
+      expect(probeAbortedAt).toBe(READ_IDLE_TIMEOUT_MS + RUN_STATUS_PROBE_TIMEOUT_MS);
+      expect(controls).toEqual([]);
+      expect(runStream.cancelled).toBe(false);
+      expect(err).toMatchObject({
+        systemNotice: 'codexResultUnconfirmed',
+        message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+      });
     });
   });
 });

@@ -17,6 +17,7 @@ import {
   HEADER_TIMEOUT_MS,
   READER_CANCEL_TIMEOUT_MS,
   READ_IDLE_TIMEOUT_MS,
+  awaitWithSignal,
   createCodexTraceId,
   createTimeoutSignal,
   parseKeepaliveMsHeader,
@@ -134,8 +135,49 @@ export async function post(
   const headerTimeoutMs = options?.headerTimeoutMs ?? HEADER_TIMEOUT_MS;
   const owner = !cloudCodex && ['turn', 'router', 'run', 'run-control', 'run-status'].includes(route) && 'sessionId' in body && typeof body.sessionId === 'string'
     ? JSON.parse(body.sessionId)[0] : undefined;
-  const token = typeof owner === 'string' && owner.startsWith('user:')
-    ? await (await import('./auth-service')).getAccessToken(owner.slice(5)) : null;
+  let token: string | null = null;
+  if (typeof owner === 'string' && owner.startsWith('user:')) {
+    const authBound = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+      ? createTimeoutSignal(headerTimeoutMs)
+      : undefined;
+    const authSignals = [signal, options?.userSignal, authBound?.signal].filter((s): s is AbortSignal => Boolean(s));
+    try {
+      const auth = await awaitWithSignal(
+        import('./auth-service'),
+        authSignals.length ? AbortSignal.any(authSignals) : undefined,
+      );
+      token = await awaitWithSignal(
+        auth.getAccessToken(owner.slice(5)),
+        authSignals.length ? AbortSignal.any(authSignals) : undefined,
+      );
+    } catch (error) {
+      if (options?.userSignal?.aborted) {
+        options?.tracker?.markStreamClose('aborted', 'user_abort');
+        throw createUserAbortError(options.userSignal.reason);
+      }
+      if (authBound?.signal.aborted && !signal.aborted) {
+        options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
+        throw new CodexStreamError('header_timeout', {
+          uiLanguage: options?.uiLanguage,
+          traceId,
+          reason: 'reply_timeout',
+          uncertainOutcome: false,
+        });
+      }
+      if (signal.aborted) {
+        options?.tracker?.markStreamClose('total_timeout', 'total_timeout');
+        throw new CodexStreamError('total_timeout', {
+          uiLanguage: options?.uiLanguage,
+          traceId,
+          reason: 'reply_timeout',
+          uncertainOutcome: true,
+        });
+      }
+      throw error;
+    } finally {
+      authBound?.clear();
+    }
+  }
   let response: Response;
   if (cloudCodex) {
     try {
@@ -143,6 +185,7 @@ export async function post(
         traceId,
         headerTimeoutMs,
         uiLanguage: options?.uiLanguage,
+        userSignal: options?.userSignal,
       });
     } catch (error) {
       if (options?.userSignal?.aborted) {
@@ -151,6 +194,14 @@ export async function post(
       }
       if (error instanceof CodexStreamError && error.streamKind === 'header_timeout') {
         options?.tracker?.markStreamClose('header_timeout', 'header_timeout');
+      } else if (signal.aborted) {
+        options?.tracker?.markStreamClose('total_timeout', 'total_timeout');
+        throw new CodexStreamError('total_timeout', {
+          uiLanguage: options?.uiLanguage,
+          traceId,
+          reason: 'reply_timeout',
+          uncertainOutcome: true,
+        });
       }
       throw error;
     }
@@ -254,7 +305,36 @@ export interface ReadEventsOptions {
   totalSignal?: AbortSignal;
   cancelTimeoutMs?: number;
   readIdleTimeoutMs?: number;
+  keepStreamOpenOnUncertain?: boolean;
   onReadIdle?: (probeSignal: AbortSignal) => Promise<'continue' | 'stop'>;
+}
+
+function detachReaderWithoutCancel(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null,
+) {
+  // Keep the underlying HTTP connection open when exiting on an uncertain
+  // outcome (e.g. probe timeout or total budget exhaustion) so we never send a
+  // TCP FIN/RST that triggers a server-side disconnect abort. Passively drain
+  // until server EOF to avoid backpressure stalls.
+  void (async () => {
+    try {
+      let next = pendingRead ?? reader.read();
+      while (true) {
+        const { done } = await next;
+        if (done) break;
+        next = reader.read();
+      }
+    } catch {
+      // Ignore late transport errors on detached streams.
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if lock was already released.
+      }
+    }
+  })();
 }
 
 type SignalRaceOutcome =
@@ -351,11 +431,12 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
     : undefined;
   const signals = [options?.userSignal, options?.totalSignal].filter((s): s is AbortSignal => Boolean(s));
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   let reachedEof = false;
   let failed = false;
   let probeStopped = false;
+  let detachStream = false;
   let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
 
   const throwForSignalOrReadError = (): never => {
@@ -365,6 +446,7 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
       throw createUserAbortError(options.userSignal.reason);
     }
     if (options?.totalSignal?.aborted) {
+      if (options?.keepStreamOpenOnUncertain) detachStream = true;
       tracker?.markStreamClose('total_timeout', 'total_timeout');
       throw new CodexStreamError('total_timeout', {
         uiLanguage,
@@ -419,41 +501,51 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
         // Service Run red line: keep original stream and pendingRead OPEN while probing /run-status.
         const probeController = new AbortController();
         const probePromise = options.onReadIdle(probeController.signal);
-        const raced = await raceReadWithProbe(currentRead, probePromise, signals);
-        if (raced.kind === 'read') {
-          // Stream recovered during probe: immediately abort & discard stale probe result!
-          probeController.abort();
-          void probePromise.catch(() => {});
-          pendingRead = null;
-          const { value, done } = raced.result;
-          if (done || (value && value.byteLength > 0)) {
+        let probeResolved = false;
+        while (!probeResolved) {
+          const probeRead = (pendingRead ??= reader.read());
+          const raced = await raceReadWithProbe(probeRead, probePromise, signals);
+          if (raced.kind === 'read') {
+            pendingRead = null;
+            const { value, done } = raced.result;
+            if (!done && (!value || value.byteLength === 0)) {
+              // Strictly ignore synthetic 0-byte non-EOF chunks; never cancel the in-flight probe.
+              continue;
+            }
+            // Genuine non-empty bytes (or EOF) recovered during probe: abort & discard stale probe result!
+            probeController.abort();
+            void probePromise.catch(() => {});
             chunk = raced.result;
+            probeResolved = true;
             break;
           }
-          idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
-          continue;
-        }
-        if (raced.kind === 'read_error' || raced.kind === 'abort') {
-          probeController.abort();
-          void probePromise.catch(() => {});
-          if (raced.kind === 'read_error') pendingRead = null;
-          throwForSignalOrReadError();
-        }
-        if (raced.kind === 'probe') {
-          if (raced.action === 'continue') {
-            // Server is still running: keep stream open and reset next idle probe to full 35s.
-            idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
-            continue;
+          if (raced.kind === 'read_error' || raced.kind === 'abort') {
+            probeController.abort();
+            void probePromise.catch(() => {});
+            if (raced.kind === 'read_error') pendingRead = null;
+            throwForSignalOrReadError();
           }
-          // Probe resolved a terminal state on server: close stream cleanly without sending cancel.
-          probeStopped = true;
-          tracker?.markStreamClose('client_close', 'idle_probe_resolved');
-          break outer;
-        }
-        if (raced.kind === 'probe_error') {
-          failed = true;
-          tracker?.markStreamClose('idle_timeout', 'idle_probe_failed');
-          throw raced.error;
+          if (raced.kind === 'probe') {
+            probeResolved = true;
+            if (raced.action === 'continue') {
+              // Server is still running: keep stream open and reset next idle probe to full 35s.
+              idleDeadlineAt = idleTimeoutMs !== undefined ? performance.now() + idleTimeoutMs : undefined;
+              break;
+            }
+            // Probe resolved a terminal state on server: close stream cleanly without sending cancel.
+            probeStopped = true;
+            tracker?.markStreamClose('client_close', 'idle_probe_resolved');
+            break outer;
+          }
+          if (raced.kind === 'probe_error') {
+            probeResolved = true;
+            failed = true;
+            if (options?.keepStreamOpenOnUncertain && (raced.error as { keepStreamOpen?: unknown })?.keepStreamOpen === true) {
+              detachStream = true;
+            }
+            tracker?.markStreamClose('idle_timeout', 'idle_probe_failed');
+            throw raced.error;
+          }
         }
       }
 
@@ -461,7 +553,13 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
       if (value && value.byteLength > 0) {
         tracker?.markBytes(value.byteLength);
       }
-      pending += decoder.decode(value, { stream: !done });
+      try {
+        pending += decoder.decode(value, { stream: !done });
+      } catch {
+        failed = true;
+        tracker?.markStreamClose('error', 'read_error');
+        throw new CodexStreamError('read_error', { uiLanguage, traceId, uncertainOutcome: true });
+      }
       const lines = pending.split('\n');
       pending = lines.pop()!;
       for (const line of lines) {
@@ -502,8 +600,10 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
       }
     }
   } finally {
-    if (pendingRead) void pendingRead.catch(() => {});
-    if (reachedEof) {
+    if (detachStream && !reachedEof && !options?.userSignal?.aborted) {
+      detachReaderWithoutCancel(reader, pendingRead);
+    } else if (reachedEof) {
+      if (pendingRead) void pendingRead.catch(() => {});
       if (!failed) tracker?.markStreamClose('eof', 'eof');
       try {
         reader.releaseLock();
@@ -511,6 +611,7 @@ export async function* readEvents<T = Event>(response: Response, options?: ReadE
         // Ignore if reader lock was already released.
       }
     } else {
+      if (pendingRead) void pendingRead.catch(() => {});
       if (!failed && !probeStopped) {
         if (options?.userSignal?.aborted) {
           tracker?.markStreamClose('aborted', 'user_abort');
@@ -632,7 +733,7 @@ export async function runCodexTurn(
   signal.addEventListener('abort', stop, { once: true });
   const progress = createProgress(request, base, Boolean(sessionBrief), sessionMode === 'audition', isChinese);
   if (!sessionBrief) request.onProgress?.({ kind: 'router_stage', stage: media.recordings.length ? 'humming' : media.images.length ? 'image' : 'routing' });
-  const tracker = new ClientStreamTracker({ route: 'turn' });
+  const tracker = new ClientStreamTracker({ route: 'turn', turnId: ref.turnId });
   const totalBudget = createTimeoutSignal(CODEX_TURN_TOTAL_BUDGET_MS);
   let hadProgress = false;
   try {
@@ -697,6 +798,7 @@ export async function runCodexTurn(
         nativeId = event.turnId;
       }
       if (event.type === 'error') {
+        totalBudget.clear();
         tracker.markTerminalFrame('error');
         tracker.setCloseReason('terminal_frame');
         throw localError(event.error, event.code, uiLanguage);
@@ -728,6 +830,7 @@ export async function runCodexTurn(
         continue;
       }
       if (event.type === 'completed') {
+        totalBudget.clear();
         tracker.markTerminalFrame('completed');
         tracker.setCloseReason('terminal_frame');
         if (

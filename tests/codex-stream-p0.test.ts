@@ -22,6 +22,7 @@ import {
 } from '../src/services/codex-client';
 import { createCodexRouter } from '../src/services/codex-router';
 import { routeConversation } from '../src/agent/router';
+import { runAgentTurn, type AgentTurnDeps } from '../src/hooks/useAgentRunner';
 import { isAbortError } from '../src/lib/errors';
 import { listen } from '../server/codex/http';
 import type { MusicService } from '../server/codex/service';
@@ -141,7 +142,9 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
         expect(item.closeReason).toBe('terminal_frame');
         expect(item.readerCancelMs).toBeGreaterThanOrEqual(0);
         expect(item.readerCancelTimedOut).toBe(false);
-        expect(item.uiFinishedAtMs).toBeGreaterThanOrEqual(0);
+        expect(item.serviceFinishedAtMs).toBeGreaterThanOrEqual(0);
+        // Direct service call must NOT fabricate uiFinishedAtMs before real UI settlement.
+        expect(item.uiFinishedAtMs).toBeUndefined();
       }
     } finally {
       unsubscribe();
@@ -285,6 +288,38 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       noRetry: true,
       systemNotice: 'codexResultUnconfirmed',
     });
+
+    // E) F6: Invalid UTF-8 byte sequence (0xFF) inside NDJSON payload -> rejected as read_error (noRetry), never U+FFFD success!
+    const invalidUtf8 = new Uint8Array([
+      ...encoder.encode('{"type":"result","text":"'),
+      0xff,
+      ...encoder.encode('"}\n'),
+    ]);
+    await expect(async () => {
+      for await (const _ of readEvents(ndjsonResponse([invalidUtf8]))) {
+        // consume
+      }
+    }).rejects.toMatchObject({
+      name: 'CodexStreamError',
+      streamKind: 'read_error',
+      noRetry: true,
+      systemNotice: 'codexResultUnconfirmed',
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([invalidUtf8])));
+    const routerUtf = createCodexRouter({
+      ref: { sessionId: 's', messageId: 'm', turnId: 't' },
+      text: 'corrupt utf8',
+      uiLanguage: 'zh',
+      signal: AbortSignal.timeout(5000),
+      current: { code: '' },
+    });
+    await expect(routerUtf('delivery').chatWithTools([{ role: 'system', content: 'sys' }], [])).rejects.toMatchObject({
+      name: 'CodexStreamError',
+      streamKind: 'read_error',
+      noRetry: true,
+      systemNotice: 'codexResultUnconfirmed',
+    });
   });
 
   it.each([
@@ -415,10 +450,12 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       vi.stubEnv('DEEPSEEK_API_KEY', secretApiKey);
       vi.mocked(authenticateUser).mockResolvedValue({ user: { id: 'alice' } } as Awaited<ReturnType<typeof authenticateUser>>);
 
+      const relayStderr: string[] = [];
       const vm = {
         runCommand({ cmd, args, stdin }: { cmd: string; args: string[]; stdin: NodeJS.ReadableStream }) {
           if (cmd === 'flock') return {};
-          const child = spawn(process.execPath, args, { env: { HOME: home } });
+          const child = spawn(process.execPath, args, { env: { HOME: home, NOVA_CODEX_STREAM_LOG: '1' } });
+          child.stderr.on('data', chunk => relayStderr.push(String(chunk)));
           const exit = new Promise(resolve => child.once('exit', resolve));
           stdin.pipe(child.stdin);
           return {
@@ -516,16 +553,44 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       expect(clientRow.lastFrameAtMs).toBeGreaterThanOrEqual(0);
       expect(clientRow.terminalFrameAtMs).toBeGreaterThanOrEqual(0);
       expect(clientRow.streamEndAtMs).toBeGreaterThanOrEqual(0);
-      expect(clientRow.uiFinishedAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.serviceFinishedAtMs).toBeGreaterThanOrEqual(0);
+      expect(clientRow.uiFinishedAtMs).toBeUndefined();
 
-      // Both gateway and http hops share the exact same traceId!
+      // Both gateway and http hops share the exact same traceId and include frame/chunk milestones!
       const httpRow = serverEvents.find(e => e.hop === 'http' && e.route === 'router');
       const gwRow = serverEvents.find(e => e.hop === 'gateway' && e.route === 'router');
       expect(httpRow?.traceId).toBe(clientRow.traceId);
       expect(gwRow?.traceId).toBe(clientRow.traceId);
+      expect(gwRow).toMatchObject({
+        hop: 'gateway',
+        closeReason: 'eof',
+        streamClose: 'eof',
+      });
+      expect(gwRow?.chunkCount).toBeGreaterThanOrEqual(1);
+      expect(gwRow?.frameCount).toBeGreaterThanOrEqual(1);
+      expect(gwRow?.keepalivePings).toBeGreaterThanOrEqual(1);
+      expect(gwRow?.firstFrameAtMs).toBeGreaterThanOrEqual(0);
+      expect(gwRow?.lastFrameAtMs).toBeGreaterThanOrEqual(gwRow!.firstFrameAtMs!);
 
-      // Zero sensitive data anywhere in client or server telemetry!
-      const serializedAll = JSON.stringify({ clientEvents, serverEvents });
+      // Relay hop stderr telemetry also carries matching traceId + chunk/frame milestones with zero secrets!
+      const relayLogLine = relayStderr.join('').split('\n').find(l => l.startsWith('[codex.stream.relay] '));
+      expect(relayLogLine).toBeDefined();
+      const relayRow = JSON.parse(relayLogLine!.slice('[codex.stream.relay] '.length)) as Record<string, unknown>;
+      expect(relayRow).toMatchObject({
+        traceId: clientRow.traceId,
+        hop: 'relay',
+        route: 'router',
+        streamClose: 'eof',
+        closeReason: 'eof',
+      });
+      expect(relayRow.chunkCount).toBeGreaterThanOrEqual(1);
+      expect(relayRow.frameCount).toBeGreaterThanOrEqual(1);
+      expect(relayRow.keepalivePings).toBeGreaterThanOrEqual(1);
+      expect(relayRow.firstFrameAtMs).toBeGreaterThanOrEqual(0);
+      expect(relayRow.lastFrameAtMs).toBeGreaterThanOrEqual(relayRow.firstFrameAtMs as number);
+
+      // Zero sensitive data anywhere in client, gateway, relay, or http telemetry!
+      const serializedAll = JSON.stringify({ clientEvents, serverEvents, relayRow });
       expect(serializedAll).not.toContain(secretPrompt);
       expect(serializedAll).not.toContain(secretAuth);
       expect(serializedAll).not.toContain(secretApiKey);
@@ -539,4 +604,75 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
       await rm(home, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it('distinguishes serviceFinishedAtMs from real uiFinishedAtMs settled in useAgentRunner after endLoading', async () => {
+    const events: ClientStreamTelemetry[] = [];
+    const unsubscribe = subscribeCodexStreamTelemetry(e => events.push(e));
+    let currentController: AbortController | null = null;
+    const finalized: string[] = [];
+
+    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([
+      JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '页面真正结算的回复' }) }) + '\n',
+    ])));
+
+    const deps: AgentTurnDeps = {
+      codex: true,
+      router: {
+        run: async request => {
+          const decision = await request.nativeRouter!('decision').chatWithTools(
+            [{ role: 'system', content: 'sys' }], [],
+          );
+          // Simulate brief UI/controller work between service completion and UI settlement
+          await new Promise(resolve => setTimeout(resolve, 15));
+          return { kind: 'reply', route: 'reply', text: decision.content ?? '' };
+        },
+        snapshot: () => ({ id: 'S1', title: 'Song', code: '', createdAt: 0, updatedAt: 0, messages: [] }),
+        commit: vi.fn(async () => 'rev-1'),
+        updateReceipt: vi.fn(),
+        flushLocalWrites: vi.fn(async () => {}),
+        getLiveEditorCode: () => '',
+        setEditorCode: vi.fn(),
+      },
+      makeProgressHandler: () => vi.fn(),
+      play: vi.fn(async () => true),
+      engineStatus: () => 'ready',
+      getCurrentId: () => 'S1',
+      isCurrentSession: () => true,
+      snapshotHistory: () => [],
+      acceptTurn: vi.fn(async () => ({ id: 'u1', isFirstUserMessage: false, isFirstMessageRetry: false })),
+      finalizeLastAssistantMessage: vi.fn(text => { finalized.push(text); }),
+      checkpointSession: vi.fn(async () => {}),
+      beginLoading: () => {
+        currentController = new AbortController();
+        return currentController;
+      },
+      endLoading: vi.fn(),
+      isCurrentController: (_id, c) => c === currentController,
+      resetSuggestions: vi.fn(),
+      setCommitSuggestions: vi.fn(),
+      getModelConfig: () => ({ provider: 'codex', model: 'codex' }),
+      trackAgentTurnStarted: vi.fn(),
+      trackAgentTurnFinished: vi.fn(),
+    };
+
+    try {
+      const outcome = await runAgentTurn(
+        { text: 'hello', entryPoint: 'text', includeHistory: false },
+        deps,
+      );
+      expect(outcome).toBe('sent');
+      expect(finalized).toEqual(['页面真正结算的回复']);
+      // First event: serviceFinishedAtMs only (uiFinishedAtMs NOT set yet)
+      // Second event: stamped at real UI endLoading settlement with uiFinishedAtMs >= serviceFinishedAtMs
+      expect(events).toHaveLength(2);
+      expect(events[0].serviceFinishedAtMs).toBeGreaterThanOrEqual(0);
+      expect(events[0].uiFinishedAtMs).toBeUndefined();
+      expect(events[1].traceId).toBe(events[0].traceId);
+      expect(events[1].serviceFinishedAtMs).toBe(events[0].serviceFinishedAtMs);
+      expect(events[1].uiFinishedAtMs).toBeGreaterThanOrEqual(events[1].serviceFinishedAtMs!);
+      expect(JSON.stringify(events)).not.toContain('页面真正结算的回复');
+    } finally {
+      unsubscribe();
+    }
+  });
 });

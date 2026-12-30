@@ -95,6 +95,7 @@ export interface ClientStreamTelemetry {
   streamClose?: CodexStreamCloseKind;
   readerCancelMs?: number;
   readerCancelTimedOut?: boolean;
+  serviceFinishedAtMs?: number;
   uiFinishedAtMs?: number;
   closeReason: CodexStreamCloseReason;
   keepaliveNegotiatedMs?: number;
@@ -122,6 +123,7 @@ export interface ServerStreamTelemetry {
   closeReason: CodexStreamCloseReason;
   keepaliveMs?: number;
   keepalivePings: number;
+  chunkCount?: number;
   frameCount: number;
   byteCount: number;
   httpStatus?: number;
@@ -269,6 +271,8 @@ export function sanitizeClientStreamTelemetry(input: ClientStreamTelemetry): Cli
   const readerCancelMs = roundMs(input.readerCancelMs);
   if (readerCancelMs !== undefined) out.readerCancelMs = readerCancelMs;
   if (typeof input.readerCancelTimedOut === 'boolean') out.readerCancelTimedOut = input.readerCancelTimedOut;
+  const serviceFinishedAtMs = roundMs(input.serviceFinishedAtMs);
+  if (serviceFinishedAtMs !== undefined) out.serviceFinishedAtMs = serviceFinishedAtMs;
   const uiFinishedAtMs = roundMs(input.uiFinishedAtMs);
   if (uiFinishedAtMs !== undefined) out.uiFinishedAtMs = uiFinishedAtMs;
   const keepaliveNegotiatedMs = roundMs(input.keepaliveNegotiatedMs);
@@ -315,7 +319,44 @@ export function sanitizeServerStreamTelemetry(input: ServerStreamTelemetry): Ser
   }
   const keepaliveMs = roundMs(input.keepaliveMs);
   if (keepaliveMs !== undefined && keepaliveMs > 0) out.keepaliveMs = keepaliveMs;
+  if (input.chunkCount !== undefined) out.chunkCount = nonNegativeInt(input.chunkCount);
   const httpStatus = optionalHttpStatus(input.httpStatus);
   if (httpStatus !== undefined) out.httpStatus = httpStatus;
   return out;
+}
+
+/**
+ * Awaits a promise while racing against an AbortSignal, always cleaning up
+ * the abort listener and swallowing late rejections if the signal wins.
+ */
+export function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new DOMException('Request was aborted.', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void promise.catch(() => {});
+      reject(signal.reason ?? new DOMException('Request was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }

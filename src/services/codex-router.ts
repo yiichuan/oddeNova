@@ -65,7 +65,7 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
         const failed = new AbortController();
         const phaseTimeout = createTimeoutSignal(routerTimeouts[phase].client);
         const signal = AbortSignal.any([cancellation, failed.signal, phaseTimeout.signal]);
-        const tracker = new ClientStreamTracker({ route: 'router', phase });
+        const tracker = new ClientStreamTracker({ route: 'router', phase, turnId: request.ref.turnId });
         let settled = false;
         let hadProgress = false;
         const handle = async (event: import('../../shared/codex-decision').RouterRead) => {
@@ -140,6 +140,7 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
             }
             if (event.type === 'error') {
               settled = true;
+              phaseTimeout.clear();
               tracker.markTerminalFrame('error');
               tracker.setCloseReason('terminal_frame');
               throw localError(event.error, event.code, uiLanguage);
@@ -152,11 +153,13 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
             if (event.type === 'result') {
               if (typeof event.text !== 'string') {
                 settled = true;
+                phaseTimeout.clear();
                 tracker.markTerminalFrame('result');
                 tracker.setCloseReason('invalid_json');
                 throw replyFailure(uiLanguage);
               }
               settled = true;
+              phaseTimeout.clear();
               tracker.markTerminalFrame('result');
               tracker.setCloseReason('terminal_frame');
               if (typeof event.deepSeekSession === 'boolean') onSession?.(event.deepSeekSession);
@@ -191,6 +194,9 @@ export function createCodexRouter(request: ConversationRequest, onSession?: (dee
             tracker.markStreamClose('aborted', 'user_abort');
             throw createUserAbortError(cancellation.reason);
           }
+          // Once a terminal business error/result has been received, never let
+          // cleanup-time timeouts overwrite it.
+          if (settled) throw error;
           if (error instanceof CodexStreamError) throw error;
           if (failed.signal.aborted) throw failed.signal.reason;
           if (signal.aborted) {

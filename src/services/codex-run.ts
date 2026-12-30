@@ -82,9 +82,17 @@ async function* runFrames(
   }
 }
 
-function noticeError(key: SystemNoticeKey, uiLanguage?: string): Error {
-  const error = Error(turnStatus(key, uiLanguage)) as Error & { systemNotice?: SystemNoticeKey };
+function noticeError(
+  key: SystemNoticeKey,
+  uiLanguage?: string,
+  options?: { keepStreamOpen?: boolean },
+): Error & { systemNotice?: SystemNoticeKey; keepStreamOpen?: boolean } {
+  const error = Error(turnStatus(key, uiLanguage)) as Error & {
+    systemNotice?: SystemNoticeKey;
+    keepStreamOpen?: boolean;
+  };
   error.systemNotice = key;
+  if (options?.keepStreamOpen) error.keepStreamOpen = true;
   return error;
 }
 
@@ -126,8 +134,12 @@ export async function runCodexConversation(request: ConversationRequest, researc
   const active = () => !signal.aborted && owns();
   const runStartedAt = performance.now();
   const remainingTotalBudgetMs = () => Math.max(0, CODEX_RUN_TOTAL_BUDGET_MS - (performance.now() - runStartedAt));
-  const tracker = new ClientStreamTracker({ route: 'run' });
+  const tracker = new ClientStreamTracker({ route: 'run', turnId: ref.turnId });
   const closed = new AbortController();
+  // Separate fetchAbort from totalBudget so uncertain outcomes (probe timeout
+  // or budget exhaustion) never abort the live HTTP /run connection and trigger
+  // a server-side disconnect abort.
+  const fetchAbort = new AbortController();
   const totalBudget = createTimeoutSignal(CODEX_RUN_TOTAL_BUDGET_MS);
   const lifetime = AbortSignal.any([closed.signal, totalBudget.signal]);
   const control = (control: RunControl, timeout = 12_000) =>
@@ -151,6 +163,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
       if (stopped.size > 128) stopped.delete(stopped.keys().next().value!);
     }
     cancelled ??= control({ action: 'cancel' }, 5000).catch(() => {});
+    fetchAbort.abort();
     closed.abort();
   };
   let candidate: Extract<RunEvent, { type: 'candidate' }> | undefined;
@@ -164,6 +177,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
   let receivedError = false;
   let suppressCancel = false;
   let probeSettled = false;
+  let keepStreamOpen = false;
   let probeFinishedState: RunState | undefined;
   let seq = 0;
   const assists = new Set<string>();
@@ -190,27 +204,31 @@ export async function runCodexConversation(request: ConversationRequest, researc
         : { status: candidate.changed ? 'not_applied' : 'no_change', playback: 'not_attempted' };
       await sendReceipt(receipt).catch(() => {});
     } else if (!finished && !applied && !receivedError && (!suppressCancel || signal.aborted)) cancel();
-    closed.abort();
     totalBudget.clear();
-    await events?.return(undefined).catch(() => {});
+    if (!keepStreamOpen || signal.aborted) {
+      fetchAbort.abort();
+      closed.abort();
+      await events?.return(undefined).catch(() => {});
+    } else {
+      // Uncertain outcome without user stop: detach without aborting the live
+      // HTTP connection so the server never receives a disconnect abort.
+      closed.abort();
+    }
     await cancelled;
     tracker.finish();
   };
 
   // Silent read-idle out-of-band /run-status probe:
-  // NEVER aborts the live stream first and NEVER triggers cancel on probe timeout/failure.
+  // NEVER aborts the live stream first and NEVER triggers cancel (explicit or
+  // via HTTP disconnect) on probe timeout/failure/unknown state.
   const onReadIdle = async (probeSignal: AbortSignal): Promise<'continue' | 'stop'> => {
     if (probeSignal.aborted || !active()) return 'continue';
     const remaining = remainingTotalBudgetMs();
     if (remaining <= 0) {
       suppressCancel = true;
       probeSettled = true;
-      throw new CodexStreamError('total_timeout', {
-        uiLanguage,
-        traceId: tracker.traceId,
-        reason: 'reply_timeout',
-        uncertainOutcome: true,
-      });
+      keepStreamOpen = true;
+      throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
     }
     const probeTimeoutMs = Math.min(RUN_STATUS_PROBE_TIMEOUT_MS, remaining);
     let state: RunState | undefined;
@@ -220,7 +238,8 @@ export async function runCodexConversation(request: ConversationRequest, researc
       if (probeSignal.aborted || signal.aborted) return 'continue';
       suppressCancel = true;
       probeSettled = true;
-      throw noticeError('codexResultUnconfirmed', uiLanguage);
+      keepStreamOpen = true;
+      throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
     }
     if (probeSignal.aborted || signal.aborted) return 'continue';
     trace?.({
@@ -244,7 +263,8 @@ export async function runCodexConversation(request: ConversationRequest, researc
     }
     suppressCancel = true;
     probeSettled = true;
-    throw noticeError('codexResultUnconfirmed', uiLanguage);
+    keepStreamOpen = true;
+    throw noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
   };
 
   const next = async () => {
@@ -371,17 +391,20 @@ export async function runCodexConversation(request: ConversationRequest, researc
         case 'finished':
           if (applied !== (event.route === 'execute') || (applied && !reported)) throw Error('invalid_final');
           finished = true;
+          totalBudget.clear();
           tracker.markTerminalFrame('finished');
           tracker.setCloseReason('terminal_frame');
           return event;
         case 'duplicate':
           // A retransmission is an observation, never a second application lease.
           finished = true;
+          totalBudget.clear();
           tracker.markTerminalFrame('duplicate');
           tracker.setCloseReason('terminal_frame');
           throw new CodexClientError('updated_in_another_tab', { uiLanguage });
         case 'error':
           receivedError = event.error !== 'run_timeout';
+          totalBudget.clear();
           tracker.markTerminalFrame('error');
           tracker.setCloseReason('terminal_frame');
           if (event.error === 'material_unavailable' && materialFailure) throw materialFailure;
@@ -396,7 +419,7 @@ export async function runCodexConversation(request: ConversationRequest, researc
   try {
     signal.throwIfAborted();
     if (!active()) throw new DOMException('Superseded', 'AbortError');
-    const response = await post('run', input, lifetime, trace, {
+    const response = await post('run', input, fetchAbort.signal, trace, {
       tracker,
       uiLanguage,
       userSignal: signal,
@@ -404,16 +427,17 @@ export async function runCodexConversation(request: ConversationRequest, researc
     events = runFrames(
       response,
       ids,
-      lifetime,
+      fetchAbort.signal,
       {
         traceId: tracker.traceId,
         tracker,
         uiLanguage,
         userSignal: signal,
         totalSignal: lifetime,
+        keepStreamOpenOnUncertain: true,
         onReadIdle,
       },
-      () => probeSettled,
+      () => probeSettled || keepStreamOpen,
     );
     const result = await next();
     if (result.type === 'finished') {
@@ -461,7 +485,15 @@ export async function runCodexConversation(request: ConversationRequest, researc
     if (!events && error instanceof CodexHttpError && error.status >= 400 && error.status < 500) receivedError = true;
     const isRevisionStale = (error instanceof CodexClientError && error.reason === 'revision_stale')
       || (error instanceof Error && (error as Error & { systemNotice?: unknown }).systemNotice === 'agentRevisionStale');
-    if (!receivedError && !finished && !probeSettled && active() && !isRevisionStale) {
+    const isTotalTimeout = error instanceof CodexStreamError && error.streamKind === 'total_timeout';
+    if (isTotalTimeout && !signal.aborted) {
+      // Total budget exhausted (including when racing with an in-flight /run-status probe):
+      // never issue a second /run-status, never send /run-control cancel, never abort the live HTTP stream.
+      suppressCancel = true;
+      probeSettled = true;
+      keepStreamOpen = true;
+      failure = noticeError('codexResultUnconfirmed', uiLanguage, { keepStreamOpen: true });
+    } else if (!receivedError && !finished && !probeSettled && active() && !isRevisionStale) {
       const state = await status();
       if (state?.phase === 'finished' && state.final && !state.accepted) {
         const notice = isSystemNoticeKey(state.finalSystemNotice) ? state.finalSystemNotice : undefined;
