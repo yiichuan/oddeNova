@@ -9,6 +9,7 @@ import {
   type CodexStreamPhase,
   type CodexStreamRoute,
   type CodexStreamTerminalType,
+  type UiFinishedFallbackReason,
 } from '../../shared/codex-stream';
 
 export type CodexStreamTelemetryListener = (telemetry: ClientStreamTelemetry) => void;
@@ -75,13 +76,13 @@ export function finishTurnUiTelemetry(turnId: string): void {
   for (const tracker of trackers) {
     tracker.markUiStateSettled();
   }
-  const emitUiFinished = () => {
+  const emitUiFinished = (interactiveConfirmed: boolean, fallbackReason?: UiFinishedFallbackReason) => {
     for (const tracker of trackers) {
-      tracker.finishUi();
+      tracker.finishUi({ interactiveConfirmed, fallbackReason });
     }
   };
   if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
-    emitUiFinished();
+    emitUiFinished(true);
     return;
   }
 
@@ -109,11 +110,15 @@ export function finishTurnUiTelemetry(turnId: string): void {
     }
   };
 
-  const finalize = () => {
+  const finalize = (fromFallback = false) => {
     if (settled) return;
     settled = true;
     cleanup();
-    emitUiFinished();
+    if (fromFallback && !isComposerInteractiveInDom()) {
+      emitUiFinished(false, 'timeout_still_disabled');
+    } else {
+      emitUiFinished(true);
+    }
   };
 
   const scheduleFinalizeAfterMutation = () => {
@@ -121,27 +126,7 @@ export function finishTurnUiTelemetry(turnId: string): void {
     scheduledEmit = true;
     cleanup();
     // Run in a fresh macrotask strictly after DOM mutation & MutationObserver microtasks.
-    setTimeout(finalize, 0);
-  };
-
-  const attachObserversIfStillDisabled = () => {
-    if (settled || scheduledEmit) return;
-    if (isComposerInteractiveInDom()) {
-      scheduleFinalizeAfterMutation();
-      return;
-    }
-    if (observers.length === 0 && typeof MutationObserver === 'function') {
-      const disabledInputs = queryComposerTextareas().filter(el => el.disabled);
-      for (const el of disabledInputs) {
-        const obs = new MutationObserver(() => {
-          if (isComposerInteractiveInDom()) {
-            scheduleFinalizeAfterMutation();
-          }
-        });
-        obs.observe(el, { attributes: true, attributeFilter: ['disabled'] });
-        observers.push(obs);
-      }
-    }
+    setTimeout(() => finalize(false), 0);
   };
 
   const onPotentialInteractive = () => {
@@ -152,17 +137,26 @@ export function finishTurnUiTelemetry(turnId: string): void {
   };
 
   composerInteractiveWaiters.add(onPotentialInteractive);
-  fallbackTimer = setTimeout(finalize, UI_INTERACTIVE_WAIT_MAX_MS);
+  fallbackTimer = setTimeout(() => finalize(true), UI_INTERACTIVE_WAIT_MAX_MS);
   (fallbackTimer as { unref?: () => void }).unref?.();
 
   window.requestAnimationFrame(() => {
     if (settled || scheduledEmit) return;
     setTimeout(() => {
       if (settled || scheduledEmit) return;
-      if (isComposerInteractiveInDom()) {
-        finalize();
-      } else {
-        attachObserversIfStillDisabled();
+      const disabledInputs = queryComposerTextareas().filter(el => el.disabled);
+      if (disabledInputs.length === 0) {
+        finalize(false);
+      } else if (observers.length === 0 && typeof MutationObserver === 'function') {
+        for (const el of disabledInputs) {
+          const obs = new MutationObserver(() => {
+            if (isComposerInteractiveInDom()) {
+              scheduleFinalizeAfterMutation();
+            }
+          });
+          obs.observe(el, { attributes: true, attributeFilter: ['disabled'] });
+          observers.push(obs);
+        }
       }
     }, 0);
   });
@@ -202,6 +196,8 @@ export class ClientStreamTracker {
   private serviceFinishedAtMs?: number;
   private uiStateSettledAtMs?: number;
   private uiFinishedAtMs?: number;
+  private uiInteractiveConfirmed?: boolean;
+  private uiFinishedFallbackReason?: UiFinishedFallbackReason;
   private closeReason: CodexStreamCloseReason = 'unknown';
   private keepaliveNegotiatedMs?: number;
   private keepalivePings = 0;
@@ -309,6 +305,8 @@ export class ClientStreamTracker {
       serviceFinishedAtMs: this.serviceFinishedAtMs,
       uiStateSettledAtMs: this.uiStateSettledAtMs,
       uiFinishedAtMs: this.uiFinishedAtMs,
+      uiInteractiveConfirmed: this.uiInteractiveConfirmed,
+      uiFinishedFallbackReason: this.uiFinishedFallbackReason,
       closeReason: this.closeReason,
       keepaliveNegotiatedMs: this.keepaliveNegotiatedMs,
       keepalivePings: this.keepalivePings,
@@ -329,11 +327,19 @@ export class ClientStreamTracker {
     return snap;
   }
 
-  /** Called after React DOM commit/paint once user-facing UI has settled. */
-  finishUi(): ClientStreamTelemetry {
+  /** Called after React DOM commit/paint once user-facing UI has settled (or fallback timeout). */
+  finishUi(options?: {
+    interactiveConfirmed?: boolean;
+    fallbackReason?: UiFinishedFallbackReason;
+  }): ClientStreamTelemetry {
     this.markServiceFinished();
     this.markUiStateSettled();
     this.markUiFinished();
+    const confirmed = options?.interactiveConfirmed ?? true;
+    this.uiInteractiveConfirmed = confirmed;
+    this.uiFinishedFallbackReason = !confirmed && options?.fallbackReason
+      ? options.fallbackReason
+      : undefined;
     const snap = this.snapshot('ui');
     if (!this.publishedUi) {
       this.publishedUi = true;

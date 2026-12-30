@@ -50,7 +50,8 @@ export async function queryCodexRun(
       traceId,
       headerTimeoutMs: boundedMs,
     });
-    return (await response.json()).state;
+    const parsed = await awaitWithSignal(response.json(), combined) as { state?: RunState };
+    return parsed.state;
   } finally {
     timeout.clear();
   }
@@ -436,7 +437,16 @@ export async function runCodexConversation(request: ConversationRequest, researc
           applied = true;
           const sent = performance.now();
           const response = await control({ action: 'claim', token: event.token });
-          const { remainingMs } = await response.json();
+          const claimBodyBudget = createTimeoutSignal(12_000);
+          let remainingMs: number;
+          try {
+            ({ remainingMs } = await awaitWithSignal(
+              response.json(),
+              AbortSignal.any([signal, lifetime, claimBodyBudget.signal]),
+            ) as { remainingMs: number });
+          } finally {
+            claimBodyBudget.clear();
+          }
           if (!Number.isFinite(remainingMs)) throw Error('invalid_claim');
           applyUntil = sent + remainingMs;
           const currentRun = await status();

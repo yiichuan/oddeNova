@@ -278,7 +278,28 @@ export async function post(
   options?.tracker?.markHeaders(response.status, keepaliveMs);
   if (!response.ok) {
     options?.tracker?.markStreamClose('error', 'http_error');
-    const error = await response.json().catch(() => null);
+    const errorBodyBound = headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)
+      ? createTimeoutSignal(headerTimeoutMs)
+      : undefined;
+    const errorBodySignals = [signal, options?.userSignal, errorBodyBound?.signal].filter(
+      (s): s is AbortSignal => Boolean(s),
+    );
+    const errorBodySignal = errorBodySignals.length > 1
+      ? AbortSignal.any(errorBodySignals)
+      : errorBodySignals[0];
+    let error: { error?: unknown; code?: unknown } | null = null;
+    try {
+      error = await awaitWithSignal(
+        response.json().catch(() => null),
+        errorBodySignal,
+      ).catch(() => null) as { error?: unknown; code?: unknown } | null;
+    } finally {
+      errorBodyBound?.clear();
+    }
+    if (options?.userSignal?.aborted) {
+      options?.tracker?.markStreamClose('aborted', 'user_abort');
+      throw createUserAbortError(options.userSignal.reason);
+    }
     if (route === 'turn' && 'rewind' in body && response.status === 400 && error?.error === '无效字段 revisionId')
       throw new LegacyTurn();
     const errorKind = resolveCodexErrorReason(error?.error, { status: response.status, code: error?.code });
@@ -735,8 +756,13 @@ export function forgetConfirmedHead(sessionId: string) {
 
 async function rewind(sessionId: string, messageId: string, latestMessageId: string, latestTurnId: string, removedTurns?: string[]) {
   confirmedHeads.delete(sessionId);
-  const response = await post('rewind', { sessionId, messageId, latestMessageId, latestTurnId, removedTurns });
-  return (await response.json()) as { code: string };
+  const timeout = createTimeoutSignal(120_000);
+  try {
+    const response = await post('rewind', { sessionId, messageId, latestMessageId, latestTurnId, removedTurns }, timeout.signal);
+    return (await awaitWithSignal(response.json(), timeout.signal)) as { code: string };
+  } finally {
+    timeout.clear();
+  }
 }
 
 export async function rewindCodex(
@@ -762,10 +788,17 @@ export async function rewindRemovedTurns(owner: string, id: string, messageIds: 
   if (head?.messageId === target) {
     return (await rewind(sessionId, target, target, head.turnId, removedTurns)).code;
   }
-  const status = (await (await post('status', { sessionId })).json()) as {
+  const statusTimeout = createTimeoutSignal(120_000);
+  let status: {
     messageIds: string[];
     latest: { messageId: string; turnId: string } | null;
   };
+  try {
+    const statusResponse = await post('status', { sessionId }, statusTimeout.signal);
+    status = (await awaitWithSignal(statusResponse.json(), statusTimeout.signal)) as typeof status;
+  } finally {
+    statusTimeout.clear();
+  }
   if (!status.latest) return;
   const removed = new Set(messageIds);
   const first = status.messageIds.find((mid) => removed.has(mid));
@@ -994,8 +1027,12 @@ export async function runCodexTurn(
       // An accept can reach the service even if either response gets lost.
       // Compare the native turn as a resend can reuse the same message ID.
       for (let attempt = 0; ; attempt++) {
+        const statusTimeout = createTimeoutSignal(35_000);
         try {
-          const { latest } = await (await post('status', { sessionId: ids.sessionId })).json();
+          const statusResponse = await post('status', { sessionId: ids.sessionId }, statusTimeout.signal);
+          const { latest } = (await awaitWithSignal(statusResponse.json(), statusTimeout.signal)) as {
+            latest?: { turnId?: string; messageId?: string } | null;
+          };
           if (latest?.turnId === nativeId && latest.messageId === ids.messageId)
             await rewind(ids.sessionId, ids.messageId, ids.messageId, nativeId, [ref.turnId]);
           break;
@@ -1007,6 +1044,8 @@ export async function runCodexTurn(
           )
             throw new CodexClientError('updated_in_another_tab', { uiLanguage });
           await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
+        } finally {
+          statusTimeout.clear();
         }
       }
       // Clean rollback/status check confirmed no silent commit remained.

@@ -11,6 +11,7 @@ import { Sandbox } from '@vercel/sandbox';
 import {
   CODEX_TRACE_ID_HEADER,
   READER_CANCEL_TIMEOUT_MS,
+  sanitizeClientStreamTelemetry,
   type ClientStreamTelemetry,
   type ServerStreamTelemetry,
 } from '../shared/codex-stream';
@@ -20,6 +21,7 @@ import {
   readEvents,
   subscribeCodexStreamTelemetry,
 } from '../src/services/codex-client';
+import { notifyComposerInteractive } from '../src/services/codex-stream-telemetry';
 import { createCodexRouter } from '../src/services/codex-router';
 import { routeConversation } from '../src/agent/router';
 import { runAgentTurn, type AgentTurnDeps } from '../src/hooks/useAgentRunner';
@@ -860,11 +862,127 @@ describe('P0: Router early progression on first terminal frame, bounded cancel, 
 
       await vi.waitFor(() => expect(events).toHaveLength(2));
       expect(disconnected).toBe(true);
+      expect(events[0].event.uiInteractiveConfirmed).toBeUndefined();
+      expect(events[0].event.uiFinishedFallbackReason).toBeUndefined();
       expect(events[1].event.telemetryStage).toBe('ui');
+      expect(events[1].event.uiInteractiveConfirmed).toBe(true);
+      expect(events[1].event.uiFinishedFallbackReason).toBeUndefined();
       expect(events[1].disabledAtEmit).toBe(false);
       expect(events[1].emittedAtMs).toBeGreaterThanOrEqual(recoveredAtMs);
       expect(events[1].event.uiFinishedAtMs).toBeGreaterThanOrEqual(events[1].event.uiStateSettledAtMs!);
       expect(events[1].event.uiStateSettledAtMs).toBeGreaterThanOrEqual(events[1].event.serviceFinishedAtMs!);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('marks 2s uiFinishedAtMs fallback with uiInteractiveConfirmed: false and timeout_still_disabled, cleans up observers, and enforces whitelist sanitization', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const events: ClientStreamTelemetry[] = [];
+    const fakeTextarea = { disabled: true };
+    let observerCount = 0;
+    let disconnectCount = 0;
+    let queryCount = 0;
+
+    class MockMutationObserver {
+      constructor() {
+        observerCount++;
+      }
+      observe() {}
+      disconnect() {
+        disconnectCount++;
+      }
+    }
+
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 0),
+    });
+    vi.stubGlobal('document', {
+      querySelectorAll: (selector: string) => {
+        if (selector === '[data-chat-input-textarea]') {
+          queryCount++;
+          return [fakeTextarea];
+        }
+        return [];
+      },
+    });
+    vi.stubGlobal('MutationObserver', MockMutationObserver);
+
+    const unsubscribe = subscribeCodexStreamTelemetry(e => events.push(e));
+    let currentController: AbortController | null = null;
+    vi.stubGlobal('fetch', vi.fn(async () => ndjsonResponse([
+      JSON.stringify({ type: 'result', text: JSON.stringify({ reply: '兜底验证' }) }) + '\n',
+    ])));
+
+    const deps: AgentTurnDeps = {
+      codex: true,
+      router: {
+        run: async request => {
+          const decision = await request.nativeRouter!('decision').chatWithTools(
+            [{ role: 'system', content: 'sys' }], [],
+          );
+          return { kind: 'reply', route: 'reply', text: decision.content ?? '' };
+        },
+        snapshot: () => ({ id: 'S1', title: 'Song', code: '', createdAt: 0, updatedAt: 0, messages: [] }),
+        commit: vi.fn(async () => 'rev-1'),
+        updateReceipt: vi.fn(),
+        flushLocalWrites: vi.fn(async () => {}),
+        getLiveEditorCode: () => '',
+        setEditorCode: vi.fn(),
+      },
+      makeProgressHandler: () => vi.fn(),
+      play: vi.fn(async () => true),
+      engineStatus: () => 'ready',
+      getCurrentId: () => 'S1',
+      isCurrentSession: () => true,
+      snapshotHistory: () => [],
+      acceptTurn: vi.fn(async () => ({ id: 'u1', isFirstUserMessage: false, isFirstMessageRetry: false })),
+      finalizeLastAssistantMessage: vi.fn(),
+      checkpointSession: vi.fn(async () => {}),
+      beginLoading: () => {
+        currentController = new AbortController();
+        return currentController;
+      },
+      endLoading: vi.fn(),
+      isCurrentController: (_id, c) => c === currentController,
+      resetSuggestions: vi.fn(),
+      setCommitSuggestions: vi.fn(),
+      getModelConfig: () => ({ provider: 'codex', model: 'codex' }),
+      trackAgentTurnStarted: vi.fn(),
+      trackAgentTurnFinished: vi.fn(),
+    };
+
+    try {
+      const outcome = await runAgentTurn(
+        { text: 'hello', entryPoint: 'text', includeHistory: false },
+        deps,
+      );
+      expect(outcome).toBe('sent');
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(events).toHaveLength(1);
+      expect(events[0].telemetryStage).toBe('service');
+      expect(observerCount).toBe(1);
+      expect(disconnectCount).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events).toHaveLength(2);
+      expect(events[1].telemetryStage).toBe('ui');
+      expect(events[1].uiInteractiveConfirmed).toBe(false);
+      expect(events[1].uiFinishedFallbackReason).toBe('timeout_still_disabled');
+      expect(observerCount).toBe(1);
+      expect(disconnectCount).toBe(1);
+
+      const readsAfterFallback = queryCount;
+      notifyComposerInteractive();
+      expect(queryCount).toBe(readsAfterFallback);
+
+      // Whitelist sanitization: arbitrary fallback reasons must be stripped.
+      const sanitized = sanitizeClientStreamTelemetry({
+        ...events[1],
+        uiFinishedFallbackReason: 'Bearer secret-reason' as never,
+      });
+      expect(sanitized.uiFinishedFallbackReason).toBeUndefined();
+      expect(JSON.stringify(sanitized)).not.toContain('secret-reason');
     } finally {
       unsubscribe();
     }

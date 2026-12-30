@@ -78,6 +78,7 @@ export type CodexStreamCloseReason =
   | 'unknown';
 
 export type CodexStreamHop = 'client' | 'gateway' | 'relay' | 'http';
+export type UiFinishedFallbackReason = 'timeout_still_disabled';
 
 export interface ClientStreamTelemetry {
   traceId: string;
@@ -100,6 +101,8 @@ export interface ClientStreamTelemetry {
   serviceFinishedAtMs?: number;
   uiStateSettledAtMs?: number;
   uiFinishedAtMs?: number;
+  uiInteractiveConfirmed?: boolean;
+  uiFinishedFallbackReason?: UiFinishedFallbackReason;
   closeReason: CodexStreamCloseReason;
   keepaliveNegotiatedMs?: number;
   keepalivePings: number;
@@ -283,6 +286,12 @@ export function sanitizeClientStreamTelemetry(input: ClientStreamTelemetry): Cli
   if (uiStateSettledAtMs !== undefined) out.uiStateSettledAtMs = uiStateSettledAtMs;
   const uiFinishedAtMs = roundMs(input.uiFinishedAtMs);
   if (uiFinishedAtMs !== undefined) out.uiFinishedAtMs = uiFinishedAtMs;
+  if (typeof input.uiInteractiveConfirmed === 'boolean') {
+    out.uiInteractiveConfirmed = input.uiInteractiveConfirmed;
+  }
+  if (input.uiFinishedFallbackReason === 'timeout_still_disabled') {
+    out.uiFinishedFallbackReason = input.uiFinishedFallbackReason;
+  }
   const keepaliveNegotiatedMs = roundMs(input.keepaliveNegotiatedMs);
   if (keepaliveNegotiatedMs !== undefined && keepaliveNegotiatedMs > 0) {
     out.keepaliveNegotiatedMs = keepaliveNegotiatedMs;

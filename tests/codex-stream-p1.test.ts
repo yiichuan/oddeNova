@@ -20,6 +20,7 @@ import {
   CodexStreamError,
   readEvents,
   runCodexTurn,
+  subscribeCodexStreamTelemetry,
 } from '../src/services/codex-client';
 import { cloudPost } from '../src/services/cloud-codex';
 import { createCodexRouter } from '../src/services/codex-router';
@@ -1543,5 +1544,142 @@ describe('P1: Server keepalive, capability negotiation, 3-layer timeouts, and Se
         expect(auth).toHaveBeenCalledOnce();
       },
     );
+
+    it.each(['body', '401body', '500body', '201', '202', 'string', 'one', 'echo', 'refresh'] as const)(
+      'stop boundary (%s): bounds synthetic 200/401/500 stalled response bodies strictly by 5s cancel budget with zero trace leak',
+      async mode => {
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+        const ctrl = new AbortController();
+        const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+        const requests: Array<[number, string, string | undefined]> = [];
+        const traces: Array<{ data?: Record<string, unknown> }> = [];
+        const rows: unknown[] = [];
+        let end: [number, string] | undefined;
+        let wireSignal: AbortSignal | undefined;
+        let held: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+        const auth = vi.mocked(getAccessToken)
+          .mockReset()
+          .mockResolvedValueOnce('fixture-only')
+          .mockImplementation(async () => {
+            await new Promise(resolve => setTimeout(resolve, 1_200));
+            return 'new-fixture';
+          });
+        const off = subscribeCodexStreamTelemetry(t => rows.push(t));
+
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          const path = url.split('/').pop()!;
+          const headers = init?.headers as Record<string, string> | undefined;
+          requests.push([Math.round(performance.now()), path, headers?.['X-Codex-Trace-Id'] ?? headers?.['x-codex-trace-id']]);
+          if (path === 'run') {
+            wireSignal = init?.signal ?? undefined;
+            return stream.response;
+          }
+          if (['401body', 'refresh'].includes(mode) && requests.length === 2) {
+            await new Promise(resolve => setTimeout(resolve, 1_600));
+            return Response.json({}, { status: 401 });
+          }
+          if (mode.endsWith('body')) {
+            const stalledBody = new ReadableStream<Uint8Array>({
+              start(c) {
+                held = c;
+              },
+            });
+            return new Response(stalledBody, { status: mode === '500body' ? 500 : 200 });
+          }
+          if (mode === 'echo') {
+            return Response.json(
+              { code: 'sk-QATESTFIXTURE', error: 'Authorization: Bearer fixture-only prompt-TEST-MARKER' },
+              { status: 500 },
+            );
+          }
+          return Response.json(
+            { ok: mode === 'string' ? 'true' : mode === 'one' ? 1 : true },
+            { status: ['201', '202'].includes(mode) ? Number(mode) : 200 },
+          );
+        }));
+
+        const req = makeRunRequest(ctrl.signal);
+        req.trace = e => traces.push(e as { data?: Record<string, unknown> });
+        const runPromise = runCodexConversation(req, fakeResearch, base, () => true, () => true)
+          .catch(e => { end = [Math.round(performance.now()), (e as Error).name]; });
+
+        await vi.advanceTimersByTimeAsync(0);
+        ctrl.abort(new DOMException('User stopped', 'AbortError'));
+        await vi.advanceTimersByTimeAsync(4_999);
+        const before = end;
+        await vi.advanceTimersByTimeAsync(1);
+        const after = end;
+
+        if (mode === '500body') await vi.advanceTimersByTimeAsync(5_000);
+        if (held) {
+          held.enqueue(new TextEncoder().encode('{"ok":true}'));
+          held.close();
+        }
+        await vi.advanceTimersByTimeAsync(100);
+        await runPromise;
+        off();
+
+        const flags = traces
+          .filter(e => e.data?.localStopped === true)
+          .map(e => [e.data!.localStopped, e.data!.serverCancelConfirmed]);
+        const leaked = /QATESTFIXTURE|fixture-only|TEST-MARKER|Bearer/.test(JSON.stringify({ rows, traces }));
+
+        expect(leaked).toBe(false);
+        expect(flags).toEqual([[true, mode === 'refresh']]);
+        expect(wireSignal?.aborted).toBe(true);
+        expect(auth).toHaveBeenCalledTimes(['401body', 'refresh'].includes(mode) ? 2 : 1);
+        if (held) {
+          expect(before).toBeUndefined();
+          expect(after).toEqual([5_000, 'AbortError']);
+        }
+      },
+    );
+
+    it('bounds synthetic stalled /run-status 200 JSON body by RUN_STATUS_PROBE_TIMEOUT_MS (8s) without hanging', async () => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      const stream = createControlledStream({ [CODEX_KEEPALIVE_MS_HEADER]: '10000' });
+      let statusHeld: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let runSignal: AbortSignal | undefined;
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/run')) {
+          runSignal = init?.signal ?? undefined;
+          return stream.response;
+        }
+        const stalled = new ReadableStream<Uint8Array>({
+          start(c) {
+            statusHeld = c;
+          },
+        });
+        return new Response(stalled, { status: 200 });
+      }));
+
+      let settledAt: number | undefined;
+      let settledErr: unknown;
+      const promise = runCodexConversation(makeRunRequest(new AbortController().signal), fakeResearch, base, () => true, () => true)
+        .catch(e => {
+          settledAt = Math.round(performance.now());
+          settledErr = e;
+        });
+
+      await vi.advanceTimersByTimeAsync(READ_IDLE_TIMEOUT_MS + RUN_STATUS_PROBE_TIMEOUT_MS - 1);
+      expect(settledAt).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await promise;
+
+      expect(settledAt).toBe(READ_IDLE_TIMEOUT_MS + RUN_STATUS_PROBE_TIMEOUT_MS);
+      expect(settledErr).toMatchObject({
+        systemNotice: 'codexResultUnconfirmed',
+        message: '暂时无法确认本轮结果，请先核对作品，勿重复发送。',
+      });
+      expect(runSignal?.aborted).toBe(false);
+      expect(stream.cancelled).toBe(false);
+
+      // Late close on stalled probe body must not cause unhandled rejections.
+      statusHeld?.enqueue(new TextEncoder().encode('{"state":{"phase":"running"}}'));
+      statusHeld?.close();
+      await vi.advanceTimersByTimeAsync(10);
+    });
   });
 });
