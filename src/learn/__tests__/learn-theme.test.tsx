@@ -123,7 +123,7 @@ describe('learn example editor across theme flips', () => {
     container = null;
   });
 
-  it('installs the variable-driven highlighter once, after the editor is created', async () => {
+  it('installs the highlighter once and keeps the editor unevaluated through a dark/light flip', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -132,25 +132,9 @@ describe('learn example editor across theme flips', () => {
       root?.render(<CodeBlockHost code={'note("c3")'} />);
       await Promise.resolve();
     });
-
     expect(installHighlight).toHaveBeenCalledTimes(1);
-    // The docs never touch the editor's theme compartment again — a later
-    // dark/light flip repaints through the CSS variables, not through a
-    // re-dispatch.
     expect(replInstance.dispatch).not.toHaveBeenCalled();
     expect(replInstance.evaluate).not.toHaveBeenCalled();
-  });
-
-  it('keeps the same editor instance, unevaluated, through a dark/light flip', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    await act(async () => {
-      root?.render(<CodeBlockHost code={'note("c3")'} />);
-      await Promise.resolve();
-    });
-    expect(installHighlight).toHaveBeenCalledTimes(1);
 
     act(() => setThemePreference('dark'));
     act(() => setThemePreference('light'));
@@ -158,6 +142,7 @@ describe('learn example editor across theme flips', () => {
     // No re-install, no re-evaluation, no playback toggles: the flip is a
     // pure repaint.
     expect(installHighlight).toHaveBeenCalledTimes(1);
+    expect(replInstance.dispatch).not.toHaveBeenCalled();
     expect(replInstance.evaluate).not.toHaveBeenCalled();
     expect(replInstance.setCode).not.toHaveBeenCalled();
     expect(replInstance.stop).not.toHaveBeenCalled();

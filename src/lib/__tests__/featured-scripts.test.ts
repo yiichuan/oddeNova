@@ -29,26 +29,13 @@ describe('After Hours localized comments', () => {
 });
 
 describe('every featured piece survives the transpiler', () => {
-  for (const piece of FEATURED_PIECES) {
-    describe(piece.id, () => {
-      it('transpiles', () => {
-        // The failure this guards against is not a syntax error — the scripts
-        // are valid JavaScript either way. It is @strudel/transpiler's own
-        // requirement that the last top-level statement be an expression: a
-        // script that ends on a `function` declaration throws "unexpected ast
-        // format without body expression" before a note sounds.
-        expect(() => transpiler(piece.code, replTranspilerOptions)).not.toThrow();
-      });
-
-      it('gets a quoted id on every widget visualizer', () => {
-        // The transpiler rewrites `._scope()` into `._scope('<widget id>')`.
-        // If the widget type were not registered the argument would be missing,
-        // and the canvas lookup would run on `undefined` at playback time.
-        const { output } = transpiler(piece.code, replTranspilerOptions);
-        const declared = piece.code.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\s*\(/g) ?? [];
-        const emitted = output.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\('[^']+'/g) ?? [];
-        expect(emitted).toHaveLength(declared.length);
-      });
-    });
-  }
+  it.each(FEATURED_PIECES)('$id transpiles and gives every widget visualizer a quoted id', (piece) => {
+    // Even pieces without widgets must transpile. A trailing function declaration
+    // instead of an expression throws before playback starts.
+    const { output } = transpiler(piece.code, replTranspilerOptions);
+    // An unregistered visualizer would have no id for the canvas lookup.
+    const declared = piece.code.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\s*\(/g) ?? [];
+    const emitted = output.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\('[^']+'/g) ?? [];
+    expect(emitted).toHaveLength(declared.length);
+  });
 });

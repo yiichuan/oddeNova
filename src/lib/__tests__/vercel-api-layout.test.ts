@@ -31,7 +31,8 @@ describe('Vercel API layout', () => {
       }
     }
   });
-  it('proxies PostHog ingestion before the SPA fallback without breaking share pages', async () => {
+
+  it('keeps the complete rewrite order from privacy, share and session routes through PostHog to the SPA fallback', async () => {
     const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
       rewrites: Array<{ source: string; destination: string }>;
     };
@@ -106,42 +107,6 @@ describe('Vercel API layout', () => {
     ]);
   });
 
-  it('rewrites session routes before PostHog and SPA routes', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const continueIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites/:id/continue');
-    const favoriteItemIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites/:id');
-    const favoriteCollectionIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites');
-    const sessionIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/sessions/:id');
-    const postHogIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/_nova/static/:path(.*)');
-    const spaIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/index.html');
-
-    expect(continueIndex).toBeGreaterThanOrEqual(0);
-    expect(favoriteItemIndex).toBeGreaterThan(continueIndex);
-    expect(favoriteCollectionIndex).toBeGreaterThan(favoriteItemIndex);
-    expect(sessionIndex).toBeGreaterThan(favoriteCollectionIndex);
-    expect(postHogIndex).toBeGreaterThan(sessionIndex);
-    expect(spaIndex).toBeGreaterThan(sessionIndex);
-  });
-
-  it('rewrites the privacy policy before the SPA fallback', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const privacyIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/privacy.html');
-    const spaIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/index.html');
-
-    expect(privacyIndex).toBeGreaterThanOrEqual(0);
-    expect(spaIndex).toBeGreaterThan(privacyIndex);
-    // Both the bare path and the trailing-slash path serve the same page, and
-    // neither is allowed to swallow neighbours like /privacy-other or /api/*.
-    expect(config.rewrites.map((rewrite) => rewrite.source)).toEqual(
-      expect.arrayContaining(['/privacy', '/privacy/']),
-    );
-    expect(config.rewrites.filter((rewrite) => rewrite.source.startsWith('/privacy'))).toHaveLength(2);
-  });
-
   it('keeps public Cron windows routed to the single maintenance adapter', async () => {
     const apiFiles = await readdir('api');
     const vercelConfig = JSON.parse(await readFile('vercel.json', 'utf8')) as {
@@ -159,15 +124,6 @@ describe('Vercel API layout', () => {
         schedule: '0 16 * * *',
       },
     ]));
-  });
-
-  it('keeps the SPA fallback from rewriting API and asset requests', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const spaFallback = config.rewrites.find((rewrite) => rewrite.destination === '/index.html');
-
-    expect(spaFallback?.source).toBe('/((?!api/|assets/).*)');
   });
 
   it('parses collection, detail, favorite, and continue paths for the dev adapter', async () => {

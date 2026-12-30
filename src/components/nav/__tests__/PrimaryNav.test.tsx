@@ -190,23 +190,16 @@ describe('PrimaryNav', () => {
     expect(onSelect).toHaveBeenCalledWith('settings');
   });
 
-  it('turns the brand mark into the Featured icon while the Featured navigation is active', () => {
-    const { container } = renderPrimaryNav('featured');
+  it.each([
+    ['featured', 'lucide-disc-3'],
+    ['favorites', 'lucide-star'],
+  ] as const)('turns the brand mark into the %s icon while that section is active', (section, icon) => {
+    const { container } = renderPrimaryNav(section);
     const mark = container.querySelector<HTMLElement>('[data-testid="primary-nav-section-mark"]');
 
     expect(mark?.className).toContain('[transform:rotateY(180deg)]');
     expect(mark?.className).not.toContain('group-hover:');
-    expect(mark?.querySelector('svg')).not.toBeNull();
-    expect(mark?.parentElement?.className).not.toContain('hover:bg-white/10');
-  });
-
-  it('turns the brand mark into the Favorites icon while Favorites is active', () => {
-    const { container } = renderPrimaryNav('favorites');
-    const mark = container.querySelector<HTMLElement>('[data-testid="primary-nav-section-mark"]');
-
-    expect(mark?.className).toContain('[transform:rotateY(180deg)]');
-    expect(mark?.className).not.toContain('group-hover:');
-    expect(mark?.querySelector('svg')).not.toBeNull();
+    expect(mark?.querySelector('svg')?.getAttribute('class')?.split(' ')).toContain(icon);
     expect(mark?.parentElement?.className).not.toContain('hover:bg-white/10');
   });
 

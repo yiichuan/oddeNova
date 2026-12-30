@@ -69,15 +69,4 @@ describe('privacy policy page', () => {
     expect(source).not.toContain('【最后更新日期】');
     expect(source).not.toMatch(/airjelly/i);
   });
-
-  it('is rewritten by the exact production rules ahead of the SPA fallback', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-
-    expect(config.rewrites.slice(0, 2)).toEqual([
-      { source: '/privacy', destination: '/privacy.html' },
-      { source: '/privacy/', destination: '/privacy.html' },
-    ]);
-  });
 });

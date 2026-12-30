@@ -26,30 +26,36 @@ describe('style library', () => {
     }
   });
 
-  // Exemplars arrive later; whatever is filled in must be a score writeScore can play.
-  it('keeps every exemplar complete and translatable', () => {
-    for (const [id, exemplars] of Object.entries(STYLE_EXEMPLARS)) {
-      for (const exemplar of exemplars) {
-        const label = `${id}: ${exemplar.title}`;
-        expect(exemplar.title.trim(), label).not.toBe('');
-        expect(exemplar.notes.trim(), label).not.toBe('');
-        expect(() => translateAbc(exemplar.abc), label).not.toThrow();
-        expect(translateAbc(exemplar.abc).warnings, label).toEqual([]);
-      }
+  it.each(GUIDE_STYLE_IDS)('omits empty %s exemplars and serves every complete, translatable score', (id) => {
+    const exemplars = STYLE_EXEMPLARS[id];
+    const result = lookupStyles([id]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.styles).toHaveLength(1);
+
+    if (exemplars.length === 0) {
+      expect(result.styles[0]).not.toHaveProperty('exemplars');
+      return;
     }
+
+    for (const exemplar of exemplars) {
+      const label = `${id}: ${exemplar.title}`;
+      expect(exemplar.title.trim(), label).not.toBe('');
+      expect(exemplar.notes.trim(), label).not.toBe('');
+      expect(exemplar.abc.trim(), label).not.toBe('');
+      expect(translateAbc(exemplar.abc).warnings, label).toEqual([]);
+    }
+    expect(result.styles[0].exemplars).toEqual(exemplars);
   });
 });
 
 describe('lookupStyles', () => {
-  it('returns cards in the order asked, without duplicates, and leaves out empty exemplar lists', () => {
+  it('returns the requested card once for duplicate names with different casing', () => {
     const result = lookupStyles(['city-pop', 'City-Pop']);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.styles.map(style => style.id)).toEqual(['city-pop']);
     expect(result.styles[0].name).toBe(STYLE_CATALOG.find(style => style.id === 'city-pop')!.name);
-    for (const style of result.styles) {
-      if (!STYLE_EXEMPLARS[style.id].some(exemplar => exemplar.abc.trim())) expect(style.exemplars).toBeUndefined();
-    }
   });
 
   it('names the styles it does not know', () => {

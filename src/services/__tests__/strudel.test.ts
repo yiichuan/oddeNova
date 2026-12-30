@@ -387,49 +387,24 @@ describe('StrudelService editor preferences', () => {
     expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
   });
 
-  it('applies the requested autocompletion state after the editor attaches', async () => {
+  async function setupEditor({ withView = false } = {}) {
     vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
     vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
     const setAutocompletionEnabled = vi.fn();
+    const changeSetting = vi.fn();
+    const dispatch = vi.fn();
+    const themeEffect = { type: 'oddenova-theme' };
+    const reconfigure = vi.fn(() => themeEffect);
     vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure: vi.fn() } },
+      compartments: { theme: { reconfigure } },
       themes: {},
       settings: {},
       StrudelMirror: class {
+        editor = withView ? { dispatch } : undefined;
         repl = { setCode: vi.fn(), stop: vi.fn() };
         setCode = vi.fn();
         evaluate = vi.fn(async () => {});
         setAutocompletionEnabled = setAutocompletionEnabled;
-        setLineWrappingEnabled = vi.fn();
-        changeSetting = vi.fn();
-      },
-    }));
-    vi.doMock('@strudel/transpiler', () => ({ transpiler: vi.fn() }));
-    vi.doMock('@strudel/draw', () => ({ getDrawContext: vi.fn(() => ({})) }));
-    vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
-
-    const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
-    service.setAutocompletionEnabled(true);
-
-    await service.attach(document.createElement('div'));
-
-    expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
-  });
-
-  it('enables Tab indentation when the editor attaches', async () => {
-    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
-    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
-    const changeSetting = vi.fn();
-    vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure: vi.fn() } },
-      themes: {},
-      settings: {},
-      StrudelMirror: class {
-        repl = { setCode: vi.fn(), stop: vi.fn() };
-        setCode = vi.fn();
-        evaluate = vi.fn(async () => {});
-        setAutocompletionEnabled = vi.fn();
         setLineWrappingEnabled = vi.fn();
         changeSetting = changeSetting;
       },
@@ -439,7 +414,20 @@ describe('StrudelService editor preferences', () => {
     vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
 
     const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
+    return { service: new StrudelService(), setAutocompletionEnabled, changeSetting, dispatch, reconfigure, themeEffect };
+  }
+
+  it('applies the requested autocompletion state after the editor attaches', async () => {
+    const { service, setAutocompletionEnabled } = await setupEditor();
+    service.setAutocompletionEnabled(true);
+
+    await service.attach(document.createElement('div'));
+
+    expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
+  });
+
+  it('enables Tab indentation when the editor attaches', async () => {
+    const { service, changeSetting } = await setupEditor();
 
     await service.attach(document.createElement('div'));
 
@@ -447,31 +435,7 @@ describe('StrudelService editor preferences', () => {
   });
 
   it('installs the oddeNova Dark syntax highlight extension when the editor attaches', async () => {
-    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
-    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
-    const dispatch = vi.fn();
-    const themeEffect = { type: 'oddenova-theme' };
-    const reconfigure = vi.fn(() => themeEffect);
-    vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure } },
-      themes: {},
-      settings: {},
-      StrudelMirror: class {
-        editor = { dispatch };
-        repl = { setCode: vi.fn(), stop: vi.fn() };
-        setCode = vi.fn();
-        evaluate = vi.fn(async () => {});
-        setAutocompletionEnabled = vi.fn();
-        setLineWrappingEnabled = vi.fn();
-        changeSetting = vi.fn();
-      },
-    }));
-    vi.doMock('@strudel/transpiler', () => ({ transpiler: vi.fn() }));
-    vi.doMock('@strudel/draw', () => ({ getDrawContext: vi.fn(() => ({})) }));
-    vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
-
-    const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
+    const { service, dispatch, reconfigure, themeEffect } = await setupEditor({ withView: true });
 
     await service.attach(document.createElement('div'));
 

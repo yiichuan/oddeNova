@@ -1,116 +1,166 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { Script } from 'node:vm';
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import loaderSource from '../llm-loader.ts?raw';
 
-/**
- * llm-loader delegates to services/llm through a fixed dynamic import. The
- * loader tests spy on the *module boundary* ('../llm') so the real
- * SDK-heavy module is never evaluated here; llm-run-agent.test.ts covers the
- * real runtime. resetClient is sync and must not trigger the import; the
- * loader must merge concurrent first calls; a failed import must leave the
- * loader free to retry; and a request aborted while the module was loading
- * must not reach the real runConversationTurn.
- */
-const runTurnMock = vi.hoisted(() => vi.fn());
-const chatOnceMock = vi.hoisted(() => vi.fn());
-const resetClientMock = vi.hoisted(() => vi.fn());
+type Loader = typeof import('../llm-loader');
+type TurnRequest = Parameters<Loader['runConversationTurn']>[0];
 
-vi.mock('../llm', () => ({
-  runConversationTurn: runTurnMock,
-  chatOnce: chatOnceMock,
-  resetClient: resetClientMock,
-}));
-
-import {
-  loadLlmRuntime,
-  resetClient,
-  runConversationTurn,
-  chatOnce,
-} from '../llm-loader';
-
-/** A minimal turn request; the loader only forwards it. */
-function request(text: string, signal = new AbortController().signal): Parameters<typeof runConversationTurn>[0] {
+function request(text: string, signal = new AbortController().signal): TurnRequest {
   return {
     ref: { sessionId: 's', messageId: 'm', turnId: 't' },
     text, entryPoint: 'chat', current: { code: '' }, signal,
-  } as Parameters<typeof runConversationTurn>[0];
+  } as TurnRequest;
 }
 
-const dynamicImportSpy = vi.spyOn(
-  await import('../llm-loader'),
-  // The loader uses `import('./llm')`; vitest routes that through the mock
-  // above. To observe module-boundary behaviour directly we watch the mocked
-  // surface itself.
-  'loadLlmRuntime',
-);
+function mockRuntime() {
+  return { runConversationTurn: vi.fn(), chatOnce: vi.fn(), resetClient: vi.fn() };
+}
+
+// Exercise the regular ES module path for the two forwarding contracts.
+async function importLoader() {
+  vi.resetModules();
+  const runtime = mockRuntime();
+  vi.doMock('../llm', () => runtime);
+  onTestFinished(() => { vi.doUnmock('../llm'); });
+  return { loader: await import('../llm-loader'), runtime };
+}
+
+// A Vitest factory counts module evaluations, which can be cached across
+// imports. Compile the real loader once and give each cache test a fresh
+// module with a private require to observe every attempt to import('./llm').
+const script = new Script(transpileModule(loaderSource, {
+  compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS, esModuleInterop: false },
+}).outputText, { filename: 'llm-loader.js' });
+
+function coldLoader() {
+  const runtime = mockRuntime();
+  const acquire = vi.fn(async () => runtime);
+  const loader = {} as Loader;
+  script.runInNewContext({
+    exports: loader,
+    require(id: string) {
+      if (id !== './llm') throw new Error(`Unexpected loader dependency: ${id}`);
+      return acquire();
+    },
+  });
+
+  function delayLoad() {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    acquire.mockImplementation(async () => {
+      await gate;
+      return runtime;
+    });
+    return release;
+  }
+
+  return { loader, runtime, acquire, delayLoad };
+}
 
 describe('llm-loader', () => {
-  beforeEach(() => {
-    runTurnMock.mockReset();
-    chatOnceMock.mockReset();
-    resetClientMock.mockReset();
-    dynamicImportSpy.mockClear();
+  it('resetClient before load stays sync and does not import the runtime', async () => {
+    const { loader, runtime, acquire } = coldLoader();
+    expect(loader.resetClient()).toBeUndefined();
+    await nextTurn();
+    expect(acquire).not.toHaveBeenCalled();
+    expect(runtime.resetClient).not.toHaveBeenCalled();
   });
 
-  afterEach(() => {
-    // Drop any runtime cached by earlier tests in this file.
-    resetClient();
+  it('resetClient after load clears the runtime clients synchronously', async () => {
+    const { loader, runtime } = coldLoader();
+    await loader.chatOnce('sys', 'user');
+    expect(runtime.resetClient).not.toHaveBeenCalled();
+    loader.resetClient();
+    expect(runtime.resetClient).toHaveBeenCalledTimes(1);
   });
 
-  it('resetClient before load stays sync and does not import the runtime', () => {
-    expect(() => resetClient()).not.toThrow();
-    expect(resetClientMock).not.toHaveBeenCalled();
-    expect(dynamicImportSpy).not.toHaveBeenCalled();
-  });
-
-  it('resetClient after load clears the runtime clients', async () => {
-    await chatOnce('sys', 'user');
-    expect(resetClientMock).not.toHaveBeenCalled();
-    resetClient();
-    expect(resetClientMock).toHaveBeenCalledTimes(1);
-  });
-
-  it('merges concurrent first loads into one runtime acquisition', async () => {
-    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'x' });
-    const first = runConversationTurn(request('a'));
-    const second = runConversationTurn(request('b'));
-    await Promise.all([first, second]);
-    // Both calls forwarded once the single import resolved.
-    expect(runTurnMock).toHaveBeenCalledTimes(2);
+  it('merges concurrent first loads into one runtime acquisition and forwards both turns', async () => {
+    const { loader, runtime, acquire, delayLoad } = coldLoader();
+    const release = delayLoad();
+    const first = request('a');
+    const second = request('b');
+    const pending = Promise.all([loader.runConversationTurn(first), loader.runConversationTurn(second)]);
+    try {
+      await nextTurn();
+      expect(acquire).toHaveBeenCalledTimes(1);
+      expect(runtime.runConversationTurn).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
+    await pending;
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(runtime.runConversationTurn).toHaveBeenCalledTimes(2);
+    expect(runtime.runConversationTurn).toHaveBeenCalledWith(first);
+    expect(runtime.runConversationTurn).toHaveBeenCalledWith(second);
   });
 
   it('forwards the request to runConversationTurn as given', async () => {
-    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    const { loader, runtime } = await importLoader();
+    runtime.runConversationTurn.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
     const turn = request('instruction');
-    await expect(runConversationTurn(turn)).resolves.toEqual({ kind: 'reply', route: 'reply', text: 'ok' });
-    expect(runTurnMock).toHaveBeenCalledWith(turn);
+    await expect(loader.runConversationTurn(turn)).resolves.toEqual({ kind: 'reply', route: 'reply', text: 'ok' });
+    expect(runtime.runConversationTurn).toHaveBeenCalledWith(turn);
   });
 
   it('keeps chatOnce call shape (system, user, opts)', async () => {
-    chatOnceMock.mockResolvedValue('reply');
-    await expect(chatOnce('s', 'u', { temperature: 0.2, maxTokens: 10 })).resolves.toBe('reply');
-    expect(chatOnceMock).toHaveBeenCalledWith('s', 'u', { temperature: 0.2, maxTokens: 10 });
+    const { loader, runtime } = await importLoader();
+    runtime.chatOnce.mockResolvedValue('reply');
+    await expect(loader.chatOnce('s', 'u', { temperature: 0.2, maxTokens: 10 })).resolves.toBe('reply');
+    expect(runtime.chatOnce).toHaveBeenCalledWith('s', 'u', { temperature: 0.2, maxTokens: 10 });
   });
 
-  it('aborts between module load and runtime call without sending a request', async () => {
-    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'x' });
+  it('aborts during module load without sending a request', async () => {
+    const { loader, runtime, acquire, delayLoad } = coldLoader();
+    const release = delayLoad();
     const controller = new AbortController();
-    const pending = runConversationTurn(request('a', controller.signal));
-    controller.abort();
+    const pending = loader.runConversationTurn(request('a', controller.signal));
+    try {
+      await nextTurn();
+      expect(acquire).toHaveBeenCalledTimes(1);
+      controller.abort();
+    } finally {
+      release();
+    }
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-    expect(runTurnMock).not.toHaveBeenCalled();
+    expect(runtime.runConversationTurn).not.toHaveBeenCalled();
   });
 
-  it('does not forward to the runtime after a failure until a later call retries', async () => {
-    runTurnMock.mockRejectedValueOnce(new Error('network down'));
-    await expect(runConversationTurn(request('a'))).rejects.toThrow('network down');
-    // A subsequent call reaches the runtime again (module-load retries are
-    // allowed; without it a cached module-eval failure would brick turns).
-    runTurnMock.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
-    await expect(runConversationTurn(request('a'))).resolves.toMatchObject({ text: 'ok' });
+  it('drops a rejected import and retries only on the next request', async () => {
+    const { loader, runtime, acquire } = coldLoader();
+    const failure = new Error('chunk unavailable');
+    acquire.mockRejectedValueOnce(failure);
+    await expect(loader.runConversationTurn(request('a'))).rejects.toBe(failure);
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(runtime.runConversationTurn).not.toHaveBeenCalled();
+
+    const retry = request('b');
+    runtime.runConversationTurn.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    await expect(loader.runConversationTurn(retry)).resolves.toMatchObject({ text: 'ok' });
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(runtime.runConversationTurn).toHaveBeenCalledTimes(1);
+    expect(runtime.runConversationTurn).toHaveBeenCalledWith(retry);
   });
 
-  it('exposes loadLlmRuntime for eager acquisition without starting a turn', async () => {
-    const runtime = await loadLlmRuntime();
-    expect(runtime).toBeDefined();
-    expect(typeof runtime.runConversationTurn).toBe('function');
+  it('forwards the next turn after a runtime call fails without retrying the failed turn', async () => {
+    const { loader, runtime, acquire } = coldLoader();
+    runtime.runConversationTurn.mockRejectedValueOnce(new Error('network down'));
+    await expect(loader.runConversationTurn(request('a'))).rejects.toThrow('network down');
+    expect(runtime.runConversationTurn).toHaveBeenCalledTimes(1);
+
+    runtime.runConversationTurn.mockResolvedValue({ kind: 'reply', route: 'reply', text: 'ok' });
+    await expect(loader.runConversationTurn(request('b'))).resolves.toMatchObject({ text: 'ok' });
+    expect(runtime.runConversationTurn).toHaveBeenCalledTimes(2);
+    expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it('preloads the runtime without starting a turn or a chat', async () => {
+    const { loader, runtime, acquire } = coldLoader();
+    const loaded = await loader.loadLlmRuntime();
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(loaded.runConversationTurn).toBe(runtime.runConversationTurn);
+    expect(runtime.runConversationTurn).not.toHaveBeenCalled();
+    expect(runtime.chatOnce).not.toHaveBeenCalled();
   });
 });

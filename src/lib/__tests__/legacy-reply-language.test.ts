@@ -41,7 +41,6 @@ describe('stripLegacyReplyLanguageHeader', () => {
 
   it.each([
     ['normal prose', '这里是一段轻快的钢琴旋律。'],
-    ['header in middle of prose', 'Hello\nreplyLanguage: en\nWorld'],
     ['non-standalone prose on first line', 'replyLanguage: en was an old protocol line.'],
     ['invalid tag text', 'replyLanguage: not a tag\nAnswer'],
     ['empty value', 'replyLanguage:\nAnswer'],
@@ -201,7 +200,7 @@ describe('createReplyLanguageHeaderFilter', () => {
     ];
 
     for (const [input, expected] of cases) {
-      expect(stripLegacyReplyLanguageHeader(input)).toBe(expected);
+      expect(stripLegacyReplyLanguageHeader(input), JSON.stringify(input)).toBe(expected);
       expect(runChunks([...input])).toBe(expected);
 
       // Every 1-cut split.

@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FavoriteSummary, SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
-import type { FavoriteConversation } from '../lib/favorite-conversations';
 import { setLanguagePreference } from '../lib/language-preferences';
 import { t } from '../lib/i18n';
 import { hummingRecording } from '../lib/__tests__/fixtures/humming';
@@ -91,14 +90,6 @@ const mocks = vi.hoisted(() => ({
     renameSession: vi.fn(),
     renameSessionForFirstMessage: vi.fn(),
     setSessionFavorite: vi.fn(),
-  },
-  favorites: {
-    favorites: [] as FavoriteConversation[],
-    sourceSessionIds: new Set<string>(),
-    isLoading: false,
-    error: null,
-    create: vi.fn(),
-    remove: vi.fn(async () => undefined),
   },
   deleteCloudSession: vi.fn(),
   cloudLibrary: {
@@ -220,10 +211,6 @@ vi.mock('../hooks/useSessions', () => ({
     timestamp: 1,
     isGreeting: true,
   }),
-}));
-
-vi.mock('../hooks/useFavorites', () => ({
-  useFavorites: () => mocks.favorites,
 }));
 
 vi.mock('../hooks/useCloudSessionLibrary', () => ({
@@ -354,18 +341,6 @@ describe('App password recovery', () => {
     mocks.accountModalProps = null;
     mocks.agentRunnerConfig = null;
     mocks.bridgeOptions = null;
-    mocks.favorites.create.mockResolvedValue({
-      id: 'favorite-1',
-      sourceSessionId: 's-1',
-      sessionId: 's-1',
-      title: 'Session',
-      favoritedAt: 100,
-      turns: [],
-      messages: [],
-      code: 's("bd")',
-    });
-    mocks.favorites.favorites = [];
-    mocks.favorites.sourceSessionIds = new Set<string>();
     mocks.isMobile = true;
   });
 
@@ -767,18 +742,6 @@ describe('App session sync boundaries', () => {
     mocks.accountModalProps = null;
     mocks.agentRunnerConfig = null;
     mocks.bridgeOptions = null;
-    mocks.favorites.create.mockResolvedValue({
-      id: 'favorite-1',
-      sourceSessionId: 's-1',
-      sessionId: 's-1',
-      title: 'Session',
-      favoritedAt: 100,
-      turns: [],
-      messages: [],
-      code: 's("bd")',
-    });
-    mocks.favorites.favorites = [];
-    mocks.favorites.sourceSessionIds = new Set<string>();
     mocks.isMobile = true;
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -1030,11 +993,13 @@ describe('App session sync boundaries', () => {
     expect(favoritesButton?.getAttribute('aria-current')).toBeNull();
   });
 
-  it('opens the account modal instead of creating a local favorite for a guest', async () => {
+  it('opens the account modal without making a local or cloud favorite for a guest', async () => {
     mocks.auth.user = null;
     mocks.isMobile = false;
     await renderApp();
-    mocks.favorites.create.mockClear();
+    expect(container.querySelector('[data-testid="account-modal"]')).toBeNull();
+    mocks.cloudLibrary.favoriteSession.mockClear();
+    mocks.sessions.setSessionFavorite.mockClear();
     mocks.sessions.setManualCode.mockClear();
     mocks.sessions.flushCloudSaves.mockClear();
     mocks.sessions.newSession.mockClear();
@@ -1044,7 +1009,8 @@ describe('App session sync boundaries', () => {
     });
 
     expect(container.querySelector('[data-testid="account-modal"]')).not.toBeNull();
-    expect(mocks.favorites.create).not.toHaveBeenCalled();
+    expect(mocks.cloudLibrary.favoriteSession).not.toHaveBeenCalled();
+    expect(mocks.sessions.setSessionFavorite).not.toHaveBeenCalled();
     expect(mocks.sessions.setManualCode).not.toHaveBeenCalled();
     expect(mocks.sessions.flushCloudSaves).not.toHaveBeenCalled();
     expect(mocks.sessions.newSession).not.toHaveBeenCalled();
@@ -1758,25 +1724,33 @@ describe('App session sync boundaries', () => {
     expect(mocks.cloudLibrary.readSession).toHaveBeenCalledTimes(1);
   });
 
-  it('leaves the open conversation alone while its own turn is being answered', async () => {
+  it('defers a newer cloud version during an active turn and reads it once when the turn ends', async () => {
     mocks.auth.user = { id: 'user-1', email: 'listener@example.com' };
     mocks.session.updatedAt = 20;
-    mocks.cloudLibrary.history.items = [
-      { id: mocks.session.id, title: mocks.session.title, updatedAt: 55 },
-    ];
+    const current = { id: mocks.session.id, title: mocks.session.title, updatedAt: 20 };
+    mocks.cloudLibrary.history.items = [current];
     mocks.cloudLibrary.history.initialStatus = 'ready';
     mocks.isMobile = false;
-
     await renderApp();
-    act(() => {
-      (mocks.agentRunnerConfig?.setLoadingSessions as (value: Set<string>) => void)(
-        new Set([mocks.session.id]),
-      );
-    });
-    mocks.cloudLibrary.readSession.mockClear();
-
-    await act(async () => { await Promise.resolve(); });
     expect(mocks.cloudLibrary.readSession).not.toHaveBeenCalled();
+
+    const setLoading = mocks.agentRunnerConfig?.setLoadingSessions as (value: Set<string>) => void;
+    act(() => setLoading(new Set([current.id])));
+    expect(mocks.sidebarProps?.isLoading).toBe(true);
+
+    const newer = { ...current, updatedAt: 55 };
+    mocks.cloudLibrary.history.items = [newer];
+    await renderApp();
+    expect(mocks.cloudLibrary.readSession).not.toHaveBeenCalled();
+
+    await act(async () => setLoading(new Set()));
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledWith(newer);
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledTimes(1);
+
+    // A new list instance reruns the effect with the same version.
+    mocks.cloudLibrary.history.items = [{ ...newer }];
+    await renderApp();
+    expect(mocks.cloudLibrary.readSession).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a held conversation open when its background revalidation fails', async () => {
@@ -2256,18 +2230,6 @@ describe('App session sync boundaries', () => {
 
   it('opens only the selected favorite script in a new Studio session', async () => {
     mocks.auth.user = { id: 'user-1', email: 'listener@example.com' };
-    const favorite = {
-      id: 'favorite-1',
-      sourceSessionId: 's-1',
-      sessionId: 's-1',
-      title: 'Session',
-      favoritedAt: 100,
-      turns: [{ id: 'a-1', role: 'assistant' as const, text: '完成', code: 's("hh")' }],
-      messages: [{ id: 'a-1', role: 'assistant' as const, content: '完成', code: 's("hh")', timestamp: 1 }],
-      code: 's("bd")',
-    };
-    mocks.favorites.favorites = [favorite];
-    mocks.favorites.sourceSessionIds = new Set(['s-1']);
     mocks.cloudLibrary.favorites.items = [{
       id: 's-1', title: 'Session', updatedAt: 1, favoritedAt: 100,
     }];
@@ -2275,7 +2237,8 @@ describe('App session sync boundaries', () => {
     mocks.cloudLibrary.details.set('s-1', {
       updatedAt: 1,
       session: {
-        id: 's-1', title: 'Session', code: 's("bd")', messages: favorite.messages,
+        id: 's-1', title: 'Session', code: 's("bd")',
+        messages: [{ id: 'a-1', role: 'assistant', content: '完成', code: 's("hh")', timestamp: 1 }],
         createdAt: 1, updatedAt: 1, favoritedAt: 100,
       },
     });

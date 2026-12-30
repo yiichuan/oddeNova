@@ -22,7 +22,7 @@ describe('scoreRules', () => {
     expect(result.breakdown['hasMusic'].pass).toBe(true);
     expect(result.breakdown['bpmAccuracy'].pass).toBe(true);
     expect(result.breakdown['layerCount'].pass).toBe(true);
-    expect(result.breakdown['breathingSpace'].pass).toBe(true);
+    expect(result.breakdown['breathingSpace'].pass, '4 层代码有 sometimes 应通过呼吸空间检查').toBe(true);
   });
 
   it('语法错误代码语法检查应失败', () => {
@@ -49,11 +49,6 @@ describe('scoreRules', () => {
   it('hh gain <= 0.5 应通过', () => {
     const result = scoreRules(VALID_4_LAYER);
     expect(result.breakdown['hhGain'].pass).toBe(true);
-  });
-
-  it('4 层代码有 sometimes 应通过呼吸空间检查', () => {
-    const result = scoreRules(VALID_4_LAYER);
-    expect(result.breakdown['breathingSpace'].pass).toBe(true);
   });
 
   it('包含 Tidal-only API 应失败', () => {

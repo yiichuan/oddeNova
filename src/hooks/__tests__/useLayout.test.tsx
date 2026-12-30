@@ -71,25 +71,14 @@ describe('useLayout vertical drag', () => {
     expect(get().vizHeight).toBeCloseTo(min);
   });
 
-  it('collapses the pane once the divider is dragged well past the minimum', () => {
-    const { get, min } = mount();
-    const startHeight = get().vizHeight;
-
-    act(() => get().vDragHandlers.onPointerDown(pointerEvent(0)));
-    act(() => get().vDragHandlers.onPointerMove(pointerEvent(startHeight - min + 60)));
-
-    expect(get().vizCollapsed).toBe(true);
-
-    act(() => get().vDragHandlers.onPointerUp(pointerEvent(startHeight - min + 60)));
-    expect(get().vizCollapsed).toBe(true);
-  });
-
-  it('reopens at the default height, not the height it collapsed at', () => {
+  it('collapses the pane during a drag past the minimum and reopens at the default height', () => {
     const { get, min, defaultHeight } = mount();
     const startHeight = get().vizHeight;
 
     act(() => get().vDragHandlers.onPointerDown(pointerEvent(0)));
     act(() => get().vDragHandlers.onPointerMove(pointerEvent(startHeight - min + 60)));
+    expect(get().vizCollapsed).toBe(true);
+
     act(() => get().vDragHandlers.onPointerUp(pointerEvent(startHeight - min + 60)));
     expect(get().vizCollapsed).toBe(true);
 
@@ -141,19 +130,6 @@ describe('useLayout horizontal drag', () => {
     expect(get().sidebarWidth).toBeCloseTo(min);
   });
 
-  it('collapses the column once the divider is dragged well past the minimum', () => {
-    const { get, min } = mount();
-    const startWidth = get().sidebarWidth;
-
-    act(() => get().hDragHandlers.onPointerDown(horizontalPointerEvent(0)));
-    act(() => get().hDragHandlers.onPointerMove(horizontalPointerEvent(min - 60 - startWidth)));
-
-    expect(get().sidebarCollapsed).toBe(true);
-
-    act(() => get().hDragHandlers.onPointerUp(horizontalPointerEvent(min - 60 - startWidth)));
-    expect(get().sidebarCollapsed).toBe(true);
-  });
-
   it('reopens the column when the same drag comes back past the minimum', () => {
     const { get, min } = mount();
     const startWidth = get().sidebarWidth;
@@ -183,12 +159,14 @@ describe('useLayout horizontal drag', () => {
     expect(get().sidebarCollapsed).toBe(true);
   });
 
-  it('reopens a collapsed column on a short pull, not a full minimum width', () => {
+  it('collapses the column during a drag past the minimum and reopens on a short pull', () => {
     const { get, min } = mount();
     const startWidth = get().sidebarWidth;
 
     act(() => get().hDragHandlers.onPointerDown(horizontalPointerEvent(0)));
     act(() => get().hDragHandlers.onPointerMove(horizontalPointerEvent(min - 60 - startWidth)));
+    expect(get().sidebarCollapsed).toBe(true);
+
     act(() => get().hDragHandlers.onPointerUp(horizontalPointerEvent(min - 60 - startWidth)));
     expect(get().sidebarCollapsed).toBe(true);
 
