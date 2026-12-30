@@ -72,7 +72,7 @@ oddeNova 是一个【即兴音乐制作的 Agent】。通过与它的对话，�
 - **分布式的创作** — Agent 不会一次生成完整的曲子，而是像自然创作一样，根据想法从简单到复杂地组织音轨
 - **思考过程可见** — 推理过程可见，一眼看明白 Agent 是如何用代码结构出乐段的
 - **编曲辅助建议** — 根据当前上下文自动给出下一步的操作建议
-- **多 LLM 服务商** — 支持 DeepSeek、OpenAI、Claude、GLM（智谱），可在设置中切换
+- **内置官方模型服务** — 官网（[www.oddenova.com](https://www.oddenova.com)）与普通应用默认直接使用官方 AI 服务，无需首启填写个人 API Key；切换自定义服务商与个人 API Key 仅限本地开发工具 `/local-tools/agent-workflow`
 
 **会话与历史**
 
@@ -91,16 +91,15 @@ oddeNova 是一个【即兴音乐制作的 Agent】。通过与它的对话，�
 
 ## 本地使用快速开始
 
+> 如仅需直接创作体验，访问官网 [www.oddenova.com](https://www.oddenova.com) 即可直接使用官方 AI 服务，无需自行部署或首启填写个人 API Key。
+
 ### 环境要求
 
-- Node.js >= 18
-- 以下任一 AI 服务商的 API Key（可选）：
-  - [DeepSeek](https://platform.deepseek.com/)
-  - [OpenAI](https://platform.openai.com/)
-  - [Anthropic](https://console.anthropic.com/)（Claude）
-  - [GLM（智谱）](https://open.bigmodel.cn/)
+- Node.js `^20.19.0` 或 `>=22.12.0`（依据 `package-lock.json` 中 Vite 8 的 `engines.node` 要求）
 
-### 安装与运行
+### 1. 仅启动本地页面与编曲编辑器（无需环境变量）
+
+如果只需要本地运行前端页面、直接编写并播放 Strudel 代码，无需配置任何环境变量或个人 API Key：
 
 ```bash
 git clone https://github.com/yiichuan/oddeNova.git
@@ -109,7 +108,21 @@ npm install
 npm run dev
 ```
 
-打开浏览器访问 `http://localhost:5173`，首次使用时在弹窗中选择服务商并填写对应的 API Key 即可开始创作。
+启动后按终端输出的本地地址访问（默认 `http://localhost:5173`，端口被占用时 Vite 会自动顺延）。
+
+### 2. 本地启用真实 AI 对话与生成
+
+普通应用（`/`）固定使用同源官方代理 `/api/official/v1/chat/completions`，不提供设置页切换服务商或首启个人 API Key 弹窗。
+
+- **方式 A：在普通应用中启用真实 AI（推荐，本地 `npm run dev`）**
+  `vite.config.ts` 的开发中间件会直接挂载 `api/official/v1/chat/completions.ts`，并自动加载项目根目录 `.env.local`（或当前 shell 环境变量）。在 `.env.local` 中配置最少必需的服务端环境变量后重启 `npm run dev`：
+  - `OFFICIAL_API_KEY`（**最少必需**）：官方代理默认请求 DeepSeek 文本对话与生成所用的服务端密钥。
+  - `AI_GATEWAY_API_KEY`（**可选**）：仅在通过 `OFFICIAL_<ROLE>_MODEL=gateway:<model>` 将角色路由到 Vercel AI Gateway 时需要（在 Vercel 运行时未设置该变量时会使用 `VERCEL_OIDC_TOKEN`）。
+
+  > 注意：服务端密钥**不要**加 `VITE_` 前缀，也切勿将包含真实密钥的 `.env.local` 提交到 Git。
+
+- **方式 B：仅本地开发调试切换自备服务商（`/local-tools/agent-workflow`）**
+  运行 `npm run dev` 后，在终端输出的本地回环地址后访问 `/local-tools/agent-workflow`（默认 `http://localhost:5173/local-tools/agent-workflow`），可在该开发工具内切换服务商（官方服务 / DeepSeek / Kimi / OpenAI / Anthropic（Claude）/ GLM）并填写个人 API Key（仅保存在本地浏览器 `localStorage`）。该入口仅在本地开发模式（`localhost` / `127.0.0.1` / `[::1]`）下可用，不会在官网或普通应用中开放。
 
 ### 可用脚本
 
@@ -164,7 +177,7 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 | 样式 | Tailwind CSS v4 |
 | 代码编辑器 | CodeMirror 6 |
 | 音频引擎 | [Strudel](https://strudel.cc/) + superdough（WebAudio API） |
-| AI 模型 | DeepSeek / Kimi / OpenAI / Claude / GLM，可在界面中自由切换 |
+| AI 模型 | 普通应用固定使用官方模型服务（`/api/official/v1`）；本地开发工具 `/local-tools/agent-workflow` 支持切换 DeepSeek / Kimi / OpenAI / Anthropic（Claude）/ GLM |
 | 数据持久化 | IndexedDB（会话存储） |
 | 测试 | Vitest |
 | 部署 | Vercel（含 Serverless Functions） |
@@ -197,7 +210,7 @@ Agent 通过 `setCode` 直接管理完整的 Strudel 代码。每次对话写入
 │               │  (WebAudio API) │                   │
 │               └─────────────────┘                   │
 │                                                     │
-│  ── LLM API (DeepSeek / Kimi / OpenAI / Claude) ── │
+│  ── Official LLM API (/api/official/v1) ────────── │
 │  ── IndexedDB (session + undo history) ─────────── │
 └─────────────────────────────────────────────────────┘
 ```
