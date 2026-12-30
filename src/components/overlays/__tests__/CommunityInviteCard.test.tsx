@@ -131,8 +131,14 @@ describe('CommunityInviteCard', () => {
     setLanguagePreference('zh');
     const container = mount(<CommunityInviteCard />);
 
+    const card = container.firstElementChild;
+    expect(card?.className).toContain('px-6');
+    expect(card?.className).toContain('py-4');
+    expect(card?.className).toContain('gap-4');
+
     const img = container.querySelector('img');
     expect(img).not.toBeNull();
+    expect(img?.className).toContain('size-16');
     expect(img?.getAttribute('alt')).toBe('欢迎加入 oddeNova 音乐制作社群');
     expect(container.textContent).toContain('欢迎加入我们的音乐制作社群');
     expect(container.textContent).not.toContain(EXPECTED_DISCORD_TITLE);
@@ -157,12 +163,35 @@ describe('CommunityInviteCard', () => {
       expect(link?.getAttribute('target')).toBe('_blank');
       expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
 
+      if (variant === 'card') {
+        expect(link?.className).toContain('px-6');
+        expect(link?.className).toContain('py-4');
+        expect(link?.className).toContain('gap-4');
+        expect(link?.className).not.toContain('px-3');
+        expect(link?.className).not.toContain('px-5');
+        expect(link?.className).not.toContain('py-3.5');
+      } else {
+        expect(link?.className).toContain('gap-3');
+        expect(link?.className).not.toContain('gap-2');
+      }
+
       const labelEl = link?.querySelector('span, p');
-      expect(labelEl?.className).toContain('whitespace-nowrap');
+      expect(labelEl?.className).toContain('text-sm');
+      expect(labelEl?.className).toContain('leading-snug');
+      expect(labelEl?.className).toContain('text-balance');
+      expect(labelEl?.className).not.toContain('whitespace-nowrap');
       expect(labelEl?.className).not.toContain('truncate');
+      if (variant === 'card') {
+        expect(labelEl?.className).toContain('flex-1');
+        expect(labelEl?.className).toContain('text-center');
+      }
 
       const svg = link?.querySelector('svg[role="img"]');
       expect(svg).not.toBeNull();
+      const svgClass = svg?.getAttribute('class') ?? '';
+      expect(svgClass).toContain('size-16');
+      expect(svgClass).not.toContain('size-11');
+      expect(svgClass).not.toContain('size-12');
       expect(svg?.getAttribute('aria-label')).toBe(EXPECTED_DISCORD_ALT);
       const decoded = decodeRenderedQrSvg(svg as SVGSVGElement);
       expect(decoded).toBe(EXPECTED_DISCORD_URL);

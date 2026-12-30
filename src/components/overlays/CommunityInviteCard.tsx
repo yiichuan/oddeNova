@@ -72,17 +72,13 @@ export default function CommunityInviteCard({
 
   if (!resolvedDiscordUrl || !discordQr) return null;
 
-  const qrSizeClass = variant === 'inline'
-    ? 'size-11 min-[390px]:size-12 min-[460px]:size-16'
-    : 'size-12 min-[460px]:size-16';
-
   const qrMark = (
     <svg
       role="img"
       aria-label={communityInvite.alt}
       viewBox={`0 0 ${discordQr.viewBoxSize} ${discordQr.viewBoxSize}`}
       shapeRendering="crispEdges"
-      className={`qr-plate block ${qrSizeClass} shrink-0 overflow-hidden rounded-lg`}
+      className="qr-plate block size-16 shrink-0 overflow-hidden rounded-lg"
     >
       <rect width={discordQr.viewBoxSize} height={discordQr.viewBoxSize} fill="#FFFFFF" />
       <path d={discordQr.pathData} fill="#000000" />
@@ -96,11 +92,11 @@ export default function CommunityInviteCard({
           href={resolvedDiscordUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className="group flex items-center gap-2 min-[390px]:gap-2.5 min-[460px]:gap-3 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          className="group flex items-center gap-3 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           {qrMark}
           <div className="min-w-0 flex-1">
-            <p className="whitespace-nowrap text-[11px] min-[375px]:text-[11.5px] min-[390px]:text-xs min-[460px]:text-sm font-medium text-text-secondary transition-colors group-hover:text-text-primary">
+            <p className="text-sm font-medium leading-snug text-balance text-text-secondary transition-colors group-hover:text-text-primary">
               {communityInvite.title}
             </p>
           </div>
@@ -114,10 +110,10 @@ export default function CommunityInviteCard({
       href={resolvedDiscordUrl}
       target="_blank"
       rel="noopener noreferrer"
-      className="group flex items-center justify-center gap-2.5 min-[460px]:gap-4 rounded-dialog border border-border bg-conversation-surface px-3 py-3.5 min-[460px]:px-5 min-[460px]:py-4 shadow-dialog-overlay transition-colors hover:border-accent/35 hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+      className="group flex items-center justify-center gap-4 rounded-dialog border border-border bg-conversation-surface px-6 py-4 shadow-dialog-overlay transition-colors hover:border-accent/35 hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
     >
       {qrMark}
-      <span className="min-w-0 flex-1 whitespace-nowrap text-center text-[11.5px] min-[375px]:text-xs min-[460px]:text-sm font-medium text-text-secondary transition-colors group-hover:text-text-primary">
+      <span className="min-w-0 flex-1 text-center text-sm font-medium leading-snug text-balance text-text-secondary transition-colors group-hover:text-text-primary">
         {communityInvite.title}
       </span>
     </a>
