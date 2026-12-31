@@ -80,10 +80,12 @@ describe('export-v2 filename and card title resolution', () => {
     expect(generic.initialName).toBe('oddeNova_20261230_090503');
   });
 
-  it('strips typed extensions, flags illegal characters, and leaves original title untouched', () => {
+  it('strips typed extensions, flags illegal characters, and leaves original title untouched without extra rename notice', () => {
     expect(validateExportFilename('雨间翻页 · 旁白版', '雨间翻页', '雨间翻页', 'zh')).toEqual({
       base: '雨间翻页 · 旁白版',
-      info: '只更改下载文件名，作品名仍为《雨间翻页》。',
+    });
+    expect(validateExportFilename('Morning sketch (v2)', 'Morning sketch', 'Morning sketch', 'en')).toEqual({
+      base: 'Morning sketch (v2)',
     });
     expect(validateExportFilename('雨间翻页.wav.zip', '雨间翻页', '雨间翻页', 'zh')).toEqual({
       base: '雨间翻页',

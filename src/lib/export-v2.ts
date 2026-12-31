@@ -174,12 +174,6 @@ export function validateExportFilename(
   if (clean !== typed) {
     return { base: clean, info: t('exportFilenameExtAutoHint', zhLang ? 'zh' : 'en') };
   }
-  if (clean !== fallbackBase) {
-    const info = workTitle
-      ? t('exportFilenameOnlyAffectsDownloadWithTitle', zhLang ? 'zh' : 'en').replace('{title}', workTitle)
-      : t('exportFilenameOnlyAffectsDownload', zhLang ? 'zh' : 'en');
-    return { base: clean, info };
-  }
   return { base: clean };
 }
 

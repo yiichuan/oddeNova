@@ -836,19 +836,14 @@ export function ExportPopover({
                 ) : titleForm.generateTitleState === 'error' ? (
                   <span>{t('generateSongTitleFailed')}</span>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="export-reset-name"
-                      onClick={handleResetFilename}
-                      className="inline-flex min-h-[36px] cursor-pointer items-center font-medium text-brand-accent active:opacity-65"
-                    >
-                      {t('exportResetName')}
-                    </button>
-                    {evaluation.filename.info && (
-                      <span className="min-w-0 truncate">{evaluation.filename.info}</span>
-                    )}
-                  </>
+                  <button
+                    type="button"
+                    data-testid="export-reset-name"
+                    onClick={handleResetFilename}
+                    className="inline-flex min-h-[36px] cursor-pointer items-center font-medium text-brand-accent active:opacity-65"
+                  >
+                    {t('exportResetName')}
+                  </button>
                 )}
               </div>
             )}
@@ -1279,19 +1274,14 @@ export function ExportPopover({
               ) : titleForm.generateTitleState === 'error' ? (
                 <span>{t('generateSongTitleFailed')}</span>
               ) : (
-                <>
-                  <button
-                    type="button"
-                    data-testid="export-reset-name"
-                    onClick={handleResetFilename}
-                    className="cursor-pointer font-medium text-brand-accent hover:underline"
-                  >
-                    {t('exportResetName')}
-                  </button>
-                  {evaluation.filename.info && (
-                    <span className="min-w-0 truncate">{evaluation.filename.info}</span>
-                  )}
-                </>
+                <button
+                  type="button"
+                  data-testid="export-reset-name"
+                  onClick={handleResetFilename}
+                  className="cursor-pointer font-medium text-brand-accent hover:underline"
+                >
+                  {t('exportResetName')}
+                </button>
               )}
             </div>
           )}

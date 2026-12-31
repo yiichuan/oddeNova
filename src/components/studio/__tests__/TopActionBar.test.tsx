@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../../../hooks/useChat';
 import type { Session } from '../../../hooks/useSessions';
 import { t } from '../../../lib/i18n';
+import { setLanguagePreference } from '../../../lib/language-preferences';
 import TopActionBar, { ExportPopover, ShareButton } from '../TopActionBar';
 import '../../overlays/ShareDialog';
 
@@ -360,7 +361,11 @@ describe('TopActionBar export title generation', () => {
     changeInput(filename, 'Morning sketch (v2)');
     expect(filename.value).toBe('Morning sketch (v2)');
     expect(session.title).toBe('Morning sketch');
-    expect(getTestId('export-name-hint').textContent).toContain('Reset name');
+    const nameHint = getTestId('export-name-hint');
+    expect(nameHint.textContent?.trim()).toBe('Reset name');
+    expect(nameHint.textContent).not.toContain('Only changes the download filename');
+    expect(nameHint.textContent).not.toContain('piece title stays');
+    expect(nameHint.textContent).not.toContain('只更改下载文件名');
 
     act(() => { getTestId<HTMLButtonElement>('export-reset-name').click(); });
     expect(filename.value).toBe('Morning sketch');
@@ -960,6 +965,58 @@ stack(
     } finally {
       if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
       else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
+  });
+
+  it('omits the download-filename-only hint on both desktop and mobile (zh & en) while keeping reset button, illegal-char errors, and export filename behavior', async () => {
+    const scenarios: Array<{ mobile: boolean; lang: 'zh' | 'en'; resetLabel: string }> = [
+      { mobile: false, lang: 'zh', resetLabel: '恢复原名' },
+      { mobile: false, lang: 'en', resetLabel: 'Reset name' },
+      { mobile: true, lang: 'zh', resetLabel: '恢复原名' },
+      { mobile: true, lang: 'en', resetLabel: 'Reset name' },
+    ];
+
+    try {
+      for (const scenario of scenarios) {
+        viewport.mobile = scenario.mobile;
+        act(() => { setLanguagePreference(scenario.lang); });
+        const onExport = vi.fn().mockResolvedValue(true);
+        const originalTitle = scenario.lang === 'zh' ? '雨间翻页' : 'Rainy Pages';
+        const renamedTitle = scenario.lang === 'zh' ? '雨间翻页 · 旁白版' : 'Rainy Pages (Mix)';
+        const { root } = renderPopover(PIANO_15S, { onExport, sessionTitle: originalTitle });
+
+        const input = getFilenameInput();
+        changeInput(input, renamedTitle);
+
+        // Reset button stays visible, but the "只更改下载文件名，作品名仍为《...》。" / English hint text is gone
+        const hint = getTestId('export-name-hint');
+        expect(hint.textContent?.trim()).toBe(scenario.resetLabel);
+        expect(hint.textContent).not.toContain('只更改下载文件名');
+        expect(hint.textContent).not.toContain('作品名仍为');
+        expect(hint.textContent).not.toContain('Only changes the download filename');
+        expect(hint.textContent).not.toContain('piece title stays');
+
+        // Export uses the renamed filename without mutating originalTitle
+        await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+        expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+          filename: renamedTitle,
+        }));
+
+        // Illegal filename error still renders and disables download
+        changeInput(input, 'bad/name');
+        expect(getTestId('export-name-hint').textContent).toMatch(/cannot contain|不能包含/);
+        expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+
+        // Resetting back to valid renamed title then clicking reset restores original work title
+        changeInput(input, renamedTitle);
+        click(getTestId<HTMLButtonElement>('export-reset-name'));
+        expect(input.value).toBe(originalTitle);
+
+        act(() => root.unmount());
+        document.body.innerHTML = '';
+      }
+    } finally {
+      act(() => { setLanguagePreference('en'); });
     }
   });
 });

@@ -395,8 +395,6 @@ const S: Record<string, readonly [string, string]> = {
   exportFilenameIllegalChars: ['文件名不能包含 \\ / : * ? " < > | 等字符。', 'Filename cannot contain \\ / : * ? " < > |.'],
   exportFilenameTrailingDot: ['文件名不能以英文句点结尾。', 'Filename cannot end with a period.'],
   exportFilenameExtAutoHint: ['会按下载内容自动添加扩展名，作品名不变。', 'The extension is added automatically; your piece title stays unchanged.'],
-  exportFilenameOnlyAffectsDownloadWithTitle: ['只更改下载文件名，作品名仍为《{title}》。', 'Only changes the download filename; piece title stays "{title}".'],
-  exportFilenameOnlyAffectsDownload: ['只更改下载文件名，不改变作品原名。', 'Only changes the download filename.'],
   exportSelectedCount: ['已选 {selected} / {total}', 'Selected {selected} / {total}'],
   exportSelectAll: ['全选', 'Select all'],
   exportDeselectAll: ['取消全选', 'Deselect all'],
