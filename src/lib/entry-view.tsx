@@ -1,6 +1,7 @@
 // The entry's own loading and failure views. Keep the entry light —
 // no App, LearnPage, audio or views imported here — so the bootstrap screen
 // does not drag the app it was hired to stand in for back into first paint.
+import type { StorageOpenIssue } from './session-storage';
 import { isZh } from './language-preferences';
 import { createRoot } from 'react-dom/client';
 import type { ReactNode } from 'react';
@@ -41,15 +42,25 @@ export function entryErrorView(_error: unknown): ReactNode {
     : 'oddeNova failed to start. Please reload the page.');
 }
 
-export function storageRecoveryView(issue: 'blocked' | 'timeout', continueInMemory: () => void): ReactNode {
-  const message = issue === 'blocked'
-    ? (isZh()
-      ? '其他页面正在使用本地数据。请保存作品，关闭其他 oddeNova 标签页，再重新加载此页。'
-      : 'Save your work and close other oddeNova tabs so this page can update local storage. Then reload this page.')
-    : (isZh()
-      ? '读取本地数据超时，请重新加载页面。'
-      : 'Local storage took too long to open. Please reload the page.');
-  return recoveryView(message, continueInMemory);
+const storageMessages: Record<StorageOpenIssue, [string, string]> = {
+  blocked: [
+    '同一网站较早打开的标签页正在占用本地数据。请先保存作品，再关闭那些标签页。本页会自动继续，无需刷新。',
+    'An older tab on this site is using local data. Save your work and close the older tabs for this site. This page will continue automatically without reloading.',
+  ],
+  timeout: [
+    '读取本地数据耗时较长，可能是同一网站较早打开的标签页仍在使用旧版数据。请先保存作品，再关闭那些标签页。本页会自动继续，无需刷新。',
+    'Reading local data is taking longer than usual. Older tabs on this site may still be using the previous version. Save your work and close those tabs. This page will continue automatically without reloading.',
+  ],
+  upgrading: ['正在升级本地数据，请稍候…', 'Updating local data. Please wait…'],
+  migrating: ['正在恢复本地历史，请稍候…', 'Restoring local history. Please wait…'],
+  unavailable: [
+    '无法打开本地数据。请重新加载页面，或选择临时模式。',
+    'Local data could not be opened. Reload this page or continue in temporary mode.',
+  ],
+};
+
+export function storageRecoveryView(issue: StorageOpenIssue, continueInMemory: () => void): ReactNode {
+  return recoveryView(storageMessages[issue][isZh() ? 0 : 1], continueInMemory);
 }
 
 function recoveryView(message: string, continueInMemory?: () => void): ReactNode {
@@ -60,7 +71,7 @@ function recoveryView(message: string, continueInMemory?: () => void): ReactNode
       className="grid min-h-dvh place-items-center bg-[var(--color-bg-primary,#0D0D0D)] text-center"
     >
       <div className="max-w-md px-6">
-        <p className="text-sm text-[var(--color-text-primary,#E5E5E5)]">{message}</p>
+        <p role="status" className="text-sm text-[var(--color-text-primary,#E5E5E5)]">{message}</p>
         {continueInMemory && (
           <p className="mt-2 text-sm text-[var(--color-text-secondary,#A3A3A3)]">
             {isZh()

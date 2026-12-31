@@ -3,7 +3,7 @@ import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopba
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
-import { getStorageOpenIssue } from './lib/session-storage';
+import { enterTemporaryMode, getStorageOpenIssue, subscribeStorageOpen } from './lib/session-storage';
 import { analyticsError } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { installAppErrorTelemetry } from './lib/app-error-telemetry';
@@ -83,23 +83,19 @@ if (modelConsole) {
 } else {
   const root = mountEntryRoot();
   root.render(entryLoadingView());
-  // The App chunk download and persona (IndexedDB) initialisation run side by
-  // side — neither waits on the slowest — while the render itself still waits
-  // for both, keeping the persona-ready-before-first-render contract.
-  // initPersonaCache is settled into a status instead of awaited raw: the old
-  // .finally contract renders the app even when persona init fails.
+  // Keep the same open request alive across recovery renders. Download App in
+  // parallel, but mount it only once the persona cache or its fallback is ready.
+  const stopWatching = subscribeStorageOpen(() => {
+    const issue = getStorageOpenIssue();
+    root.render(issue ? storageRecoveryView(issue, enterTemporaryMode) : entryLoadingView());
+  });
   const appReady = import('./App');
   const personaReady = initPersonaCache().catch((error) => {
     console.error('[entry] persona initialisation failed; continuing with defaults.', error);
-    return undefined as unknown as void;
   });
   void Promise.all([personaReady, appReady])
-    .then(([, appModule]) => {
-      const issue = getStorageOpenIssue();
-      const renderApp = () => root.render(<appModule.default />);
-      if (issue) root.render(storageRecoveryView(issue, renderApp));
-      else renderApp();
-    })
+    .finally(stopWatching)
+    .then(([, appModule]) => root.render(<appModule.default />))
     .catch((error) => {
       emitTelemetry('feature_load_finished', { feature: 'studio', source: 'initial', outcome: 'failed', ...analyticsError(error) });
       console.error('[entry] failed to mount the app.', error);

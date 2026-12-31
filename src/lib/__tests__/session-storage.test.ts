@@ -323,36 +323,93 @@ describe('session-storage startup', () => {
     db.close();
   });
 
-  it('unblocks persona and session startup with an uncooperative v7 tab and discards a late connection', async () => {
+  it('prompts after a short block, switches to upgrading and resumes the same open with the original persona', async () => {
+    const old = await openV7();
+    const storage = await import('../session-storage');
+    const persona = await import('../persona-storage');
+    const open = vi.spyOn(indexedDB, 'open');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const phases: Array<string | null> = [];
+    const stop = storage.subscribeStorageOpen(() => phases.push(storage.getStorageOpenIssue()));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const ready = vi.fn();
+      const startup = Promise.all([persona.initPersonaCache(), storage.openDB()]).then(ready);
+      const request = open.mock.results[0].value as IDBOpenDBRequest;
+      await new Promise<void>(resolve => request.addEventListener('blocked', () => resolve()));
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(phases).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(phases).toEqual(['blocked']);
+      expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        phase: 'blocked', blockedSeen: true, upgradeStarted: false, elapsedMs: expect.any(Number), targetVersion: 9,
+      }));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ready).not.toHaveBeenCalled();
+      expect(storage.getStorageDb()).toBeNull();
+      old.close();
+      await startup;
+      expect(phases).toEqual(['blocked', 'upgrading', 'migrating', null]);
+      expect(storage.isSessionStoragePersistent()).toBe(true);
+      expect(persona.getActivePersonaSync().id).toBe('old');
+      expect(await storage.getAllSessions()).toMatchObject([fakeSession]);
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      old.close();
+      storage.getStorageDb()?.close();
+    }
+  });
+
+  it('only commits to temporary storage on request and closes the late connection without migrating', async () => {
     const old = await openV7();
     const storage = await import('../session-storage');
     const persona = await import('../persona-storage');
     const open = vi.spyOn(indexedDB, 'open');
     localStorage.setItem('vibe-sessions-v1', JSON.stringify([fakeSession]));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const changed = new Promise<void>(resolve => { old.onversionchange = () => resolve(); });
-    const ready = vi.fn();
-    const startup = Promise.all([persona.initPersonaCache(), storage.openDB()]).then(ready);
     try {
-      await changed;
-      expect(open).toHaveBeenCalledTimes(1);
+      const startup = Promise.all([persona.initPersonaCache(), storage.openDB()]);
       const request = open.mock.results[0].value as IDBOpenDBRequest;
       await new Promise<void>(resolve => request.addEventListener('blocked', () => resolve()));
-      expect(ready).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(ready).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      storage.enterTemporaryMode();
       await startup;
+      expect(storage.getStorageOpenIssue()).toBeNull();
       expect(storage.isSessionStoragePersistent()).toBe(false);
-      expect(storage.getStorageOpenIssue()).toBe('blocked');
       const late = new Promise<void>(resolve => request.addEventListener('success', () => resolve()));
       old.close();
       await late;
-      await Promise.resolve();
+      await storage.openDB();
+      expect(open).toHaveBeenCalledOnce();
       expect(() => request.result.transaction('settings')).toThrow();
       expect(storage.getStorageDb()).toBeNull();
+      expect(persona.getActivePersonaSync().id).toBe(persona.BUILTIN_PERSONA_ID);
       expect(localStorage.getItem('vibe-sessions-v1')).not.toBeNull();
     } finally {
       old.close();
+    }
+  });
+
+  it('offers an explicit temporary choice on a real open failure instead of implying an older tab', async () => {
+    const storage = await import('../session-storage');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(indexedDB, 'open').mockImplementation(() => { throw new DOMException('denied', 'SecurityError'); });
+    const phases: Array<string | null> = [];
+    const stop = storage.subscribeStorageOpen(() => phases.push(storage.getStorageOpenIssue()));
+    try {
+      const ready = vi.fn();
+      const startup = storage.openDB().then(ready);
+      await Promise.resolve();
+      expect(phases).toEqual(['unavailable']);
+      expect(ready).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ phase: 'unavailable' }));
+      storage.enterTemporaryMode();
+      await startup;
+      expect(phases).toEqual(['unavailable', null]);
+      expect(storage.isSessionStoragePersistent()).toBe(false);
+    } finally {
+      stop();
     }
   });
 
@@ -370,15 +427,95 @@ describe('session-storage startup', () => {
     storage.getStorageDb()!.close();
   });
 
-  it('bounds an open that never emits a blocked or completion event', async () => {
+  it('keeps the queued request alive past 8 seconds when another upgrader receives the only blocked event', async () => {
+    const old = await openV7();
+    const head = indexedDB.open('oddenova-db', 9);
+    await new Promise<void>(resolve => { head.onblocked = () => resolve(); });
+    head.onsuccess = () => head.result.close();
     const storage = await import('../session-storage');
-    vi.spyOn(indexedDB, 'open').mockReturnValue(new IDBOpenDBRequest());
+    const persona = await import('../persona-storage');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const open = vi.spyOn(indexedDB, 'open');
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const ready = storage.openDB();
-    await vi.advanceTimersByTimeAsync(10_000);
-    await ready;
-    expect(storage.getStorageOpenIssue()).toBe('timeout');
-    expect(storage.isSessionStoragePersistent()).toBe(false);
+    try {
+      const ready = vi.fn();
+      const startup = persona.initPersonaCache().then(ready);
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(storage.getStorageOpenIssue()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ready).not.toHaveBeenCalled();
+      expect(storage.getStorageOpenIssue()).toBe('timeout');
+      expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        phase: 'timeout', blockedSeen: false, upgradeStarted: false, targetVersion: 9,
+      }));
+      old.close();
+      await startup;
+      expect(storage.getStorageOpenIssue()).toBeNull();
+      expect(persona.getActivePersonaSync().id).toBe('old');
+      expect(await storage.getAllSessions()).toMatchObject([fakeSession]);
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      old.close();
+      storage.getStorageDb()?.close();
+    }
+  });
+
+  it('keeps the connection private until the localStorage migration commits for all callers', async () => {
+    const storage = await import('../session-storage');
+    localStorage.setItem('vibe-sessions-v1', JSON.stringify([fakeSession]));
+    const open = vi.spyOn(indexedDB, 'open');
+    const originalPut = IDBObjectStore.prototype.put;
+    let concurrent: Promise<void> | undefined;
+    const observed: unknown[] = [];
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (this: IDBObjectStore, value) {
+      observed.push(storage.getStorageDb());
+      concurrent = storage.openDB().then(() => { observed.push(localStorage.getItem('vibe-sessions-v1')); });
+      return originalPut.call(this, value);
+    });
+    await storage.openDB();
+    await concurrent;
+    expect(observed).toEqual([null, null]);
+    expect(open).toHaveBeenCalledOnce();
+    expect(await storage.getAllSessions()).toMatchObject([fakeSession]);
+    storage.getStorageDb()?.close();
+  });
+
+  it('keeps the authoritative v2 owner rows and does not resurrect deleted legacy rows', async () => {
+    const { openDB } = await import('idb');
+    const old = await openDB('oddenova-db', 2, {
+      upgrade(db) {
+        const legacy = db.createObjectStore('sessions', { keyPath: 'id' });
+        void legacy.put(fakeSession);
+        void legacy.put({ ...fakeSession, id: 'deleted' });
+        void db.createObjectStore('sessions_by_owner', { keyPath: ['ownerKey', 'id'] })
+          .put({ ...fakeSession, ownerKey: 'guest', title: 'Newer', updatedAt: 42 });
+      },
+    });
+    old.close();
+    const storage = await import('../session-storage');
+    expect(await storage.getAllSessions()).toMatchObject([{ ...fakeSession, title: 'Newer', updatedAt: 42 }]);
+    storage.getStorageDb()?.close();
+  });
+
+  it('copies valid legacy rows on either side of malformed records without disclosing their contents', async () => {
+    const { openDB } = await import('idb');
+    const old = await openDB('oddenova-db', 1, {
+      upgrade(db) {
+        const legacy = db.createObjectStore('sessions', { keyPath: 'id' });
+        void legacy.put({ ...fakeSession, id: 'a' });
+        void legacy.put({ id: 'b', title: 'private title' });
+        void legacy.put({ ...fakeSession, id: 'c', messages: [null] });
+        void legacy.put({ ...fakeSession, id: 'd' });
+      },
+    });
+    old.close();
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const storage = await import('../session-storage');
+    expect((await storage.getAllSessions()).map(row => row.id).sort()).toEqual(['a', 'd']);
+    expect(warning).toHaveBeenCalledWith(expect.any(String), { phase: 'upgrading', skipped: 2, targetVersion: 9 });
+    expect(JSON.stringify(warning.mock.calls)).not.toContain('private title');
+    expect(await storage.getStorageDb()?.count('sessions')).toBe(4);
+    storage.getStorageDb()?.close();
   });
 
   it('releases its own connection when another tab upgrades', async () => {
