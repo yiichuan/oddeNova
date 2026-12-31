@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { exportableTracks, isolateTracks, stemFilenames } from '../export-tracks';
+import {
+  exportableTracks,
+  inspectExportTracks,
+  isolateTracks,
+  orderedStemFilenames,
+  singleStemFilename,
+  stemFilenames,
+} from '../export-tracks';
 
 const STACK = `setcpm(120/4)
 let form = "<0@4 1@4>"
@@ -91,5 +98,61 @@ describe('stemFilenames', () => {
   it('replaces unsafe characters, keeps Chinese, and numbers clashes (A7)', () => {
     expect(stemFilenames('曲/名', ['鼓:组', '鼓*组', 'Lead', 'LEAD']))
       .toEqual(['曲_名 - 鼓_组', '曲_名 - 鼓_组 2', '曲_名 - Lead', '曲_名 - LEAD 2']);
+  });
+
+  it('builds ordered ZIP stem names and direct single-stem names safely', () => {
+    expect(orderedStemFilenames([
+      { index: 1, name: 'RH' },
+      { index: 2, name: 'LH:left' },
+    ])).toEqual(['01_RH', '02_LH_left']);
+    expect(singleStemFilename('雨间翻页', 'RH')).toBe('雨间翻页_RH');
+  });
+});
+
+describe('inspectExportTracks (mute / solo / silent / flat)', () => {
+  it('detects partial _$: mute without inferring solo even when only 1 track remains active', () => {
+    const twoTrackOneMuted = `setcpm(120/4)
+/* @layer RH */
+$: note("c4").s("piano")
+/* @layer LH */
+_$: note("c3").s("piano")`;
+    const result = inspectExportTracks(twoTrackOneMuted);
+    expect(result.mode).toBe('muted');
+    expect(result.mutedNames).toEqual(['LH']);
+    expect(result.soloNames).toEqual([]);
+    expect(result.available.map((t) => t.id)).toEqual(['RH']);
+    expect(result.tracks.map((t) => [t.id, t.muted, t.solo, t.excludedReason])).toEqual([
+      ['RH', false, false, ''],
+      ['LH', true, false, 'muted'],
+    ]);
+  });
+
+  it('detects all-muted ($: every track muted with _$:) as silent', () => {
+    const allMuted = `/* @layer RH */
+_$: note("c4").s("piano")
+/* @layer LH */
+_$: note("c3").s("piano")`;
+    const result = inspectExportTracks(allMuted);
+    expect(result.mode).toBe('silent');
+    expect(result.available).toEqual([]);
+    expect(result.mutedNames).toEqual(['RH', 'LH']);
+  });
+
+  it('supports explicit solo contract and marks non-solo tracks excluded', () => {
+    const result = inspectExportTracks(STACK, { soloTracks: ['LEAD'] });
+    expect(result.mode).toBe('solo');
+    expect(result.soloNames).toEqual(['LEAD']);
+    expect(result.available.map((t) => t.id)).toEqual(['LEAD']);
+    expect(result.tracks.map((t) => [t.id, t.solo, t.excludedReason])).toEqual([
+      ['鼓组', false, 'not-solo'],
+      ['layer_0', false, 'not-solo'],
+      ['LEAD', true, ''],
+    ]);
+  });
+
+  it('marks single-track or non-separable pieces as flat', () => {
+    expect(inspectExportTracks('s("bd*4")').mode).toBe('flat');
+    expect(inspectExportTracks('stack(/* @layer ONLY */ s("bd*4"))').mode).toBe('flat');
+    expect(inspectExportTracks(`${DOLLAR}\nhush()`).mode).toBe('flat');
   });
 });

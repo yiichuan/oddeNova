@@ -4,9 +4,13 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
-import { strudelService, type AudioExportErrorCode, type StrudelState } from '../services/strudel';
+import {
+  strudelService,
+  type AudioExportErrorCode,
+  type StrudelState,
+} from '../services/strudel';
+import type { ExportParams } from './useExportPopoverController';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
-import type { ExportStem } from '../lib/export-tracks';
 
 const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
   engine_unavailable: 'engineStarting',
@@ -150,11 +154,10 @@ export function useStrudel() {
   const canUndo = historyLen > 0 || state.code !== '';
 
   // Export the current pattern to WAV, MP3, or M4A.
-  // NOTE: After this returns (success OR error), the underlying audio graph is rebuilt and
-  // master volume / LPF are at their defaults. The caller (CodePanel) must re-apply the
-  // current UI values via strudelService.setMasterVolume / setMasterLPF.
+  // strudelService restores the latest live master volume and LPF automatically when
+  // rebuilding the live audio graph in finally — callers must not write back stale values.
   const exportAudio = useCallback(
-    async (params: { filename: string; beginCycle: number; endCycle: number; sampleRate: number; format?: 'wav' | 'mp3' | 'm4a'; stems?: ExportStem[]; signal?: AbortSignal }): Promise<boolean> => {
+    async (params: ExportParams): Promise<boolean> => {
       if (exportActive.current) return false;
       exportActive.current = true;
       setExportState({ status: 'exporting', progress: 0 });

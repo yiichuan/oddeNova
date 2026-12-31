@@ -11,7 +11,11 @@ import type { ChatMessage } from '../../hooks/useChat';
 import type { CodeRevision } from '../../hooks/useSessions';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { Undo2 } from 'lucide-react';
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, GitBranchIcon, IssueReportIcon, PauseIcon, PlayIcon, PlayOutlineIcon, PlayStartingMark, RetryIcon, StopIcon } from '../icons';
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, DownloadIcon, GitBranchIcon, IssueReportIcon, PauseIcon, PlayIcon, PlayOutlineIcon, PlayStartingMark, RetryIcon, StopIcon } from '../icons';
+import { parseScore } from '../../agent/parser';
+import { resolveCardExportTitle } from '../../lib/export-v2';
+import { useExportPopoverController, type ExportParams } from '../../hooks/useExportPopoverController';
+import { ExportPopover, type GenerateTitleParams } from '../studio/TopActionBar';
 import { t, zh } from '../../lib/i18n';
 import { displayGreeting } from '../../lib/greetings';
 import { useLanguage } from '../../hooks/useLanguage';
@@ -593,6 +597,12 @@ interface ConversationViewProps {
    * its keys take the guide's thumb-sized form.
    */
   guidedReply?: GuidedReply;
+  /** Session title and export wiring for the chat music/revision card download buttons. */
+  sessionTitle?: string;
+  exportState?: { status: 'idle' | 'exporting' | 'error'; progress: number; error?: string };
+  onExport?: (params: ExportParams) => Promise<boolean>;
+  onGenerateTitle?: (params: GenerateTitleParams) => Promise<string>;
+  onResetExportState?: () => void;
 }
 
 export interface GuidedReply {
@@ -680,6 +690,11 @@ export default function ConversationView({
   pressedSegmentCode = null,
   guidedReply,
   startingSegmentId = null,
+  sessionTitle,
+  exportState,
+  onExport,
+  onGenerateTitle,
+  onResetExportState,
 }: ConversationViewProps) {
   const revealUntil = useRef(0);
   const incomingReply = agentLoading ? liveRouterProgress?.reply : undefined;
@@ -701,6 +716,43 @@ export default function ConversationView({
     ? [...batch.messages, { id: pendingHumming.id, role: 'user', content: pendingHumming.text, images: pendingHumming.images, timestamp: pendingHumming.timestamp }]
     : batch.messages, [batch.messages, pendingHumming]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [cardExportTarget, setCardExportTarget] = useState<{
+    id: string;
+    code: string;
+    title?: string;
+    bpm: number;
+    messages: ChatMessage[];
+    anchor: HTMLElement;
+  } | null>(null);
+  const noopExport = useCallback(async () => false, []);
+  const noopReset = useCallback(() => {}, []);
+  const cardExport = useExportPopoverController(onExport ?? noopExport, onResetExportState ?? noopReset);
+  const canDownloadCard = Boolean(onExport && onGenerateTitle && exportState);
+  const cardDownloadDisabled = !engineReady || exportState?.status === 'exporting';
+  const handleOpenCardDownload = useCallback((
+    id: string,
+    cardCode: string,
+    anchor: HTMLElement,
+    scoreTitle?: string | null,
+    contextMessages?: ChatMessage[],
+  ) => {
+    if (!canDownloadCard) return;
+    if (cardExport.exportOpen && cardExportTarget?.id === id) {
+      cardExport.setExportOpen(false);
+      setCardExportTarget(null);
+      return;
+    }
+    const parsedBpm = parseScore(cardCode).bpm ?? 120;
+    setCardExportTarget({
+      id,
+      code: cardCode,
+      title: resolveCardExportTitle(scoreTitle, sessionTitle),
+      bpm: parsedBpm,
+      messages: contextMessages ?? messages,
+      anchor,
+    });
+    cardExport.setExportOpen(true);
+  }, [canDownloadCard, cardExport, cardExportTarget?.id, sessionTitle, messages]);
   const [reportingIssueId, setReportingIssueId] = useState<string | null>(null);
   const [issueReportStates, setIssueReportStates] = useState<ReadonlyMap<string, 'opened' | 'sent'>>(() => new Map());
   const reportingIndex = reportingIssueId ? messages.findIndex(m => m.id === reportingIssueId) : -1;
@@ -1746,6 +1798,11 @@ export default function ConversationView({
         starting={startingSegmentId === revision.id}
         onPlay={onPlaySegment ? () => onPlaySegment(revision.id, revision.afterCode) : undefined}
         onStop={onStopCode}
+        onDownload={canDownloadCard && revision.afterCode.trim()
+          ? (anchor) => handleOpenCardDownload(revision.id, revision.afterCode, anchor, null, messages)
+          : undefined}
+        downloadOpen={cardExport.exportOpen && cardExportTarget?.id === revision.id}
+        downloadDisabled={cardDownloadDisabled}
       />
     </div>
   );
@@ -1956,6 +2013,17 @@ export default function ConversationView({
                   starting={startingSegmentId === msg.id}
                   onPlay={onPlaySegment ? () => onPlaySegment(msg.id, revision.afterCode) : undefined}
                   onStop={onStopCode}
+                  onDownload={canDownloadCard && revision.afterCode.trim()
+                    ? (anchor) => handleOpenCardDownload(
+                      msg.id,
+                      revision.afterCode,
+                      anchor,
+                      msg.scoreSource?.header?.T,
+                      messages.slice(0, messageIndex + 1),
+                    )
+                    : undefined}
+                  downloadOpen={cardExport.exportOpen && cardExportTarget?.id === msg.id}
+                  downloadDisabled={cardDownloadDisabled}
                 />
               </div>
             </div>
@@ -2029,25 +2097,39 @@ export default function ConversationView({
               {stepwiseChoice && choiceHandler && (
                 <StepwiseChoices options={stepwiseChoice.options} isMobile={isMobile} onSelect={choiceHandler} barTiming={replyVersion?.timing} />
               )}
-              {replyCode && msg.revisionId && revisionsById.has(msg.revisionId) && (
-                <CodeDiffView
-                  messageId={msg.id}
-                  revision={revisionsById.get(msg.revisionId)!}
-                  expanded={guidedReply?.id === msg.id ? guidedReply.expanded : expandedCode.has(msg.id)}
-                  onToggle={guidedReply?.id === msg.id
-                    ? () => guidedReply.onExpandedChange(!guidedReply.expanded)
-                    : () => toggleCode(msg.id)}
-                  guided={guidedReply?.id === msg.id && guidedReply.enlarged
-                    ? { playDisabled: guidedReply.playDisabled, stopDisabled: guidedReply.stopDisabled }
-                    : undefined}
-                  playing={soundingSegmentId === msg.id}
-                  starting={startingSegmentId === msg.id}
-                  onPlay={onPlaySegment
-                    ? () => onPlaySegment(msg.id, revisionsById.get(msg.revisionId!)!.afterCode)
-                    : undefined}
-                  onStop={onStopCode}
-                />
-              )}
+              {replyCode && msg.revisionId && revisionsById.has(msg.revisionId) && (() => {
+                const revision = revisionsById.get(msg.revisionId)!;
+                return (
+                  <CodeDiffView
+                    messageId={msg.id}
+                    revision={revision}
+                    expanded={guidedReply?.id === msg.id ? guidedReply.expanded : expandedCode.has(msg.id)}
+                    onToggle={guidedReply?.id === msg.id
+                      ? () => guidedReply.onExpandedChange(!guidedReply.expanded)
+                      : () => toggleCode(msg.id)}
+                    guided={guidedReply?.id === msg.id && guidedReply.enlarged
+                      ? { playDisabled: guidedReply.playDisabled, stopDisabled: guidedReply.stopDisabled }
+                      : undefined}
+                    playing={soundingSegmentId === msg.id}
+                    starting={startingSegmentId === msg.id}
+                    onPlay={onPlaySegment
+                      ? () => onPlaySegment(msg.id, revision.afterCode)
+                      : undefined}
+                    onStop={onStopCode}
+                    onDownload={canDownloadCard && revision.afterCode.trim()
+                      ? (anchor) => handleOpenCardDownload(
+                        msg.id,
+                        revision.afterCode,
+                        anchor,
+                        msg.scoreSource?.header?.T,
+                        messages.slice(0, messageIndex + 1),
+                      )
+                      : undefined}
+                    downloadOpen={cardExport.exportOpen && cardExportTarget?.id === msg.id}
+                    downloadDisabled={cardDownloadDisabled}
+                  />
+                );
+              })()}
               {replyCode && (!msg.revisionId || !revisionsById.has(msg.revisionId)) && (() => {
                 const isExpanded = expandedCode.has(msg.id);
                 const code = replyCode;
@@ -2100,6 +2182,30 @@ export default function ConversationView({
                           {copiedId === msg.id ? <CheckIcon size={isMobile ? 14 : 13} /> : <CopyIcon size={isMobile ? 14 : 13} />}
                         </button>
                       </div>
+                      {canDownloadCard && code.trim() && (
+                        <button
+                          type="button"
+                          data-code-bar-download={msg.id}
+                          aria-label={t('download')}
+                          aria-expanded={cardExport.exportOpen && cardExportTarget?.id === msg.id}
+                          title={t('download')}
+                          disabled={cardDownloadDisabled}
+                          onClick={(event) => handleOpenCardDownload(
+                            msg.id,
+                            code,
+                            event.currentTarget,
+                            msg.scoreSource?.header?.T,
+                            messages.slice(0, messageIndex + 1),
+                          )}
+                          className={`conversation-code-bar-part grid ${isMobile ? 'w-9' : 'w-7'} shrink-0 cursor-pointer place-items-center transition-colors disabled:cursor-not-allowed disabled:text-text-muted ${
+                            cardExport.exportOpen && cardExportTarget?.id === msg.id
+                              ? 'bg-surface-selected text-brand-accent'
+                              : 'bg-bg-primary/60 hover:text-diff-accent/90 hover:bg-bg-primary/80'
+                          }`}
+                        >
+                          <DownloadIcon size={isMobile ? 14 : 13} />
+                        </button>
+                      )}
                       {onPlaySegment && (() => (
                           <button
                             type="button"
@@ -2312,6 +2418,26 @@ export default function ConversationView({
             setIssueReportStates(previous => new Map(previous).set(id, 'sent'));
             setReportingIssueId(null);
           }}
+        />
+      )}
+      {canDownloadCard && cardExportTarget && exportState && onGenerateTitle && (
+        <ExportPopover
+          open={cardExport.exportOpen}
+          onClose={() => {
+            cardExport.setExportOpen(false);
+            setCardExportTarget(null);
+          }}
+          exportState={exportState}
+          onResetState={onResetExportState ?? noopReset}
+          onExport={cardExport.handleExport}
+          onCancelExport={cardExport.cancelExport}
+          code={cardExportTarget.code}
+          sessionTitle={cardExportTarget.title}
+          messages={cardExportTarget.messages}
+          onGenerateTitle={onGenerateTitle}
+          bpm={cardExportTarget.bpm}
+          placement="above"
+          anchorElement={cardExportTarget.anchor}
         />
       )}
     </div>

@@ -6,9 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '../../../hooks/useChat';
 import type { Session } from '../../../hooks/useSessions';
 import { t } from '../../../lib/i18n';
+import { setLanguagePreference } from '../../../lib/language-preferences';
 import TopActionBar, { ExportPopover, ShareButton } from '../TopActionBar';
 import '../../overlays/ShareDialog';
-import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from '../../../lib/strudel-timing';
 
 const uploadShareMock = vi.hoisted(() => vi.fn());
 const shareUrlMock = vi.hoisted(() => vi.fn());
@@ -291,25 +291,26 @@ function renderTopActionBar(overrides: Partial<Parameters<typeof TopActionBar>[0
   return { container, root, props };
 }
 
-function getButton(container: HTMLElement, label: string): HTMLButtonElement {
-  const button = [...container.querySelectorAll('button')]
-    .find((el) => el.textContent === label || el.getAttribute('aria-label') === label);
-  if (!(button instanceof HTMLButtonElement)) throw new Error(`button not found: ${label}`);
-  return button;
+function getButton(scope: ParentNode, label: string): HTMLButtonElement {
+  const roots = scope === document.body ? [document.body] : [scope, document.body];
+  for (const root of roots) {
+    const button = [...root.querySelectorAll('button')]
+      .find((el) => el.textContent?.trim() === label || el.getAttribute('aria-label') === label);
+    if (button instanceof HTMLButtonElement) return button;
+  }
+  throw new Error(`button not found: ${label}`);
 }
 
-function getLastButton(container: HTMLElement, label: string): HTMLButtonElement {
-  const buttons = [...container.querySelectorAll('button')]
-    .filter((el) => el.textContent === label || el.getAttribute('aria-label') === label);
-  const button = buttons.at(-1);
-  if (!(button instanceof HTMLButtonElement)) throw new Error(`button not found: ${label}`);
-  return button;
-}
-
-function getFilenameInput(container: HTMLElement): HTMLInputElement {
-  const input = container.querySelector<HTMLInputElement>('input[type="text"]');
+function getFilenameInput(): HTMLInputElement {
+  const input = document.body.querySelector<HTMLInputElement>('[data-testid="export-filename-input"]');
   if (!input) throw new Error('filename input not found');
   return input;
+}
+
+function getTestId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const el = document.body.querySelector<T>(`[data-testid="${id}"]`);
+  if (!el) throw new Error(`element not found: data-testid="${id}"`);
+  return el;
 }
 
 function changeInput(input: HTMLInputElement, value: string) {
@@ -347,28 +348,40 @@ describe('TopActionBar export title generation', () => {
     document.body.innerHTML = '';
   });
 
-  it('renders a square generate-title button next to the filename input', () => {
-    const { container, root } = renderTopActionBar();
+  it('prefills current work title, edits export filename only without mutating session title, and renders sparkle rename button', () => {
+    const { root } = renderTopActionBar();
     roots.push(root);
 
-    const filename = getFilenameInput(container);
-    const button = getButton(container, 'Generate song title');
+    const filename = getFilenameInput();
+    const button = getTestId<HTMLButtonElement>('export-generate-title');
 
-    expect(filename).toBeTruthy();
-    expect(button.className).toContain('w-7');
+    expect(filename.value).toBe('Morning sketch');
+    expect(button.disabled).toBe(false);
+
+    changeInput(filename, 'Morning sketch (v2)');
+    expect(filename.value).toBe('Morning sketch (v2)');
+    expect(session.title).toBe('Morning sketch');
+    const nameHint = getTestId('export-name-hint');
+    expect(nameHint.textContent?.trim()).toBe('Reset name');
+    expect(nameHint.textContent).not.toContain('Only changes the download filename');
+    expect(nameHint.textContent).not.toContain('piece title stays');
+    expect(nameHint.textContent).not.toContain('只更改下载文件名');
+
+    act(() => { getTestId<HTMLButtonElement>('export-reset-name').click(); });
+    expect(filename.value).toBe('Morning sketch');
   });
 
   it('click fills filename with generated title and calls onGenerateTitle with export context', async () => {
     const onGenerateTitle = vi.fn().mockResolvedValue('Generated groove');
-    const { container, root } = renderTopActionBar({ onGenerateTitle });
+    const { root } = renderTopActionBar({ onGenerateTitle });
     roots.push(root);
 
     await act(async () => {
-      getButton(container, 'Generate song title').click();
+      getTestId<HTMLButtonElement>('export-generate-title').click();
     });
 
     await waitFor(() => {
-      expect(getFilenameInput(container).value).toBe('Generated groove');
+      expect(getFilenameInput().value).toBe('Generated groove');
     });
     expect(onGenerateTitle).toHaveBeenCalledWith({
       code: session.code,
@@ -381,51 +394,65 @@ describe('TopActionBar export title generation', () => {
   it('failed generation shows an inline error and export remains usable', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const onExport = vi.fn().mockResolvedValue(true);
-    const { container, root } = renderTopActionBar({
+    const { root } = renderTopActionBar({
       onGenerateTitle: vi.fn().mockRejectedValue(new Error('no title')),
       onExport,
     });
     roots.push(root);
 
     await act(async () => {
-      getButton(container, 'Generate song title').click();
+      getTestId<HTMLButtonElement>('export-generate-title').click();
     });
 
     await waitFor(() => {
-      expect(container.textContent).toContain('Could not generate song title. You can enter one manually.');
+      expect(getTestId('export-name-hint').textContent).toContain('Could not generate song title. You can enter one manually.');
     });
-    changeInput(getFilenameInput(container), 'manual-title');
+    changeInput(getFilenameInput(), 'manual-title');
     await act(async () => {
-      getLastButton(container, 'Download').click();
+      getTestId<HTMLButtonElement>('export-primary-btn').click();
     });
 
-    // One whole time through the piece: this fixture's pattern comes round
-    // after a single cycle.
     expect(onExport).toHaveBeenCalledWith({
       signal: expect.any(AbortSignal),
       filename: 'manual-title',
-      beginCycle: 0,
-      endCycle: 1,
+      code: session.code,
+      startMs: 0,
+      endMs: 2000,
       sampleRate: 48000,
       format: 'wav',
     });
     consoleError.mockRestore();
   });
 
-  it.each(['mp3', 'm4a'])('exports %s with the chosen sample rate and range', async (format) => {
+  it.each(['mp3', 'm4a'] as const)('exports %s with the chosen sample rate via format dropdown and More settings', async (format) => {
     const onExport = vi.fn().mockResolvedValue(true);
-    const { container, root } = renderTopActionBar({ onExport });
+    const { root } = renderTopActionBar({ onExport });
     roots.push(root);
-    expect(getButton(container, 'WAV').getAttribute('aria-pressed')).toBe('true');
-    act(() => { getButton(container, format.toUpperCase()).click(); });
-    expect(getButton(container, format.toUpperCase()).getAttribute('aria-pressed')).toBe('true');
-    act(() => { getButton(container, '48000 Hz').click(); });
-    act(() => { getButton(container, '44100 Hz').click(); });
-    changeInput(getFilenameInput(container), 'mp3-song');
-    await act(async () => { getLastButton(container, 'Download').click(); });
+
+    // Open format dropdown
+    act(() => { getTestId<HTMLButtonElement>('export-format-toggle').click(); });
+    expect(getTestId<HTMLButtonElement>('export-format-wav').getAttribute('aria-pressed')).toBe('true');
+
+    act(() => { getTestId<HTMLButtonElement>(`export-format-${format}`).click(); });
+    expect(getTestId<HTMLButtonElement>(`export-format-${format}`).getAttribute('aria-pressed')).toBe('true');
+    expect(getTestId<HTMLButtonElement>('export-format-toggle').textContent).toContain(format.toUpperCase());
+
+    // Open More settings for sample rate
+    act(() => { getTestId<HTMLElement>('export-more-settings').click(); });
+    expect(getTestId<HTMLButtonElement>('export-rate-48000').getAttribute('aria-pressed')).toBe('true');
+    act(() => { getTestId<HTMLButtonElement>('export-rate-44100').click(); });
+    expect(getTestId<HTMLButtonElement>('export-rate-44100').getAttribute('aria-pressed')).toBe('true');
+
+    changeInput(getFilenameInput(), 'mp3-song');
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
     expect(onExport).toHaveBeenCalledWith({
       signal: expect.any(AbortSignal),
-      filename: 'mp3-song', beginCycle: 0, endCycle: 1, sampleRate: 44100, format,
+      filename: 'mp3-song',
+      code: session.code,
+      startMs: 0,
+      endMs: 2000,
+      sampleRate: 44100,
+      format,
     });
   });
 
@@ -434,10 +461,10 @@ describe('TopActionBar export title generation', () => {
     const onGenerateTitle = vi.fn().mockImplementation(
       () => new Promise<string>((resolve) => { resolveTitle = resolve; }),
     );
-    const { container, root } = renderTopActionBar({ onGenerateTitle });
+    const { root } = renderTopActionBar({ onGenerateTitle });
     roots.push(root);
 
-    const button = getButton(container, 'Generate song title');
+    const button = getTestId<HTMLButtonElement>('export-generate-title');
     act(() => {
       button.click();
     });
@@ -458,22 +485,22 @@ describe('TopActionBar export title generation', () => {
     roots.push(root);
 
     act(() => {
-      getButton(container, 'Generate song title').click();
+      getTestId<HTMLButtonElement>('export-generate-title').click();
+    });
+    act(() => {
+      getTestId<HTMLButtonElement>('export-close').click();
     });
     act(() => {
       getButton(container, 'Export').click();
     });
-    act(() => {
-      getButton(container, 'Export').click();
-    });
-    changeInput(getFilenameInput(container), 'manual-title');
+    changeInput(getFilenameInput(), 'manual-title');
 
     await act(async () => {
       resolveTitle('Stale generated title');
     });
 
     await waitFor(() => {
-      expect(getFilenameInput(container).value).toBe('manual-title');
+      expect(getFilenameInput().value).toBe('manual-title');
     });
   });
 
@@ -482,25 +509,25 @@ describe('TopActionBar export title generation', () => {
     const onGenerateTitle = vi.fn().mockImplementation(
       () => new Promise<string>((resolve) => { resolveTitle = resolve; }),
     );
-    const { container, root } = renderTopActionBar({ onGenerateTitle });
+    const { root } = renderTopActionBar({ onGenerateTitle });
     roots.push(root);
 
     act(() => {
-      getButton(container, 'Generate song title').click();
+      getTestId<HTMLButtonElement>('export-generate-title').click();
     });
-    changeInput(getFilenameInput(container), 'manual-title');
+    changeInput(getFilenameInput(), 'manual-title');
 
     await act(async () => {
       resolveTitle('Generated title');
     });
 
     await waitFor(() => {
-      expect(getFilenameInput(container).value).toBe('manual-title');
+      expect(getFilenameInput().value).toBe('manual-title');
     });
   });
 });
 
-describe('ExportPopover window and form', () => {
+describe('ExportPopover compact two-row design, single/multi-track states, and accessibility', () => {
   const roots: Root[] = [];
 
   afterEach(() => {
@@ -509,149 +536,16 @@ describe('ExportPopover window and form', () => {
     viewport.mobile = false;
   });
 
-  /* A piece whose estimated display range is longer than one cycle, so the
-     code-derived default is visibly different from a fixed range. */
-  const LOOPING_CODE = `setcps(0.2917)
+  const PIANO_15S = `setcps(1 / 3)
 stack(
-  /* @layer PIANO */
-  note("<[e4 g4 b4] [d4 f#4 a4] [c4 e4 g4] [b3 d4 f#4] [a3 c4 e4] [g3 b3 d4] [f#3 a3 c4] [b3 d4 f#4]>")
-    .s("gm_acoustic_grand_piano"),
-  /* @layer LOW */
-  note("<e2 d2 c2 b1 a1 g1 f#1 b1>/2").s("gm_contrabass"),
-  /* @layer AIR */
-  stack(
-    s("wind").gain("<0.10 0.14 0.11 0.16 0.12 0.15 0.13>")
-      .pan(perlin.range(0.15, 0.85).slow(16)),
-    s("birds").gain("<0 0.16 0 0 0.12 0 0.18 0 0 0.14 0>"),
-    s("insects").gain("<0.08 0.11 0.09 0.13 0.10 0.12 0.08 0.14 0.09 0.11 0.13 0.10 0.12>")
-  )
+  /* @layer RH */
+  note("<c4 d4 e4 f4 g4>").s("piano"),
+  /* @layer LH */
+  note("<c3 g2 a2 f2 g2>").s("piano")
 )`;
 
-  function renderPopover(code: string, extra: Partial<React.ComponentProps<typeof ExportPopover>> = {}) {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    roots.push(root);
-    const rerender = (overrides: Partial<React.ComponentProps<typeof ExportPopover>> = {}) => act(() => {
-      root.render(
-        <ExportPopover
-          open
-          onClose={vi.fn()}
-          exportState={{ status: 'idle', progress: 0 }}
-          onResetState={vi.fn()}
-          onExport={vi.fn().mockResolvedValue(true)}
-          code={code}
-          messages={messages}
-          onGenerateTitle={vi.fn().mockResolvedValue('Generated groove')}
-          bpm={144}
-          {...extra}
-          {...overrides}
-        />,
-      );
-    });
-    rerender();
-    return { container, root, rerender };
-  }
-
-  const cycleInputs = (scope: ParentNode) => (
-    [...scope.querySelectorAll<HTMLInputElement>('input[inputmode="numeric"]')]
-  );
-
-  it('opens on the same default display range and estimate as the transport', () => {
-    const { container } = renderPopover(LOOPING_CODE);
-
-    const displayCycles = getStrudelLoopCycles(LOOPING_CODE);
-    expect(displayCycles).toBe(16);
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', String(displayCycles)]);
-    // The same seconds the playback bar under the editor is drawn from.
-    expect(container.textContent)
-      .toContain(`${getStrudelLoopDurationSeconds(LOOPING_CODE).toFixed(1)}s`);
-  });
-
-  it('rounds a fractional display range up to an integer export boundary', () => {
-    const code = 'setcps(0.5)\nn("<0 1>*4")';
-    const { container } = renderPopover(code);
-
-    expect(getStrudelLoopCycles(code)).toBe(0.5);
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '1']);
-    expect(container.textContent).toContain('2.0s');
-  });
-
-  it('restores the code-derived display range after a manual edit and reopen', () => {
-    const { container, rerender } = renderPopover(LOOPING_CODE);
-    const end = cycleInputs(container)[1];
-
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(end, '24');
-      end.dispatchEvent(new Event('input', { bubbles: true }));
-      end.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
-    });
-    expect(cycleInputs(container)[1].value).toBe('24');
-
-    rerender({ open: false });
-    rerender({ open: true });
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '16']);
-  });
-
-  it('falls back to a few cycles for code with no display range to measure', () => {
-    const { container } = renderPopover('   ');
-
-    expect(cycleInputs(container).map((input) => input.value)).toEqual(['0', '4']);
-  });
-
-  describe('separate tracks', () => {
-    const checkboxes = (scope: ParentNode) => [...scope.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
-    const click = (element: HTMLElement) => act(() => { element.click(); });
-    const download = async (container: HTMLElement) => {
-      await act(async () => { getLastButton(container, 'Download').click(); });
-    };
-
-    it('exports the full mix unless told otherwise (D1)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(LOOPING_CODE, { onExport });
-      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
-      expect(checkboxes(container)).toHaveLength(0);
-      await download(container);
-      expect(onExport.mock.calls[0][0]).not.toHaveProperty('stems');
-    });
-
-    it('needs a selection, then exports it in source order (D2, D3)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(LOOPING_CODE, { onExport });
-      click(getButton(container, 'Tracks'));
-      expect(checkboxes(container).map((box) => box.closest('label')?.textContent)).toEqual(['PIANO', 'LOW', 'AIR']);
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
-
-      click(checkboxes(container)[2]);
-      await download(container);
-      click(checkboxes(container)[0]);
-      await download(container);
-      click(getButton(container, 'Select all'));
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems.map((stem: { name: string }) => stem.name)))
-        .toEqual([['AIR'], ['PIANO', 'AIR'], ['PIANO', 'LOW', 'AIR']]);
-
-      click(getButton(container, 'Clear'));
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
-    });
-
-    it('offers no choice for a piece with one track (D4)', () => {
-      const { container } = renderPopover('stack(\n  /* @layer KICK */\n  s("bd*4")\n)');
-      expect(container.textContent).not.toContain('Export content');
-    });
-
-    it('starts over each time it opens (D5)', () => {
-      const { container, rerender } = renderPopover(LOOPING_CODE);
-      click(getButton(container, 'Tracks'));
-      click(checkboxes(container)[0]);
-      rerender({ open: false });
-      rerender({ open: true });
-      expect(getButton(container, 'Full mix').getAttribute('aria-pressed')).toBe('true');
-      click(getButton(container, 'Tracks'));
-      expect(checkboxes(container).some((box) => box.checked)).toBe(false);
-    });
-
-    const KIT = `stack(
+  const KIT_CODE = `setcps(0.5)
+stack(
   /* @layer BASS */
   note("c2").s("sawtooth"),
   /* @layer KICK */
@@ -661,86 +555,558 @@ stack(
   /* @layer HATS */
   s("hh*8")
 )`;
-    const labels = (scope: ParentNode) => checkboxes(scope).map((box) => box.closest('label')?.textContent);
 
-    const DRUM_MIX = { name: 'Drums', tracks: ['KICK', 'HATS'] };
-    const alone = (name: string) => ({ name, tracks: [name] });
-
-    it('folds the kit into one entry that exports as one file (D7)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(KIT, { onExport });
-      click(getButton(container, 'Tracks'));
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
-      click(checkboxes(container)[1]);
-      await download(container);
-      click(getButton(container, 'Select all'));
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems))
-        .toEqual([[DRUM_MIX], [alone('BASS'), DRUM_MIX, alone('LEAD')]]);
-      click(getButton(container, 'Clear'));
-      expect(getLastButton(container, 'Download').disabled).toBe(true);
+  function renderPopover(code: string, extra: Partial<React.ComponentProps<typeof ExportPopover>> = {}) {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const onClose = extra.onClose ?? vi.fn();
+    const onCancelExport = extra.onCancelExport ?? vi.fn();
+    const rerender = (overrides: Partial<React.ComponentProps<typeof ExportPopover>> = {}) => act(() => {
+      root.render(
+        <ExportPopover
+          open
+          onClose={onClose}
+          onCancelExport={onCancelExport}
+          exportState={{ status: 'idle', progress: 0 }}
+          onResetState={vi.fn()}
+          onExport={vi.fn().mockResolvedValue(true)}
+          code={code}
+          sessionTitle="Rainy Pages"
+          messages={messages}
+          onGenerateTitle={vi.fn().mockResolvedValue('Generated groove')}
+          bpm={120}
+          {...extra}
+          {...overrides}
+        />,
+      );
     });
+    rerender();
+    return { container, root, rerender, onClose, onCancelExport };
+  }
 
-    it('opens the kit to export single parts, apart from the mix (D8)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container } = renderPopover(KIT, { onExport });
-      click(getButton(container, 'Tracks'));
-      click(getButton(container, 'Expand drums'));
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'KICK', 'HATS', 'LEAD']);
-      click(checkboxes(container)[3]);
-      expect(checkboxes(container)[1].checked).toBe(false);
-      await download(container);
-      click(checkboxes(container)[1]);
-      await download(container);
-      expect(onExport.mock.calls.map(([params]) => params.stems))
-        .toEqual([[alone('HATS')], [DRUM_MIX, alone('HATS')]]);
-      const extraFiles = 'Besides the drum mix, each part you picked downloads as its own file';
-      expect(container.textContent).toContain(extraFiles);
-      click(getButton(container, 'Collapse drums'));
-      expect(container.textContent).toContain(extraFiles);
-      expect(labels(container)).toEqual(['BASS', 'Drums (mixed)', 'LEAD']);
-      expect(container.textContent).toContain('+1');
-      click(checkboxes(container)[1]);
-      expect(container.textContent).not.toContain(extraFiles);
-    });
+  const checkboxes = () => [...document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  const click = (element: HTMLElement) => act(() => { element.click(); });
 
-    it('lists a lone drum track by itself (D9)', () => {
-      const { container } = renderPopover(KIT.replace('s("hh*8")', 's("vinyl")'));
-      click(getButton(container, 'Tracks'));
-      expect(labels(container)).toEqual(['BASS', 'KICK', 'LEAD', 'HATS']);
-    });
+  it('renders strictly two compact rows by default with no trim, no preview, no cover, and no demo controls', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    renderPopover(PIANO_15S, { onExport });
 
-    it('drops a chosen track the code loses while open (D6)', async () => {
-      const onExport = vi.fn().mockResolvedValue(true);
-      const { container, rerender } = renderPopover(LOOPING_CODE, { onExport });
-      click(getButton(container, 'Tracks'));
-      click(getButton(container, 'Select all'));
-      rerender({ code: LOOPING_CODE.replace('@layer LOW', '@layer BASS') });
-      await download(container);
-      expect(onExport.mock.calls[0][0].stems).toEqual([
-        { name: 'PIANO', tracks: ['PIANO'] }, { name: 'AIR', tracks: ['AIR'] },
-      ]);
+    const pop = getTestId('export-popover');
+    const text = pop.textContent ?? '';
+    expect(getFilenameInput().value).toBe('Rainy Pages');
+    expect(getTestId('export-duration').textContent).toBe('15s');
+    expect(getTestId('export-format-toggle').textContent).toContain('WAV');
+    expect(document.body.querySelector('[data-testid="export-prefs-pane"]')).toBeNull();
+    // Red-line scope check: NO trim, NO preview, NO cover, NO demo labels!
+    expect(text.toLowerCase()).not.toContain('trim');
+    expect(text.toLowerCase()).not.toContain('preview');
+    expect(text.toLowerCase()).not.toContain('cycle');
+    expect(text).not.toContain('截取');
+    expect(text).not.toContain('试听');
+    expect(text).not.toContain('模拟');
+    expect(pop.querySelector('img')).toBeNull();
+    expect(pop.querySelector('canvas')).toBeNull();
+
+    const stemsToggle = getTestId<HTMLButtonElement>('export-stems-toggle');
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    expect(stemsToggle.textContent).toContain('Stems');
+    expect(primaryBtn.textContent).toContain('Download song');
+    expect(primaryBtn.disabled).toBe(false);
+
+    await act(async () => { primaryBtn.click(); });
+    expect(onExport).toHaveBeenCalledWith({
+      filename: 'Rainy Pages',
+      code: PIANO_15S,
+      startMs: 0,
+      endMs: 15000,
+      sampleRate: 48000,
+      format: 'wav',
     });
+    expect(getTestId('export-receipt').textContent).toContain('Downloaded · Rainy Pages.wav');
   });
 
-  /* The phone's form of the same dialog. It is opened from a row of keys hung
-     on the code window, and that window is drawn at a scale — so anything
-     `fixed` left inside it measures itself against the window rather than the
-     page, which is what laid a dark rectangle over a rounded panel and squared
-     off its corners. */
-  it('stands the phone dialog on the page rather than inside what opened it', () => {
+  it('hides Stems button for single-track / flat pieces and shows full-width Download song', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    renderPopover('s("bd*4")', { onExport });
+
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    expect(primaryBtn.disabled).toBe(false);
+    expect(primaryBtn.textContent).toContain('Download song');
+
+    await act(async () => { primaryBtn.click(); });
+    expect(onExport).toHaveBeenCalledWith(expect.objectContaining({
+      filename: 'Rainy Pages',
+      code: 's("bd*4")',
+      format: 'wav',
+      sampleRate: 48000,
+    }));
+  });
+
+  it('switches into multi-track stems view, toggles all/single/none, and exports equal-length ZIP or direct single stem', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    renderPopover(KIT_CODE, { onExport });
+
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    expect(getTestId('export-stems-count').textContent).toContain('4 / 4');
+    expect(getTestId<HTMLButtonElement>('export-stems-toggle').textContent).toContain('Full song');
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').textContent).toContain('Download ZIP');
+    expect(checkboxes().every((box) => box.checked)).toBe(true);
+
+    // Multi-stem ZIP export with receipt & expandable manifest
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'Rainy Pages',
+      code: KIT_CODE,
+      stems: [
+        { name: 'BASS', tracks: ['BASS'], filename: '01_BASS' },
+        { name: 'KICK', tracks: ['KICK'], filename: '02_KICK' },
+        { name: 'LEAD', tracks: ['LEAD'], filename: '03_LEAD' },
+        { name: 'HATS', tracks: ['HATS'], filename: '04_HATS' },
+      ],
+    }));
+    expect(getTestId('export-receipt').textContent).toContain('Rainy Pages.zip');
+    click(getTestId<HTMLButtonElement>('export-manifest-toggle'));
+    const manifest = getTestId('export-manifest-list').textContent ?? '';
+    expect(manifest).toContain('01_BASS.wav');
+    expect(manifest).toContain('04_HATS.wav');
+
+    // Deselect all -> primary disabled & prompts to select tracks
+    click(getTestId<HTMLButtonElement>('export-toggle-all-tracks'));
+    expect(getTestId('export-stems-count').textContent).toContain('0 / 4');
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').textContent).toContain('Select tracks');
+
+    // Select single track -> direct single audio file (not ZIP)
+    click(checkboxes()[1]); // KICK
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(false);
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').textContent).toContain('Download track');
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      stems: [{ name: 'KICK', tracks: ['KICK'], filename: 'Rainy Pages_KICK' }],
+    }));
+    expect(getTestId('export-receipt').textContent).toContain('Rainy Pages_KICK.wav');
+    expect(document.body.querySelector('[data-testid="export-manifest-toggle"]')).toBeNull();
+
+    // Return to full song -> mix export has NO stems
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+    const lastCall = onExport.mock.calls.at(-1)![0];
+    expect(lastCall.stems).toBeUndefined();
+  });
+
+  it('validates illegal filenames, strips typed extensions cleanly, and disables download on error', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    renderPopover(PIANO_15S, { onExport });
+
+    changeInput(getFilenameInput(), 'bad/file:name');
+    expect(getTestId('export-name-hint').textContent).toContain('cannot contain');
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+
+    changeInput(getFilenameInput(), 'Rainy Pages.mp3.wav');
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(false);
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'Rainy Pages',
+      format: 'wav',
+    }));
+  });
+
+  it('handles partial _$: mute, all-muted silent protection, and solo tracks accurately', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+
+    // 1. Partial _$: mute
+    const partialMuted = `setcps(1 / 3)
+/* @layer RH */
+$: note("<c4 d4 e4 f4 g4>").s("piano")
+/* @layer LH */
+_$: note("<c3 g2 a2 f2 g2>").s("piano")`;
+    const r1 = renderPopover(partialMuted, { onExport });
+    expect(getTestId('export-status-notice').textContent).toContain('LH muted');
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    expect(checkboxes()[0].checked).toBe(true);
+    expect(checkboxes()[1].disabled).toBe(true);
+    expect(getTestId('export-track-row-LH').textContent).toContain('Muted');
+    act(() => r1.root.unmount());
+
+    // 2. All-muted (_$:) hides stems toggle, shows notice, disables download
+    const allMuted = `setcps(1 / 3)
+/* @layer RH */
+_$: note("c4").s("piano")
+/* @layer LH */
+_$: note("c3").s("piano")`;
+    const r2 = renderPopover(allMuted, { onExport });
+    expect(getTestId('export-status-notice').textContent).toContain('Unmute');
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+    act(() => r2.root.unmount());
+
+    // 3. Explicit solo passes activeTracks to mix export
+    renderPopover(PIANO_15S, { onExport, soloTracks: ['LH'] });
+    expect(getTestId('export-status-notice').textContent).toContain('LH');
+    await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ activeTracks: ['LH'] }));
+  });
+
+  it('closes on Escape and backdrop click, and cancels in-flight export via Cancel button', () => {
+    const onClose = vi.fn();
+    const onCancelExport = vi.fn();
+    const { rerender } = renderPopover(PIANO_15S, { onClose, onCancelExport });
+
+    // Backdrop click closes
+    click(getTestId('export-popover-backdrop'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Escape closes
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // Exporting state shows Cancel button and progress, disabling inputs
+    rerender({ exportState: { status: 'exporting', progress: 0.45 } });
+    expect(getFilenameInput().disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').textContent).toContain('45%');
+    const cancelBtn = getTestId<HTMLButtonElement>('export-cancel-btn');
+    click(cancelBtn);
+    expect(onCancelExport).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders 344px desktop anchored popover with two-row header (title/sparkle/close + clock duration/format), hover full-title tooltip, and 35px equal-width actions', () => {
+    viewport.mobile = false;
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+      top: 600, right: 900, bottom: 632, left: 868, width: 32, height: 32, x: 868, y: 600, toJSON: () => ({}),
+    });
+    const PIECE_80S = `setcps(0.05)
+stack(
+  /* @layer Lead */
+  note("<c4 d4 e4 f4>").s("piano"),
+  /* @layer Bass */
+  note("<c2 g1 a1 f1>").s("piano")
+)`;
+    const longTitle = 'oddeNova beta 1.0 Super Long Symphonic Variation Master Title';
+    renderPopover(PIECE_80S, { anchorElement: anchor, sessionTitle: longTitle });
+
+    const pop = getTestId('export-popover');
+    expect(pop.getAttribute('data-export-layout')).toBeNull();
+    expect(pop.className).toContain('w-[min(344px,calc(100vw-24px))]');
+    expect(document.body.querySelector('[data-testid="export-sheet-grip"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-popover-caret"]')).not.toBeNull();
+
+    // Row 1: editable title with full-title hover tooltip + sparkle + close (separate from row 2)
+    const input = getFilenameInput();
+    const durationEl = getTestId('export-duration');
+    const formatBtn = getTestId<HTMLButtonElement>('export-format-toggle');
+    expect(input.title).toBe(longTitle);
+    expect(input.parentElement?.contains(getTestId('export-generate-title'))).toBe(true);
+    expect(input.closest('div')?.contains(durationEl)).toBe(false);
+
+    // Editing updates hover title immediately without mutating session title
+    changeInput(input, 'oddeNova beta 1.0 主题曲');
+    expect(input.title).toBe('oddeNova beta 1.0 主题曲');
+
+    // Row 2: clock icon + formatted duration on left, format pill on right
+    expect(durationEl.querySelector('svg')).not.toBeNull();
+    expect(durationEl.textContent).toContain('1m 20s');
+    expect(durationEl.parentElement?.contains(formatBtn)).toBe(true);
+    expect(formatBtn.className).toContain('h-[26px]');
+
+    // Bottom equal-width 35px action buttons
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    const stemsToggle = getTestId<HTMLButtonElement>('export-stems-toggle');
+    expect(primaryBtn.className).toContain('h-[35px]');
+    expect(primaryBtn.className).toContain('flex-1');
+    expect(stemsToggle.className).toContain('h-[35px]');
+    expect(stemsToggle.className).toContain('flex-1');
+  });
+
+  it('anchors above-placement desktop popover by CSS bottom with safe maxHeight so toggling Reset name, format, and stems produces zero bottom drift', () => {
+    viewport.mobile = false;
+    const vh = window.innerHeight || 768;
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+      top: 600, right: 900, bottom: 632, left: 868, width: 32, height: 32, x: 868, y: 600, toJSON: () => ({}),
+    });
+
+    const { root } = renderPopover(PIANO_15S, {
+      anchorElement: anchor,
+      placement: 'above',
+      sessionTitle: 'Rainy Pages',
+    });
+
+    const pop = getTestId('export-popover');
+    const expectedBottom = `${Math.round(vh - 600 + 10)}px`;
+    const expectedMaxHeight = `${Math.round(600 - 10 - 12)}px`;
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+    expect(pop.style.maxHeight).toBe(expectedMaxHeight);
+
+    // Editing filename shows Reset name; bottom stays identically anchored (0px drift)
+    const input = getFilenameInput();
+    changeInput(input, 'Rainy Pages (Edited)');
+    expect(getTestId('export-reset-name')).not.toBeNull();
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+
+    // Clicking Reset name hides the row; bottom still has 0px drift
+    click(getTestId<HTMLButtonElement>('export-reset-name'));
+    expect(document.body.querySelector('[data-testid="export-reset-name"]')).toBeNull();
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+
+    // Expanding format and stems panes also preserves identical bottom anchoring
+    click(getTestId<HTMLButtonElement>('export-format-toggle'));
+    expect(pop.style.bottom).toBe(expectedBottom);
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    expect(pop.style.bottom).toBe(expectedBottom);
+
+    act(() => root.unmount());
+    document.body.innerHTML = '';
+
+    // Below-placement anchors by CSS top with safe maxHeight
+    const topAnchor = document.createElement('button');
+    document.body.appendChild(topAnchor);
+    vi.spyOn(topAnchor, 'getBoundingClientRect').mockReturnValue({
+      top: 40, right: 900, bottom: 72, left: 868, width: 32, height: 32, x: 868, y: 40, toJSON: () => ({}),
+    });
+    renderPopover(PIANO_15S, { anchorElement: topAnchor, placement: 'below' });
+    const belowPop = getTestId('export-popover');
+    expect(belowPop.style.top).toBe(`${Math.round(72 + 10)}px`);
+    expect(belowPop.style.bottom).toBe('');
+    expect(belowPop.style.maxHeight).toBe(`${Math.round(vh - 72 - 10 - 12)}px`);
+  });
+
+  it('renders a bottom-docked mobile drawer with drag grip, independent title row, duration/format row, 46px buttons, and safe-area padding', async () => {
     viewport.mobile = true;
-    const { container } = renderPopover(LOOPING_CODE);
+    const onExport = vi.fn().mockResolvedValue(true);
+    const PIECE_80S = `setcps(0.05)
+stack(
+  /* @layer Lead */
+  note("<c4 d4 e4 f4>").s("piano"),
+  /* @layer Bass */
+  note("<c2 g1 a1 f1>").s("piano")
+)`;
+    renderPopover(PIECE_80S, {
+      onExport,
+      sessionTitle: 'oddeNova beta 1.0 Super Long Theme Song Title For 320px Narrow Screens',
+    });
 
-    const dialog = document.querySelector<HTMLElement>('[data-testid="export-dialog-mobile"]')!;
-    expect(dialog).not.toBeNull();
-    expect(container.contains(dialog)).toBe(false);
-    expect(dialog.parentElement).toBe(document.body);
+    const shade = getTestId('export-popover-backdrop');
+    const sheet = getTestId('export-popover');
+    const grip = getTestId('export-sheet-grip');
+    const footer = getTestId('export-mobile-footer');
+    const main = getTestId('export-mobile-main');
 
-    // In the middle of the page, over a page that has gone soft behind it.
-    expect(dialog.className).toContain('items-center');
-    expect(dialog.className).toContain('justify-center');
-    expect(dialog.firstElementChild?.className).toContain('backdrop-blur');
-    expect(dialog.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(sheet.parentElement).toBe(shade);
+    expect(shade.parentElement).toBe(document.body);
+    expect(sheet.getAttribute('role')).toBe('dialog');
+    expect(sheet.getAttribute('aria-modal')).toBe('true');
+    expect(sheet.getAttribute('data-export-layout')).toBe('mobile-sheet');
+    expect(sheet.className).toContain('rounded-t-[21px]');
+    expect(sheet.className).toContain('w-full');
+    expect(grip).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="export-popover-caret"]')).toBeNull();
+
+    // Independent title row vs duration/format row
+    const titleInput = getFilenameInput();
+    const durationEl = getTestId('export-duration');
+    const formatBtn = getTestId<HTMLButtonElement>('export-format-toggle');
+    expect(titleInput.closest('div')?.contains(durationEl)).toBe(false);
+    expect(durationEl.parentElement?.contains(formatBtn)).toBe(true);
+    expect(durationEl.textContent).toContain('1m 20s');
+
+    // 46px action buttons in fixed footer outside scrollable content, with safe-area bottom padding
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    const stemsToggle = getTestId<HTMLButtonElement>('export-stems-toggle');
+    expect(primaryBtn.className).toContain('h-[46px]');
+    expect(stemsToggle.className).toContain('h-[46px]');
+    expect(main.contains(footer)).toBe(false);
+    expect(footer.className).toContain('env(safe-area-inset-bottom)');
+
+    // Expanding stems keeps footer fixed at bottom and scrollable list bounded
+    click(stemsToggle);
+    const trackList = getTestId('export-track-list');
+    expect(trackList.className).toContain('overflow-y-auto');
+    expect(main.contains(trackList)).toBe(true);
+    expect(main.contains(footer)).toBe(false);
+
+    // Format dropdown + More settings work cleanly on mobile
+    click(formatBtn);
+    click(getTestId<HTMLButtonElement>('export-format-mp3'));
+    click(getTestId<HTMLElement>('export-more-settings'));
+    click(getTestId<HTMLButtonElement>('export-rate-44100'));
+    await act(async () => { primaryBtn.click(); });
+    expect(onExport).toHaveBeenCalledWith(expect.objectContaining({
+      format: 'mp3',
+      sampleRate: 44100,
+      stems: [
+        { name: 'Lead', tracks: ['Lead'], filename: '01_Lead' },
+        { name: 'Bass', tracks: ['Bass'], filename: '02_Bass' },
+      ],
+    }));
+  });
+
+  it('supports swipe-down to dismiss on mobile grip and light scrim tap without false dismiss during track list scroll', () => {
+    viewport.mobile = true;
+    const onClose = vi.fn();
+    renderPopover(KIT_CODE, { onClose });
+
+    const grip = getTestId('export-sheet-grip');
+
+    // 1. Small drag (< 56px) does NOT dismiss
+    act(() => {
+      grip.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientY: 100, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientY: 120, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientY: 120, bubbles: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 2. Dragging down > 56px on grip dismisses the drawer
+    act(() => {
+      grip.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 2, clientY: 100, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointermove', { pointerId: 2, clientY: 190, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, clientY: 190, bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 3. Touch drag inside scrollable track list MUST NOT dismiss the drawer!
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    const trackList = getTestId('export-track-list');
+    const makeTouchEvent = (type: string, y: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [{ clientX: 100, clientY: y }] });
+      Object.defineProperty(ev, 'changedTouches', { value: [{ clientX: 100, clientY: y }] });
+      return ev;
+    };
+    act(() => {
+      trackList.dispatchEvent(makeTouchEvent('touchstart', 200));
+      trackList.dispatchEvent(makeTouchEvent('touchmove', 340));
+      trackList.dispatchEvent(makeTouchEvent('touchend', 340));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 4. Touch drag on grip > 56px dismisses cleanly
+    act(() => {
+      grip.dispatchEvent(makeTouchEvent('touchstart', 100));
+      grip.dispatchEvent(makeTouchEvent('touchmove', 200));
+      grip.dispatchEvent(makeTouchEvent('touchend', 200));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // 5. Light scrim tap closes drawer
+    click(getTestId('export-popover-backdrop'));
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it('renders full-width 46px primary button for single-track pieces and disabled state when all tracks are muted on mobile', () => {
+    viewport.mobile = true;
+    const r1 = renderPopover('s("bd*4")');
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    const singleBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    expect(singleBtn.disabled).toBe(false);
+    expect(singleBtn.className).toContain('h-[46px]');
+    expect(singleBtn.className).toContain('flex-1');
+    act(() => r1.root.unmount());
+
+    const allMuted = `setcps(0.5)\n_$: note("c4").s("piano")\n_$: note("c3").s("piano")`;
+    renderPopover(allMuted);
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+    expect(getTestId('export-status-notice').textContent).toContain('Unmute');
+  });
+
+  it('syncs mobile drawer overlay height to visualViewport when soft keyboard opens', () => {
+    setDesktopViewport();
+    viewport.mobile = true;
+    const listeners = new Map<string, Set<() => void>>();
+    const mockVV = {
+      offsetTop: 0,
+      offsetLeft: 0,
+      width: 390,
+      height: 844,
+      scale: 1,
+      addEventListener: (type: string, cb: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+    };
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+    try {
+      renderPopover(PIANO_15S);
+      const shade = getTestId('export-popover-backdrop');
+      expect(shade.style.height).toBe('844px');
+
+      // Simulate virtual keyboard shrinking visualViewport to 500px
+      mockVV.height = 500;
+      act(() => {
+        listeners.get('resize')?.forEach((cb) => cb());
+      });
+      expect(shade.style.height).toBe('500px');
+    } finally {
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
+  });
+
+  it('omits the download-filename-only hint on both desktop and mobile (zh & en) while keeping reset button, illegal-char errors, and export filename behavior', async () => {
+    const scenarios: Array<{ mobile: boolean; lang: 'zh' | 'en'; resetLabel: string }> = [
+      { mobile: false, lang: 'zh', resetLabel: '恢复原名' },
+      { mobile: false, lang: 'en', resetLabel: 'Reset name' },
+      { mobile: true, lang: 'zh', resetLabel: '恢复原名' },
+      { mobile: true, lang: 'en', resetLabel: 'Reset name' },
+    ];
+
+    try {
+      for (const scenario of scenarios) {
+        viewport.mobile = scenario.mobile;
+        act(() => { setLanguagePreference(scenario.lang); });
+        const onExport = vi.fn().mockResolvedValue(true);
+        const originalTitle = scenario.lang === 'zh' ? '雨间翻页' : 'Rainy Pages';
+        const renamedTitle = scenario.lang === 'zh' ? '雨间翻页 · 旁白版' : 'Rainy Pages (Mix)';
+        const { root } = renderPopover(PIANO_15S, { onExport, sessionTitle: originalTitle });
+
+        const input = getFilenameInput();
+        changeInput(input, renamedTitle);
+
+        // Reset button stays visible, but the "只更改下载文件名，作品名仍为《...》。" / English hint text is gone
+        const hint = getTestId('export-name-hint');
+        expect(hint.textContent?.trim()).toBe(scenario.resetLabel);
+        expect(hint.textContent).not.toContain('只更改下载文件名');
+        expect(hint.textContent).not.toContain('作品名仍为');
+        expect(hint.textContent).not.toContain('Only changes the download filename');
+        expect(hint.textContent).not.toContain('piece title stays');
+
+        // Export uses the renamed filename without mutating originalTitle
+        await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+        expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+          filename: renamedTitle,
+        }));
+
+        // Illegal filename error still renders and disables download
+        changeInput(input, 'bad/name');
+        expect(getTestId('export-name-hint').textContent).toMatch(/cannot contain|不能包含/);
+        expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+
+        // Resetting back to valid renamed title then clicking reset restores original work title
+        changeInput(input, renamedTitle);
+        click(getTestId<HTMLButtonElement>('export-reset-name'));
+        expect(input.value).toBe(originalTitle);
+
+        act(() => root.unmount());
+        document.body.innerHTML = '';
+      }
+    } finally {
+      act(() => { setLanguagePreference('en'); });
+    }
   });
 });
