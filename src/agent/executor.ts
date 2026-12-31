@@ -4,6 +4,8 @@
 
 import { CommitSignal, findTool, type ToolContext, type ToolResult } from './tools';
 import { getErrorMessage } from '../lib/errors';
+import { ignoredTailNotice, parseToolArguments } from './tool-arguments';
+import type { AgentTraceSink } from '../lib/agent-trace';
 
 export interface ToolCallRequest {
   id: string;
@@ -20,7 +22,8 @@ export interface ToolCallOutcome {
 export async function dispatchToolCall(
   call: ToolCallRequest,
   ctx: ToolContext,
-  maxRetries = 2
+  maxRetries = 2,
+  trace?: AgentTraceSink,
 ): Promise<ToolCallOutcome> {
   const tool = findTool(call.name);
   if (!tool) {
@@ -31,25 +34,12 @@ export async function dispatchToolCall(
     };
   }
 
-  let parsedArgs: Record<string, unknown> = {};
-  if (call.arguments && call.arguments.trim()) {
-    try {
-      const parsed = JSON.parse(call.arguments);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        parsedArgs = parsed as Record<string, unknown>;
-      }
-    } catch (e: unknown) {
-      const msg = getErrorMessage(e);
-      return {
-        id: call.id,
-        name: call.name,
-        result: {
-          ok: false,
-          error: `Failed to parse arguments JSON: ${msg}`,
-        },
-      };
-    }
+  const parsed = parseToolArguments(call.arguments);
+  if (!parsed.ok) {
+    return { id: call.id, name: call.name, result: { ok: false, error: parsed.error } };
   }
+  const parsedArgs = parsed.args;
+  const notice = parsed.ignoredTail ? ignoredTailNotice(parsed.ignoredTail) : undefined;
 
   let lastError: string | undefined;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -58,7 +48,7 @@ export async function dispatchToolCall(
       const result = await tool.handler(parsedArgs, ctx);
       if (result.ok) {
         console.debug(`[executor] ✓ tool "${call.name}"`, result.data);
-        return { id: call.id, name: call.name, result };
+        return { id: call.id, name: call.name, result: notice ? { ...result, notice } : result };
       }
       lastError = result.error;
       // Non-retryable errors: missing fields / unknown layer / etc. The model
@@ -68,6 +58,10 @@ export async function dispatchToolCall(
     } catch (e: unknown) {
       if (e instanceof CommitSignal) throw e;
       lastError = getErrorMessage(e);
+      if (attempt < maxRetries) {
+        trace?.({ from: 'tool', to: 'session', label: '重试工具 · ' + call.name, failed: true,
+          data: { callId: call.id, failedAttempt: attempt + 1, nextAttempt: attempt + 2, error: lastError } });
+      }
       console.error(`[executor] ✗ tool "${call.name}" threw (attempt ${attempt}):`, lastError);
     }
   }

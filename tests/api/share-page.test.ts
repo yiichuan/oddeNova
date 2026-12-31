@@ -73,23 +73,45 @@ describe('share-page handler', () => {
     expect(res.body).toContain('content="oddeNova | Vibe Your Music, Live"');
   });
 
-  it('renders the shared session title and localized description from the blob payload', async () => {
-    vi.mocked(list).mockResolvedValue({
-      blobs: [{ url: 'https://blob.example/shares/share123.json' }],
-    } as never);
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      if (String(input) === 'https://blob.example/shares/share123.json') {
-        return Response.json({
-          version: 1,
-          title: '雨夜里的松弛 Lo-fi',
-          code: 's("bd")',
-          messages: [],
-          sharedAt: 1_754_665_200_000,
-          locale: 'zh-CN',
-        });
+  it.each([
+    {
+      scenario: 'Chinese title',
+      payload: { locale: 'zh-CN', title: '雨夜里的松弛 Lo-fi' },
+      lang: 'zh-CN', title: '雨夜里的松弛 Lo-fi',
+      description: 'oddeNova 即兴 vibe 音乐，让灵感，自由发声',
+    },
+    {
+      scenario: 'English title with HTML characters',
+      payload: { locale: 'en', title: 'Rain & "Night" <Lo-fi>' },
+      lang: 'en', title: 'Rain &amp; &quot;Night&quot; &lt;Lo-fi&gt;',
+      description: 'oddeNova Plain text → Rich music',
+    },
+    {
+      scenario: 'English share with a blank title',
+      payload: { locale: 'en', title: '   ' },
+      lang: 'en', title: 'oddeNova | Vibe Your Music, Live',
+      description: 'oddeNova Plain text → Rich music',
+    },
+    {
+      scenario: 'legacy share without a locale or title',
+      payload: {},
+      lang: 'zh-CN', title: 'oddeNova | Vibe Your Music, Live',
+      description: 'oddeNova 即兴 vibe 音乐，让灵感，自由发声',
+    },
+  ])('renders the blob metadata in the returned HTML for $scenario', async ({ payload, lang, title, description }) => {
+    const blob = 'https://blob.example/shares/share123.json';
+    vi.mocked(list).mockResolvedValue({ blobs: [{ url: blob }] } as never);
+    // Older app shells split attributes across lines and omitted the image tags.
+    const shell = appShell
+      .replaceAll('description" content=', 'description"\n      content=')
+      .replace(/<meta [^>]*:image"[^>]*>/g, '');
+    const fetchShare = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === blob) {
+        return Response.json({ version: 1, code: 's("bd")', messages: [], sharedAt: 1_754_665_200_000, ...payload });
       }
-      return new Response(appShell, { status: 200 });
-    }));
+      return new Response(shell, { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchShare);
     const res = makeResponse();
 
     await handler({
@@ -98,10 +120,20 @@ describe('share-page handler', () => {
       headers: { host: 'www.oddenova.com', 'x-forwarded-proto': 'https' },
     } as never, res as never);
 
+    expect(fetchShare).toHaveBeenCalledWith(blob);
+    expect(console.error).not.toHaveBeenCalled();
     expect(res.statusCode).toBe(200);
-    expect(res.body).toContain('property="og:title" content="雨夜里的松弛 Lo-fi"');
-    expect(res.body).toContain('property="og:description" content="oddeNova 即兴 vibe 音乐，让灵感，自由发声"');
-    expect(res.body).toContain('<title>雨夜里的松弛 Lo-fi</title>');
+    const head = res.body.split('</head>')[0].replace(/\s+/g, ' ');
+    expect(head).toContain(`<html lang="${lang}">`);
+    expect(head).toContain(`<title>${title}</title>`);
+    expect(head).toContain(`name="description" content="${description}"`);
+    expect(head).toContain('property="og:url" content="https://www.oddenova.com/s/share123"');
+    for (const [attr, prefix] of [['property', 'og'], ['name', 'twitter']]) {
+      expect(head).toContain(`${attr}="${prefix}:title" content="${title}"`);
+      expect(head).toContain(`${attr}="${prefix}:description" content="${description}"`);
+      expect(head).toContain(`${attr}="${prefix}:image" content="https://www.oddenova.com/oddenova-og.png?v=c1189f30"`);
+    }
+    expect(head).not.toContain('old ');
   });
 
   it('does not depend on client src modules at runtime', () => {

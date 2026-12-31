@@ -3,5 +3,6 @@ export NVM_DIR="$HOME/.nvm"
 export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
 
 npx tsc --noEmit -p tsconfig.app.json
+# ESLint, then only the tests that import a staged file (see package.json
+# "lint-staged"). The full suite runs in CI and with `npm test`.
 npx lint-staged
-npm test

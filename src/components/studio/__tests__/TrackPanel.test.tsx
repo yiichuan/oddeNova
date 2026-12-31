@@ -78,7 +78,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver as unknown as typeof ResizeObserver);
   // One persistent fake context per canvas: draws accumulate and assertions
   // can read a canvas's whole history of commands.
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((function (this: HTMLCanvasElement) {
     let context = fakeContexts.get(this);
     if (!context) {
       context = makeFakeContext();
@@ -86,7 +86,7 @@ beforeEach(() => {
       fakeContexts.set(this, context);
     }
     return context as unknown as CanvasRenderingContext2D;
-  });
+  }) as unknown as typeof HTMLCanvasElement.prototype.getContext);
 });
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); });
 

@@ -1,20 +1,28 @@
 {
   "buildCommand": "vite build",
+  "functions": {
+    "api/official/v1/chat/completions.ts": { "maxDuration": 180 },
+    "api/official/v1/tools/web-reader.ts": { "maxDuration": 120 }
+  },
   "rewrites": [
     {"source": "/privacy", "destination": "/privacy.html"},
     {"source": "/privacy/", "destination": "/privacy.html"},
+    {"source": "/explore", "destination": "/explore.html"},
+    {"source": "/explore/", "destination": "/explore.html"},
     {"source": "/api/kimi/v1/chat/completions", "destination": "/api/official/v1/chat/completions?provider=kimi"},
+    {"source": "/api/console", "destination": "/api/official/v1/chat/completions?resource=console"},
     {"source": "/s/:id", "destination": "/api/share-page?id=:id"},
     {"source": "/api/favorites/:id/continue", "destination": "/api/sessions?resource=favorites&id=:id&action=continue"},
     {"source": "/api/favorites/:id", "destination": "/api/sessions?resource=favorites&id=:id"},
     {"source": "/api/favorites", "destination": "/api/sessions?resource=favorites"},
     {"source": "/api/sessions/:id", "destination": "/api/sessions?id=:id"},
+    {"source": "/api/feedback", "destination": "/api/onboarding?resource=feedback"},
     {"source": "/_nova/static/:path(.*)", "destination": "https://us-assets.i.posthog.com/static/:path"},
     {"source": "/_nova/array/:path(.*)", "destination": "https://us-assets.i.posthog.com/array/:path"},
     {"source": "/_nova/:path(.*)", "destination": "https://us.i.posthog.com/:path"},
     {"source": "/api/daily-suggestions-generate", "destination": "/api/daily-suggestions-maintain?trigger=primary"},
     {"source": "/api/daily-suggestions-repair", "destination": "/api/daily-suggestions-maintain?trigger=repair"},
-    {"source": "/((?!api/).*)", "destination": "/index.html"}
+    {"source": "/((?!api/|assets/).*)", "destination": "/index.html"}
   ],
   "crons": [
     {"path": "/api/cleanup", "schedule": "0 0 * * *"},

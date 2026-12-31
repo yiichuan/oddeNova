@@ -87,7 +87,7 @@ beforeEach(() => {
   fakeContexts = new WeakMap();
   vi.stubGlobal('ResizeObserver', FakeResizeObserver as unknown as typeof ResizeObserver);
   vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver as unknown as typeof IntersectionObserver);
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((function (this: HTMLCanvasElement) {
     let context = fakeContexts.get(this);
     if (!context) {
       context = makeFakeContext();
@@ -95,7 +95,7 @@ beforeEach(() => {
       fakeContexts.set(this, context);
     }
     return context as unknown as CanvasRenderingContext2D;
-  });
+  }) as unknown as typeof HTMLCanvasElement.prototype.getContext);
 });
 
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });

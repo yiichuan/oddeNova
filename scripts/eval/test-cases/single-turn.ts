@@ -86,4 +86,47 @@ export const SINGLE_TURN_CASES: SingleTurnCase[] = [
     prompt: '来段慵懒的钢琴旋律',
     expectedDimensions: ['只有一层(piano)', '无鼓层', '无贝斯层'],
   },
+  // ── 两种代码写法与按需查询（prompt v29） ──
+  {
+    id: 'TC-013',
+    name: '长曲-段落写法 House',
+    category: '代码写法类',
+    prompt: '写一首 124 BPM 的 house 完整作品，约 2 分钟：intro 只有鼓和贝斯，主歌加和弦，drop 全部进来，最后 outro 收掉。',
+    expectedDimensions: ['BPM 124', '轨道写法每条轨道有 @layer', '提供段落写法 sections（let 段落 + arrange）', '两种写法 @layer 名一致', '段落之间配器有明显差异'],
+  },
+  {
+    id: 'TC-014',
+    name: '短循环-$: 形式',
+    category: '代码写法类',
+    prompt: '随手来一个 8 拍的鼓循环草稿，越简单越好',
+    expectedDimensions: ['很简单的轨道写法（可以用 $: 形式）', '不写段落写法', '轨道有 @layer'],
+  },
+  {
+    id: 'TC-015',
+    name: '空间-不同 orbit',
+    category: '技术细节类',
+    prompt: '做一段 ambient：pad 要非常大的空间混响，hi-hat 要很干很近，两者的空间感不能互相影响',
+    expectedDimensions: ['pad 与 hi-hat 在不同 orbit', 'roomsize 只在各自 orbit 上设置', 'validate 没有 orbit 冲突警告'],
+  },
+  {
+    id: 'TC-016',
+    name: 'Sidechain-duckorbit',
+    category: '技术细节类',
+    prompt: '来一段 128 BPM 的 future bass，底鼓每下都把 supersaw 和弦压下去，要有明显的泵感',
+    expectedDimensions: ['BPM 128', '底鼓使用 duckorbit', '和弦在被压低的 orbit 上', '和弦使用 supersaw'],
+  },
+  {
+    id: 'TC-017',
+    name: '和声-voicing 节奏贝斯',
+    category: '技术细节类',
+    prompt: '用 Am7 - Dm7 - G7 - Cmaj7 的进行，做一条跟着和弦走的切分贝斯和一组短促的和弦，95 BPM',
+    expectedDimensions: ['BPM 95', 'n(...).set(chords) 后接 .voicing()', '贝斯节奏写在左边（不是 chords.n(密集节奏)）', '和弦符号可被 ireal 字典识别'],
+  },
+  {
+    id: 'TC-018',
+    name: '按需查询-不熟悉的函数',
+    category: '技术细节类',
+    prompt: '做一段 jungle，breakbeat 要切片重排，每 8 小节最后一小节做个过门，hats 加 swing',
+    expectedDimensions: ['使用 slice/splice 或 chop 切片', 'lastOf(8, ...) 或等价写法做过门', 'swingBy/swing', '不使用不存在的 API'],
+  },
 ];

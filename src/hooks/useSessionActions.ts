@@ -88,7 +88,7 @@ export function useSessionActions({
       await sessions.flushCloudSaves(id);
       if (activeScope.current === scope) library.refreshSearches();
     } catch (error) {
-      if (activeScope.current === scope) onError(error);
+      if (activeScope.current === scope && !(error instanceof Error && error.name === 'AbortError')) onError(error);
     }
   }, [library, onError, ownerId, prepareForRename, scope, sessions]);
 

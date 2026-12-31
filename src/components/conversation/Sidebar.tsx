@@ -1,19 +1,29 @@
+import type { ImageAttachment } from '../../lib/image-attachments';
 import { useEffect, useRef, useState } from 'react';
+import type { CandidateSound } from '../../lib/conversation-sounds';
 import type { SessionSummary } from '../../../shared/session-api';
-import type { ChatMessage, InputMode } from '../../hooks/useChat';
+import type { ChatEntryPoint, ChatMessage, InputMode } from '../../hooks/useChat';
 import { t } from '../../lib/i18n';
 import type { CodeRevision, Session } from '../../hooks/useSessions';
 import { MessageCirclePlusIcon, HistoryIcon, PlayIcon } from '../icons';
 import ConversationView from './ConversationView';
-import ChatInput, { type PresetLock } from './ChatInput';
+import ChatInput, { type PendingDrafts, type PresetLock } from './ChatInput';
 import { isDemoMode, isPresentationMode } from '../../demo/demo-config';
 import HistoryPanel from './HistoryPanel';
 import EditableSessionTitle from './EditableSessionTitle';
-import type { AgentEntryPoint } from '../../lib/analytics';
+import type { HummingInputController } from '../../hooks/useHummingInput';
+import type { HummingAttachment } from '../../types/humming';
+import type { LiveRouterProgress } from '../../agent/progress';
+import type { ExportParams } from '../../hooks/useExportPopoverController';
+import type { GenerateTitleParams } from '../studio/TopActionBar';
 
 interface SidebarProps {
+  ownerKey?: string;
+  pendingDrafts?: PendingDrafts;
+  sendBusy?: boolean;
   title: string;
   messages: ChatMessage[];
+  liveRouterProgress?: LiveRouterProgress;
   revisions?: CodeRevision[];
   isLoading: boolean;
   engineReady: boolean;
@@ -22,13 +32,19 @@ interface SidebarProps {
   currentId: string | null;
   inputMode?: InputMode;
   suggestions: string[];
+  /** The suggestions start a new piece; see ChatInput's prop of the same name. */
+  starterSuggestions?: boolean;
   onSendText: (
     text: string,
-    entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>,
-  ) => void;
+    entryPoint: ChatEntryPoint,
+    images?: ImageAttachment[],
+    humming?: HummingAttachment,
+    submission?: import('../../lib/turn-storage').Submission,
+  ) => boolean | Promise<boolean>;
+  humming?: HummingInputController;
   onStop?: () => void;
   onNewSession: () => void;
-  onMoodGenerate?: () => Promise<void> | void;
+  onMoodGenerate?: (onAccepted?: () => void) => Promise<boolean> | boolean;
   onReinitEngine: () => void;
   onSwitchSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
@@ -52,11 +68,17 @@ interface SidebarProps {
   isVideoMode?: boolean;
   scrollBottom?: boolean;
   prefill?: string;
+  prefillImages?: ImageAttachment[];
   prefillTrigger?: number;
   onRollback: (messageId: string) => void;
   onBranch: (messageId: string) => void;
   onRetry: (messageId: string) => void;
   onPlaySegment?: (segmentId: string, code: string) => void;
+  onSeekBar?: (segmentId: string, code: string, bar: number) => void | Promise<unknown>;
+  onPlayNote?: (code: string, note: string, layer?: string) => void | Promise<unknown>;
+  onPlaySound?: (code: string, layer: string) => void | Promise<unknown>;
+  onPlayCandidateSound?: (sound: CandidateSound) => void | Promise<unknown>;
+  onPlayChord?: (code: string, name: string) => void | Promise<unknown>;
   onPlayCode?: (code: string) => void;
   onPauseCode?: () => void;
   isStarting?: boolean;
@@ -70,11 +92,23 @@ interface SidebarProps {
   pressedSegmentCode?: string | null;
   /** The first-run guide's practice turn — see ChatInput. */
   presetLock?: PresetLock;
+  /** The first-run guide is running — see ChatInput. */
+  guided?: boolean;
+  signedIn?: boolean;
+  onRequestSignIn?: () => void;
+  exportState?: { status: 'idle' | 'exporting' | 'error'; progress: number; error?: string };
+  onExport?: (params: ExportParams) => Promise<boolean>;
+  onGenerateTitle?: (params: GenerateTitleParams) => Promise<string>;
+  onResetExportState?: () => void;
 }
 
 export default function Sidebar({
+  ownerKey,
+  sendBusy,
+  pendingDrafts,
   title,
   messages,
+  liveRouterProgress,
   revisions,
   isLoading,
   engineReady,
@@ -83,7 +117,9 @@ export default function Sidebar({
   currentId,
   inputMode = 'normal',
   suggestions,
+  starterSuggestions,
   onSendText,
+  humming,
   onStop,
   onNewSession,
   onMoodGenerate,
@@ -110,11 +146,17 @@ export default function Sidebar({
   isVideoMode = false,
   scrollBottom = false,
   prefill,
+  prefillImages,
   prefillTrigger,
   onRollback,
   onBranch,
   onRetry,
   onPlaySegment,
+  onSeekBar,
+  onPlayNote,
+  onPlaySound,
+  onPlayCandidateSound,
+  onPlayChord,
   onPlayCode,
   onPauseCode,
   isStarting = false,
@@ -125,6 +167,13 @@ export default function Sidebar({
   pressedSegmentId = null,
   pressedSegmentCode = null,
   presetLock,
+  guided,
+  signedIn,
+  onRequestSignIn,
+  exportState,
+  onExport,
+  onGenerateTitle,
+  onResetExportState,
 }: SidebarProps) {
   const [showHistory, setShowHistory] = useState(false);
   const historyScrollRef = useRef<HTMLDivElement>(null);
@@ -244,15 +293,24 @@ export default function Sidebar({
           )}
           <ConversationView
             key={currentId ?? 'default'}
+            ownerKey={ownerKey}
             messages={messages}
+            liveRouterProgress={liveRouterProgress}
+            pendingHumming={humming?.pendingSubmission}
             revisions={revisions}
             isLoading={isLoading && !isReplaying}
             isVideoMode={isVideoMode}
             scrollBottom={scrollBottom}
+            onSelectChoice={inputMode === 'choice' && !sendBusy && !humming?.isSubmitting ? text => onSendText(text, 'choice') : undefined}
             onRollback={onRollback}
             onBranch={onBranch}
             onRetry={onRetry}
             onPlaySegment={onPlaySegment}
+            onSeekBar={onSeekBar}
+            onPlayNote={onPlayNote}
+            onPlaySound={onPlaySound}
+            onPlayCandidateSound={onPlayCandidateSound}
+            onPlayChord={onPlayChord}
             onPlayCode={onPlayCode}
             onPauseCode={onPauseCode}
             engineReady={engineReady}
@@ -263,12 +321,17 @@ export default function Sidebar({
             draftCode={draftCode}
             pressedSegmentId={pressedSegmentId}
             pressedSegmentCode={pressedSegmentCode}
+            sessionTitle={title}
+            exportState={exportState}
+            onExport={onExport}
+            onGenerateTitle={onGenerateTitle}
+            onResetExportState={onResetExportState}
           />
         </div>
       </div>
 
-      <div className="-mt-px w-full shrink-0">
-        <ChatInput isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} focusTrigger={focusTrigger} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} />
+      <div data-sidebar-composer className="-mt-px w-full shrink-0">
+        <ChatInput sendBusy={sendBusy} pendingDrafts={pendingDrafts} recordingScope={`${ownerKey ?? ""}:${currentId ?? ""}`} key={`${ownerKey ?? ""}:${currentId ?? ""}`} isLoading={isLoading} engineReady={engineReady} engineStatus={engineStatus} onSendText={onSendText} humming={humming} onStop={onStop} onReinitEngine={onReinitEngine} prefill={prefill} prefillImages={prefillImages} focusTrigger={focusTrigger} replayValue={replayInputText} isVideoMode={isVideoMode} inputMode={inputMode} suggestions={suggestions} starterSuggestions={starterSuggestions} onMoodGenerate={isDemoMode() ? undefined : onMoodGenerate} presetLock={presetLock} guided={guided} signedIn={signedIn} onRequestSignIn={onRequestSignIn} />
       </div>
     </aside>
   );

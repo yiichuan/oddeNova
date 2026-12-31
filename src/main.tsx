@@ -1,10 +1,13 @@
 import './index.css'
-import { isLearnPath } from './lib/routes';
+import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopbackHost, isLearnPath, isLocalToolsPath, isPromptComparePath, isPromptEditorPath, isSampleLibraryPath } from './lib/routes';
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
+import { analyticsError } from './lib/analytics-context';
+import { emitTelemetry } from './lib/telemetry';
+import { installAppErrorTelemetry } from './lib/app-error-telemetry';
 import { initializeAnalytics } from './lib/analytics';
-import { zh } from './lib/i18n';
+import { subscribeLanguage, zh } from './lib/language-preferences';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
 import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
 
@@ -13,10 +16,58 @@ import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-vi
 // has never picked an editor theme of their own.
 loadAppearancePreferences()
 loadEditorPreferences()
+const unsubscribeLanguage = subscribeLanguage();
+if (import.meta.hot) import.meta.hot.dispose(unsubscribeLanguage);
 consumeOddeNovaBridgeBootstrapHash()
-initializeAnalytics(zh ? 'zh-CN' : 'en')
+const localAgentWorkflow = import.meta.env.DEV && isAgentWorkflowPath() && isLoopbackHost(window.location.hostname);
+const localConversationPreview = import.meta.env.DEV && isConversationPreviewPath() && isLoopbackHost(window.location.hostname);
+const localPromptEditor = import.meta.env.DEV && isPromptEditorPath() && isLoopbackHost(window.location.hostname);
+const modelConsole = isConsolePath();
+if (!localAgentWorkflow && !localConversationPreview && !localPromptEditor && !modelConsole) {
+  initializeAnalytics(zh ? 'zh-CN' : 'en');
+  installAppErrorTelemetry();
+}
 
-if (isLearnPath()) {
+if (modelConsole) {
+  // The administrators' model console: no audio, sessions or analytics.
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./console/ModelConsolePage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localConversationPreview) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./local-tools/ConversationPreviewPage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localAgentWorkflow) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void Promise.all([
+    import('./local-tools/AgentWorkflowPage'),
+    initPersonaCache().catch(() => undefined),
+  ]).then(([module]) => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (localPromptEditor) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./local-tools/PromptEditorPage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (import.meta.env.DEV && (isLocalToolsPath() || isPromptComparePath())) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./local-tools/LocalToolsPage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (import.meta.env.DEV && isSampleLibraryPath()) {
+  const root = mountEntryRoot();
+  root.render(entryLoadingView());
+  void import('./sample-library/SampleLibraryPage')
+    .then(module => root.render(<module.default />))
+    .catch(error => root.render(entryErrorView(error)));
+} else if (isLearnPath()) {
   // Standalone docs page — skip audio/session bootstrap entirely.
   const root = mountEntryRoot();
   void import('./learn/LearnPage')
@@ -24,6 +75,7 @@ if (isLearnPath()) {
       root.render(<module.default />)
     })
     .catch((error) => {
+      emitTelemetry('feature_load_finished', { feature: 'learn', source: 'initial', outcome: 'failed', ...analyticsError(error) }, { page: 'learn' });
       console.error('[entry] failed to load the tutorial.', error);
       root.render(entryErrorView(error));
     })
@@ -45,6 +97,7 @@ if (isLearnPath()) {
       root.render(<appModule.default />)
     })
     .catch((error) => {
+      emitTelemetry('feature_load_finished', { feature: 'studio', source: 'initial', outcome: 'failed', ...analyticsError(error) });
       console.error('[entry] failed to mount the app.', error);
       root.render(entryErrorView(error));
     });

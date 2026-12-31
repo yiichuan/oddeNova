@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Dispatch, PointerEventHandler, RefObject, SetStateAction } from 'react';
 import { useIsMobile } from './useIsMobile';
-import { useKeyboardHeight } from './useKeyboardHeight';
 
 const SIDEBAR_RATIO_DEFAULT = 0.25;
 const SIDEBAR_RATIO_MIN = 0.20;
@@ -44,7 +43,6 @@ export interface PointerDragHandlers {
 
 export interface UseLayoutReturn {
   isMobile: boolean;
-  keyboardHeight: number;
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   vizHeight: number;
@@ -62,26 +60,19 @@ export interface UseLayoutReturn {
   /** The full-height navigation drawer that slides in from the left. */
   navDrawerOpen: boolean;
   setNavDrawerOpen: Dispatch<SetStateAction<boolean>>;
-  mobileFocusedArea: 'chat' | 'code' | null;
-  shouldLiftBottomBar: boolean;
-  handleChatFocusChange: (focused: boolean) => void;
-  handleCodeFocusChange: (focused: boolean) => void;
 }
 
 /**
  * Owns App's layout chrome: the resizable desktop sidebar/viz split (pointer
- * drag + window-resize clamping) and the mobile drawer / keyboard-focus state.
+ * drag + window-resize clamping) and the mobile overlays.
  * Orthogonal to audio and conversation — extracted so App reads as orchestration.
  */
 export function useLayout(): UseLayoutReturn {
   const isMobile = useIsMobile();
-  const keyboardHeight = useKeyboardHeight();
 
   // ── Mobile chrome ──────────────────────────────────────────────────────────
   const [codeSheetOpen, setCodeSheetOpen] = useState(false);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
-  const [mobileFocusedArea, setMobileFocusedArea] = useState<'chat' | 'code' | null>(null);
-  const shouldLiftBottomBar = mobileFocusedArea === 'chat' && keyboardHeight > 0;
 
   // Either overlay covers the page outright, so the page behind it must not be
   // the thing that scrolls under a drag meant for the panel on top.
@@ -90,27 +81,6 @@ export function useLayout(): UseLayoutReturn {
     document.body.style.overflow = codeSheetOpen || navDrawerOpen ? 'hidden' : '';
     return () => { document.body.style.overflow = ''; };
   }, [codeSheetOpen, isMobile, navDrawerOpen]);
-
-  useEffect(() => {
-    if (!isMobile || keyboardHeight > 0) return;
-    // Clear focus sync when leaving mobile / the keyboard closes; deliberate effect-driven reset.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setMobileFocusedArea(null);
-  }, [isMobile, keyboardHeight]);
-
-  const handleChatFocusChange = useCallback((focused: boolean) => {
-    setMobileFocusedArea((current) => {
-      if (focused) return 'chat';
-      return current === 'chat' ? null : current;
-    });
-  }, []);
-
-  const handleCodeFocusChange = useCallback((focused: boolean) => {
-    setMobileFocusedArea((current) => {
-      if (focused) return 'code';
-      return current === 'code' ? null : current;
-    });
-  }, []);
 
   // ── Desktop split ──────────────────────────────────────────────────────────
   const [sidebarWidth, setSidebarWidth] = useState(() => window.innerWidth * SIDEBAR_RATIO_DEFAULT);
@@ -129,21 +99,39 @@ export function useLayout(): UseLayoutReturn {
   const vDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const mainRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (mainRef.current) {
-      setVizHeight(mainRef.current.offsetHeight * VIZ_RATIO_DEFAULT);
+  // The split belongs to the desktop tree, which is not mounted on a phone.
+  // Clamped there, it was clamped against the phone — `main` is gone, so the
+  // fallback measured the phone's own window — and coming back (DevTools'
+  // device mode, a window dragged across the breakpoint) reopened the studio
+  // at a phone's proportions, with the galaxy generated for that wrong pane.
+  // So a phone leaves the split alone, and the desktop tree re-measures it
+  // the moment it is laid out again: from the default the first time `main`
+  // is seen, clamped to it after that.
+  const vizMeasured = useRef(false);
+  const clampSplit = useCallback(() => {
+    const main = mainRef.current;
+    if (!main || main.offsetHeight === 0) return;
+    const h = main.offsetHeight;
+    setSidebarWidth(w => Math.max(window.innerWidth * SIDEBAR_RATIO_MIN, Math.min(window.innerWidth * SIDEBAR_RATIO_MAX, w)));
+    if (!vizMeasured.current) {
+      vizMeasured.current = true;
+      setVizHeight(h * VIZ_RATIO_DEFAULT);
+      return;
     }
+    setVizHeight(v => Math.max(h * VIZ_RATIO_MIN, Math.min(maxVizHeight(h), v)));
   }, []);
 
+  useLayoutEffect(() => {
+    // Measured layout drives the split; reading it needs the committed DOM.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (!isMobile) clampSplit();
+  }, [isMobile, clampSplit]);
+
   useEffect(() => {
-    const handleResize = () => {
-      const h = mainRef.current?.offsetHeight ?? window.innerHeight;
-      setSidebarWidth(w => Math.max(window.innerWidth * SIDEBAR_RATIO_MIN, Math.min(window.innerWidth * SIDEBAR_RATIO_MAX, w)));
-      setVizHeight(v => Math.max(h * VIZ_RATIO_MIN, Math.min(maxVizHeight(h), v)));
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
+    if (isMobile) return;
+    window.addEventListener('resize', clampSplit);
+    return () => window.removeEventListener('resize', clampSplit);
+  }, [isMobile, clampSplit]);
 
   const startHDrag = useCallback<PointerEventHandler<HTMLDivElement>>((e) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -221,7 +209,6 @@ export function useLayout(): UseLayoutReturn {
 
   return {
     isMobile,
-    keyboardHeight,
     sidebarWidth,
     sidebarCollapsed,
     vizHeight,
@@ -236,9 +223,5 @@ export function useLayout(): UseLayoutReturn {
     setCodeSheetOpen,
     navDrawerOpen,
     setNavDrawerOpen,
-    mobileFocusedArea,
-    shouldLiftBottomBar,
-    handleChatFocusChange,
-    handleCodeFocusChange,
   };
 }

@@ -1,0 +1,14 @@
+X:3
+T:Greensleeves (traditional) - first strain, simple waltz accompaniment
+M:3/4
+L:1/8
+Q:1/4=96
+K:Am
+V:rh sound=gm_piano gain=0.85
+!mp! A2 | c4 d2 | e3 f e2 | d4 B2 | G3 A B2 | c4 A2 | A3 ^G A2 | B4 ^G2 | E4 A2 |
+c4 d2 | !<(! e3 f e2 | d4 B2 | G3 A B2 !<)! | !mf! c3 B A2 | ^G3 ^F ^G2 | !p! A6 |]
+V:lh sound=gm_piano gain=0.6
+!p! z2 | A,,2 [A,CE]2 [A,CE]2 | C,2 [G,CE]2 [G,CE]2 | G,,2 [G,B,D]2 [G,B,D]2 | E,,2 [G,B,E]2 [G,B,E]2 |
+A,,2 [A,CE]2 [A,CE]2 | E,,2 [^G,B,E]2 [^G,B,E]2 | E,,2 [^G,B,E]2 [^G,B,E]2 | A,,2 [A,CE]2 [A,CE]2 |
+A,,2 [A,CE]2 [A,CE]2 | C,2 [G,CE]2 [G,CE]2 | G,,2 [G,B,D]2 [G,B,D]2 | E,,2 [G,B,E]2 [G,B,E]2 |
+A,,2 [A,CE]2 [A,CE]2 | E,,2 [^G,B,E]2 [^G,B,E]2 | A,,6 |]

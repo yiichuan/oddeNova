@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { createClient, type User } from '@supabase/supabase-js';
+import { AuthClient, createClient, isAuthRetryableFetchError, type User } from '@supabase/supabase-js';
 import { normalizeSessionTitle } from '../shared/session-title.js';
 
 export interface ApiSession {
@@ -34,10 +34,15 @@ export interface SessionRow {
   updated_at: string | number;
 }
 
-function getSupabaseClient(token: string) {
+function getSupabaseConfig() {
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
   const key = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
   if (!url || !key) throw new Error('Supabase server credentials are not configured');
+  return { url, key };
+}
+
+function getSupabaseClient(token: string) {
+  const { url, key } = getSupabaseConfig();
   return createClient(url, key, {
     global: {
       headers: { Authorization: `Bearer ${token}` },
@@ -49,28 +54,71 @@ function getSupabaseClient(token: string) {
   });
 }
 
-function getBearerToken(req: VercelRequest): string | null {
+function getBearerToken(req: Pick<VercelRequest, 'headers'>): string | null {
   const raw = req.headers.authorization;
   if (!raw || Array.isArray(raw)) return null;
   const match = raw.match(/^Bearer\s+(.+)$/i);
   return match?.[1] ?? null;
 }
 
-export async function requireUser(req: VercelRequest, res: VercelResponse): Promise<{ user: User; supabase: ReturnType<typeof getSupabaseClient> } | null> {
-  const token = getBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return null;
-  }
+// Endpoints that only verify a token do not need Storage, PostgREST or Realtime.
+export async function requireAuthUser(req: VercelRequest, res: VercelResponse): Promise<User | null> {
+  const user = await bearerUser(req);
+  if (!user) res.status(401).json({ error: 'Unauthorized' });
+  return user;
+}
 
+/**
+ * The signed-in user the request's Bearer token names, or null. It uses the
+ * auth client alone, which needs no WebSocket (Node 20 has none). Throws when
+ * the auth service could not be reached.
+ */
+export async function bearerUser(req: Pick<VercelRequest, 'headers'>): Promise<User | null> {
+  const token = getBearerToken(req);
+  if (!token) return null;
+
+  const { url, key } = getSupabaseConfig();
+  const auth = new AuthClient({
+    url: new URL('auth/v1', url.endsWith('/') ? url : `${url}/`).href,
+    headers: { apikey: key },
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false,
+  });
+  const { data, error } = await auth.getUser(token);
+  if (isAuthRetryableFetchError(error)) throw error;
+  return error || !data.user ? null : data.user;
+}
+
+class AuthServiceUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super('Authentication service unavailable', { cause });
+  }
+}
+
+export async function authenticateUser(req: Pick<VercelRequest, 'headers'>) {
+  const token = getBearerToken(req);
+  if (!token) return null;
   const supabase = getSupabaseClient(token);
   const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data.user) {
-    res.status(401).json({ error: 'Unauthorized' });
+  // Supabase reports a failed network request as status 0. A transient
+  // upstream failure gives us no evidence that the user's token is invalid.
+  if (error && (isAuthRetryableFetchError(error) || error.status === 429 || (error.status ?? 0) >= 500)) {
+    throw new AuthServiceUnavailableError(error);
+  }
+  return error || !data.user ? null : { user: data.user, supabase };
+}
+
+export async function requireUser(req: VercelRequest, res: VercelResponse): Promise<{ user: User; supabase: ReturnType<typeof getSupabaseClient> } | null> {
+  try {
+    const auth = await authenticateUser(req);
+    if (!auth) res.status(401).json({ error: 'Unauthorized' });
+    return auth;
+  } catch (error) {
+    if (!(error instanceof AuthServiceUnavailableError)) throw error;
+    res.status(503).json({ error: error.message });
     return null;
   }
-
-  return { user: data.user, supabase };
 }
 
 export function rowToSession(row: SessionRow): ApiSession {

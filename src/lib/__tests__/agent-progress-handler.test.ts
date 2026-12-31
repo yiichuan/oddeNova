@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAgentProgressHandler } from '../agent-progress-handler';
+import { createAgentProgressHandler, createBatchedAgentProgressHandler } from '../agent-progress-handler';
+import { t, zh } from '../i18n';
+import type { LiveRouterProgress } from '../../agent/progress';
 
 function makeSessions() {
   return {
@@ -14,6 +16,48 @@ function makeSessions() {
 }
 
 describe('createAgentProgressHandler', () => {
+  it('shows readable summaries for batched and legacy searches without exposing raw parameters', () => {
+    const sessions = makeSessions();
+    const handle = createAgentProgressHandler(sessions, 'S1');
+    const kick = { query: ' Short kick ', category: 'kick', features: { attack: 'sharp', unknown: 'ignored' } };
+    const expectedKick = { query: 'Short kick', labels: ['kick', zh ? '起音锐利' : 'Sharp attack'] };
+
+    handle({ kind: 'tool_call', name: 'searchSamples', args: {
+      queries: [{ ...kick, id: 'kick' }, { id: 'snare', query: 'Dry snare' }, { query: ' ' }],
+    } });
+    handle({ kind: 'tool_call', name: 'searchSamples', args: kick });
+    handle({ kind: 'tool_call', name: 'searchSamples', args: {} });
+    handle({ kind: 'tool_call', name: 'unknownTool', args: { internal: 'hidden' } });
+
+    const options = { toolName: 'searchSamples', sessionId: 'S1' };
+    expect(sessions.addProgress.mock.calls).toEqual([
+      ['tool_call', t('searchingSamples'), {
+        ...options, sampleSearchSummary: [expectedKick, { query: 'Dry snare', labels: [] }],
+      }],
+      ['tool_call', t('searchingSamples'), { ...options, sampleSearchSummary: [expectedKick] }],
+      ['tool_call', t('searchingSamples'), options],
+      ['tool_call', t('runningTool'), { toolName: 'unknownTool', sessionId: 'S1' }],
+    ]);
+  });
+
+  it('keeps the current stage visible when a previous edit is narrated late', () => {
+    let live: LiveRouterProgress = {};
+    const sessions = {
+      ...makeSessions(),
+      updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
+        live = update?.(live) ?? {};
+      },
+    };
+    const handle = createAgentProgressHandler(sessions, 'S1');
+
+    handle({ kind: 'router_stage', stage: 'validation' });
+    const entry = { kind: 'operation' as const, title: 'Writing the drums', detail: 'Added a kick on the downbeat.' };
+    handle({ kind: 'router_progress', entry });
+
+    expect(live).toEqual({ stage: 'validation', operation: undefined });
+    expect(sessions.addProgress).toHaveBeenCalledWith('router_progress', entry.title, { sessionId: 'S1', routerProgress: entry });
+  });
+
   it('routes streamed chat replies directly into the assistant message', () => {
     const sessions = makeSessions();
     const handle = createAgentProgressHandler(sessions, 'S1');
@@ -84,5 +128,50 @@ describe('createAgentProgressHandler', () => {
 
     expect(sessions.discardAgentAttempt).toHaveBeenCalledWith('attempt-1', 'S1');
     expect(sessions.finalizeAgentAttempt).toHaveBeenCalledWith('attempt-2', 'S1');
+  });
+
+  it('logs internal warn events to console without pushing them into conversation progress', () => {
+    const sessions = makeSessions();
+    const handle = createAgentProgressHandler(sessions, 'S1');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      handle({ kind: 'warn', message: 'agent 未显式调用 commit，自动提交' });
+      expect(sessions.addProgress).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledWith('[agent] warning:', 'agent 未显式调用 commit，自动提交');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('clears pending delta timers on dispose or when publishing is disabled and delivers static stage updates immediately', () => {
+    vi.useFakeTimers();
+    try {
+      let live: LiveRouterProgress = {};
+      const sessions = {
+        ...makeSessions(),
+        updateLiveRouterProgress: (_sessionId: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
+          live = update?.(live) ?? {};
+        },
+      };
+      let allowed = true;
+      const handle = createBatchedAgentProgressHandler(sessions, 'S1', () => allowed);
+
+      handle({ kind: 'router_stage', stage: 'routing' });
+      expect(live).toEqual({ stage: 'routing', operation: undefined });
+
+      handle({ kind: 'router_reply_delta', delta: 'pending text' });
+      expect(live.reply).toBeUndefined();
+      handle.dispose();
+      vi.advanceTimersByTime(500);
+      expect(live.reply).toBeUndefined();
+
+      handle({ kind: 'router_reply_delta', delta: 'more text' });
+      allowed = false;
+      handle({ kind: 'router_stage', stage: 'reply' });
+      vi.advanceTimersByTime(500);
+      expect(live).toEqual({ stage: 'routing', operation: undefined });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

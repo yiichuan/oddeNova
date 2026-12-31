@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // keeps the cycle a seek left behind instead of a frozen zero. Hoisted so the
 // factory can close over it, and reset between tests like the rest of the mocks.
 const seekState = vi.hoisted(() => ({ cycle: 0 }));
+const seekListeners = vi.hoisted(() => new Set<(cycle: number) => void>());
 vi.mock('../../../services/strudel', () => ({
   strudelService: {
     code: '',
@@ -24,6 +25,7 @@ vi.mock('../../../services/strudel', () => ({
       seekState.cycle = Math.min(1, Math.max(0, progress)) * loopCycles;
       return true;
     }),
+    onSeek: vi.fn((listener: (cycle: number) => void) => { seekListeners.add(listener); return () => { seekListeners.delete(listener); }; }),
     sampleAudioSpectrum: vi.fn(() => null),
   },
 }));
@@ -83,6 +85,8 @@ function renderCodePanel(props: Partial<Parameters<typeof CodePanel>[0]> = {}) {
     onPause: vi.fn(),
     getPlaybackPosition: strudelService.getPlaybackPosition,
     seekPlayback: strudelService.seekPlayback,
+    playbackMode: 'loop',
+    onTogglePlaybackMode: vi.fn(),
     onUpdate: vi.fn(),
   };
 
@@ -168,6 +172,47 @@ describe('CodePanel editor focus reporting', () => {
     expect(errorPopover?.classList.contains('border-diff-remove')).toBe(true);
     expect(errorPopover?.classList.contains('text-diff-remove')).toBe(true);
     expect(errorPopover?.style.maxWidth).toBe('min(420px, calc(100% - 24px))');
+  });
+
+  it('offers the track / arrange switch only when the arrangement qualifies, and reports the choice', () => {
+    const onSelect = vi.fn();
+    const control = { available: true, view: 'tracks' as const, pending: false, onSelect };
+    const { container, root, rerender } = renderCodePanel({ codeView: control, error: 'boom' });
+    roots.push(root);
+
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).not.toBeNull();
+    // The error banner steps below the toggle that now holds the corner.
+    expect(container.querySelector('[data-testid="code-panel-runtime-error"]')?.classList.contains('top-[40px]')).toBe(true);
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(onSelect).toHaveBeenCalledWith('arrange');
+
+    // While it is being generated the switch says so and takes no more clicks.
+    rerender({ codeView: { ...control, pending: true }, error: 'boom' });
+    const arrange = container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!;
+    expect(arrange.disabled).toBe(true);
+    expect(arrange.getAttribute('aria-label')).toBe(t('codeViewGenerating'));
+    expect(arrange.querySelector('[data-testid="code-view-loading"]')).not.toBeNull();
+
+    // Not offered below the threshold, nor over an older take.
+    rerender({ codeView: { ...control, available: false }, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
+    rerender({ codeView: control, previewing: true, error: 'boom' });
+    expect(container.querySelector('[data-testid="code-panel-view-toggle"]')).toBeNull();
+  });
+
+  it('closes code view help on an outside click without blocking view selection', () => {
+    const onSelect = vi.fn();
+    const { container, root } = renderCodePanel({ codeView: { available: true, view: 'tracks', pending: false, onSelect } });
+    roots.push(root);
+
+    const help = container.querySelector('details')!;
+    help.open = true;
+    act(() => help.querySelector('li')!.click());
+    expect(help.open).toBe(true);
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-code-view="arrange"]')!.click());
+    expect(help.open).toBe(false);
+    expect(onSelect).toHaveBeenCalledWith('arrange');
   });
 
   it('enables autocompletion by default on desktop', () => {
@@ -319,7 +364,7 @@ describe('CodePanel editor focus reporting', () => {
       `button[aria-label="${t('play')}"]`,
     );
 
-    expect(controlsLayer?.querySelectorAll('button')).toHaveLength(5);
+    expect(controlsLayer?.querySelectorAll('button')).toHaveLength(6);
     expect(playButton?.classList.contains('control-button-surface')).toBe(true);
     expect(playButton?.classList.contains('cursor-pointer')).toBe(true);
     expect(playButton?.classList.contains('hover:text-control-icon-hover')).toBe(true);
@@ -357,6 +402,125 @@ describe('CodePanel editor focus reporting', () => {
     expect(controlsLayer?.querySelector<HTMLElement>(':scope > div')?.style.borderRight).toBe('');
   });
 
+  it('previews live code without replacing the editor and repairs only changed rows in place', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const onMount = vi.fn();
+    const { container, root, rerender } = renderCodePanel({ onMount });
+    roots.push(root);
+    const editor = container.querySelector('[data-testid="code-panel-editor-root"]');
+    const getRect = HTMLElement.prototype.getBoundingClientRect;
+    const geometry = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.matches('[data-live-code-preview]')) return new DOMRect(0, 0, 200, 100);
+      if (this.matches('[data-live-code-row]')) return new DOMRect(0, 140, 200, 20);
+      return getRect.call(this);
+    });
+    try {
+      const tempo = 'setcps(0.5)';
+      rerender({ codeDraft: { code: tempo, phase: 'writing' } });
+      const pane = container.querySelector<HTMLElement>('[data-live-code-preview]')!;
+      const tempoRow = pane.querySelector('[data-live-code-row]');
+      expect(tempoRow?.textContent).toContain(tempo);
+      expect(tempoRow?.querySelector('.live-code-clear [style*="--syntax-number"]')?.textContent).toBe('0.5');
+      expect(tempoRow?.querySelector('.live-code-blur [style*="--syntax-number"]')?.textContent).toBe('0.5');
+      expect(editor?.hasAttribute('inert')).toBe(true);
+      Object.defineProperty(pane, 'clientHeight', { value: 100 });
+
+      const draft = `${tempo}\nstack(\n  s("bd"),\n  note("c4")\n)`;
+      rerender({ codeDraft: { code: draft, phase: 'writing' } });
+      expect(pane.querySelector('[data-live-code-row]')).toBe(tempoRow);
+      expect(pane.textContent).toContain('note("c4")');
+      expect(pane.scrollTop).toBeGreaterThan(0);
+      const scroll = pane.scrollTop;
+
+      rerender({ codeDraft: { code: draft.replace('note("c4")', 'note("d4")'), phase: 'repair' } });
+      expect(pane.querySelectorAll('[data-live-code-row="removing"]')).toHaveLength(1);
+      expect(pane.querySelector('[data-live-code-row="removing"]')?.textContent).toContain('note("c4")');
+      expect(pane.querySelector('[data-live-code-row="removing"] .live-code-clear [style*="--syntax-string"]')?.textContent).toBe('"c4"');
+      act(() => vi.advanceTimersByTime(550));
+      expect(pane.querySelector('[data-live-code-row="repair"]')?.textContent).toContain('note("d4")');
+      expect(pane.querySelector('[data-live-code-row="repair"] .live-code-clear [style*="--syntax-string"]')?.textContent).toBe('"d4"');
+      expect(pane.querySelector('[data-live-code-row]')).toBe(tempoRow);
+      expect(pane.scrollTop).toBe(scroll);
+
+      rerender({});
+      expect(container.querySelector('[data-live-code-preview]')).toBeNull();
+      expect(container.querySelector('[data-testid="code-panel-editor-root"]')).toBe(editor);
+      expect(editor?.hasAttribute('inert')).toBe(false);
+      expect(onMount).toHaveBeenCalledTimes(1);
+    } finally {
+      geometry.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps existing layers steady while inserting, replacing and deleting just the affected blocks', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const drums = '  /* @layer drums */\n  s("bd")\n    .gain(0.5)';
+    const keys = '  /* @layer keys */\n  note("c4")\n    .s("piano")';
+    const bass = '  /* @layer bass */\n  note("c2")\n    .s("sine")';
+    const score = (...layers: string[]) => `setcps(0.5)\nstack(\n${layers.join(',\n')}\n)`;
+    const baseline = score(drums, keys);
+    const { container, root, rerender } = renderCodePanel({ code: baseline });
+    roots.push(root);
+    const rows = (phase: string) => [...container.querySelectorAll<HTMLElement>(`[data-live-code-row="${phase}"]`)];
+    const rowText = (row: HTMLElement) => row.querySelector('.live-code-clear')?.textContent;
+    const findRow = (text: string) => [...container.querySelectorAll<HTMLElement>('[data-live-code-row]')]
+      .find(row => rowText(row)?.includes(text));
+    const update = (code: string) => rerender({ codeDraft: { code, baseline, phase: 'writing' } });
+
+    update(score(drums, keys, bass));
+    expect(rows('writing').map(rowText)).toEqual(bass.split('\n'));
+    expect(rowText(findRow('.s("piano")')!)).toBe('    .s("piano"),');
+    expect(rows('removing')).toHaveLength(0);
+    const keysRow = findRow('@layer keys');
+    const pane = container.querySelector<HTMLElement>('[data-live-code-preview]')!;
+    Object.defineProperties(pane, {
+      clientHeight: { value: 100 },
+      getBoundingClientRect: { value: () => new DOMRect(0, 0, 200, 100) },
+    });
+    Object.defineProperty(findRow('@layer drums'), 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 140, 200, 20),
+    });
+    Object.defineProperty(findRow('.gain(0.5)'), 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 180, 200, 20),
+    });
+
+    const newDrums = drums.replace('0.5', '0.7');
+    update(score(newDrums, keys, bass));
+    expect(rows('removing').map(rowText)).toEqual((drums + ',').split('\n'));
+    expect(pane.scrollTop).toBe(116);
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    expect(rows('replace').map(row => row.style.getPropertyValue('--live-code-delay'))).toEqual(['0ms', '0ms', '0ms']);
+    expect(findRow('@layer keys')).toBe(keysRow);
+
+    update(score(newDrums, keys));
+    expect(rows('removing').map(rowText)).toEqual(bass.split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(findRow('@layer bass')).toBeUndefined();
+    expect(findRow('@layer keys')).toBe(keysRow);
+    expect(rowText(findRow('.s("piano")')!)).toBe('    .s("piano")');
+
+    const finalCode = score(drums, keys);
+    update(finalCode);
+    rerender({ code: finalCode });
+    expect(rows('removing').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((drums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(container.querySelector('[data-live-code-preview]')).toBeNull();
+
+    update(score(newDrums, keys, bass));
+    expect(rows('removing').map(rowText)).toEqual((drums + ',').split('\n'));
+    expect(findRow('@layer bass')).toBeUndefined();
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('replace').map(rowText)).toEqual((newDrums + ',').split('\n'));
+    act(() => vi.advanceTimersByTime(550));
+    expect(rows('writing').map(rowText)).toEqual(bass.split('\n'));
+  });
+
   it("sets the playback accent from .color(), and drops back to the studio's orange without one", () => {
     installMatchMedia(false);
     const { container, root, rerender } = renderCodePanel({ accentColor: '#99CC3E' });
@@ -385,6 +549,119 @@ describe('CodePanel editor focus reporting', () => {
     expect(onPause).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('keeps the play button and glyphs stable while starting (mobile=%s)', (mobile) => {
+    installMatchMedia(mobile);
+    const onPlay = vi.fn();
+    const { container, root, rerender } = renderCodePanel({ onPlay });
+    roots.push(root);
+
+    const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('play')}"]`)!;
+    const playIcon = button.querySelector('.lucide-play')!;
+    const pauseIcon = button.querySelector('.lucide-pause')!;
+    act(() => button.focus());
+
+    rerender({ isStarting: true });
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    expect(playIcon.classList.contains('code-panel-play-glyph-loading')).toBe(true);
+    expect(button.querySelector('.code-panel-play-spinner')).not.toBeNull();
+    act(() => button.click());
+    expect(onPlay).not.toHaveBeenCalled();
+
+    rerender({ isStarting: false, isPlaying: true });
+    expect(button.getAttribute('aria-label')).toBe(t('pause'));
+    expect(button.querySelector('.lucide-play')).toBe(playIcon);
+    expect(button.querySelector('.lucide-pause')).toBe(pauseIcon);
+    expect(playIcon.classList.contains('opacity-0')).toBe(true);
+    expect(pauseIcon.classList.contains('opacity-0')).toBe(false);
+    expect(button.querySelector('.code-panel-play-spinner')).toBeNull();
+  });
+
+  it.each([false, true])('switches playback mode and only releases pointer focus (mobile=%s)', (mobile) => {
+    installMatchMedia(mobile);
+    const onTogglePlaybackMode = vi.fn();
+    const { container, root, rerender } = renderCodePanel({ onTogglePlaybackMode });
+    roots.push(root);
+
+    const modeButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('playbackLoop')}"]`)!;
+    expect(modeButton.querySelector('.lucide-repeat')).not.toBeNull();
+    act(() => {
+      modeButton.focus();
+      modeButton.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    expect(onTogglePlaybackMode).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(document.body);
+
+    rerender({ playbackMode: 'once' });
+    expect(modeButton.getAttribute('aria-label')).toBe(t('playbackOnce'));
+    expect(modeButton.querySelector('.lucide-arrow-right-to-line')).not.toBeNull();
+
+    act(() => {
+      modeButton.focus();
+      modeButton.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    });
+    expect(onTogglePlaybackMode).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(modeButton);
+  });
+
+  it.each([false, true])('uses the shared transport tooltips (mobile=%s)', (mobile) => {
+    vi.useFakeTimers();
+    installMatchMedia(mobile);
+    const { container, root, rerender } = renderCodePanel();
+    roots.push(root);
+
+    const play = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('play')}"]`)!;
+    const mode = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('playbackLoop')}"]`)!;
+    const enter = (button: HTMLButtonElement) => act(() => {
+      button.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    });
+    const leave = (button: HTMLButtonElement) => act(() => {
+      button.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+    });
+    const tooltip = () => document.querySelector('[role="tooltip"].primary-nav-tooltip');
+
+    enter(play);
+    act(() => { vi.advanceTimersByTime(999); });
+    expect(tooltip()).toBeNull();
+    leave(play);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(tooltip()).toBeNull();
+
+    enter(play);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(tooltip()?.querySelector('span > span')?.textContent).toBe(t('play'));
+    expect(tooltip()?.querySelector('kbd')?.textContent).toBe(t('spaceKey'));
+    expect(play.getAttribute('aria-keyshortcuts')).toBe('Space');
+
+    rerender({ isStarting: true });
+    expect(play.getAttribute('aria-busy')).toBe('true');
+    expect(tooltip()?.querySelector('span > span')?.textContent).toBe(t('play'));
+    expect(tooltip()?.querySelector('kbd')?.textContent).toBe(t('spaceKey'));
+
+    rerender({ isStarting: false, isPlaying: true });
+    expect(tooltip()?.querySelector('span > span')?.textContent).toBe(t('pause'));
+    expect(tooltip()?.querySelector('kbd')?.textContent).toBe(t('spaceKey'));
+    leave(play);
+    expect(tooltip()).toBeNull();
+
+    rerender({ code: '' });
+    expect(play.disabled).toBe(true);
+    enter(play);
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(tooltip()?.querySelector('span > span')?.textContent).toBe(t('play'));
+    expect(tooltip()?.querySelector('kbd')?.textContent).toBe(t('spaceKey'));
+    leave(play);
+
+    enter(mode);
+    expect(tooltip()?.textContent).toBe(t('playbackLoop'));
+    expect(tooltip()?.querySelector('kbd')).toBeNull();
+    expect(mode.hasAttribute('title')).toBe(false);
+    rerender({ playbackMode: 'once' });
+    expect(tooltip()?.textContent).toBe(t('playbackOnce'));
+  });
+
   it('offers update after play, only while an edit is outrunning the sound', () => {
     installMatchMedia(false);
     const onUpdate = vi.fn();
@@ -407,6 +684,9 @@ describe('CodePanel editor focus reporting', () => {
     const labels = [...(transport?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
     expect(labels).toEqual([t('pause'), t('updatePattern')]);
+    // Loop/once leads the right-hand group, just left of volume.
+    const rightActions = container.querySelector('[data-testid="code-panel-right-actions"]');
+    expect(rightActions?.querySelector('button')?.getAttribute('aria-label')).toBe(t('playbackLoop'));
 
     const updateButton = container.querySelector<HTMLButtonElement>(updateSelector);
     expect(updateButton?.disabled).toBe(false);
@@ -416,6 +696,16 @@ describe('CodePanel editor focus reporting', () => {
     // The edit stops being pending the moment it is swapped in.
     rerender({ isPlaying: true, isDirty: false });
     expect(container.querySelector(updateSelector)).toBeNull();
+  });
+
+  it('follows a seek made elsewhere, such as a time key in a reply', () => {
+    installMatchMedia(false);
+    const { container, root } = renderCodePanel();
+    roots.push(root);
+
+    act(() => seekListeners.forEach((listener) => listener(16)));
+
+    expect(container.querySelector('[data-testid="code-panel-playback-time"]')?.textContent).toBe('00:32/01:04');
   });
 
   it('seeks continuously and keeps the selected time while stopped', () => {
@@ -687,7 +977,7 @@ describe('CodePanel editor focus reporting', () => {
     const labels = [...(actions?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
 
-    expect(labels).toEqual([t('mute'), t('share'), t('download'), t('collapseViz')]);
+    expect(labels).toEqual([t('playbackLoop'), t('mute'), t('share'), t('download'), t('collapseViz')]);
     expect(actions?.querySelector('.lucide-volume-2')).not.toBeNull();
     expect(actions?.querySelector('.lucide-share-2')).not.toBeNull();
     expect(actions?.querySelector('.lucide-download')).not.toBeNull();
@@ -696,12 +986,13 @@ describe('CodePanel editor focus reporting', () => {
     const exportButton = actions?.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
     const capsule = actions?.querySelector('[data-testid="code-panel-share-export-capsule"]');
     expect(volumeButton?.classList.contains('rounded-full')).toBe(true);
-    expect(volumeButton?.classList.contains('control-button-surface')).toBe(true);
+    // Its disc is drawn by the goo field behind the group, not by the button.
+    expect(volumeButton?.classList.contains('control-button-surface')).toBe(false);
+    expect(container.querySelector('[data-testid="code-panel-goo-field"]')?.children).toHaveLength(3);
     expect(volumeButton?.classList.contains('cursor-pointer')).toBe(true);
     expect(shareButton?.classList.contains('cursor-pointer')).toBe(true);
     expect(exportButton?.classList.contains('cursor-pointer')).toBe(true);
-    expect(capsule?.classList.contains('rounded-full')).toBe(true);
-    expect(capsule?.classList.contains('control-button-surface')).toBe(true);
+    expect(container.querySelector('[data-testid="code-panel-capsule-ground"]')?.classList.contains('control-button-surface')).toBe(true);
     expect(capsule?.querySelectorAll('button')).toHaveLength(3);
     expect(volumeButton?.hasAttribute('title')).toBe(false);
     expect(shareButton?.hasAttribute('title')).toBe(false);
@@ -745,21 +1036,86 @@ describe('CodePanel editor focus reporting', () => {
     const labels = [...(actions?.querySelectorAll('button') ?? [])]
       .map((button) => button.getAttribute('aria-label'));
 
-    expect(labels).toEqual([t('mute'), t('share'), t('download')]);
+    expect(labels).toEqual([t('playbackLoop'), t('mute'), t('share'), t('download')]);
 
     // The capsule is re-cut for two buttons — 36px narrower, which is the
     // toggle plus the gap that sat beside it — so the pair keeps the trio's
     // spacing and the volume button slides right with the capsule's edge.
     const capsule = actions?.querySelector('[data-testid="code-panel-share-export-capsule"]');
     expect(capsule?.querySelectorAll('button')).toHaveLength(2);
-    expect(capsule?.classList.contains('w-[76px]')).toBe(true);
-    expect(capsule?.classList.contains('control-button-capsule-pair')).toBe(true);
-    expect(capsule?.classList.contains('w-28')).toBe(false);
+    expect((capsule as HTMLElement | null)?.style.width).toBe('76px');
+    const ground = container.querySelector<HTMLElement>('[data-testid="code-panel-capsule-ground"]');
+    expect(ground?.style.width).toBe('76px');
+    expect(ground?.style.clipPath).toContain('H 60 C 70.8 0 76 5.2');
 
     // Collapsed, but with no pane to stand in for: the motes stay still.
     expect(
       container.querySelector('[data-testid="code-panel-particle-field"]')?.getAttribute('data-active'),
     ).toBe('false');
+  });
+
+  it('gives the timeline room back in stages as the bar narrows, and takes it back as it widens', () => {
+    installMatchMedia(false);
+    vi.useFakeTimers();
+    const observers: Array<() => void> = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { observers.push(callback); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const { container, root } = renderCodePanel({ vizEnabled: false });
+      roots.push(root);
+      const track = container.querySelector<HTMLElement>('[data-testid="code-panel-playback-room"]')!;
+      const actions = container.querySelector<HTMLElement>('[data-testid="code-panel-right-actions"]')!;
+      const ground = container.querySelector<HTMLElement>('[data-testid="code-panel-capsule-ground"]')!;
+      const time = () => container.querySelector<HTMLElement>('[data-testid="code-panel-playback-time"]');
+      Object.defineProperty(time()!, 'clientWidth', { configurable: true, value: 60 });
+      const setRoom = (width: number) => Object.defineProperty(track, 'clientWidth', { configurable: true, value: width });
+      // The bar resizes to leave `width`; once the stage's transition is over
+      // layout has handed the room `after` (what the stage freed or took).
+      const resize = (width: number, after = width) => {
+        setRoom(width);
+        act(() => observers.forEach((callback) => callback()));
+        setRoom(after);
+        act(() => { vi.advanceTimersByTime(400); });
+      };
+      const stage = () => Number(actions.dataset.foldStage);
+
+      resize(200);
+      expect(stage()).toBe(0);
+      expect(ground.style.width).toBe('76px');
+
+      // 90px: volume merging frees 16px, which is enough.
+      resize(90, 106);
+      expect(stage()).toBe(1);
+      expect(ground.style.width).toBe('112px');
+
+      // 40px: loop/once merges and the gap after the time closes up, together.
+      resize(40, 104);
+      expect(stage()).toBe(3);
+      expect(ground.style.width).toBe('148px');
+      expect(time()).not.toBeNull();
+
+      // Nothing left but the readout itself: it goes, so nothing can sit on it.
+      resize(10, 94);
+      expect(stage()).toBe(4);
+      expect(time()).toBeNull();
+      expect(container.querySelector('input[type="range"]')?.getAttribute('aria-valuetext')).toMatch(/\//);
+
+      // Widening undoes every stage the room now affords, in reverse.
+      resize(300);
+      expect(stage()).toBe(0);
+      expect(time()).not.toBeNull();
+      expect(ground.style.width).toBe('76px');
+      // The order of the keys never changes: they merge by moving, not by moving house.
+      expect([...actions.querySelectorAll('button')].slice(0, 2).map((b) => b.getAttribute('aria-label')))
+        .toEqual([t('playbackLoop'), t('mute')]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('runs the particle layer only while the visualizer is collapsed', () => {
@@ -814,31 +1170,33 @@ describe('CodePanel editor focus reporting', () => {
     expect(particles?.getAttribute('data-active')).toBe('true');
   });
 
-  it('aligns the export popover to the CodePanel top-right corner', () => {
+  it('anchors the compact download popover above the player download button with a pointer caret', () => {
     installMatchMedia(false);
     const { container, root } = renderCodePanel();
     roots.push(root);
 
-    const panel = container.firstElementChild as HTMLElement;
-    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
-    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
-      top: 24,
-      right: 780,
-      bottom: 600,
-      left: 80,
-      width: 700,
-      height: 576,
-      x: 80,
-      y: 24,
+    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+    vi.spyOn(exportButton, 'getBoundingClientRect').mockReturnValue({
+      top: 560,
+      right: 760,
+      bottom: 592,
+      left: 728,
+      width: 32,
+      height: 32,
+      x: 728,
+      y: 560,
       toJSON: () => ({}),
     });
 
-    act(() => exportButton?.click());
+    act(() => exportButton.click());
 
-    const popover = document.querySelector<HTMLElement>('[data-testid="export-popover"]');
-    expect(popover?.style.top).toBe('24px');
-    expect(popover?.style.right).toBe(`${window.innerWidth - 780}px`);
-    expect(popover?.style.bottom).toBe('');
+    const popover = document.querySelector<HTMLElement>('[data-testid="export-popover"]')!;
+    const caret = document.querySelector<HTMLElement>('[data-testid="export-popover-caret"]');
+    expect(popover).not.toBeNull();
+    expect(caret).not.toBeNull();
+    expect(popover.style.top).toBe('');
+    expect(window.innerHeight - parseInt(popover.style.bottom, 10)).toBeLessThan(560);
+    expect(popover.style.left).toMatch(/^\d+px$/);
   });
 
   it('opens volume on hover and closes after leaving both trigger and popover', () => {
@@ -999,7 +1357,7 @@ describe('CodePanel editor focus reporting', () => {
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)?.disabled).toBe(true);
   });
 
-  it('opens the shared export popover above the export icon', () => {
+  it('opens the compact download popover above the export icon', () => {
     installMatchMedia(false);
     const { container, root } = renderCodePanel();
     roots.push(root);
@@ -1007,7 +1365,9 @@ describe('CodePanel editor focus reporting', () => {
     const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
     act(() => exportButton?.click());
 
-    expect(document.body.textContent).toContain(t('exportWav'));
+    const popover = document.querySelector('[data-testid="export-popover"]');
+    expect(popover).not.toBeNull();
+    expect(popover?.textContent).toContain(t('exportDownloadSong'));
   });
 
   it('disables autocompletion on mobile', () => {
@@ -1019,16 +1379,18 @@ describe('CodePanel editor focus reporting', () => {
     expect(strudelService.setAutocompletionEnabled).toHaveBeenCalledWith(false);
   });
 
-  it('updates autocompletion when the layout crosses the mobile breakpoint', () => {
+  it('updates autocompletion and line wrapping when crossing the mobile breakpoint both ways', () => {
     const setMobile = installMatchMedia(false);
     const { root } = renderCodePanel();
     roots.push(root);
 
     act(() => setMobile(true));
     expect(strudelService.setAutocompletionEnabled).toHaveBeenLastCalledWith(false);
+    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(true);
 
     act(() => setMobile(false));
     expect(strudelService.setAutocompletionEnabled).toHaveBeenLastCalledWith(true);
+    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(false);
   });
 
   it('wraps long lines on mobile but not on desktop', () => {
@@ -1159,18 +1521,6 @@ describe('CodePanel editor focus reporting', () => {
     expect(toggle?.getAttribute('aria-label')).toBe(t('expandViz'));
   });
 
-  it('updates line wrapping when the layout crosses the mobile breakpoint', () => {
-    const setMobile = installMatchMedia(false);
-    const { root } = renderCodePanel();
-    roots.push(root);
-
-    act(() => setMobile(true));
-    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(true);
-
-    act(() => setMobile(false));
-    expect(strudelService.setLineWrappingEnabled).toHaveBeenLastCalledWith(false);
-  });
-
   it.each([true, false])('stays silent while cloud sync is healthy (mobile: %s)', (mobile) => {
     installMatchMedia(mobile);
     const { container, root } = renderCodePanel({
@@ -1222,4 +1572,168 @@ describe('CodePanel editor focus reporting', () => {
     expect(overlayWithoutError?.childElementCount).toBe(1);
     expect(overlayWithoutError?.className).toBe(overlay?.className);
   });
+
+  it('keeps export buttons enabled and never auto-unmutes the player when exporting while muted', async () => {
+    installMatchMedia(false);
+    const onExport = vi.fn().mockResolvedValue(true);
+    const multiTrackCode = `setcps(0.5)
+stack(
+  /* @layer RH */
+  note("c4 d4").s("piano"),
+  /* @layer LH */
+  note("c3 g2").s("piano")
+)`;
+    const { container, root } = renderCodePanel({ code: multiTrackCode, onExport });
+    roots.push(root);
+
+    // Mute studio player.
+    const muteBtn = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('mute')}"]`)!;
+    act(() => muteBtn.click());
+    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
+    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
+
+    // Open compact download popover while player is muted.
+    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+    act(() => exportButton.click());
+
+    const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')!;
+    const stemsToggle = document.querySelector<HTMLButtonElement>('[data-testid="export-stems-toggle"]')!;
+    expect(mixBtn.disabled).toBe(false);
+    expect(stemsToggle.disabled).toBe(false);
+
+    // Mix export while muted succeeds and keeps muted monitor volume (0), never unmuting.
+    await act(async () => { mixBtn.click(); });
+    expect(onExport).toHaveBeenCalledOnce();
+    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
+    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
+  });
+
+  it.each([
+    { outcome: 'success' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'success' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+    { outcome: 'cancel' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'cancel' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+    { outcome: 'failure' as const, direction: '25% -> mute' as const, initialVol: 0.25, nextVol: 0, initialLpf: 20000, nextLpf: 1350 },
+    { outcome: 'failure' as const, direction: 'mute -> 25%' as const, initialVol: 0, nextVol: 0.25, initialLpf: 1350, nextLpf: 20000 },
+  ])(
+    'never overwrites mid-export monitor volume/LPF switches with stale closure state on $outcome ($direction)',
+    async ({ outcome, direction, initialVol, nextVol, initialLpf, nextLpf }) => {
+      installMatchMedia(false);
+
+      // Track live monitor gain and live LPF on the mocked service so any stale
+      // post-export setMasterVolume(oldVolume) writeback immediately fails assertions.
+      const serviceState = {
+        liveGain: 1,
+        liveLpfHz: 20000,
+      };
+      vi.mocked(strudelService.setMasterVolume).mockImplementation(async (val: number) => {
+        serviceState.liveGain = val;
+      });
+      vi.mocked(strudelService.setMasterLPF).mockImplementation(async (hz: number) => {
+        serviceState.liveLpfHz = hz;
+      });
+
+      let resolveExport!: (ok: boolean) => void;
+      let capturedSignal: AbortSignal | undefined;
+      const onExport = vi.fn((params: { signal?: AbortSignal }) => {
+        capturedSignal = params.signal;
+        return new Promise<boolean>((resolve) => {
+          resolveExport = resolve;
+          params.signal?.addEventListener('abort', () => resolve(false), { once: true });
+        });
+      });
+
+      const multiTrackCode = `setcps(0.5)
+stack(
+  /* @layer RH */
+  note("c4 d4").s("piano"),
+  /* @layer LH */
+  note("c3 g2").s("piano")
+)`;
+      const { container, root, rerender } = renderCodePanel({
+        code: multiTrackCode,
+        onExport,
+        exportState: { status: 'idle', progress: 0 },
+      });
+      roots.push(root);
+
+      const getVolumeBtn = () => container.querySelector<HTMLButtonElement>(
+        `button[aria-label="${t('mute')}"], button[aria-label="${t('unmute')}"]`,
+      )!;
+
+      // 1. Configure initial volume (25% or muted with 25% remembered as last nonzero) & initial LPF.
+      act(() => {
+        getVolumeBtn().dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      });
+      const slider = document.querySelector<HTMLInputElement>('[data-testid="code-panel-volume-slider"]')!;
+      act(() => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setValue?.call(slider, '25');
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      if (direction === 'mute -> 25%') {
+        act(() => getVolumeBtn().click());
+      }
+      await strudelService.setMasterLPF(initialLpf);
+      expect(serviceState.liveGain).toBe(initialVol);
+      expect(serviceState.liveLpfHz).toBe(initialLpf);
+
+      // 2. Open export popover and start mix download (export now in flight).
+      const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+      act(() => exportButton.click());
+      const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')!;
+      act(() => { mixBtn.click(); });
+      expect(onExport).toHaveBeenCalledOnce();
+      rerender({ code: multiTrackCode, onExport, exportState: { status: 'exporting', progress: 0.4 } });
+
+      // 3. Mid-export: toggle mute via studio player button (25% -> muted OR muted -> 25%) and switch LPF.
+      act(() => getVolumeBtn().click());
+      await strudelService.setMasterLPF(nextLpf);
+      expect(serviceState.liveGain).toBe(nextVol);
+      expect(serviceState.liveLpfHz).toBe(nextLpf);
+
+      const volumeCallsBeforeSettle = vi.mocked(strudelService.setMasterVolume).mock.calls.length;
+
+      // 4. Settle export via success, cancel, or failure.
+      if (outcome === 'success') {
+        await act(async () => {
+          resolveExport(true);
+          await Promise.resolve();
+        });
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'idle', progress: 0 } });
+      } else if (outcome === 'cancel') {
+        const cancelBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-cancel-btn"]');
+        expect(cancelBtn).toBeTruthy();
+        await act(async () => {
+          cancelBtn!.click();
+          await Promise.resolve();
+        });
+        expect(capturedSignal?.aborted).toBe(true);
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'idle', progress: 0 } });
+      } else {
+        await act(async () => {
+          resolveExport(false);
+          await Promise.resolve();
+        });
+        rerender({ code: multiTrackCode, onExport, exportState: { status: 'error', progress: 0, error: 'Export failed' } });
+      }
+
+      // 5a. Assert CodePanel UI reflects the LATEST mute/volume state.
+      const expectedMuted = nextVol === 0;
+      const settledBtn = getVolumeBtn();
+      expect(settledBtn.getAttribute('aria-label')).toBe(expectedMuted ? t('unmute') : t('mute'));
+      expect(settledBtn.getAttribute('aria-pressed')).toBe(expectedMuted ? 'true' : 'false');
+      act(() => {
+        settledBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      });
+      expect(document.querySelector('[data-testid="code-panel-volume-popover"]')?.textContent).toContain(
+        `${Math.round(nextVol * 100)}%`,
+      );
+
+      // 5b. Assert strudelService live gain & LPF remain at the LATEST values (zero stale writebacks!).
+      expect(vi.mocked(strudelService.setMasterVolume).mock.calls.length).toBe(volumeCallsBeforeSettle);
+      expect(serviceState.liveGain).toBe(nextVol);
+      expect(serviceState.liveLpfHz).toBe(nextLpf);
+    },
+  );
 });

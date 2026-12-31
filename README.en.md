@@ -71,7 +71,6 @@ Your ideas and your choices are what the work is made of
 - **Composition in stages** — The Agent never drops a finished track on you at once; it builds the layers up from simple to complex, the way writing music actually goes
 - **Visible thinking** — The reasoning stays on screen, so you can see at a glance how the Agent structures a section in code
 - **Arrangement suggestions** — Next-step suggestions offered automatically from the current context
-- **Multiple LLM providers** — DeepSeek, OpenAI, Claude and GLM, switchable in Settings
 
 **Session & History**
 
@@ -90,14 +89,11 @@ Your ideas and your choices are what the work is made of
 
 ## Local Quick Start
 
+> If you just want to try it out, visit [www.oddenova.com](https://www.oddenova.com) to start creating right away — no local setup or personal API key required.
+
 ### Requirements
 
-- Node.js >= 18
-- API key from any of the following AI providers (optional):
-  - [DeepSeek](https://platform.deepseek.com/)
-  - [OpenAI](https://platform.openai.com/)
-  - [Anthropic](https://console.anthropic.com/) (Claude)
-  - [GLM](https://open.bigmodel.cn/)
+- Node.js `^20.19.0` or `>=22.12.0`
 
 ### Installation & Running
 
@@ -108,7 +104,9 @@ npm install
 npm run dev
 ```
 
-Open your browser at `http://localhost:5173`. On first use, select a provider and enter your API key in the dialog to start creating.
+After startup, open the local URL printed in your terminal (defaults to `http://localhost:5173`) to write and play Strudel code directly.
+
+To enable AI conversation and generation locally, set `OFFICIAL_API_KEY` in `.env.local` at the project root and restart `npm run dev` (never commit your key).
 
 ### Available Scripts
 
@@ -162,7 +160,7 @@ The Agent manages the complete Strudel code directly via `setCode`. Each convers
 | Styling | Tailwind CSS v4 |
 | Code editor | CodeMirror 6 |
 | Audio engine | [Strudel](https://strudel.cc/) + superdough (WebAudio API) |
-| AI models | DeepSeek / Kimi / OpenAI / Claude / GLM, switch freely in UI |
+| AI models | Built-in official AI service |
 | Data persistence | IndexedDB (session storage) |
 | Testing | Vitest |
 | Deployment | Vercel (with Serverless Functions) |
@@ -195,7 +193,7 @@ The Agent manages the complete Strudel code directly via `setCode`. Each convers
 │               │  (WebAudio API) │                   │
 │               └─────────────────┘                   │
 │                                                     │
-│  ── LLM API (DeepSeek / Kimi / OpenAI / Claude) ── │
+│  ── Official AI API ────────────────────────────── │
 │  ── IndexedDB (session + undo history) ─────────── │
 └─────────────────────────────────────────────────────┘
 ```

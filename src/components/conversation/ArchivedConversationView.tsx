@@ -1,11 +1,16 @@
+import { RouterProcessView } from './RouterProgressView';
+import { groupRouterProcess } from './router-progress-display';
+import MessageImages from './MessageImages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { ChatMessage } from '../../hooks/useChat';
 import { useClippedEnds } from '../../hooks/useClippedEnds';
 import { useIsMobile } from '../../hooks/useIsMobile';
+import { useLanguage } from '../../hooks/useLanguage';
 import { t } from '../../lib/i18n';
+import { resolveAssistantNoticeContent, turnStatus } from '../../lib/turn-status';
 import { takeLabel } from '../../lib/favorite-conversations';
 import { ChevronRightIcon, PlayIcon, StopIcon } from '../icons';
-import { MarkdownText, UserMessageBubble } from './ConversationView';
+import { formatThinkDuration, MarkdownText, MessageHummingCards, UserMessageBubble } from './ConversationView';
 import { useScrollActivity } from '../../hooks/useScrollActivity';
 
 /** How long the bar stays up after the last scroll, in ms — the mobile code
@@ -13,6 +18,7 @@ import { useScrollActivity } from '../../hooks/useScrollActivity';
 
 interface ArchivedConversationViewProps {
   messages: readonly ChatMessage[];
+  ownerKey?: string;
   onSelectCode: (messageId: string) => void;
   onPlayCode: (messageId: string, code: string) => void;
   onStopCode: () => void;
@@ -167,6 +173,7 @@ export function ArchiveCodeChip({
 
 export default function ArchivedConversationView({
   messages,
+  ownerKey,
   onSelectCode,
   onPlayCode,
   onStopCode,
@@ -185,6 +192,7 @@ export default function ArchivedConversationView({
      and a collection that set its own type would be the second answer to a
      question the studio has already answered. Reasoning stays the step under
      the reply that it is there too. */
+  useLanguage();
   const isMobile = useIsMobile();
   const bodyText = isMobile ? 'text-base' : 'text-sm';
   const reasoningText = isMobile ? 'text-sm' : 'text-[12px]';
@@ -221,18 +229,20 @@ export default function ArchivedConversationView({
         if (entry.role !== 'progress') break;
         if (entry.progressKind === 'reasoning' || entry.progressKind === 'commit') break;
         if (entry.progressKind === 'tool_call') {
-          if (entry.toolName === 'setCode') ids.add(message.id);
+          if (entry.toolName === 'setCode' || entry.toolName === 'editCode' || entry.toolName === 'writeScore') ids.add(message.id);
           break;
         }
       }
     });
     return ids;
   }, [messages]);
+  const routerProcess = useMemo(() => groupRouterProcess(messages), [messages]);
   const visibleMessages = useMemo(
     () => messages.filter((message) => (
-      message.role !== 'progress' || arrangeReasoningIds.has(message.id)
+      routerProcess.groupOf.has(message.id) ? routerProcess.groups.has(message.id)
+        : message.role !== 'progress' || arrangeReasoningIds.has(message.id)
     )),
-    [messages, arrangeReasoningIds],
+    [messages, arrangeReasoningIds, routerProcess],
   );
 
   /* A favorite opens at its end. What was kept is the take the exchange
@@ -415,6 +425,11 @@ export default function ArchivedConversationView({
              belongs on the vertical is the bubble's own. */
           const isFirst = index === 0;
           const isLast = index === visibleMessages.length - 1;
+          const process = routerProcess.groups.get(message.id);
+          if (process) return <RouterProcessView key={message.id} id={message.id} process={process}
+            expanded={expandedReasoning.has(message.id)} onToggle={() => toggleReasoning(message.id)}
+            markSize={markSize} formatDuration={formatThinkDuration}
+            renderNarration={content => <MarkdownText content={content} />} />;
           if (message.role === 'progress') {
             const expanded = expandedReasoning.has(message.id);
             return (
@@ -480,7 +495,7 @@ export default function ArchivedConversationView({
                       size={markSize}
                       className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
                     />
-                    <span>{t('favoritesReasoningTitle')}</span>
+                    <span>{turnStatus('favoritesReasoningTitle')}</span>
                   </button>
                   {expanded && (
                     <div className={`mt-1.5 ${reasoningText} text-text-reasoning font-mono break-words leading-relaxed animate-fade-in`}>
@@ -507,8 +522,14 @@ export default function ArchivedConversationView({
                 data-favorites-turn={message.id}
                 className="flex justify-end items-end gap-1.5 animate-fade-in"
               >
-                <div className={`relative max-w-[85%] rounded-[6px] px-3 py-2 ${bodyText} bg-message-user text-text-primary`}>
-                  <UserMessageBubble content={message.content} />
+                <div className={`flex min-w-0 max-w-[85%] flex-col items-end gap-2 ${bodyText} text-text-primary`}>
+                  {Boolean(message.images?.length) && <div className="max-w-full [&>div]:justify-end [&>div]:py-0"><MessageImages images={message.images} /></div>}
+                  <MessageHummingCards humming={message.humming} ownerKey={ownerKey} />
+                  {message.content.trim() && (
+                    <div className="max-w-full rounded-[6px] bg-message-user px-3 py-2">
+                      <UserMessageBubble content={message.content} />
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -528,7 +549,7 @@ export default function ArchivedConversationView({
               <div className={`relative w-full rounded-xl px-2 ${bodyText} bg-transparent text-text-primary ${
                 followsReasoning || isFirst ? 'pt-0' : 'pt-2'
               } ${isLast ? 'pb-0' : 'pb-2'}`}>
-                <MarkdownText content={message.content} />
+                <MarkdownText content={resolveAssistantNoticeContent(message)} />
                 {message.code && (
                   /* The widget that points at a take used to be cut from the
                      window that shows it — the Featured detail's glass fill

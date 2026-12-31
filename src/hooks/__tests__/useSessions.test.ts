@@ -5,6 +5,7 @@ import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
+import { setLanguagePreference } from '../../lib/language-preferences';
 import { t } from '../../lib/i18n';
 import type { OddeNovaImportPayload } from '../../lib/oddenova-import';
 import type { OddeNovaBridgeSnapshot } from '../../lib/oddenova-bridge';
@@ -18,6 +19,7 @@ import {
   applyRefreshEmptySessionForReuse,
   applyTruncate,
   applyTruncateAndEdit,
+  recoverInterruptedAgentTurn,
   useSessions,
 } from '../useSessions';
 import type { Session } from '../useSessions';
@@ -65,6 +67,10 @@ vi.mock('../../lib/session-storage', () => ({
 }));
 
 vi.mock('../../lib/session-sync-storage', () => syncStorageMocks);
+
+vi.mock('../../lib/humming-storage', () => ({
+  deleteHummingDataForSession: vi.fn(async () => undefined),
+}));
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -125,8 +131,157 @@ async function renderUseSessions(options?: Parameters<typeof useSessions>[0]): P
   };
 }
 
+describe('routed turn recovery', () => {
+  it('restores an interrupted reply once and preserves existing completed replies', () => {
+    const session = makeSession({
+      pendingAgentMessageId: 'user-1',
+      messages: [
+        { id: 'user-1', role: 'user', content: '改一下鼓', timestamp: 10 },
+        { id: 'tool-1', role: 'progress', content: 'working', timestamp: 11 },
+      ],
+    });
+    const recovered = recoverInterruptedAgentTurn(session);
+    expect(recovered.messages.at(-1)).toMatchObject({ role: 'assistant', content: t('agentTurnRecovered') });
+    expect(recoverInterruptedAgentTurn(recovered)).toBe(recovered);
+    const completed = { ...session, messages: [...session.messages, {
+      id: 'reply-1', role: 'assistant' as const, content: 'Done', timestamp: 12,
+    }] };
+    expect(recoverInterruptedAgentTurn(completed).messages).toEqual(completed.messages);
+  });
+});
+
 describe('useSessions', () => {
   const roots: Root[] = [];
+
+  it('localizes only the empty placeholder and keeps a first turn eligible for a title after switching', async () => {
+    setLanguagePreference('zh');
+    const options = { inMemory: true };
+    const { root, getHook, rerender } = await renderUseSessions(options);
+    roots.push(root);
+    try {
+      const original = getHook().currentSession!;
+      expect(original.title).toBe(t('newSessionTitle', 'zh'));
+      setLanguagePreference('en');
+      await rerender(options);
+      expect(getHook().currentDisplayTitle).toBe(t('newSessionTitle', 'en'));
+      expect(getHook().currentSession).toBe(original);
+      act(() => { getHook().addUserMessage('First piece'); });
+      expect(getHook().currentDisplayTitle).toBe('First piece');
+      setLanguagePreference('zh');
+      await rerender(options);
+      expect(getHook().currentDisplayTitle).toBe('First piece');
+    } finally {
+      setLanguagePreference('system');
+    }
+  });
+
+  it.each(['unchanged', 'renamed', 'renamed-back', 'edited', 'retried'])('only applies a delayed title to the original unrenamed first attempt (%s)', async scenario => {
+    const { root, getHook } = await renderUseSessions({ inMemory: true });
+    roots.push(root);
+    const id = getHook().currentId!;
+    const input = 'try some music';
+    let messageId!: string;
+    act(() => { messageId = getHook().addUserMessage(input).id; });
+    const initialTurnId = getHook().currentSession!.firstTurnId!;
+    if (scenario === 'retried') {
+      act(() => getHook().truncateAndEdit(messageId, input));
+      expect(getHook().currentSession?.firstTurnId).not.toBe(initialTurnId);
+    }
+    if (scenario.startsWith('renamed')) act(() => { void getHook().renameSession(id, 'My title'); });
+    if (scenario === 'renamed-back') act(() => { void getHook().renameSession(id, input); });
+    if (scenario === 'edited') act(() => getHook().truncateAndEdit(messageId, 'Different'));
+    act(() => { getHook().addUserMessage('后来改用中文'); });
+    act(() => { void getHook().renameSessionForFirstMessage(id, messageId, input, input, 'Open Jam', initialTurnId); });
+    expect(getHook().currentSession?.title).toBe(scenario === 'unchanged' ? 'Open Jam' : scenario === 'renamed' ? 'My title' : input);
+  });
+
+  it('recovers interrupted turns in uiLanguage and clears live progress on delete, account switch and empty updates', async () => {
+    const session = makeSession({ pendingAgentMessageId: 'u',
+      messages: [{ id: 'u', role: 'user', content: 'hello', timestamp: 1 }] });
+    expect(recoverInterruptedAgentTurn(session).messages.at(-1)?.content).toBe(t('agentTurnRecovered'));
+    expect(applyTruncateAndEdit(session, 'u', 'hello').firstTurnId).toBeTruthy();
+
+    const { root, getHook, rerender } = await renderUseSessions({ inMemory: true, ownerKey: 'user:a' });
+    roots.push(root);
+    const id = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't1', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't1', stage: 'routing' });
+    // Clearing then receiving a stale updater returning {} must never resurrect an empty object.
+    act(() => getHook().updateLiveRouterProgress(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    act(() => getHook().updateLiveRouterProgress(id, current => current));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Deleting the session clears its live progress.
+    act(() => getHook().updateLiveRouterProgress(id, () => ({ turnId: 't2', stage: 'search' })));
+    act(() => getHook().deleteSession(id));
+    expect(getHook().liveRouterProgress).toBeUndefined();
+    // Switching account owner clears live progress across accounts.
+    const nextId = getHook().currentId!;
+    act(() => getHook().updateLiveRouterProgress(nextId, () => ({ turnId: 't3', stage: 'routing' })));
+    expect(getHook().liveRouterProgress).toEqual({ turnId: 't3', stage: 'routing' });
+    await rerender({ inMemory: true, ownerKey: 'user:b' });
+    expect(getHook().liveRouterProgress).toBeUndefined();
+  });
+
+  it('keeps diagnostic conversations in memory and skips the saved session list', async () => {
+    const { root, getHook } = await renderUseSessions({ ownerKey: 'agent-workflow:test', inMemory: true });
+    roots.push(root);
+    const sessionId = getHook().currentId;
+    const reads = storageMocks.getAllSessions.mock.calls.length;
+    const writes = storageMocks.putSession.mock.calls.length;
+    expect(getHook().currentSession?.messages.every(message => message.isGreeting)).toBe(true);
+    await act(async () => { getHook().addUserMessage('diagnostic input'); });
+    expect(getHook().currentSession?.messages.at(-1)?.content).toBe('diagnostic input');
+    expect(getHook().currentId).toBe(sessionId);
+    expect(storageMocks.getAllSessions).toHaveBeenCalledTimes(reads);
+    expect(storageMocks.putSession).toHaveBeenCalledTimes(writes);
+  });
+
+  it('commits one revision, receipt and code together and ignores duplicate or stale writes', async () => {
+    const session = makeSession({
+      code: 's("bd")',
+      messages: [{ id: 'user-1', role: 'user', content: 'Quieter drums', timestamp: 1 }],
+    });
+    storageMocks.getAllSessions.mockResolvedValue([session]);
+    storageMocks.getCurrentSessionId.mockResolvedValue(session.id);
+    const { root, getHook } = await renderUseSessions();
+    roots.push(root);
+    const commit = {
+      ref: { sessionId: session.id, messageId: 'user-1', turnId: 'turn-1' },
+      expectedCode: session.code,
+      beforeCode: session.code,
+      code: 's("bd").gain(0.5)',
+      summary: 'Lowered the kick',
+      inputMode: 'normal' as const,
+      suggestions: ['Add bass'],
+    };
+    await act(async () => { getHook().markAgentTurnPending(commit.ref); });
+    let pending!: Promise<string | null>;
+    await act(async () => { pending = getHook().commitAgentRevision(commit, () => true); });
+    await expect(pending).resolves.toBe('rev-turn-1');
+    expect(getHook().currentSession).toMatchObject({
+      code: commit.code,
+      pendingAgentMessageId: undefined,
+      revisions: [{ id: 'rev-turn-1', playbackStatus: 'not_attempted' }],
+      suggestions: { forCode: commit.code, items: commit.suggestions },
+    });
+    const persisted = storageMocks.putSession.mock.calls.at(-1)?.[0];
+    expect(persisted?.messages.at(-1)).toMatchObject({ role: 'assistant', revisionId: 'rev-turn-1' });
+    expect(persisted?.code).toBe(commit.code);
+
+    let stale!: Promise<string | null>;
+    await act(async () => {
+      pending = getHook().commitAgentRevision(commit, () => true);
+      stale = getHook().commitAgentRevision({ ...commit, ref: { ...commit.ref, turnId: 'turn-2' } }, () => true);
+      getHook().updateAgentReceipt(session.id, 'rev-turn-1', 'failed', 'Saved, playback failed', { playbackFailedNotice: true });
+    });
+    await expect(pending).resolves.toBeNull();
+    await expect(stale).resolves.toBeNull();
+    expect(getHook().currentSession?.revisions).toEqual([expect.objectContaining({ id: 'rev-turn-1', playbackStatus: 'failed' })]);
+    expect(getHook().currentSession?.messages).toHaveLength(2);
+    expect(getHook().currentSession?.messages.at(-1)?.content).toBe('Saved, playback failed');
+    expect(getHook().currentSession?.messages.at(-1)?.playbackFailedNotice).toBe(true);
+  });
 
   beforeEach(() => {
     storageMocks.openDB.mockResolvedValue(undefined);
@@ -278,7 +433,7 @@ describe('useSessions', () => {
 
     expect(getHook().sessions.filter((session) => session.id === imported.id)).toHaveLength(1);
     expect(getHook().sessions.find((session) => session.id === imported.id)).toEqual(imported);
-    expect(storageMocks.putSession).toHaveBeenLastCalledWith(imported, 'user:u-1');
+    expect(storageMocks.putSession).toHaveBeenLastCalledWith(imported, 'user:u-1', expect.any(Object));
     expect(cloud.saveSession).toHaveBeenLastCalledWith(imported, 'u-1');
   });
 
@@ -308,6 +463,29 @@ describe('useSessions', () => {
     expect(getHook().currentSession?.title).toBe('全新内容');
   });
 
+  it('persists the edit at send time once, even when the turn writes no code', async () => {
+    const { root, getHook } = await renderUseSessions();
+    roots.push(root);
+    const edited = '';
+
+    await act(async () => {
+      getHook().addAssistantMessage('鼓点', 's("bd")');
+      getHook().addUserMessage('解释一下', { codeAtSend: edited });
+      getHook().addAssistantMessage('解释');
+      getHook().addUserMessage('再解释一下', { codeAtSend: edited });
+    });
+
+    const session = getHook().currentSession!;
+    const userMessages = session.messages.filter(message => message.role === 'user');
+    expect(userMessages[0].manualEditCode).toBe(edited);
+    expect(userMessages[1].manualEditCode).toBeUndefined();
+    expect(storageMocks.putSession).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.arrayContaining([userMessages[0]]) }),
+      expect.any(String),
+      expect.any(Object),
+    );
+  });
+
   it('loads and writes sessions under the requested owner key', async () => {
     storageMocks.getAllSessions.mockResolvedValueOnce([
       makeSession({ id: 'account-session', title: 'Account', messages: [{ id: 'm', role: 'user', content: 'hi', timestamp: 1 }] }),
@@ -324,7 +502,7 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).toHaveBeenLastCalledWith(expect.objectContaining({
       id: 'account-session',
       title: 'Cloud Title',
-    }), 'user:u-1');
+    }), 'user:u-1', expect.any(Object));
   });
 
   it('does not expose guest sessions while an account owner is loading', async () => {
@@ -348,6 +526,26 @@ describe('useSessions', () => {
     await act(async () => {
       resolveAccountSessions([]);
     });
+  });
+
+  it('is not ready for a new owner until that owner\'s sessions have loaded', async () => {
+    let resolveAccountSessions!: (sessions: Session[]) => void;
+    storageMocks.getAllSessions
+      .mockResolvedValueOnce([makeSession({ id: 'guest-session' })])
+      .mockImplementationOnce(() => new Promise<Session[]>((resolve) => {
+        resolveAccountSessions = resolve;
+      }));
+    const { root, getHook, rerender } = await renderUseSessions({ ownerKey: 'guest' });
+    roots.push(root);
+    expect(getHook().isReadyForOwner).toBe(true);
+
+    await rerender({ ownerKey: 'user:u-1' });
+    expect(getHook().isReadyForOwner).toBe(false);
+
+    await act(async () => {
+      resolveAccountSessions([]);
+    });
+    expect(getHook().isReadyForOwner).toBe(true);
   });
 
   it('does not copy the previous owner\'s session into the new owner while it loads', async () => {
@@ -444,6 +642,7 @@ describe('useSessions', () => {
         ]),
       }),
       'user:u-1',
+      expect.any(Object),
     );
   });
 
@@ -477,7 +676,7 @@ describe('useSessions', () => {
 
     expect(getHook().currentId).toBe(detail.id);
     expect(getHook().currentSession).toEqual(detail);
-    expect(storageMocks.putSession).toHaveBeenCalledWith(detail, 'user:u-1');
+    expect(storageMocks.putSession).toHaveBeenCalledWith(detail, 'user:u-1', expect.any(Object));
     expect(storageMocks.putCurrentSessionId).toHaveBeenCalledWith(detail.id, 'user:u-1');
     expect(cloud.saveSession).not.toHaveBeenCalled();
     await expect(getHook().flushCloudSaves(detail.id)).resolves.toBeUndefined();
@@ -521,6 +720,26 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).not.toHaveBeenCalledWith(behind, 'user:u-1');
     // The write that was on its way up is still on its way up.
     expect(getHook().currentSyncStatus).not.toBe('synced');
+  });
+
+  it('discards an in-flight detail even if the same owner signs back in before the write finishes', async () => {
+    const options = { ownerKey: 'user:u-1' };
+    const { root, getHook, rerender } = await renderUseSessions(options);
+    roots.push(root);
+    let release!: () => void;
+    storageMocks.putSession.mockImplementationOnce(() => new Promise<undefined>(resolve => {
+      release = () => resolve(undefined);
+    }));
+    const incoming = makeSession({ id: 'late-detail', updatedAt: 42 });
+    const pending = getHook().acceptCloudDetail(incoming);
+    await rerender({ ownerKey: 'user:u-2' });
+    await rerender(options);
+    await act(async () => {
+      release();
+      expect(await pending).toBeUndefined();
+    });
+    expect(getHook().sessions.some(item => item.id === incoming.id)).toBe(false);
+    expect(getHook().currentId).not.toBe(incoming.id);
   });
 
   it('can cache a mobile cloud read without changing the active session', async () => {
@@ -881,7 +1100,7 @@ describe('useSessions', () => {
     const sessionId = getHook().currentId!;
 
     act(() => {
-      getHook().addUserMessage('来个简单的鼓点', sessionId);
+      getHook().addUserMessage('来个简单的鼓点', { sessionId });
     });
     act(() => {
       getHook().appendToLastReasoning('先构思四四拍鼓点。', sessionId);
@@ -2356,6 +2575,7 @@ describe('useSessions', () => {
     expect(storageMocks.putSession).toHaveBeenLastCalledWith(
       expect.objectContaining({ revisions: [referencedRevision] }),
       'guest',
+      expect.any(Object),
     );
   });
 
@@ -2788,6 +3008,28 @@ describe('applyTruncate', () => {
     const result = applyTruncate(s, 'msg-2');
 
     expect(result.revisions?.map((revision) => revision.id)).toEqual(['rev-1']);
+  });
+
+  it('回退发送时把绑定到该回合的手动编辑恢复为草稿', () => {
+    const base = 's("bd")';
+    const edited = 's("bd sd")';
+    const s = makeSession({
+      code: edited,
+      messages: [
+        { id: 'take', role: 'assistant', content: '鼓点', code: base, timestamp: 0 },
+        { id: 'edit', role: 'assistant', content: '手动编辑', code: edited, manualEdit: true, revisionId: 'edit-rev', timestamp: 1 },
+        { id: 'send', role: 'user', content: '解释一下', timestamp: 2 },
+      ],
+      revisions: [
+        { id: 'edit-rev', beforeCode: base, afterCode: edited, playbackStatus: 'not_attempted', createdAt: 1 },
+      ],
+    });
+
+    const rolledBack = applyTruncate(s, 'send');
+    expect(rolledBack.messages.map((message) => message.id)).toEqual(['take']);
+    expect(rolledBack.revisions).toHaveLength(0);
+    expect(rolledBack.code).toBe(edited);
+    expect(applyTruncateAndEdit(s, 'send', '继续').revisions).toEqual(s.revisions);
   });
 
   it('截断会话时恢复最后一条保留回复对应的输入模式', () => {

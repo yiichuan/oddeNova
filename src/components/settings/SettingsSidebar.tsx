@@ -1,7 +1,7 @@
-import { Cpu, Palette, type LucideIcon } from 'lucide-react';
+import { Palette, type LucideIcon } from 'lucide-react';
 import { t } from '../../lib/i18n';
 
-export type SettingsSection = 'model' | 'appearance';
+export type SettingsSection = 'appearance';
 
 interface SettingsSidebarProps {
   /** Short line under each entry showing what it is currently set to. */
@@ -11,7 +11,6 @@ interface SettingsSidebarProps {
 }
 
 const SECTIONS: { id: SettingsSection; labelKey: string; icon: LucideIcon }[] = [
-  { id: 'model', labelKey: 'settingsModel', icon: Cpu },
   { id: 'appearance', labelKey: 'settingsAppearance', icon: Palette },
 ];
 

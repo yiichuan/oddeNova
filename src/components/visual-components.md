@@ -17,9 +17,9 @@ components/
 │   ├── Sidebar             左栏外壳（标题行 + 对话流 + 输入区）
 │   ├── EditableSessionTitle / HistoryPanel
 │   ├── ConversationView    对话流
-│   │   └── CodeDiffView / ThinkingLottie
+│   │   └── CodeDiffView / AgentStageIndicator
 │   └── ChatInput           输入区
-│       └── ThinkingLevelControl / ContextWindowIndicator* / VoiceButton*
+│       └── Web search / ContextWindowIndicator* / RecordingDots
 ├── studio/         右栏：工作室（代码 + 动画）
 │   ├── TopActionBar        顶部操作栏（+ mobileTopActions）
 │   ├── CodePanel           代码编辑器
@@ -39,10 +39,10 @@ components/
 │   └── featured-cover      封面（有图用图，无图用 id 生成的配色）
 ├── favorites/      收藏页（一级菜单进入后占满整个内容区，无左栏）
 │   └── FavoritesPage       壳：标题 + 右上收藏列表 + 左对话 / 右每版代码一栏
+├── audition/       试听页（一级菜单进入后占满整个内容区，无左栏）
+│   └── AuditionPage        壳：标题（试听 · 分类 数量）/ 右上搜索 / 左缘分类 / 采样键 / 右下刚刚试听（仅桌面端，手机端不提供）
 ├── settings/       设置页（一级菜单进入后替换左栏与右栏）
-│   ├── SettingsSidebar     左栏：设置分区（模型 / 外观）
-│   ├── ModelSettingsPanel  右栏：模型
-│   │   └── ProviderTabs    顶部服务商标签栏
+│   ├── SettingsSidebar     左栏：设置分区（外观）
 │   └── AppearanceSettingsPanel  右栏：外观
 │       └── settings-previews    主题 / 动画预览线框图
 ├── overlays/       浮层：模态与全局提示
@@ -53,8 +53,7 @@ components/
 ```
 
 每个目录内的 `__tests__/` 只测本目录的组件。带 `*` 的组件当前没有被挂载到界面上
-（`ContextWindowIndicator` 在 `ChatInput` 中被注释保留，`VoiceButton`、`PersonaModal`
-只剩自身测试引用）。
+（`ContextWindowIndicator` 在 `ChatInput` 中被注释保留，`PersonaModal` 只剩自身测试引用）。
 
 ---
 
@@ -92,7 +91,7 @@ components/
 - 实时滚动 reasoning 窗口（progress `reasoning` · 其它环节）：思考指示器下方，仅思考进行时显示，结束即消失
 - 实时状态标签（progress `tool_call` / `commit`，如"编排段落…""准备播放…"）：思考指示器内，随工具执行短暂显示，不留存
 - 警告提示（progress `warn`）：信息流中
-- 思考动画（`ThinkingLottie`，flash01 Lottie）+ 状态文字：AI 回复上方的思考指示器，思考进行时显示
+- 思考动画（`AgentStageIndicator`，lucide 图标 + CSS 动画：思考中 wand-sparkles、理解/构思 ghost（低眼左右看 / 抬眼左右看）、分析 microscope、检查 bot-check）+ 状态文字（`SoftBlurText`，soft-blur-in：逐字模糊上浮出现，切换时旧字上浮模糊淡出、新字重叠 300ms 进入）：AI 回复上方的思考指示器，思考进行时显示
 
 ### 右栏 · main
 
@@ -193,6 +192,36 @@ components/
 收藏数据目前是 `src/lib/favorite-conversations.ts` 里的 mock：工作室还没有「收藏」
 这个动作，接上真实会话时只改这一个模块。
 
+### 试听页（一级菜单 · 试听）
+
+仅桌面端提供，手机端导航抽屉里没有入口。一级菜单「精选」下方的耳机图标进入。左栏与拖拽分隔条让位，`PrimaryNav` 与收藏页一样
+收成上下两段（顶段图标翻成耳机）。页面铺满整窗、底色单色 `#F7F7FA`，不是圆角面板。
+工作室保持挂载，试听借用它的音频引擎，但不经过 pattern / 调度器，也不占用播放权
+（`strudelService.previewSound`）。
+
+- 页面标题：左上，紧挨导航顶段（与收藏页标题同位），格式「试听 · 鼓组 128」——页面名 · 当前一级分类 + 该分类音色数（灰色小字）；
+  搜索时为「试听 · 搜索结果 N」；标题下不再有说明文本
+- 搜索框：右上，下划线样式，占位「搜索采样名称」；跨全部分类按名称 / 中英文注释 / 分组名过滤
+- 分类菜单（七类，竖排文字）：页面左缘、导航上下两段之间，即收藏页对话横线索引的位置；搜索时不高亮任何一类
+- 采样键：主体，二级分组每 6 个一行横排，组内音色竖排；每行高度取最长那一列，作为一页，
+  向下滚动吸附到下一页（下一行 6 个分组）；平时每个键只显示采样名（等宽）+ 版本角标「×N」，无描边；中文注释只在悬停时出现，此时键可超出列宽
+  - 条目文字与二级分类标题左对齐，无描边无底色
+  - 鼠标悬停：主题色直角矩形（比文字略宽）+ 浮起阴影，文字转白；多版本采样（×N）同时在右侧
+    （贴右边缘时改左侧）弹出版本菜单，同为主题色白字，与键顶对齐（贴底时改底对齐）并连成一体，
+    列出全部版本 `名称:0` … `名称:N-1`，无滚动条（每列最多 12 个，超出向旁边续列），无内边距；移开即收起
+  - 「×N」只在未悬停时显示；悬停时换成当前在听的版本号（主题色底上的白字）
+  - 点击条目按顺序播放（首次第 0 版，之后依次下一版，播到最后回到第 0 版；上一次播放失败则重试同一版），
+    点击版本菜单条目播对应版本
+  - 听音过程：一道斜向光泽从左往右扫过条目（悬停时白色，平时主题色淡光）；从点击起
+    以固定频率（1.4 秒一遍）连续扫动，下载与发声不区分；发声约 1.2 秒后（或播放失败时）光停在原处、
+    向两侧扩散并在 0.6 秒内淡出，不突然消失
+  - 播放失败：一次点击只尝试 1 次；失败即光泽扩散淡出，条目背景变为 error 红、文字转白；再点一次重试同一版
+  - 引擎没有注册的名字置灰不可点
+- 「刚刚试听」：页面右下角，显示对应代码（如 `s("bd:2")`）和复制按钮
+
+分类与分组定义在 `src/lib/sample-catalog.ts`，名字全部取自 `sample-allowlist.ts`
+（单测保证每个可用采样都出现且只出现一次）；没手工归类的落进「音效与人声 · 更多采样」。
+
 ---
 
 ## 移动态（Mobile）
@@ -259,4 +288,4 @@ components/
 - API 密钥弹窗（`ApiKeyModal`）：屏幕居中（模态）
 - 分享加载中 / 加载失败提示：全屏遮罩 · 居中
 - WAV 导出进度 / 弹窗（`TopActionBar` 内）：屏幕居中（模态）
-- 语音输入按钮（`VoiceButton`，按住说话）：随输入区（当前浏览器支持时）
+- 录音菜单（`ChatInput`）：语音和哼唱共用录音控件与 `RecordingDots` 音量图。语音由 DeepSeek ASR 转写，结果填入输入框。

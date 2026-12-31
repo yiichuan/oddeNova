@@ -3,6 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setLanguagePreference } from '../../../lib/language-preferences';
 import { t } from '../../../lib/i18n';
 import { GITHUB_URL, LEARN_URL } from '../../../lib/external-links';
 import MobileNavDrawer, { type MobileNavDrawerHistory } from '../MobileNavDrawer';
@@ -15,6 +16,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) act(() => root.unmount());
   document.body.innerHTML = '';
+  setLanguagePreference('system');
 });
 
 const session = (id: string, title: string, updatedAt: number) => ({
@@ -29,6 +31,7 @@ const session = (id: string, title: string, updatedAt: number) => ({
 function renderDrawer(
   sessions = [session('a', 'Acid bassline', 2), session('b', 'Ambient pads', 1)],
   extraHistory: Partial<MobileNavDrawerHistory> = {},
+  accountInitials: string | null = null,
 ) {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -36,6 +39,8 @@ function renderDrawer(
   roots.push(root);
   const onSwitch = vi.fn();
   const onFavorite = vi.fn();
+  const onClose = vi.fn();
+  const onOpenAccount = vi.fn();
   const draw = (overrides: Partial<MobileNavDrawerHistory> = {}) => {
     const history = {
       sessions,
@@ -51,17 +56,18 @@ function renderDrawer(
       root.render(
         <MobileNavDrawer
           open
-          onClose={vi.fn()}
-          accountLabel="ada@example.com"
+          onClose={onClose}
+          accountLabel={accountInitials ? 'ada@example.com' : t('navAccount')}
+          accountInitials={accountInitials}
           onNewSession={vi.fn()}
-          onOpenAccount={vi.fn()}
+          onOpenAccount={onOpenAccount}
           history={history}
         />,
       );
     });
   };
   draw();
-  return { container, onSwitch, onFavorite, rerender: draw };
+  return { container, onSwitch, onFavorite, onClose, onOpenAccount, rerender: draw };
 }
 
 const searchKey = (container: HTMLElement) =>
@@ -93,6 +99,66 @@ function type(input: HTMLInputElement, value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+it.each([null, 'AL', '陈'])('keeps just the avatar on the left and language on the right (%s)', initials => {
+  const { container, onClose, onOpenAccount } = renderDrawer(undefined, {}, initials);
+  const label = initials ? 'ada@example.com' : t('navAccount');
+  const account = container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+  const language = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('switchLanguage')}"]`)!;
+  const footer = account.parentElement!;
+  expect(footer.firstElementChild).toBe(account);
+  expect(footer.lastElementChild).toBe(language);
+  expect(footer.querySelectorAll('button')).toHaveLength(2);
+  expect(footer.querySelector('.lucide-sun, .lucide-moon')).toBeNull();
+  expect(footer.classList.contains('justify-between')).toBe(true);
+  for (const button of [account, language]) {
+    for (const token of ['w-11', 'min-h-11', 'p-0.5', 'bg-clip-content', 'rounded-full']) {
+      expect(button.classList.contains(token)).toBe(true);
+    }
+  }
+  if (initials) expect(account.textContent).toBe(initials);
+  else expect(account.querySelector('svg')).not.toBeNull();
+  act(() => account.click());
+  expect(onOpenAccount).toHaveBeenCalledOnce();
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
+it('switches language without changing the saved desktop theme, history or drawer', () => {
+  setLanguagePreference('zh');
+  const { container, onSwitch, onClose, onOpenAccount } = renderDrawer();
+  const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="切换至 English"]')!;
+  const savedTheme = localStorage.getItem('vibe_theme');
+  const search = searchKey(container);
+  const original = titles(container);
+  const icon = toggle.querySelector('svg')!;
+  expect(icon.getAttribute('aria-hidden')).toBe('true');
+  expect(icon.getAttribute('fill')).toBe('currentColor');
+  expect(icon.getAttribute('width')).toBe('21');
+  expect(icon.getAttribute('height')).toBe('21');
+  expect(toggle.textContent).toBe('');
+  expect(toggle.tabIndex).toBe(0);
+  expect(toggle.getAttribute('aria-label')).toBe('切换至 English');
+  expect(toggle.title).toBe('切换至 English');
+  act(() => toggle.click());
+  expect(document.activeElement).toBe(toggle);
+  expect(document.documentElement.lang).toBe('en');
+  expect(toggle.title).toBe('Switch to 简体中文');
+  expect(toggle.getAttribute('aria-label')).toBe(toggle.title);
+  expect(toggle.querySelector('svg')).toBe(icon);
+  expect(searchKey(container)).toBe(search);
+  expect(search?.getAttribute('aria-label')).toBe(t('navSearch'));
+  expect(titles(container)).toEqual(original);
+  expect(onSwitch).not.toHaveBeenCalled();
+  expect(container.querySelector(`button[aria-label="${t('navSettings')}"]`)).toBeNull();
+  act(() => toggle.click());
+  expect(document.activeElement).toBe(toggle);
+  expect(document.documentElement.lang).toBe('zh-CN');
+  expect(localStorage.getItem('vibe_lang')).toBe('zh');
+  expect(localStorage.getItem('vibe_theme')).toBe(savedTheme);
+  expect(titles(container)).toEqual(original);
+  expect(onClose).not.toHaveBeenCalled();
+  expect(onOpenAccount).not.toHaveBeenCalled();
+});
 
 describe('MobileNavDrawer search', () => {
   it('removes the mouse-only row controls from the mobile hit targets', () => {
@@ -387,6 +453,7 @@ describe('MobileNavDrawer More section links', () => {
     expect(policy?.target).toBe('_blank');
     expect(policy?.getAttribute('rel')).toBe('noopener noreferrer');
     expect(policy?.textContent).toContain(t('privacyPolicy'));
+    expect(policy?.querySelector('.lucide-info')).not.toBeNull();
   });
 
   it('keeps GitHub and Learn rows alongside the policy row', () => {

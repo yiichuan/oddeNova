@@ -58,9 +58,6 @@ async function press(label: string, times = 1) {
 function shareTrigger() {
   return document.querySelector<HTMLButtonElement>('[aria-label="System share"]')!;
 }
-async function pressSystemShare() {
-  await act(async () => shareTrigger().click());
-}
 function key(element: HTMLElement, value: string, shiftKey = false) {
   act(() => element.dispatchEvent(new KeyboardEvent('keydown', { key: value, shiftKey, bubbles: true, cancelable: true })));
 }
@@ -94,6 +91,18 @@ afterEach(() => {
 });
 
 describe('ShareDialog', () => {
+  const withImages: UploadShareInput = {
+    ...snapshot,
+    messages: [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1, images: [{ id: 'i1', path: 'u/i1.jpg', name: 'a.jpg', mimeType: 'image/jpeg', size: 1, width: 1, height: 1 }] }],
+  };
+
+  it('uploads directly when sharing images without showing a confirmation dialog', async () => {
+    await mount(false, withImages);
+    expect(document.body.textContent).not.toContain('images you added become public');
+    expect(document.body.textContent).not.toContain('Continue');
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the full title editable in a single-line field and resets its scroll after editing', async () => {
     await mount();
     const title = '特别长的中文作品标题'.repeat(8);
@@ -105,8 +114,10 @@ describe('ShareDialog', () => {
     expect(editor.value).toBe(title);
     expect(rendered).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.objectContaining({ title }));
   });
-  it('edits the receipt title without uploading again or changing the source snapshot', async () => {
+  it('uploads the image-free snapshot on mount and edits its receipt title without re-uploading', async () => {
     await mount();
+    expect(upload).toHaveBeenCalledTimes(1);
+
     const editor = await editTitle('Night mix');
     expect(rendered).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.objectContaining({ title: 'Night mix' }));
     expect(editor.value).toBe('Night mix');
@@ -148,7 +159,6 @@ describe('ShareDialog', () => {
   });
   it('uses the production share URL after a failed upload is retried from a preview', async () => {
     expect(window.location.origin).toBe('https://oddenova-event-preview.vercel.app');
-    Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn() });
     upload.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce('retry456');
     await mount();
     expect(rendered).not.toHaveBeenCalled();
@@ -157,13 +167,11 @@ describe('ShareDialog', () => {
     expect(upload).toHaveBeenNthCalledWith(2, snapshot);
     expect(rendered).toHaveBeenCalledWith(
       'https://oddenova.com/s/retry456',
-      'SCAN QR TO VIEW THE PROCESS',
+      'SCAN QR TO LISTEN',
       expect.objectContaining({ code: snapshot.code }),
     );
     await press('Copy link');
     expect(copy).toHaveBeenCalledWith('https://oddenova.com/s/retry456', '[oddeNova] Test', true);
-    await pressSystemShare();
-    expect(native).toHaveBeenCalledWith('https://oddenova.com/s/retry456', '[oddeNova] Test');
   });
   it('updates the printer name with connection states and reconnection', async () => {
     await mount();
@@ -256,7 +264,7 @@ describe('ShareDialog', () => {
     expect(upload).toHaveBeenCalledTimes(1);
     expect(rendered).toHaveBeenCalledWith(
       'https://oddenova.com/s/qr123',
-      'SCAN QR TO VIEW THE PROCESS',
+      'SCAN QR TO LISTEN',
       // The session's turns carry the agent's per-layer notes for the card.
       { code: 's("bd")', createdAt: expect.any(Number), locale: 'en', messages: snapshot.messages, number: 1, title: 'Test' },
     );
@@ -279,55 +287,15 @@ describe('ShareDialog', () => {
     expect(native).not.toHaveBeenCalled();
     expect(completed).toHaveBeenCalledWith({ share_method: 'clipboard' });
   });
-  it('handles native sharing and cancellation through the same share action', async () => {
+  it('offers no system share key beside close, even where the browser has one', async () => {
     Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn() });
-    native.mockResolvedValueOnce('cancelled').mockResolvedValueOnce('shared');
-    await mount();
-    await pressSystemShare();
-    expect(completed).not.toHaveBeenCalled();
-    expect(document.body.textContent).not.toContain('Share failed');
-    await pressSystemShare();
-    expect(completed).toHaveBeenCalledTimes(1);
-    expect(completed).toHaveBeenCalledWith({ share_method: 'native' });
-  });
-  it('keeps copy separate from the direct system share action and hides unsupported sharing', async () => {
     await mount();
     expect(shareTrigger()).toBeNull();
-    expect(document.body.textContent).not.toContain('System share');
-    act(() => root.unmount());
-    Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn() });
-    await mount();
     const actions = document.querySelector('.grid-cols-3')!;
     expect(Array.from(actions.querySelectorAll('button')).map(button => button.textContent)).toEqual(['Copy link', 'Save image', 'Print receipt']);
     await press('Copy link');
     expect(copy).toHaveBeenCalledTimes(1);
-    await pressSystemShare();
-    expect(copy).toHaveBeenCalledTimes(1);
-    expect(document.body.textContent).not.toContain('More sharing options');
-    expect(native).toHaveBeenCalledWith('https://oddenova.com/s/qr123', '[oddeNova] Test');
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-  });
-  it('closes the dialog directly on Escape from the system share button', async () => {
-    Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn() });
-    const close = vi.fn();
-    await mount(false, snapshot, close);
-    key(shareTrigger(), 'Escape');
-    expect(close).toHaveBeenCalledTimes(1);
     expect(native).not.toHaveBeenCalled();
-  });
-  it('disables copy and system sharing during native sharing and preserves failure feedback', async () => {
-    Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn() });
-    let release!: (value: string) => void;
-    native.mockImplementation(() => new Promise<string>(resolve => { release = resolve; }));
-    await mount();
-    await pressSystemShare();
-    expect(shareTrigger().disabled).toBe(true);
-    expect(Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Sharing…')?.disabled).toBe(true);
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    await act(async () => release('failed'));
-    expect(shareTrigger().disabled).toBe(false);
-    expect(document.body.textContent).toContain('Share failed');
-    expect(completed).not.toHaveBeenCalled();
   });
   it('prevents repeated share clicks while the target is opening', async () => {
     let release!: (value: string) => void;
@@ -425,7 +393,8 @@ describe('ShareDialog', () => {
     await press('Print receipt');
     await press('Connect');
     await press('Print receipt');
-    expect(document.body.textContent).toContain('did not answer a supported Paperang print protocol');
+    expect(document.body.textContent).toContain('did not respond to a supported print protocol');
+    expect(document.body.textContent).not.toContain('Paperang');
     expect(document.body.textContent).not.toContain('Classic Bluetooth (SPP)');
     expect(document.body.textContent).not.toContain('P1S');
     expect(document.body.textContent).not.toContain('Sending interrupted');
@@ -453,7 +422,9 @@ describe('ShareDialog', () => {
     expect(printer.print).toHaveBeenCalledTimes(1);
     expect(printFinished).toHaveBeenCalledWith({ outcome: 'failed' });
     expect(document.body.textContent).toContain('some paper may have printed');
-    expect(document.body.textContent).toContain('Sending details: lost');
+    expect(document.body.textContent).not.toContain('Sending details');
+    expect(document.body.textContent).not.toContain('lost');
+    expect(document.body.textContent).not.toContain('Device reply');
     expect(document.querySelector('img')).toBeTruthy();
     await press('Copy link');
     expect(copy).toHaveBeenCalledWith('https://oddenova.com/s/qr123', '[oddeNova] Test', true);
@@ -471,9 +442,11 @@ describe('ShareDialog', () => {
     await mount();
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
-    expect(document.body.textContent).toContain('does not expose the supported P1 print service');
-    expect(document.body.textContent).toContain('NotFoundError: No Services matching UUID found');
+    expect(document.body.textContent).toContain('does not expose a supported print service');
+    expect(document.body.textContent).not.toContain('NotFoundError');
+    expect(document.body.textContent).not.toContain('No Services matching UUID found');
     expect(document.body.textContent).not.toContain('Turn on P1');
+    expect(document.body.textContent).not.toContain('P1');
     expect(upload).toHaveBeenCalledTimes(1);
     expect(printer.print).not.toHaveBeenCalled();
   });
@@ -483,7 +456,8 @@ describe('ShareDialog', () => {
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
     expect(document.body.textContent).toContain('The browser denied Bluetooth access');
-    expect(document.body.textContent).toContain('SecurityError: Access denied');
+    expect(document.body.textContent).not.toContain('SecurityError');
+    expect(document.body.textContent).not.toContain('Access denied');
     expect(document.body.textContent).not.toContain('does not expose');
   });
   it('explains unsupported GATT devices without suggesting a power or permission fix', async () => {
@@ -491,9 +465,10 @@ describe('ShareDialog', () => {
     await mount();
     if (!document.querySelector('#share-printer')) await press('Print receipt');
     await press('Connect');
-    expect(document.body.textContent).toContain('Confirm that you selected a P1');
-    expect(document.body.textContent).toContain('NetworkError: Unsupported device.');
-    expect(document.body.textContent).not.toContain('Turn on P1');
+    expect(document.body.textContent).toContain('Make sure you selected a supported printer');
+    expect(document.body.textContent).not.toContain('NetworkError');
+    expect(document.body.textContent).not.toContain('Unsupported device.');
+    expect(document.body.textContent).not.toContain('Turn on');
     expect(printer.print).not.toHaveBeenCalled();
   });
   it('prevents repeated print clicks while a job is running', async () => {

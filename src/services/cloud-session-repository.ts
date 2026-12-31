@@ -1,6 +1,8 @@
 import { DEFAULT_PAGE_LIMIT, type CursorPage, type SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
 import { getAccessToken } from './auth-service';
+import { projectChatMessageForTransfer } from '../lib/humming-transfer';
+import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 
 const CLOUD_REQUEST_TIMEOUT_MS = 15_000;
 
@@ -122,15 +124,29 @@ export async function getCloudSession(
     { method: 'GET', ...(signal ? { signal } : {}) },
     expectedUserId,
   );
-  return body.session;
+  const messages = sanitizeLegacyMessages(body.session.messages);
+  return messages === body.session.messages ? body.session : { ...body.session, messages };
 }
 
 export async function saveCloudSession(session: Session, expectedUserId?: string): Promise<void> {
+  const transferSession = {
+    id: session.id,
+    title: session.title,
+    messages: session.messages.map(projectChatMessageForTransfer),
+    code: session.code,
+    ...(session.inputMode !== undefined ? { inputMode: session.inputMode } : {}),
+    ...(session.externalSource !== undefined ? { externalSource: session.externalSource } : {}),
+    ...(session.revisions !== undefined ? { revisions: session.revisions } : {}),
+    ...(session.suggestions !== undefined ? { suggestions: session.suggestions } : {}),
+    ...(session.favoritedAt !== undefined ? { favoritedAt: session.favoritedAt } : {}),
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
   await requestNoContent(
     `/api/sessions/${encodeURIComponent(session.id)}`,
     {
       method: 'PUT',
-      body: JSON.stringify(session),
+      body: JSON.stringify(transferSession),
     },
     expectedUserId,
   );

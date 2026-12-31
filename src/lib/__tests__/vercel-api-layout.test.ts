@@ -8,11 +8,14 @@ describe('Vercel API layout', () => {
     expect(files.filter((file) => file.endsWith('.test.ts'))).toEqual([]);
   });
 
-  it('stays within the intentional Hobby function budget', async () => {
+  it('includes both audio routes and stays within the Hobby function budget', async () => {
     const files = (await readdir('api', { recursive: true }))
       .filter((file) => file.endsWith('.ts'));
 
-    expect(files.sort()).toHaveLength(8);
+    expect(files).toContain('official/v1/tools/asr.ts');
+    expect(files).toContain('official/v1/tools/music-understanding.ts');
+    // This project uses one function per API file. Keep room below Hobby's 12-function limit.
+    expect(files.length).toBeLessThanOrEqual(12);
   });
 
   it('uses Node ESM-resolvable relative imports in TypeScript functions', async () => {
@@ -28,7 +31,8 @@ describe('Vercel API layout', () => {
       }
     }
   });
-  it('proxies PostHog ingestion before the SPA fallback without breaking share pages', async () => {
+
+  it('keeps the complete rewrite order from privacy, share and session routes through PostHog to the SPA fallback', async () => {
     const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
       rewrites: Array<{ source: string; destination: string }>;
     };
@@ -42,9 +46,15 @@ describe('Vercel API layout', () => {
         source: '/privacy/',
         destination: '/privacy.html',
       },
+      { source: '/explore', destination: '/explore.html' },
+      { source: '/explore/', destination: '/explore.html' },
       {
         source: '/api/kimi/v1/chat/completions',
         destination: '/api/official/v1/chat/completions?provider=kimi',
+      },
+      {
+        source: '/api/console',
+        destination: '/api/official/v1/chat/completions?resource=console',
       },
       {
         source: '/s/:id',
@@ -67,6 +77,10 @@ describe('Vercel API layout', () => {
         destination: '/api/sessions?id=:id',
       },
       {
+        source: '/api/feedback',
+        destination: '/api/onboarding?resource=feedback',
+      },
+      {
         source: '/_nova/static/:path(.*)',
         destination: 'https://us-assets.i.posthog.com/static/:path',
       },
@@ -87,46 +101,10 @@ describe('Vercel API layout', () => {
         destination: '/api/daily-suggestions-maintain?trigger=repair',
       },
       {
-        source: '/((?!api/).*)',
+        source: '/((?!api/|assets/).*)',
         destination: '/index.html',
       },
     ]);
-  });
-
-  it('rewrites session routes before PostHog and SPA routes', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const continueIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites/:id/continue');
-    const favoriteItemIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites/:id');
-    const favoriteCollectionIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/favorites');
-    const sessionIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/api/sessions/:id');
-    const postHogIndex = config.rewrites.findIndex((rewrite) => rewrite.source === '/_nova/static/:path(.*)');
-    const spaIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/index.html');
-
-    expect(continueIndex).toBeGreaterThanOrEqual(0);
-    expect(favoriteItemIndex).toBeGreaterThan(continueIndex);
-    expect(favoriteCollectionIndex).toBeGreaterThan(favoriteItemIndex);
-    expect(sessionIndex).toBeGreaterThan(favoriteCollectionIndex);
-    expect(postHogIndex).toBeGreaterThan(sessionIndex);
-    expect(spaIndex).toBeGreaterThan(sessionIndex);
-  });
-
-  it('rewrites the privacy policy before the SPA fallback', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const privacyIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/privacy.html');
-    const spaIndex = config.rewrites.findIndex((rewrite) => rewrite.destination === '/index.html');
-
-    expect(privacyIndex).toBeGreaterThanOrEqual(0);
-    expect(spaIndex).toBeGreaterThan(privacyIndex);
-    // Both the bare path and the trailing-slash path serve the same page, and
-    // neither is allowed to swallow neighbours like /privacy-other or /api/*.
-    expect(config.rewrites.map((rewrite) => rewrite.source)).toEqual(
-      expect.arrayContaining(['/privacy', '/privacy/']),
-    );
-    expect(config.rewrites.filter((rewrite) => rewrite.source.startsWith('/privacy'))).toHaveLength(2);
   });
 
   it('keeps public Cron windows routed to the single maintenance adapter', async () => {
@@ -146,15 +124,6 @@ describe('Vercel API layout', () => {
         schedule: '0 16 * * *',
       },
     ]));
-  });
-
-  it('keeps the SPA fallback from rewriting API requests', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-    const spaFallback = config.rewrites.find((rewrite) => rewrite.destination === '/index.html');
-
-    expect(spaFallback?.source).toBe('/((?!api/).*)');
   });
 
   it('parses collection, detail, favorite, and continue paths for the dev adapter', async () => {

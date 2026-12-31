@@ -1,3 +1,5 @@
+import { NavAction } from './NavAction';
+import { EXPLORE_PATH } from '../../../shared/explore';
 import {
   useCallback,
   useEffect,
@@ -12,14 +14,18 @@ import { createPortal } from 'react-dom';
 import {
   Disc3,
   Ellipsis,
+  Headphones,
   Home,
   PanelLeft,
   Settings,
+  Info,
   Star,
   User,
   type LucideIcon,
 } from 'lucide-react';
 import { t } from '../../lib/i18n';
+import { useLanguage } from '../../hooks/useLanguage';
+import LanguageToggle from './LanguageToggle';
 import { GITHUB_URL, LEARN_URL } from '../../lib/external-links';
 import { PRIVACY_URL } from '../legal/PrivacyPolicyLink';
 import { BookOpenIcon, CompassIcon } from '../icons';
@@ -38,7 +44,7 @@ import {
   unfoldCurve,
 } from './liquid-column';
 
-export type PrimaryNavItem = 'home' | 'featured' | 'favorites' | 'more' | 'settings' | 'account';
+export type PrimaryNavItem = 'home' | 'featured' | 'audition' | 'favorites' | 'more' | 'settings' | 'account';
 
 interface PrimaryNavProps {
   selectedItem: PrimaryNavItem;
@@ -63,8 +69,8 @@ interface PrimaryNavProps {
 }
 
 /**
- * The gallery views where the column breaks apart: the Featured collection and
- * Favorites. Both are full-width pages a collection is looked across rather
+ * The views where the column breaks apart: the Featured collection, Favorites
+ * and the 试听 sound library. All three are full-width pages a collection is looked across rather
  * than two-pane workspaces, and folding the column into a pair of lobes is what
  * gives either of them its own top corners back.
  *
@@ -73,7 +79,9 @@ interface PrimaryNavProps {
  * starts mid-transition.
  */
 const wantsPodsFor = (selectedItem: PrimaryNavItem, featuredPieceOpen: boolean) => (
-  selectedItem === 'favorites' || (selectedItem === 'featured' && !featuredPieceOpen)
+  selectedItem === 'favorites'
+    || selectedItem === 'audition'
+    || (selectedItem === 'featured' && !featuredPieceOpen)
 );
 
 /* The one page where a whole column is still standing on something. A Featured
@@ -97,6 +105,9 @@ const SECTION_MARK_CLASS = 'absolute [backface-visibility:hidden] [transform:rot
  * nav icon, so a column folded down to two lobes still says where you are.
  */
 function SectionMark({ item }: { item: PrimaryNavItem }) {
+  if (item === 'audition') {
+    return <Headphones size={21} strokeWidth={1.6} aria-hidden="true" className={SECTION_MARK_CLASS} />;
+  }
   return item === 'favorites'
     ? <Star size={21} strokeWidth={1.6} aria-hidden="true" className={SECTION_MARK_CLASS} />
     : <Disc3 size={21} strokeWidth={1.6} aria-hidden="true" className={SECTION_MARK_CLASS} />;
@@ -123,11 +134,14 @@ const TOP_ITEMS: NavItem[] = [
   { id: 'home', labelKey: 'navHome', icon: Home },
   { id: 'favorites', labelKey: 'navFavorites', icon: Star },
   { id: 'featured', labelKey: 'navFeatured', icon: Disc3 },
+  { id: 'audition', labelKey: 'navAudition', icon: Headphones },
 ];
 
-const BOTTOM_ITEMS: NavItem[] = [
+type NavRow = NavItem | { id: 'language' };
+const BOTTOM_ITEMS: NavRow[] = [
   { id: 'more', labelKey: 'navMore', icon: Ellipsis },
   { id: 'settings', labelKey: 'navSettings', icon: Settings },
+  { id: 'language' },
   { id: 'account', labelKey: 'navAccount', icon: User },
 ];
 
@@ -500,8 +514,8 @@ function MoreMenu({
           {...getTooltipTriggerProps(t('privacyPolicy'))}
           className={linkClass}
         >
-          <span className="flex size-10 shrink-0 items-center justify-center text-[21px] leading-none" aria-hidden="true">
-            §
+          <span className="flex size-10 shrink-0 items-center justify-center">
+            <Info size={21} strokeWidth={1.6} aria-hidden="true" />
           </span>
           <span aria-hidden={!expanded} className={expanded ? 'ml-2 whitespace-nowrap text-sm' : 'sr-only'}>
             {t('privacyPolicy')}
@@ -524,7 +538,7 @@ function NavGroup({
   getTooltipTriggerProps,
   hideTooltip,
 }: PrimaryNavProps & {
-  items: NavItem[];
+  items: NavRow[];
   testId: string;
   expanded: boolean;
   pod?: PodGroupState;
@@ -535,7 +549,7 @@ function NavGroup({
   /* A folded pod clips its extra rows, but clipping alone would leave a sliver
      of a selected row's fill peeking over the edge — fade them out too. Rows
      the pod always shows return null and keep their plain colour transition. */
-  const revealState = (id: PrimaryNavItem) => {
+  const revealState = (id: NavRow['id']) => {
     if (!pod || id === pod.primary) return null;
     return pod.collapsed ? 'pointer-events-none opacity-0' : 'opacity-100';
   };
@@ -549,7 +563,25 @@ function NavGroup({
       }`}
       data-testid={testId}
     >
-      {items.map(({ id, labelKey, icon: Icon }) => {
+      {items.map(item => {
+        if (item.id === 'language') {
+          const reveal = revealState(item.id);
+          return (
+            <LanguageToggle
+              key={item.id}
+              expanded={expanded}
+              {...getTooltipTriggerProps(t('switchLanguage'))}
+              onClick={hideTooltip}
+              className={`w-full rounded-[6px] text-icon-idle hover:bg-surface-hover hover:text-text-secondary ${
+                reveal
+                  ? `transition-[opacity,color,background-color] duration-200 ease-out motion-reduce:transition-none ${reveal}`
+                  : 'transition-colors'
+              }`}
+              style={{ transitionDelay: reveal && pod?.fadeDelayMs ? `${pod.fadeDelayMs}ms` : undefined }}
+            />
+          );
+        }
+        const { id, labelKey, icon: Icon } = item;
         if (id === 'more' && renderMore) {
           const reveal = revealState(id);
           return (
@@ -574,9 +606,9 @@ function NavGroup({
         const tooltipProps = pod && id === pod.primary ? {} : getTooltipTriggerProps(label);
 
         return (
-          <button
+          <NavAction
             key={id}
-            type="button"
+            href={id === 'featured' ? EXPLORE_PATH : undefined}
             aria-label={label}
             aria-current={selected ? 'page' : undefined}
             onClick={() => {
@@ -612,7 +644,7 @@ function NavGroup({
             >
               {label}
             </span>
-          </button>
+          </NavAction>
         );
       })}
     </div>
@@ -627,6 +659,7 @@ export default function PrimaryNav({
   onOpenOnboarding,
   onboardingExitHintOpen = false,
 }: PrimaryNavProps) {
+  useLanguage();
   const [navExpanded, setNavExpanded] = useState(false);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [settledShape, setSettledShape] = useState<SettledShape>(
@@ -1027,12 +1060,19 @@ export default function PrimaryNav({
                   }}
                   {...(splitting ? {} : getTooltipTriggerProps(faceLabel))}
                   className={`group absolute left-[10px] top-0 flex h-10 w-[40px] items-center justify-center rounded-[6px] text-text-secondary transition-[transform,background-color,color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
-                    showingSectionMark ? '' : 'hover:bg-surface-hover hover:text-text-primary'
+                    showingSectionMark ? '' : expanded ? 'hover:text-text-primary' : 'hover:bg-surface-hover hover:text-text-primary'
                   }`}
-                  style={{ transform: expanded ? 'translateX(128px)' : 'translateX(0)' }}
+                  style={{ transform: expanded ? 'translateX(134px)' : 'translateX(0)' }}
                 >
                   {expanded ? (
-                    <PanelLeft size={21} strokeWidth={1.6} aria-hidden="true" />
+                    <span
+                      aria-hidden="true"
+                      className={`flex size-8 items-center justify-center rounded-[6px] transition-colors motion-reduce:transition-none ${
+                        showingSectionMark ? '' : 'group-hover:bg-surface-hover'
+                      }`}
+                    >
+                      <PanelLeft size={17} strokeWidth={1.6} />
+                    </span>
                   ) : (
                     <>
                       <span

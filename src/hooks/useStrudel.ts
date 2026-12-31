@@ -1,14 +1,46 @@
+import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
+import type { AnalyticsContext } from '../lib/analytics-context';
 import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
-import { getErrorMessage } from '../lib/errors';
+import { isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
-import { strudelService, type StrudelState, type TransportEvent } from '../services/strudel';
+import {
+  strudelService,
+  type AudioExportErrorCode,
+  type StrudelState,
+  type TransportEvent,
+} from '../services/strudel';
+import type { ExportParams } from './useExportPopoverController';
+import type { SoundPreviewOptions } from '../lib/sample-preview';
+
+const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
+  engine_unavailable: 'engineStarting',
+  invalid_cycle: 'cycleError',
+  parse_failed: 'exportParseFailed',
+  track_missing: 'exportTrackMissing',
+};
+
+function mapExportErrorMessage(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && Object.hasOwn(EXPORT_ERROR_CODE_KEYS, code)) {
+      return t(EXPORT_ERROR_CODE_KEYS[code as AudioExportErrorCode]);
+    }
+  }
+  if (error instanceof Error) {
+    if (error.message === t('cycleError')) return t('cycleError');
+    if (error.message === t('exportTrackMissing')) return t('exportTrackMissing');
+  }
+  return t('exportFailed');
+}
 
 const MAX_HISTORY = 50;
 const subscribeToStrudelState = (listener: () => void) => strudelService.onStateChange(listener);
+const unavailablePlayback = new PlaybackTelemetry();
 
 export function useStrudel() {
   const [state, setState] = useState<StrudelState>(() => ({
+    playbackMode: strudelService.playbackMode,
     code: '',
     activeCode: '',
     isPlaying: false,
@@ -24,6 +56,7 @@ export function useStrudel() {
   const historyRef = useRef<string[]>([]);
   const [historyLen, setHistoryLen] = useState(0);
 
+  const exportActive = useRef(false);
   const [exportState, setExportState] = useState<{
     status: 'idle' | 'exporting' | 'error';
     progress: number;
@@ -39,9 +72,16 @@ export function useStrudel() {
     void strudelService.attach(el).catch(() => {});
   }, []);
 
-  // play(code?) — if code provided, set it first then evaluate
-  const play = useCallback(async (code?: string) => {
+  // play(code?) — if code provided, set it first then evaluate. `startCycle`
+  // starts the piece that far in rather than where it was left.
+  const play = useCallback(async (
+    code?: string, source: PlaybackSource = 'manual', context?: AnalyticsContext, signal?: AbortSignal,
+    startCycle?: number,
+  ) => {
+    if (signal?.aborted) return false;
     if (!strudelService.isReady) {
+      const attempt = unavailablePlayback.request(source, context);
+      unavailablePlayback.finish('startup_failed', attempt, undefined, 'engine_unavailable');
       setState(s => ({
         ...s,
         error: getEngineUnavailableMessage(s.engineStatus) ?? t('engineStarting'),
@@ -53,13 +93,14 @@ export function useStrudel() {
       if (code !== undefined && code !== currentCode) {
         strudelService.setCode(code);
       }
+      if (startCycle !== undefined) strudelService.seekToCycle(startCycle);
       if (currentCode) {
         historyRef.current.push(currentCode);
         if (historyRef.current.length > MAX_HISTORY) historyRef.current.shift();
         setHistoryLen(historyRef.current.length);
       }
-      await strudelService.play();
-      return true;
+      const playing = await strudelService.play(source, context, signal);
+      return signal ? playing : true;
     } catch {
       return false;
     }
@@ -114,26 +155,51 @@ export function useStrudel() {
 
   const canUndo = historyLen > 0 || state.code !== '';
 
-  // Export current pattern to WAV.
-  // NOTE: After this returns (success OR error), the underlying audio graph is rebuilt and
-  // master volume / LPF are at their defaults. The caller (CodePanel) must re-apply the
-  // current UI values via strudelService.setMasterVolume / setMasterLPF.
-  const exportWav = useCallback(
-    async (params: { filename: string; beginCycle: number; endCycle: number; sampleRate: number }): Promise<boolean> => {
+  // Export the current pattern to WAV, MP3, or M4A.
+  // strudelService restores the latest live master volume and LPF automatically when
+  // rebuilding the live audio graph in finally — callers must not write back stale values.
+  const exportAudio = useCallback(
+    async (params: ExportParams): Promise<boolean> => {
+      if (exportActive.current) return false;
+      exportActive.current = true;
       setExportState({ status: 'exporting', progress: 0 });
       try {
-        await strudelService.exportWav({
+        await strudelService.exportAudio({
           ...params,
-          onProgress: (p) => setExportState((s) => ({ ...s, progress: p })),
+          onProgress: (p) => {
+            if (!params.signal?.aborted) setExportState((s) => ({ ...s, progress: p }));
+          },
         });
+        params.signal?.throwIfAborted();
         setExportState((s) => ({ ...s, progress: 1 }));
         return true;
       } catch (e) {
-        const message = getErrorMessage(e);
-        setExportState({ status: 'error', progress: 0, error: message });
+        if (isAbortError(e, params.signal)) {
+          setExportState({ status: 'idle', progress: 0 });
+          return false;
+        }
+        console.error('[audio export] failed', e);
+        setExportState({ status: 'error', progress: 0, error: mapExportErrorMessage(e) });
         return false;
+      } finally {
+        exportActive.current = false;
       }
     },
+    [],
+  );
+
+  const previewSound = useCallback(
+    (name: string, options?: SoundPreviewOptions) => strudelService.previewSound(name, options),
+    [],
+  );
+
+  const previewChord = useCallback(
+    (name: string, options: { variant?: number; notes: readonly string[] }) => strudelService.previewChord(name, options),
+    [],
+  );
+
+  const describeSounds = useCallback(
+    (names: readonly string[]) => strudelService.describeSounds(names),
     [],
   );
 
@@ -146,6 +212,8 @@ export function useStrudel() {
     currentCode: state.code,
     activeCode: state.activeCode,
     isPlaying: state.isPlaying,
+    playbackMode: state.playbackMode,
+    togglePlaybackMode: strudelService.togglePlaybackMode,
     isPaused: state.isPaused,
     isStarting: state.isStarting,
     engineReady: state.engineReady,
@@ -169,14 +237,19 @@ export function useStrudel() {
     init: stop, // no-op; engine initializes on first attach
     reinit,
     exportState,
-    exportWav,
+    exportAudio,
     resetExportState,
+    previewSound,
+    previewChord,
+    describeSounds,
     scrollCodeToBottom: () => strudelService.scrollCodeToBottom(),
     scrollCodeToPosition: (pos: number) => strudelService.scrollCodeToPosition(pos),
     scrollCodeRangeIntoView: (from: number, to: number) => strudelService.scrollCodeRangeIntoView(from, to),
+    scrollCodePositionIntoViewEased: (from: number, ms: number) => strudelService.scrollCodePositionIntoViewEased(from, ms),
     getCodeRangeRect: (from: number, to: number) => strudelService.getCodeRangeRect(from, to),
     getPlaybackCycle: () => strudelService.getPlaybackCycle(),
-    scrollCodeToBottomEased: (ms: number) => strudelService.scrollCodeToBottomEased(ms),
+    seekToCycle: (cycle: number) => strudelService.seekToCycle(cycle),
+    scrollCodeToBottomEased: (ms: number, easing?: 'out' | 'inOut') => strudelService.scrollCodeToBottomEased(ms, easing),
     // [video] Frame-driven scroll for Remotion rendering (VIDEO_SCROLL_PROGRESS); unused in normal app flow
     scrollCodeToBottomProgress: (p: number) => strudelService.scrollCodeToBottomProgress(p),
     triggerFadeIn: () => strudelService.triggerFadeIn(),

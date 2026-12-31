@@ -86,7 +86,7 @@ describe('WelcomeModal', () => {
     const { container, root } = renderModal();
     roots.push(root);
 
-    expect(container.textContent).toContain('Start now — vibe your own music\u00A0\u00A0🪄');
+    expect(container.textContent).toContain('Start now — vibe a BGM all your own');
     expect(findButton(container, 'Continue with Google')).toBeDefined();
     expect(findButton(container, 'Continue with email')).toBeDefined();
     expect(inputs(container)).toHaveLength(1);
@@ -227,7 +227,8 @@ describe('WelcomeModal', () => {
     });
 
     expect(findButton(container, 'Continue with Google')).toBeUndefined();
-    expect(container.textContent).toContain('Supabase is not configured');
+    expect(container.textContent).toContain('Account sign-in is unavailable right now.');
+    expect(container.textContent).not.toContain('Supabase');
   });
 });
 

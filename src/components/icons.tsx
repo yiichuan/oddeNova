@@ -30,7 +30,10 @@ import {
   SquareTerminal,
   RefreshCw,
   RotateCcw,
+  Repeat,
+  ArrowRightToLine,
   Split,
+  MessageSquareWarning,
   SquareArrowOutUpRight,
   Star,
   Volume2,
@@ -58,8 +61,7 @@ export function LogoIcon({ size = 16, className }: IconProps) {
 
 // Brand marks come from their real asset files in public/logo rather than a
 // traced copy, and are painted as a `bg-current` mask — both files are solid
-// black, and a mask lets them take the colour of the text they sit beside. Same
-// treatment the provider logos get in ProviderTabs.
+// black, and a mask lets them take the colour of the text they sit beside.
 function MaskedLogo({ src, size, className }: IconProps & { src: string }) {
   return (
     <span
@@ -125,6 +127,14 @@ export const PlayIcon = ({ size = 18, className }: IconProps) => <Play size={siz
 export const PlayOutlineIcon = ({ size = 18, className }: IconProps) => <Play size={size} className={className} />;
 export const PauseIcon = ({ size = 16, className }: IconProps) => <Pause size={size} className={className} fill="currentColor" />;
 export const StopIcon = ({ size = 16, className }: IconProps) => <Square size={size} className={className} fill="currentColor" />;
+/** A play key while the opening loads: a ring turning in the key's own colour. */
+export const PlayStartingMark = ({ size }: { size: number }) => (
+  <span
+    aria-hidden="true"
+    className="block animate-spin rounded-full border-[1.5px] border-current border-t-transparent motion-reduce:animate-none"
+    style={{ width: size, height: size }}
+  />
+);
 export const HistoryIcon = ({ size = 16, className }: IconProps) => <Clock size={size} className={className} />;
 export const PlusIcon = ({ size = 16, className }: IconProps) => <Plus size={size} className={className} />;
 export const MessageCirclePlusIcon = ({ size = 16, className }: IconProps) => <MessageCirclePlus size={size} className={className} />;
@@ -164,8 +174,12 @@ export const RetryIcon = ({ size = 16, className }: IconProps) => <RefreshCw siz
 // RetryIcon, at the size the tool row's other marks draw at.
 export const ZoomResetIcon = ({ size = 12, className }: IconProps) => <RotateCcw size={size} className={className} />;
 // Strudel's own "update" glyph: re-evaluate the running pattern in place.
+export const LoopPlaybackIcon = ({ size = 16, className }: IconProps) => <Repeat size={size} className={className} />;
+export const SinglePlaybackIcon = ({ size = 16, className }: IconProps) => <ArrowRightToLine size={size} className={className} />;
 export const UpdateIcon = ({ size = 16, className }: IconProps) => <RefreshCw size={size} className={className} />;
 export const GitBranchIcon = ({ size = 16, className }: IconProps) => <Split size={size} className={className} />;
+// Under a reply that failed: tell the maintainers what went wrong.
+export const IssueReportIcon = ({ size = 16, className }: IconProps) => <MessageSquareWarning size={size} className={className} />;
 export const OpenInStudioIcon = ({ size = 16, className }: IconProps) => (
   <SquareArrowOutUpRight size={size} className={className} strokeWidth={1.7} />
 );

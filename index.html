@@ -6,15 +6,33 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta
       name="description"
-      content="Plain text → Rich music"
+      content="Plain text → Rich music. Make music through conversation."
     />
     <meta name="robots" content="index, follow" />
     <meta name="application-name" content="oddeNova" />
     <meta name="author" content="oddeNova" />
-    <!-- Keep the browser chrome on the same surface as the default app theme.
-         Runtime theme changes update this value in appearance-preferences. -->
     <meta name="theme-color" content="#F7F7FA" />
-    <link rel="canonical" href="https://oddenova.com/" />
+    <!-- Paint the boot screen before the app module arrives. Keep this in sync
+         with mobile-viewport.ts and appearance-preferences.ts. -->
+    <script data-appearance>
+      (() => {
+        let preference = 'system';
+        if (!window.matchMedia('(max-width: 460px)').matches) {
+          try { preference = localStorage.getItem('vibe_theme'); }
+          catch { preference = 'light'; }
+        }
+        const dark = preference === 'dark' ||
+          (preference === 'system' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+        const root = document.documentElement;
+        const color = dark ? '#0D0D0D' : '#F7F7FA';
+        root.dataset.theme = dark ? 'dark' : 'light';
+        root.style.colorScheme = root.dataset.theme;
+        root.style.backgroundColor = color;
+        root.style.setProperty('--browser-chrome-color', color);
+        document.querySelector('meta[name="theme-color"]').content = color;
+      })();
+    </script>
+    <link rel="canonical" href="https://www.oddenova.com/" />
 
     <!-- The greeting is the first thing painted in a fresh session and is gone
          as soon as the user sends a message, so its face has to be in flight
@@ -45,10 +63,10 @@
     <meta property="og:title" content="oddeNova | Vibe Your Music, Live" />
     <meta
       property="og:description"
-      content="Plain text → Rich music"
+      content="Plain text → Rich music. Make music through conversation."
     />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://oddenova.com/" />
+    <meta property="og:url" content="https://www.oddenova.com/" />
     <meta property="og:site_name" content="oddeNova" />
     <meta property="og:image" content="https://www.oddenova.com/oddenova-og.png?v=c1189f30" />
 
@@ -56,7 +74,7 @@
     <meta name="twitter:title" content="oddeNova | Vibe Your Music, Live" />
     <meta
       name="twitter:description"
-      content="Plain text → Rich music"
+      content="Plain text → Rich music. Make music through conversation."
     />
     <meta name="twitter:image" content="https://www.oddenova.com/oddenova-og.png?v=c1189f30" />
 
@@ -65,10 +83,10 @@
         "@context": "https://schema.org",
         "@type": "WebApplication",
         "name": "oddeNova",
-        "url": "https://oddenova.com/",
+        "url": "https://www.oddenova.com/",
         "applicationCategory": "MultimediaApplication",
         "operatingSystem": "Web",
-        "description": "Plain text → Rich music",
+        "description": "Plain text → Rich music. Make music through conversation.",
         "inLanguage": ["zh-CN", "en"],
         "image": "https://www.oddenova.com/oddenova-og.png?v=c1189f30",
         "offers": {
@@ -81,16 +99,19 @@
     <title>oddeNova | Vibe Your Music, Live</title>
   </head>
   <body>
-    <!-- Painted by main.tsx: the inline boot spinner is replaced (mountEntryRoot
+    <!-- Painted by main.tsx: the inline boot bar is replaced (mountEntryRoot
          clears #root) as soon as the entry module runs, and again by the app
-         itself when its dynamic chunk has landed. Deliberately minimal: two
-         inline rules, no app CSS. -->
+         itself when its dynamic chunk has landed. Deliberately minimal: inline
+         rules, no app CSS. The entry-bar keyframes below sit outside #root, so
+         entryLoadingView (src/lib/entry-view.tsx) keeps using them. -->
     <div id="root">
-      <div data-entry-boot style="height:100dvh;display:grid;place-items:center;background:#0D0D0D">
-        <span aria-hidden="true" style="width:36px;height:36px;border-radius:9999px;border:2px solid #262626;border-top-color:#88b4ab;animation:entry-spin 1s linear infinite"></span>
+      <div data-entry-boot data-nosnippet style="height:100dvh;display:grid;place-items:center;background:var(--browser-chrome-color,#0D0D0D)">
+        <span aria-hidden="true" style="position:relative;width:120px;height:4px;border-radius:9999px;background:var(--color-border,#262626);overflow:hidden">
+          <span style="position:absolute;top:0;left:0;width:40%;height:100%;border-radius:9999px;background:var(--color-brand-accent,#D9542B);animation:entry-bar 1.2s ease-in-out infinite"></span>
+        </span>
       </div>
     </div>
-    <style>@keyframes entry-spin{to{transform:rotate(360deg)}}</style>
+    <style>@keyframes entry-bar{from{transform:translateX(-100%)}to{transform:translateX(250%)}}</style>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

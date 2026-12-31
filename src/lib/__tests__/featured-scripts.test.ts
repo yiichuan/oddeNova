@@ -6,6 +6,7 @@ import { transpiler } from '@strudel/transpiler';
 // `strudelService.prebake()`, before any featured piece is evaluated.
 import '@strudel/codemirror';
 import { FEATURED_PIECES } from '../featured-pieces';
+import { AFTER_HOURS_CODE_EN, AFTER_HOURS_CODE_ZH } from '../featured-after-hours-code';
 
 /**
  * The transpiler is the first thing a piece meets, and the last thing that can
@@ -19,27 +20,22 @@ import { FEATURED_PIECES } from '../featured-pieces';
  */
 const replTranspilerOptions = { id: undefined };
 
-describe('every featured piece survives the transpiler', () => {
-  for (const piece of FEATURED_PIECES) {
-    describe(piece.id, () => {
-      it('transpiles', () => {
-        // The failure this guards against is not a syntax error — the scripts
-        // are valid JavaScript either way. It is @strudel/transpiler's own
-        // requirement that the last top-level statement be an expression: a
-        // script that ends on a `function` declaration throws "unexpected ast
-        // format without body expression" before a note sounds.
-        expect(() => transpiler(piece.code, replTranspilerOptions)).not.toThrow();
-      });
+describe('After Hours localized comments', () => {
+  it('uses English comments without changing the runnable code', () => {
+    expect(AFTER_HOURS_CODE_EN).not.toMatch(/\/\/[^\n]*[\u3400-\u9fff]/);
+    expect(AFTER_HOURS_CODE_EN.replace(/\/\/.*$/gm, ''))
+      .toBe(AFTER_HOURS_CODE_ZH.replace(/\/\/.*$/gm, ''));
+  });
+});
 
-      it('gets a quoted id on every widget visualizer', () => {
-        // The transpiler rewrites `._scope()` into `._scope('<widget id>')`.
-        // If the widget type were not registered the argument would be missing,
-        // and the canvas lookup would run on `undefined` at playback time.
-        const { output } = transpiler(piece.code, replTranspilerOptions);
-        const declared = piece.code.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\s*\(/g) ?? [];
-        const emitted = output.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\('[^']+'/g) ?? [];
-        expect(emitted).toHaveLength(declared.length);
-      });
-    });
-  }
+describe('every featured piece survives the transpiler', () => {
+  it.each(FEATURED_PIECES)('$id transpiles and gives every widget visualizer a quoted id', (piece) => {
+    // Even pieces without widgets must transpile. A trailing function declaration
+    // instead of an expression throws before playback starts.
+    const { output } = transpiler(piece.code, replTranspilerOptions);
+    // An unregistered visualizer would have no id for the canvas lookup.
+    const declared = piece.code.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\s*\(/g) ?? [];
+    const emitted = output.match(/\._(pianoroll|scope|punchcard|spiral|pitchwheel|spectrum)\('[^']+'/g) ?? [];
+    expect(emitted).toHaveLength(declared.length);
+  });
 });

@@ -68,6 +68,21 @@ stack(
       keys: ['00:00 – 01:04'],
     });
   });
+  it('reads each $: track on its own and leaves muted tracks silent', async () => {
+    const code = `setcps(120/60/4)
+let form = "<0@8 1@24>"
+/* @layer kick */
+$: s("bd*4").mask(form)
+/* @layer hat */
+$: s("hh*8")
+/* @layer muted */
+_$: s("cp*2")`;
+    expect(await resolveLayerRanges(code)).toEqual({
+      kick: ['00:16 – 01:04'],
+      hat: ['00:00 – 01:04'],
+      muted: [],
+    });
+  });
   it('returns no ranges for code the engine cannot evaluate', async () => {
     expect(await resolveLayerRanges('stack(\n  /* @layer a */\n  notAFunction("c3")\n)')).toEqual({});
   });

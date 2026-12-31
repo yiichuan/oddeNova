@@ -122,7 +122,7 @@ describe('Strudel code validation', () => {
         s() { return this },
       }
       function chord() { return chain }
-      chord("<Cm7 Fm7 Ebmaj7 Dm7b5>")
+      chord("<Cm7 Fm7 Eb^7 Dh7>")
         .dict("ireal")
         .voicing()
         .s("gm_pad_warm")
@@ -387,49 +387,24 @@ describe('StrudelService editor preferences', () => {
     expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
   });
 
-  it('applies the requested autocompletion state after the editor attaches', async () => {
+  async function setupEditor({ withView = false } = {}) {
     vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
     vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
     const setAutocompletionEnabled = vi.fn();
+    const changeSetting = vi.fn();
+    const dispatch = vi.fn();
+    const themeEffect = { type: 'oddenova-theme' };
+    const reconfigure = vi.fn(() => themeEffect);
     vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure: vi.fn() } },
+      compartments: { theme: { reconfigure } },
       themes: {},
       settings: {},
       StrudelMirror: class {
+        editor = withView ? { dispatch } : undefined;
         repl = { setCode: vi.fn(), stop: vi.fn() };
         setCode = vi.fn();
         evaluate = vi.fn(async () => {});
         setAutocompletionEnabled = setAutocompletionEnabled;
-        setLineWrappingEnabled = vi.fn();
-        changeSetting = vi.fn();
-      },
-    }));
-    vi.doMock('@strudel/transpiler', () => ({ transpiler: vi.fn() }));
-    vi.doMock('@strudel/draw', () => ({ getDrawContext: vi.fn(() => ({})) }));
-    vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
-
-    const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
-    service.setAutocompletionEnabled(true);
-
-    await service.attach(document.createElement('div'));
-
-    expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
-  });
-
-  it('enables Tab indentation when the editor attaches', async () => {
-    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
-    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
-    const changeSetting = vi.fn();
-    vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure: vi.fn() } },
-      themes: {},
-      settings: {},
-      StrudelMirror: class {
-        repl = { setCode: vi.fn(), stop: vi.fn() };
-        setCode = vi.fn();
-        evaluate = vi.fn(async () => {});
-        setAutocompletionEnabled = vi.fn();
         setLineWrappingEnabled = vi.fn();
         changeSetting = changeSetting;
       },
@@ -439,7 +414,20 @@ describe('StrudelService editor preferences', () => {
     vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
 
     const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
+    return { service: new StrudelService(), setAutocompletionEnabled, changeSetting, dispatch, reconfigure, themeEffect };
+  }
+
+  it('applies the requested autocompletion state after the editor attaches', async () => {
+    const { service, setAutocompletionEnabled } = await setupEditor();
+    service.setAutocompletionEnabled(true);
+
+    await service.attach(document.createElement('div'));
+
+    expect(setAutocompletionEnabled).toHaveBeenCalledWith(true);
+  });
+
+  it('enables Tab indentation when the editor attaches', async () => {
+    const { service, changeSetting } = await setupEditor();
 
     await service.attach(document.createElement('div'));
 
@@ -447,37 +435,13 @@ describe('StrudelService editor preferences', () => {
   });
 
   it('installs the oddeNova Dark syntax highlight extension when the editor attaches', async () => {
-    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
-    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
-    const dispatch = vi.fn();
-    const themeEffect = { type: 'oddenova-theme' };
-    const reconfigure = vi.fn(() => themeEffect);
-    vi.doMock('@strudel/codemirror', () => ({
-      compartments: { theme: { reconfigure } },
-      themes: {},
-      settings: {},
-      StrudelMirror: class {
-        editor = { dispatch };
-        repl = { setCode: vi.fn(), stop: vi.fn() };
-        setCode = vi.fn();
-        evaluate = vi.fn(async () => {});
-        setAutocompletionEnabled = vi.fn();
-        setLineWrappingEnabled = vi.fn();
-        changeSetting = vi.fn();
-      },
-    }));
-    vi.doMock('@strudel/transpiler', () => ({ transpiler: vi.fn() }));
-    vi.doMock('@strudel/draw', () => ({ getDrawContext: vi.fn(() => ({})) }));
-    vi.doMock('@strudel/webaudio', () => ({ webaudioOutput: vi.fn() }));
-
-    const { StrudelService } = await import('../strudel');
-    const service = new StrudelService();
+    const { service, dispatch, reconfigure, themeEffect } = await setupEditor({ withView: true });
 
     await service.attach(document.createElement('div'));
 
-    // Syntax highlight, scroll margins, read-only compartment, tooltip bounds,
-    // track navigation.
-    expect(dispatch).toHaveBeenCalledTimes(5);
+    // Syntax highlight, scroll margins, read-only compartment, data folding,
+    // tooltip bounds, track navigation.
+    expect(dispatch).toHaveBeenCalledTimes(6);
     expect(reconfigure).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith({ effects: themeEffect });
     expect(dispatch.mock.calls[1][0]).toHaveProperty('effects');
@@ -508,7 +472,7 @@ describe('StrudelService editor replacement', () => {
     static built: FakeMirror[] = [];
     onUpdateState: (state: unknown) => void;
     code: string;
-    scheduler = { started: false };
+    scheduler = { started: false, pause: () => this.report(false) };
     repl: { setCode: () => void; stop: () => void; scheduler: { started: boolean } };
     drawer = { stop: vi.fn() };
     editor = { dispatch: vi.fn(), destroy: vi.fn() };
@@ -601,6 +565,18 @@ describe('StrudelService editor replacement', () => {
     expect(playing.at(-1)).toBe(true);
   });
 
+  it('reports a scheduler pause without passing through a stopped state', async () => {
+    const { service } = await attachTwice();
+    await service.play();
+
+    const states: { isPlaying: boolean; isPaused: boolean }[] = [];
+    service.onStateChange(({ isPlaying, isPaused }) => states.push({ isPlaying, isPaused }));
+    service.pause();
+
+    expect(states.at(-1)).toEqual({ isPlaying: false, isPaused: true });
+    expect(states).not.toContainEqual({ isPlaying: false, isPaused: false });
+  });
+
   it('ignores a superseded editor that reports anyway', async () => {
     const { service, playing, outgoing } = await attachTwice();
     await service.play();
@@ -618,6 +594,8 @@ describe('StrudelService editor replacement', () => {
    play. A successful evaluate now ends by asserting what the scheduler says. */
 describe('StrudelService transport truth', () => {
   afterEach(() => {
+    window.localStorage.removeItem('vibe_playback_mode');
+    vi.useRealTimers();
     vi.resetModules();
     vi.doUnmock('../../lib/soundfont-loader');
     vi.doUnmock('../../lib/analytics');
@@ -632,19 +610,22 @@ describe('StrudelService transport truth', () => {
       _isVideoMode: boolean;
       editorInstance: {
         evaluate: () => Promise<void>;
-        repl: { stop: () => void; scheduler: { started: boolean } };
+        setCode: (code: string) => void;
+        repl: { stop: () => void; scheduler: { started: boolean; now: () => number } };
       };
     };
     mutable._isVideoMode = true;
+    const now = vi.fn(() => 0);
     // Already running, and saying nothing about it.
     mutable.editorInstance = {
       evaluate: vi.fn(async () => {}),
-      repl: { stop: vi.fn(), scheduler: { started: true } },
+      setCode: vi.fn(),
+      repl: { stop: vi.fn(), scheduler: { started: true, now } },
     };
     const states: { isPlaying: boolean; isPaused: boolean }[] = [];
     service.onStateChange(({ isPlaying, isPaused }) => states.push({ isPlaying, isPaused }));
     const refresh = vi.spyOn(service.trackPreview, 'refresh');
-    return { service, states, refresh };
+    return { service, states, refresh, now, stop: mutable.editorInstance.repl.stop };
   }
 
   it('reports the transport the scheduler is actually running after a play', async () => {
@@ -657,6 +638,117 @@ describe('StrudelService transport truth', () => {
     // `evaluate()`/transport state already notify the panel. A second generic
     // preview refresh would only publish an equivalent revision on play.
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('restores the last playback mode when the service is recreated', async () => {
+    const { service } = await serviceOnRunningScheduler();
+    const { StrudelService } = await import('../strudel');
+
+    expect(service.playbackMode).toBe('loop');
+    service.togglePlaybackMode();
+
+    const reopened = new StrudelService();
+    expect(reopened.playbackMode).toBe('once');
+    reopened.togglePlaybackMode();
+
+    expect(new StrudelService().playbackMode).toBe('loop');
+  });
+
+  it('stops at the end of one pass and keeps playing in loop mode', async () => {
+    vi.useFakeTimers();
+    const { service, states, now, stop } = await serviceOnRunningScheduler();
+    service.setCode('s("<bd sd>")');
+
+    await service.play();
+    now.mockReturnValue(2.25);
+    vi.advanceTimersByTime(100);
+    expect(stop).not.toHaveBeenCalled();
+
+    service.togglePlaybackMode();
+    now.mockReturnValue(3.99);
+    vi.advanceTimersByTime(100);
+    expect(stop).not.toHaveBeenCalled();
+
+    now.mockReturnValue(4);
+    vi.advanceTimersByTime(100);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(states.at(-1)).toEqual({ isPlaying: false, isPaused: false });
+  });
+
+  it('cancels the one-pass stop when returning to loop mode', async () => {
+    vi.useFakeTimers();
+    const { service, now, stop } = await serviceOnRunningScheduler();
+    service.setCode('s("<bd sd>")');
+    service.togglePlaybackMode();
+
+    await service.play();
+    service.togglePlaybackMode();
+    now.mockReturnValue(2);
+    vi.advanceTimersByTime(100);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('moves the one-pass stop to the end of the loop reached by a bar seek', async () => {
+    vi.useFakeTimers();
+    const { service, now, stop } = await serviceOnRunningScheduler();
+    service.setCode('s("<bd sd>")');
+    service.togglePlaybackMode();
+    await service.play();
+
+    expect(service.seekToCycle(3)).toBe(true);
+    now.mockReturnValue(3.99);
+    vi.advanceTimersByTime(100);
+    expect(stop).not.toHaveBeenCalled();
+
+    now.mockReturnValue(4);
+    vi.advanceTimersByTime(100);
+    expect(stop).toHaveBeenCalledOnce();
+  });
+});
+
+describe('StrudelService synthesizer audition', () => {
+  afterEach(() => {
+    vi.resetModules();
+    vi.doUnmock('../../lib/soundfont-loader');
+    vi.doUnmock('../../lib/analytics');
+    vi.doUnmock('superdough');
+  });
+
+  it('waits for the current context worklets and schedules one audible event per click', async () => {
+    vi.doMock('../../lib/soundfont-loader', () => ({ registerSoundfonts: vi.fn() }));
+    vi.doMock('../../lib/analytics', () => ({ trackWavExportCompleted: vi.fn() }));
+    let context = { currentTime: 0 };
+    let finishLoading!: () => void;
+    const loadWorklets = vi.fn(() => new Promise<void>(resolve => { finishLoading = resolve; }));
+    const superdough = vi.fn<(event: Record<string, unknown>) => Promise<void>>().mockResolvedValue(undefined);
+    vi.doMock('superdough', () => ({
+      loadWorklets, superdough,
+      getAudioContext: () => context,
+      getSound: () => ({ data: { type: 'synth' } }),
+    }));
+    const { StrudelService } = await import('../strudel');
+    const service = new StrudelService();
+    (service as unknown as { isAudioInitialized: boolean }).isAudioInitialized = true;
+    vi.spyOn(service, 'prepareAudioForPlayback').mockResolvedValue();
+
+    const pulse = service.previewSound('pulse', { note: 'c3', exact: true });
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(1));
+    expect(superdough).not.toHaveBeenCalled();
+    finishLoading();
+    await pulse;
+    await service.previewSound('supersaw', { note: 'c3', exact: true });
+    expect(loadWorklets).toHaveBeenCalledTimes(1);
+    expect(superdough).toHaveBeenCalledTimes(2);
+    expect(superdough).toHaveBeenNthCalledWith(1, expect.objectContaining({ s: 'pulse', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough).toHaveBeenNthCalledWith(2, expect.objectContaining({ s: 'supersaw', note: 'c3' }), expect.any(Number), expect.any(Number));
+    expect(superdough.mock.calls.every(([event]) => event.gain !== 0)).toBe(true);
+
+    context = { currentTime: 1 };
+    const afterReset = service.previewSound('pulse');
+    await vi.waitFor(() => expect(loadWorklets).toHaveBeenCalledTimes(2));
+    finishLoading();
+    await afterReset;
+    expect(superdough).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -739,6 +831,27 @@ describe('StrudelService opening load', () => {
     await playing;
 
     expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(state.isStarting).toBe(false);
+  });
+
+  it('keeps the play key busy between preloading and starting the transport', async () => {
+    const { service, state, releases, superdough, evaluate } = await setUp([{ s: 'bd' }]);
+    let finishEvaluation!: () => void;
+    const evaluation = new Promise<void>((resolve) => { finishEvaluation = resolve; });
+    const startTransport = evaluate.getMockImplementation()!;
+    evaluate.mockImplementationOnce(async () => {
+      await evaluation;
+      await startTransport();
+    });
+
+    const playing = service.play();
+    await vi.waitFor(() => expect(superdough).toHaveBeenCalledOnce());
+    releases.forEach((release) => release());
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledOnce());
+    expect(state.isStarting).toBe(true);
+
+    finishEvaluation();
+    await playing;
     expect(state.isStarting).toBe(false);
   });
 
@@ -1577,7 +1690,7 @@ describe('studio track audition integration', () => {
     }));
     scheduler.pattern = result.pattern;
     evaluate.mockImplementation(async () => { options!.afterEval(result); });
-    await expect(service.exportWav({ filename: 'test', beginCycle: 0, endCycle: 1, sampleRate: 44100 })).rejects.toBe(renderingBoundary);
+    await expect(service.exportAudio({ filename: 'test', beginCycle: 0, endCycle: 1, sampleRate: 44100 })).rejects.toBe(renderingBoundary);
     expect(scheduled).toEqual(['bd', 'hh']);
     expect(service.trackPreview.snapshot.soloId).toBeNull();
     service.trackPreview.toggleSolo(service.trackPreview.snapshot.tracks[0].id);

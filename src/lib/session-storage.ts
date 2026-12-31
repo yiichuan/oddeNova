@@ -1,3 +1,6 @@
+import { analyticsContext, analyticsError, type AnalyticsContext } from './analytics-context';
+import { emitTelemetry } from './telemetry';
+import { recordSave } from './save-telemetry';
 import { openDB as idbOpenDB, type IDBPDatabase } from 'idb';
 import type { Session } from '../hooks/useSessions';
 import { isStepwiseChoice } from '../services/suggestions';
@@ -6,6 +9,7 @@ import {
   pendingSessionMarkerKey,
 } from './session-sync-keys';
 import { normalizeSessionTitle } from './session-title';
+import { sanitizeLegacyMessage } from './legacy-reply-language';
 import {
   isOddeNovaBridgeSnapshot,
   normalizeOddeNovaBridgeBaseUrl,
@@ -14,7 +18,7 @@ import {
 } from './oddenova-bridge';
 
 export const DB_NAME = 'oddenova-db';
-export const DB_VERSION = 7;
+export const DB_VERSION = 9;
 const LEGACY_SESSION_STORE_NAME = 'sessions';
 const LEGACY_FAVORITE_STORE_NAME = 'favorites_by_owner';
 export const SESSION_STORE_NAME = 'sessions_by_owner';
@@ -22,6 +26,8 @@ export const PERSONA_STORE_NAME = 'personas';
 export const SETTINGS_STORE_NAME = 'settings';
 export const BRIDGE_OUTBOX_STORE_NAME = 'oddenova_bridge_outbox';
 export const BRIDGE_CHECKPOINT_STORE_NAME = 'oddenova_bridge_checkpoints';
+export const HUMMING_ASSET_STORE_NAME = 'humming_assets';
+export const HUMMING_DRAFT_STORE_NAME = 'humming_drafts';
 export const GUEST_OWNER_KEY = 'guest';
 
 // localStorage keys for one-time migration
@@ -143,7 +149,13 @@ export function normalizeSession(session: StoredSession): Session {
       ?.filter((revision) => revision.playbackStatus === 'failed')
       .map((revision) => revision.id) ?? [],
   );
-  const messages = normalized.messages.map((message) => {
+  const messages = normalized.messages.map((rawMessage) => {
+    const sanitized = sanitizeLegacyMessage(rawMessage);
+    let message = sanitized;
+    if ('replyLanguage' in sanitized) {
+      const { replyLanguage: _legacyReplyLanguage, ...rest } = sanitized as typeof sanitized & { replyLanguage?: unknown };
+      message = rest;
+    }
     if (
       message.role !== 'assistant'
       || !message.code
@@ -162,7 +174,7 @@ export function normalizeSession(session: StoredSession): Session {
   )?.inputMode;
 
   return inferredInputMode === undefined
-    ? { ...normalized, title }
+    ? { ...normalized, title, messages }
     : { ...normalized, title, messages, inputMode: normalized.inputMode ?? inferredInputMode };
 }
 
@@ -231,6 +243,19 @@ export async function openDB(): Promise<void> {
           if (!database.objectStoreNames.contains(BRIDGE_CHECKPOINT_STORE_NAME)) {
             database.createObjectStore(BRIDGE_CHECKPOINT_STORE_NAME, { keyPath: ['ownerKey', 'projectKey', 'bindingId'] });
           }
+          if (!database.objectStoreNames.contains(HUMMING_ASSET_STORE_NAME)) {
+            database.createObjectStore(
+              HUMMING_ASSET_STORE_NAME,
+              { keyPath: ['ownerKey', 'id'] },
+            );
+          }
+          const hummingAssets = transaction.objectStore(HUMMING_ASSET_STORE_NAME);
+          if (!hummingAssets.indexNames.contains('by-owner-session')) {
+            hummingAssets.createIndex('by-owner-session', ['ownerKey', 'sessionId']);
+          }
+          if (!database.objectStoreNames.contains(HUMMING_DRAFT_STORE_NAME)) {
+            database.createObjectStore(HUMMING_DRAFT_STORE_NAME, { keyPath: ['ownerKey', 'sessionId'] });
+          }
           // Favorites used to be stored as duplicated snapshots. They now live
           // on the session row, so discard the obsolete store when upgrading a
           // database that still has it. No legacy snapshot is imported: the
@@ -260,6 +285,7 @@ export async function openDB(): Promise<void> {
       console.warn('[session-storage] IndexedDB unavailable, falling back to memory mode.', err);
       db = null;
       memoryFallback = true;
+      emitTelemetry('storage_degraded', analyticsError(err), analyticsContext(null));
     } finally {
       openPromise = null;
     }
@@ -1134,12 +1160,22 @@ async function migrateLegacyAccountSessionIds(ownerKey: string): Promise<void> {
 export async function putSession(
   session: Session,
   ownerKey = GUEST_OWNER_KEY,
+  telemetry?: { context: AnalyticsContext; streaming?: boolean },
 ): Promise<void> {
+  const context = telemetry?.context ?? analyticsContext(session.id, ownerKey, session.code);
+  const started = performance.now();
   await openDB();
-  if (memoryFallback || !db) return;
+  if (memoryFallback || !db) {
+    recordSave('local', context, started, 'memory_only');
+    return;
+  }
   try {
     await db.put(SESSION_STORE_NAME, withOwner(session, ownerKey));
+    recordSave('local', context, started, 'success', {
+      streamingKey: telemetry?.streaming ? JSON.stringify([ownerKey, session.id]) : undefined,
+    });
   } catch (err) {
+    recordSave('local', context, started, 'failed', { error: err });
     console.warn('[session-storage] putSession failed', err);
   }
 }

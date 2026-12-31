@@ -11,12 +11,6 @@
 // `satisfies` guards below); callers keep their typing unchanged.
 // ===========================================================================
 
-import type {
-  ProgressEvent,
-  RunAgentResult,
-  ConversationTurn,
-} from '../agent/loop';
-
 type Runtime = typeof import('./llm');
 
 export type { ProgressEvent, RunAgentResult, ConversationTurn } from '../agent/loop';
@@ -57,37 +51,21 @@ export function loadLlmRuntime(): Promise<Runtime> {
   return loadRuntime();
 }
 
-export async function runAgent(
-  instruction: string,
-  currentCode: string,
-  onProgress?: (e: ProgressEvent) => void,
-  moodContext?: string,
-  signal?: AbortSignal,
-  conversationHistory?: ConversationTurn[],
-): Promise<RunAgentResult> {
+export async function runConversationTurn(
+  request: Parameters<Runtime['runConversationTurn']>[0],
+): ReturnType<Runtime['runConversationTurn']> {
   const module = await loadRuntime();
-  // The import itself cannot be aborted; make sure a request cancelled while
-  // the module was downloading stays cancelled once the real runtime is here.
-  if (signal?.aborted) {
-    throw new DOMException('Aborted', 'AbortError');
-  }
-  return module.runAgent(instruction, currentCode, onProgress, moodContext, signal, conversationHistory);
+  request.signal.throwIfAborted();
+  return module.runConversationTurn(request);
 }
 
 export async function chatOnce(
   system: string,
   userContent: string,
-  opts: { temperature?: number; maxTokens?: number } = {},
+  opts: { temperature?: number; maxTokens?: number; thinking?: 'disabled' } = {},
 ): Promise<string> {
   const module = await loadRuntime();
   return module.chatOnce(system, userContent, opts);
-}
-
-export async function classifyIntent(
-  ...args: Parameters<Runtime['classifyIntent']>
-): Promise<ReturnType<Runtime['classifyIntent']>> {
-  const module = await loadRuntime();
-  return module.classifyIntent(...args);
 }
 
 // Compile-time guards: the loader's public surface must match the original
@@ -95,10 +73,9 @@ export async function classifyIntent(
 // signature drifts from services/llm.ts.
 type RuntimeSurface = Runtime;
 type LoaderSurface = {
-  runAgent: typeof runAgent;
+  runConversationTurn: typeof runConversationTurn;
   chatOnce: typeof chatOnce;
   resetClient: typeof resetClient;
-  classifyIntent: typeof classifyIntent;
 };
 type RuntimeHasLoader = {
   [K in keyof LoaderSurface]: LoaderSurface[K] extends RuntimeSurface[K] ? never : K;

@@ -1,14 +1,42 @@
-import { getErrorMessage } from '../lib/errors';
+import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
+import { analyticsContext, analyticsError, analyticsId } from '../lib/analytics-context';
+import { emitTelemetry, markTelemetryError } from '../lib/telemetry';
+import { renderOfflineAudio } from '../lib/offline-render';
+import { isAbortError, getErrorMessage, waitForRetryDelay } from '../lib/errors';
+import { encodeWav16 } from '../lib/wav';
+import {
+  isolateTracks,
+  sanitizeFilenameSegment,
+  stemFilenames,
+  stripExportExtensions,
+  type ExportStem,
+} from '../lib/export-tracks';
+import { computeExportFrameCount } from '../lib/export-v2';
+import { zipFiles } from '../lib/zip';
 import { t } from '../lib/i18n';
+import { getStrudelLoopCycles } from '../lib/strudel-timing';
 import { findUnknownSamples } from '../lib/sample-allowlist';
+import { findUnknownChords, type VoicingRegistry } from '../lib/chord-symbols';
 import { registerSoundfonts } from '../lib/soundfont-loader';
+import { FEATURED_SAMPLE_INDEX, loadSampleIndex } from '../lib/sample-index-hosts';
+import {
+  buildPreviewEvent,
+  describeRegisteredSound,
+  type RegisteredSoundData,
+  type SoundInfo,
+  type SoundPreviewOptions,
+} from '../lib/sample-preview';
 import { trackWavExportCompleted } from '../lib/analytics';
 import { installOddenovaSyntaxHighlight } from '../lib/oddenova-syntax-highlight';
+import { amberTextTheme } from '../lib/amber-text-theme';
+import { emberTextTheme } from '../lib/ember-text-theme';
 import { createCodePanelTheme, createThemePainter, type CodePanelTheme } from '../lib/codepanel-theme';
 import { createCodePanelDrawContext, type CodePanelDrawContext } from '../lib/codepanel-canvas';
 import { createCodePanelAccent, type CodePanelAccent } from '../lib/codepanel-accent';
+import { clearPunchcardBlurLayers, registerPunchcardBlur } from '../lib/punchcard-blur';
 import { installCodeEditorScrollMargins } from '../lib/code-editor-scroll-margins';
 import { installCodeEditorReadOnly, setCodeEditorReadOnly } from '../lib/code-editor-read-only';
+import { installCodeEditorDataFolding } from '../lib/code-editor-data-folding';
 import { installCodeEditorTooltipBounds } from '../lib/code-editor-tooltip-bounds';
 import {
   disposeTrackNavigation,
@@ -28,10 +56,14 @@ import { buildTrackReorder } from '../lib/track-reorder';
 import type { AudioSpectrum } from '../lib/audio-intensity';
 import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
 import { parseScore } from '../agent/parser';
+import { analyzeScore, trackExpressions } from '../agent/score-model';
+import { TRACK_MARK } from './printing/receipt-tracks';
+import type { SoundingLayers } from '../agent/groove';
 import { claimTransport } from './transport';
 import { TrackPreview, type PreviewHap, type PreviewPattern, type PreviewTrack, type TrackFullSceneRequest, type TrackSceneQueryResult } from './track-preview';
 import type { TrackSceneBatch, TrackSceneRequest } from '../lib/track-preview-scene';
 import type { TrackClockSample } from '../lib/track-timeline';
+import { preferPlaybackAudioSession } from './audio-session';
 
 /**
  * Where an explicit seek came from. The playback progress bar and the track
@@ -153,7 +185,53 @@ interface StrudelMirrorType {
   evaluate: (autostart?: boolean) => Promise<void>;
 }
 
+interface ExportMeasurements {
+  stage: 'prepare' | 'render' | 'encode' | 'download';
+  render_ms?: number;
+  encode_ms?: number;
+  recovery_outcome: 'not_required' | 'success' | 'failed';
+}
+
+interface CachedMixRender {
+  key: string;
+  startMs: number;
+  endMs: number;
+  sampleRate: number;
+  channels: Float32Array[];
+  fullChannels: Float32Array[];
+  frameCount: number;
+}
+
+export type AudioExportErrorCode =
+  | 'engine_unavailable'
+  | 'invalid_cycle'
+  | 'parse_failed'
+  | 'track_missing';
+
+export class AudioExportError extends Error {
+  readonly code: AudioExportErrorCode;
+
+  constructor(code: AudioExportErrorCode, message: string) {
+    super(message);
+    this.name = 'AudioExportError';
+    this.code = code;
+  }
+}
+
+export type PlaybackMode = 'loop' | 'once';
+
+const PLAYBACK_MODE_STORAGE_KEY = 'vibe_playback_mode';
+
+function readPlaybackMode(): PlaybackMode {
+  try {
+    return window.localStorage.getItem(PLAYBACK_MODE_STORAGE_KEY) === 'once' ? 'once' : 'loop';
+  } catch {
+    return 'loop';
+  }
+}
+
 export type StrudelState = {
+  playbackMode: PlaybackMode;
   code: string;
   isPlaying: boolean;
   isPaused: boolean;
@@ -184,15 +262,12 @@ export type StrudelState = {
    */
   accentColor: string | null;
   /**
-   * A press of play is loading what the piece opens with, and the transport
-   * has not started yet. See `StrudelService.loadOpening`.
+   * A press of play is preparing the piece and the transport has not started yet.
    */
   isStarting: boolean;
 };
 
 type StateCallback = (state: StrudelState) => void;
-
-const USER_RESUME_PROMPT = t('clickToResume');
 
 type PageAudioRecoveryTarget = Pick<Window | Document, 'addEventListener' | 'removeEventListener'>;
 
@@ -224,6 +299,11 @@ function isOfflineAudioContext(ctx: BaseAudioContext): boolean {
   return typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext;
 }
 
+function normalizeMonitorVolume(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(0, Math.min(1, value));
+}
+
 // Touch devices (phones, tablets) report a coarse pointer. We use this rather
 // than a viewport-width breakpoint because the goal is to detect platforms that
 // suspend the AudioContext for backgrounded tabs — that maps to the device
@@ -244,6 +324,10 @@ function isTouchDevice(): boolean {
 // that floor sits far below the noise of any real mix, which squeezes
 // everything audible into the top of the 0..255 range. -80..-20 spreads a
 // musical range across the whole byte instead.
+/* How far ahead of the audio clock an audition is scheduled. Superdough drops
+   anything aimed at the past, and the call itself takes a moment to get there. */
+const PREVIEW_LEAD_SECONDS = 0.03;
+const WORKLET_PREVIEW_SYNTHS = new Set(['pulse', 'supersaw', 'bytebeat']);
 /*
  * How much of a piece is loaded before its transport starts, in seconds of
  * music from where it will start playing.
@@ -280,20 +364,6 @@ function safeDisconnect(node: AudioNode, dest?: AudioNode): void {
     if (dest) node.disconnect(dest);
     else node.disconnect();
   } catch { /* not connected */ }
-}
-
-/**
- * Play as a music app does. iOS gives a page's Web Audio the "ambient"
- * session by default, which the ring/silent switch mutes — and no page can
- * tell that the switch is on, so a reader in silent mode just hears nothing.
- * The "playback" session sounds through it (Safari 16.4+; elsewhere a no-op).
- */
-function preferPlaybackAudioSession(): void {
-  const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
-  if (!session) return;
-  try {
-    session.type = 'playback';
-  } catch { /* not settable here */ }
 }
 
 /** Resolve once `ctx.currentTime` has advanced, or after CLOCK_START_TIMEOUT_MS. */
@@ -689,18 +759,25 @@ export class StrudelService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getSuperdoughAudioController: () => any;
   } | null = null;
-  // Current UI master values, mirrored here so exportWav can re-apply them on the
-  // OfflineAudioContext (the live masterLpfNode lives on the closed ctx after export).
+  // Live monitor volume (0..1) is applied ONLY to live playback output —
+  // never baked into offline renders or shared render cache keys.
   private currentMasterVolume = 1;
+  // Live master LPF frequency is mirrored so offline renders reproduce tonal filtering.
   private currentMasterLpfHz = 20000;
+  private cachedMixRender: CachedMixRender | null = null;
+  private activeOfflineTask: Promise<void> = Promise.resolve();
   private pendingSeekCycle: number | null = null;
   private lastPlaybackCycle = 0;
   private playbackGeneration = 0;
   private activePlayGeneration: number | null = null;
   private playbackRecovery: PlaybackRecovery | null = null;
-  private playPromise: Promise<void> | null = null;
-  private queuedPlayPromise: Promise<void> | null = null;
-  private queuedPlayRequest = false;
+  private playPromise: Promise<boolean> | null = null;
+  private queuedPlayPromise: Promise<boolean> | null = null;
+  private queuedPlayRequest: {
+    source: PlaybackSource;
+    context: ReturnType<typeof analyticsContext>;
+    signal?: AbortSignal;
+  } | null = null;
   private stalePlayEditor: StrudelMirrorType | null = null;
   private editorCallbackToken: object | null = null;
   private trackPreviewPreparation: { code: string; promise: Promise<void> } | null = null;
@@ -710,8 +787,16 @@ export class StrudelService {
   // Trusted rename conversions for the current compile generation: the
   // transaction in flight plus the undo/redo history of confirmed renames.
   private renameLedger = new TrackRenameLedger<PreviewTrack[]>();
+  /* Set when the pending seek was asked for by name (`seekToCycle`), so the
+     progress bar hears about it once it lands; a rewind or a resume does not. */
+  private announcePendingSeek = false;
+  private seekListeners = new Set<(cycle: number) => void>();
+  private singlePlaybackEnd: number | null = null;
+  private singlePlaybackTimer: ReturnType<typeof setInterval> | undefined;
+  private isOnboardingPlayback = false;
   private pageAudioRecovery: PageAudioRecovery | null = null;
   private _state: StrudelState = {
+    playbackMode: readPlaybackMode(),
     code: '',
     activeCode: '',
     isPlaying: false,
@@ -746,7 +831,7 @@ export class StrudelService {
           this.lastPlaybackCycle = 0;
           this.notify({ isPlaying: false, isPaused: false });
         },
-        requestUserResume: () => this.notify({ error: USER_RESUME_PROMPT, isPlaying: false, isPaused: false }),
+        requestUserResume: () => this.notify({ error: t('clickToResume'), isPlaying: false, isPaused: false }),
         windowTarget: window,
         documentTarget: document,
       });
@@ -761,8 +846,29 @@ export class StrudelService {
     };
   }
 
+  private readonly playbackTelemetry = new PlaybackTelemetry();
+  private engineAttempt = { started: 0, context: analyticsContext(null), source: 'initial' };
+  private engineFailureCode?: string;
+
   private notify(partial: Partial<StrudelState>): void {
+    const previous = this._state;
     this._state = { ...this._state, ...partial };
+    if (
+      previous.isPlaying !== this._state.isPlaying ||
+      previous.activeCode !== this._state.activeCode ||
+      previous.playbackMode !== this._state.playbackMode
+    ) {
+      this.syncSinglePlayback();
+    }
+    this.playbackTelemetry.observe(previous, this._state);
+    if (partial.engineStatus && partial.engineStatus !== previous.engineStatus && partial.engineStatus !== 'initializing') {
+      emitTelemetry('engine_initialization_finished', {
+        source: this.engineAttempt.source,
+        outcome: partial.engineStatus === 'ready' ? 'success' : 'failed',
+        error_code: partial.engineStatus === 'failed' ? this.engineFailureCode : undefined,
+        duration_ms: Math.round(performance.now() - this.engineAttempt.started),
+      }, this.engineAttempt.context);
+    }
     this.stateCallbacks.forEach(cb => cb(this._state));
   }
 
@@ -826,13 +932,14 @@ export class StrudelService {
         await Promise.all([
           loadModules,
           registerSynthSounds(),
-          samples('/sample-index/dirt-samples.json'),
-          samples('/sample-index/tidal-drum-machines.json'),
-          samples('/sample-index/piano.json'),
-          samples('/sample-index/vcsl.json'),
-          samples('/sample-index/mridangam.json'),
+          loadSampleIndex(samples, '/sample-index/dirt-samples.json'),
+          samples(FEATURED_SAMPLE_INDEX),
+          loadSampleIndex(samples, '/sample-index/tidal-drum-machines.json'),
+          loadSampleIndex(samples, '/sample-index/piano.json'),
+          loadSampleIndex(samples, '/sample-index/vcsl.json'),
+          loadSampleIndex(samples, '/sample-index/mridangam.json'),
         ]);
-        await samples('/sample-index/uzu-drumkit.json');
+        await loadSampleIndex(samples, '/sample-index/uzu-drumkit.json');
         await aliasBank('/sample-index/tidal-drum-machines-alias.json');
         registerSoundfonts();
         (window as unknown as Record<string, unknown>).getAudioContext = getAudioContext;
@@ -849,6 +956,9 @@ export class StrudelService {
         // single piece's playback, long after this assignment runs.
         (window as unknown as Record<string, unknown>).getStrudelAccentColor = () => this._state.accentColor;
       }
+
+      const { getPunchcardPainter } = await import('@strudel/draw');
+      registerPunchcardBlur(Pattern.prototype, getPunchcardPainter);
 
       // Register .piano() pattern method (from strudel packages/repl/prebake.mjs)
       const maxPan = noteToMidi('C8');
@@ -884,9 +994,10 @@ export class StrudelService {
       this.isAudioInitialized = true;
       this.notify({ engineReady: true, engineStatus: 'ready', error: null });
     } catch (error) {
-      const message = getErrorMessage(error);
+      console.error('[strudel] Audio engine initialization failed', error);
       this.isAudioInitialized = false;
-      this.notify({ engineReady: false, engineStatus: 'failed', error: message });
+      this.engineFailureCode = analyticsError(error).error_code;
+      this.notify({ engineReady: false, engineStatus: 'failed', error: t('engineFailedRetry') });
       throw error;
     }
   };
@@ -937,11 +1048,19 @@ export class StrudelService {
     this.editorCallbackToken = null;
     // A new editor instance invalidates every registered rename transaction.
     this.renameLedger.clear();
+    if (this._state.engineStatus !== 'initializing' || this.engineAttempt.started === 0) {
+      this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'initial' };
+    }
     this.containerElement = container;
     this.isInitializing = true;
     this.notify({ engineReady: false, engineStatus: 'initializing', error: null });
     try {
       const { StrudelMirror, compartments, themes } = await import('@strudel/codemirror');
+      const availableThemes = {
+        ...themes,
+        amberText: amberTextTheme,
+        emberText: emberTextTheme,
+      };
       const { transpiler } = await import('@strudel/transpiler');
       cachedTranspiler = transpiler;
       const { getDrawContext } = await import('@strudel/draw');
@@ -957,7 +1076,12 @@ export class StrudelService {
       } else {
         const { webaudioOutput } = await import('@strudel/webaudio');
         const { getAudioContext } = await import('superdough');
-        defaultOutput = webaudioOutput;
+        defaultOutput = (hap: StrudelHap, deadline: number, duration: number, cps: number, time: number) => {
+          // Cyclist sends events ahead of the audio clock. Drop the next
+          // pass's onsets even before the transport reaches the stop point.
+          if (this.singlePlaybackEnd !== null && Number(hap.whole?.begin) >= this.singlePlaybackEnd) return;
+          return webaudioOutput(hap, deadline, duration, cps, time);
+        };
         getTimeFn = () => getAudioContext().currentTime;
       }
 
@@ -1011,6 +1135,7 @@ export class StrudelService {
       // state; anything still holding an older number is talking about an
       // engine that no longer exists.
       const generation = ++this.editorGeneration;
+      let hadIsolatedPunchcard = false;
 
       const editor = new StrudelMirror({
         root: this.containerElement,
@@ -1041,6 +1166,18 @@ export class StrudelService {
         // of a second, redundant animation loop — see codepanel-accent.ts.
         onDraw: (haps: unknown[], time: number, painters?: ((...args: unknown[]) => void)[]) => {
           if (generation !== this.editorGeneration) return;
+          const hasIsolatedPunchcard = Boolean(painters?.some((paint) =>
+            (paint as ((...args: unknown[]) => void) & { __oddenovaIsolatedPunchcard?: boolean })
+              .__oddenovaIsolatedPunchcard,
+          ));
+          if (hasIsolatedPunchcard && !hadIsolatedPunchcard) {
+            // A previously unblurred punchcard drew directly onto this canvas.
+            // Clear that one-time legacy frame before the isolated layer takes over.
+            const canvas = this.panelCanvas?.context.canvas;
+            if (canvas) this.panelCanvas?.context.clearRect(0, 0, canvas.width, canvas.height);
+          }
+          hadIsolatedPunchcard = hasIsolatedPunchcard;
+          if (this.containerElement) clearPunchcardBlurLayers(this.containerElement);
           painters?.forEach((paint) => paint(this.panelCanvas?.context, time, haps, drawTime));
           this.panelAccent?.sample(haps as Parameters<CodePanelAccent['sample']>[0], time);
         },
@@ -1050,6 +1187,7 @@ export class StrudelService {
         },
         onError: (error: Error) => {
           if (generation !== this.editorGeneration || !isCurrentEditorCallback()) return;
+          markTelemetryError(error);
           this.notify({ error: error.message });
         },
         prebake: this.prebake,
@@ -1065,10 +1203,13 @@ export class StrudelService {
         this.panelTheme = createCodePanelTheme({
           editor: editor.editor,
           themeCompartment: compartments.theme,
-          themes,
+          themes: availableThemes,
         });
         installCodeEditorScrollMargins(editor.editor);
         installCodeEditorReadOnly(editor.editor);
+        // Long note / velocity / release runs fold into one-line summaries;
+        // the text itself is untouched — see code-editor-data-folding.ts.
+        installCodeEditorDataFolding(editor.editor);
         // Keeps the completion popup inside the editor instead of under the
         // control bar — see code-editor-tooltip-bounds.ts.
         installCodeEditorTooltipBounds(editor.editor);
@@ -1080,9 +1221,10 @@ export class StrudelService {
       // Sync REPL internal state with initial code
       this.editorInstance?.repl.setCode(currentCode);
     } catch (error) {
-      const message = getErrorMessage(error);
+      console.error('[strudel] Audio engine attachment failed', error);
       this.isAudioInitialized = false;
-      this.notify({ engineReady: false, engineStatus: 'failed', error: message });
+      this.engineFailureCode = analyticsError(error).error_code;
+      this.notify({ engineReady: false, engineStatus: 'failed', error: t('engineFailedRetry') });
       throw error;
     } finally {
       this.isInitializing = false;
@@ -1124,6 +1266,7 @@ export class StrudelService {
       code: nextCode,
       activeCode: nextActiveCode,
       isPlaying: state.started ?? false,
+      isStarting: !state.started && this._state.isStarting,
       isPaused: trackEditApplied ? this._state.isPaused : didCodeChange || state.started ? false : this._state.isPaused,
       isDirty: state.isDirty ?? false,
       error,
@@ -1136,13 +1279,21 @@ export class StrudelService {
     try {
       const { getAudioContext, getSuperdoughAudioController } = await import('superdough');
       const ctx = getAudioContext();
+      if (isOfflineAudioContext(ctx)) {
+        this.masterChainSettingUp = false;
+        return;
+      }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const controller = getSuperdoughAudioController() as any;
       const destGain: GainNode = controller.output.destinationGain;
 
+      if (destGain.gain && 'value' in destGain.gain) {
+        destGain.gain.value = normalizeMonitorVolume(this.currentMasterVolume);
+      }
+
       const lpfNode = ctx.createBiquadFilter();
       lpfNode.type = 'lowpass';
-      lpfNode.frequency.value = 20000;
+      lpfNode.frequency.value = this.currentMasterLpfHz;
       this.masterLpfNode = lpfNode;
 
       safeDisconnect(destGain, ctx.destination);
@@ -1212,6 +1363,105 @@ export class StrudelService {
     void this.setupMasterChain();
   };
 
+  /**
+   * What the audition page needs to know about each name before it is
+   * pressed: whether it takes a note, and how many recordings `n` can pick
+   * between. Read off superdough's own sound map, so it describes what is
+   * actually registered rather than what the allowlist expects. A name the
+   * map does not hold comes back absent.
+   */
+  describeSounds = async (names: readonly string[]): Promise<Record<string, SoundInfo>> => {
+    const { soundMap } = await import('superdough');
+    const registered = soundMap.get() as Record<string, { data?: RegisteredSoundData } | undefined>;
+    const described: Record<string, SoundInfo> = {};
+    for (const name of names) {
+      const info = describeRegisteredSound(registered[name.toLowerCase()]?.data, name);
+      if (info) described[name] = info;
+    }
+    return described;
+  };
+
+  /* Sound, variant and pitch combinations whose audio has already been fetched. */
+  private warmedPreviews = new Set<string>();
+  private auditionWorkletsReady = new WeakSet<BaseAudioContext>();
+
+  /**
+   * Sound one name once, now — the audition page's press. Straight to
+   * superdough, the way a single hap would be: no pattern, no scheduler, and
+   * so no claim on the transport, which stays with whatever owns it.
+   *
+   * Superdough schedules against the time it is handed and only then waits for
+   * the audio to download, so a sound heard for the first time would start
+   * late and come in with its head already cut off. The first press of each
+   * recording therefore triggers it once silently, which resolves only once
+   * the audio is in, and then plays it for real against a fresh clock.
+   */
+  previewSound = async (
+    name: string,
+    options: SoundPreviewOptions = {},
+  ): Promise<void> => {
+    options.signal?.throwIfAborted();
+    if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
+    await this.prepareAudioForPlayback();
+    const { superdough, getAudioContext, getSound, loadWorklets } = await import('superdough');
+    const data = getSound(name)?.data;
+    const info = describeRegisteredSound(data, name);
+    if (options.exact && (!info || (options.variant ?? 0) >= info.variants)) {
+      throw new Error(t('auditionUnavailable'));
+    }
+    const play = buildPreviewEvent(name, info, options);
+
+    if (data?.type === 'synth' && WORKLET_PREVIEW_SYNTHS.has(name.toLowerCase())) {
+      const context = getAudioContext();
+      if (!this.auditionWorkletsReady.has(context)) {
+        await loadWorklets();
+        this.auditionWorkletsReady.add(context);
+      }
+      // Oscillators are generated on demand and have no sample to prefetch.
+      options.signal?.throwIfAborted();
+      await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+      return;
+    }
+
+    const key = `${name}:${play.value.n ?? ''}:${play.value.note ?? ''}`;
+    if (!this.warmedPreviews.has(key)) {
+      options.signal?.throwIfAborted();
+      await superdough({ ...play.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+      this.warmedPreviews.add(key);
+    }
+    options.signal?.throwIfAborted();
+    await superdough(play.value, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, play.duration);
+  };
+
+  /**
+   * A chord, as `previewSound` plays a note: every note at once on `name`.
+   * Only the first note joins the audition cut group, so it still silences
+   * the last audition without the chord's own notes cutting one another.
+   */
+  previewChord = async (
+    name: string,
+    options: { variant?: number; notes: readonly string[] },
+  ): Promise<void> => {
+    if (!this.isAudioInitialized) throw new Error(t('engineStarting'));
+    if (!options.notes.length) return;
+    await this.prepareAudioForPlayback();
+    const { superdough, getAudioContext, getSound } = await import('superdough');
+    const info = describeRegisteredSound(getSound(name)?.data, name);
+    const events = options.notes.map((note, index) => {
+      const event = buildPreviewEvent(name, info, { variant: options.variant, note });
+      if (index > 0) delete (event.value as { cut?: number }).cut;
+      return event;
+    });
+    const key = `${name}:${events[0].value.n ?? ''}:chord`;
+    if (!this.warmedPreviews.has(key)) {
+      await Promise.all(events.map(event =>
+        superdough({ ...event.value, gain: 0 }, getAudioContext().currentTime + PREVIEW_LEAD_SECONDS, event.duration)));
+      this.warmedPreviews.add(key);
+    }
+    const at = getAudioContext().currentTime + PREVIEW_LEAD_SECONDS;
+    await Promise.all(events.map(event => superdough(event.value, at, event.duration)));
+  };
+
   private ensurePlayableAudioGraph = async (): Promise<void> => {
     if (this._isVideoMode) return;
 
@@ -1243,23 +1493,38 @@ export class StrudelService {
   }
 
   setMasterVolume = async (value: number): Promise<void> => {
-    this.currentMasterVolume = value;
-    await this.setupMasterChain();
+    const clamped = normalizeMonitorVolume(value);
+    this.currentMasterVolume = clamped;
     const { getAudioContext, getSuperdoughAudioController } = await import('superdough');
+    if (isOfflineAudioContext(getAudioContext())) return;
+    await this.setupMasterChain();
+    const liveCtx = getAudioContext();
+    if (isOfflineAudioContext(liveCtx)) return;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const controller = getSuperdoughAudioController() as any;
     const destGain: GainNode | undefined = controller?.output?.destinationGain;
-    if (destGain) {
-      destGain.gain.setTargetAtTime(value, getAudioContext().currentTime, 0.05);
+    if (destGain?.gain) {
+      if (typeof destGain.gain.setTargetAtTime === 'function') {
+        destGain.gain.setTargetAtTime(clamped, liveCtx.currentTime ?? 0, 0.05);
+      } else {
+        destGain.gain.value = clamped;
+      }
     }
   };
 
   setMasterLPF = async (freq: number): Promise<void> => {
     this.currentMasterLpfHz = freq;
+    const { getAudioContext } = await import('superdough');
+    if (isOfflineAudioContext(getAudioContext())) return;
     await this.setupMasterChain();
-    if (this.masterLpfNode) {
-      const { getAudioContext } = await import('superdough');
-      this.masterLpfNode.frequency.setTargetAtTime(freq, getAudioContext().currentTime, 0.01);
+    const liveCtx = getAudioContext();
+    if (isOfflineAudioContext(liveCtx)) return;
+    if (this.masterLpfNode?.frequency) {
+      if (typeof this.masterLpfNode.frequency.setTargetAtTime === 'function') {
+        this.masterLpfNode.frequency.setTargetAtTime(freq, liveCtx.currentTime ?? 0, 0.01);
+      } else {
+        this.masterLpfNode.frequency.value = freq;
+      }
     }
   };
 
@@ -1289,6 +1554,7 @@ export class StrudelService {
 
     try {
       const ctx = access.getAudioContext();
+      if (this._isVideoMode || isOfflineAudioContext(ctx)) return null;
       if (this.analyserNode && this.analyserNode.context !== ctx) {
         this.analyserNode = null;
         this.analyserBins = null;
@@ -1343,9 +1609,12 @@ export class StrudelService {
     const cps = parseFloat(Math.max(0.05, Math.min(8, bpm / 240)).toFixed(6));
     const replacement = `setcps(${cps})`;
 
-    // Surgical CodeMirror dispatch: replace only the setcps(...) token so that
+    // Surgical CodeMirror dispatch: replace only the tempo call so that
     // miniLocation decorations (the white position boxes) survive unchanged.
     // Full setCode() replaces the whole document and clears all decorations.
+    // The parser finds the call in whichever form the code says it —
+    // setcps(0.5), setcps(104/60/4), setcpm(120/4) — so a hand-written setcpm
+    // is replaced, not left below a new setcps line where it would override it.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const cmView = (this.editorInstance as any)?.editor as {
       state: { doc: { toString(): string } };
@@ -1354,9 +1623,9 @@ export class StrudelService {
 
     if (cmView) {
       const code = cmView.state.doc.toString();
-      const match = /\bsetcps\s*\(\s*[\d.]+\s*\)/.exec(code);
+      const match = parseScore(code).setcpsMatch;
       if (match) {
-        cmView.dispatch({ changes: { from: match.index, to: match.index + match[0].length, insert: replacement } });
+        cmView.dispatch({ changes: { from: match.start, to: match.end, insert: replacement } });
       } else {
         cmView.dispatch({ changes: { from: 0, to: 0, insert: replacement + '\n' } });
       }
@@ -1367,9 +1636,9 @@ export class StrudelService {
     } else {
       // Engine not yet mounted — patch internal state only (no editor to update)
       const code = this._state.code;
-      const match = /\bsetcps\s*\(\s*[\d.]+\s*\)/.exec(code);
+      const match = parseScore(code).setcpsMatch;
       const patched = match
-        ? code.slice(0, match.index) + replacement + code.slice(match.index + match[0].length)
+        ? code.slice(0, match.start) + replacement + code.slice(match.end)
         : replacement + '\n' + code;
       if (patched !== code) this.notify({ code: patched });
     }
@@ -1453,19 +1722,52 @@ export class StrudelService {
     }
   };
 
+  get playbackMode(): PlaybackMode {
+    return this._state.playbackMode;
+  }
+
+  togglePlaybackMode = (): void => {
+    const playbackMode = this.playbackMode === 'loop' ? 'once' : 'loop';
+    try {
+      window.localStorage.setItem(PLAYBACK_MODE_STORAGE_KEY, playbackMode);
+    } catch {
+      // The current page can still switch modes when storage is unavailable.
+    }
+    this.notify({ playbackMode });
+  };
+
+  private syncSinglePlayback(cycle = this.pendingSeekCycle ?? this.getPlaybackCycle() ?? this.lastPlaybackCycle): void {
+    const code = this._state.activeCode || this._state.code;
+    if (!this._state.isPlaying || this._state.playbackMode === 'loop' || this.isOnboardingPlayback || !code.trim()) {
+      this.singlePlaybackEnd = null;
+      clearInterval(this.singlePlaybackTimer);
+      this.singlePlaybackTimer = undefined;
+      return;
+    }
+
+    const loopCycles = getStrudelLoopCycles(code) || 1;
+    this.singlePlaybackEnd = (Math.floor(cycle / loopCycles) + 1) * loopCycles;
+    this.singlePlaybackTimer ??= setInterval(() => {
+      const playhead = this.getPlaybackCycle();
+      if (this.singlePlaybackEnd !== null && playhead !== null && playhead >= this.singlePlaybackEnd) {
+        this.stop();
+      }
+    }, 25);
+  }
+
   /**
    * Put the playhead on an absolute cycle, however far into the piece that is.
    * The playback progress bar normalizes its own progress against the
-   * estimated loop first (`seekPlayback` below); the track timeline submits
-   * its target in the same absolute domain — a seek in a later pass must not
-   * be folded back into the first one, and a target of L (the piece's own end
-   * boundary) reaches the service as L and reads back per the projection
-   * rules.
+   * estimated loop first (`seekPlayback` below); the track timeline and time
+   * keys in replies submit targets in the same absolute domain — a seek in a
+   * later pass must not be folded back into the first one, and a target of L
+   * (the piece's own end boundary) reaches the service as L and reads back per
+   * the projection rules.
    *
    * Publishing the accepted position and refreshing the preview happen only
    * on success — a rejected seek must not announce itself as located.
    */
-  seekToCycle = (cycle: number, source: SeekSource): boolean => {
+  seekToCycle = (cycle: number, source: SeekSource = 'progress'): boolean => {
     if (!Number.isFinite(cycle) || cycle < 0) return false;
 
     if (this.playbackRecovery) {
@@ -1473,10 +1775,14 @@ export class StrudelService {
       // target in the pending slot so the post-evaluate application cannot put
       // the paused position back over it.
       this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
       this.playbackRecovery.targetCycle = cycle;
       this.lastPlaybackCycle = cycle;
       if (applySeekCycle(this.editorInstance?.repl.scheduler, cycle)) {
         this.pendingSeekCycle = null;
+        this.announcePendingSeek = false;
+        this.syncSinglePlayback(cycle);
+        this.announceSeek(cycle);
       }
       this.publishTransport('seek', cycle, { cycle, source });
       this.trackPreview.refresh();
@@ -1485,6 +1791,7 @@ export class StrudelService {
 
     if (!this._state.isPlaying) {
       this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
       this.lastPlaybackCycle = cycle;
       this.publishTransport('seek', cycle, { cycle, source });
       this.trackPreview.refresh();
@@ -1495,16 +1802,34 @@ export class StrudelService {
     if (applied) {
       this.acceptedSeekCycle = cycle;
       this.lastPlaybackCycle = cycle;
+      this.syncSinglePlayback(cycle);
+      this.announceSeek(cycle);
       this.publishTransport('seek', cycle, { cycle, source });
       this.trackPreview.refresh();
     }
     return applied;
   };
 
+  onSeek = (listener: (cycle: number) => void): (() => void) => {
+    this.seekListeners.add(listener);
+    return () => { this.seekListeners.delete(listener); };
+  };
+
+  private announceSeek(cycle: number): void {
+    for (const listener of this.seekListeners) listener(cycle);
+  }
+
   seekPlayback = (progress: number, loopCycles: number): boolean => {
     const targetCycle = seekTargetCycle(progress, loopCycles);
     if (targetCycle === null) return false;
-    return this.seekToCycle(targetCycle, 'progress');
+    const seeked = this.seekToCycle(targetCycle, 'progress');
+    if (seeked && !this._state.isPlaying) {
+      this.announcePendingSeek = false;
+    }
+    if (seeked && this._state.isPlaying && this.singlePlaybackEnd !== null) {
+      this.singlePlaybackEnd = loopCycles;
+    }
+    return seeked;
   };
 
   /**
@@ -1523,6 +1848,7 @@ export class StrudelService {
    */
   private rewindOnCodeChange(isStarted: boolean): void {
     this.pendingSeekCycle = isStarted ? null : 0;
+    this.announcePendingSeek = false;
     if (!isStarted) {
       this.lastPlaybackCycle = 0;
       this.acceptedSeekCycle = null;
@@ -1536,6 +1862,10 @@ export class StrudelService {
     if (!applySeekCycle(this.editorInstance?.repl.scheduler, targetCycle)) return false;
     this.pendingSeekCycle = null;
     this.lastPlaybackCycle = targetCycle;
+    this.syncSinglePlayback(targetCycle);
+    const announce = this.announcePendingSeek;
+    this.announcePendingSeek = false;
+    if (announce) queueMicrotask(() => this.announceSeek(targetCycle));
     this.publishTransport('apply', targetCycle);
     return true;
   }
@@ -1546,6 +1876,9 @@ export class StrudelService {
     if (applySeekCycle(editor.repl.scheduler, targetCycle, { resetClock: true })) {
       this.pendingSeekCycle = null;
       this.lastPlaybackCycle = targetCycle;
+      const announce = this.announcePendingSeek;
+      this.announcePendingSeek = false;
+      if (announce) queueMicrotask(() => this.announceSeek(targetCycle));
     }
   }
 
@@ -1558,7 +1891,7 @@ export class StrudelService {
   private invalidatePlaybackOperation(): void {
     this.playbackGeneration += 1;
     if (this._state.isStarting) this.notify({ isStarting: false });
-    this.queuedPlayRequest = false;
+    this.queuedPlayRequest = null;
     if (this.activePlayGeneration !== null) {
       this.stalePlayEditor = this.editorInstance;
       this.activePlayGeneration = null;
@@ -1566,7 +1899,7 @@ export class StrudelService {
     this.playbackRecovery = null;
   }
 
-  private finishPlayOperation(generation: number, promise: Promise<void>): void {
+  private finishPlayOperation(generation: number, promise: Promise<boolean>): void {
     if (this.playPromise === promise) this.playPromise = null;
     if (this.activePlayGeneration === generation) this.activePlayGeneration = null;
     if (this.playbackRecovery?.generation === generation) this.playbackRecovery = null;
@@ -1607,12 +1940,14 @@ export class StrudelService {
   pause = (): boolean => {
     const scheduler = this.editorInstance?.repl.scheduler;
     if (!scheduler || !this._state.isPlaying) return false;
+    this.playbackTelemetry.finish('paused');
 
     const currentCycle = this.getPlaybackPosition();
     if (Number.isFinite(currentCycle)) {
       this.pendingSeekCycle = currentCycle;
       this.lastPlaybackCycle = currentCycle;
     }
+    this.announcePendingSeek = false;
     this.invalidatePlaybackOperation();
 
     // The scheduler synchronously reports started=false. Publish the pause
@@ -1647,12 +1982,20 @@ export class StrudelService {
     const started = this.editorInstance?.repl.scheduler?.started;
     const playing = typeof started === 'boolean' ? started : true;
     if (playing === this._state.isPlaying && !(playing && this._state.isPaused)) return;
-    this.notify({ isPlaying: playing, isPaused: playing ? false : this._state.isPaused });
+    this.notify({
+      isPlaying: playing,
+      isPaused: playing ? false : this._state.isPaused,
+      isStarting: playing ? false : this._state.isStarting,
+    });
   }
 
-  private startPlayOperation = (): Promise<void> => {
+  private startPlayOperation = (
+    source: PlaybackSource,
+    context: ReturnType<typeof analyticsContext>,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
     const generation = ++this.playbackGeneration;
-    const promise = this.runPlay(generation);
+    const promise = this.runPlay(generation, source, context, signal);
     this.playPromise = promise;
     void promise.then(
       () => this.finishPlayOperation(generation, promise),
@@ -1661,21 +2004,28 @@ export class StrudelService {
     return promise;
   };
 
-  private continueQueuedPlay = (): Promise<void> => {
+  private continueQueuedPlay = (): Promise<boolean> => {
     this.queuedPlayPromise = null;
-    if (!this.queuedPlayRequest) return Promise.resolve();
-    this.queuedPlayRequest = false;
-    return this.startPlayOperation();
+    const next = this.queuedPlayRequest;
+    if (!next) return Promise.resolve(false);
+    this.queuedPlayRequest = null;
+    if (next.signal?.aborted) return Promise.resolve(false);
+    return this.startPlayOperation(next.source, next.context, next.signal);
   };
 
-  play = (): Promise<void> => {
-    if (!this.playPromise) return this.startPlayOperation();
+  play = (
+    source: PlaybackSource = 'manual',
+    context = analyticsContext(undefined, undefined, this.code),
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (!this.playPromise) return this.startPlayOperation(source, context, signal);
     if (this.activePlayGeneration !== null) return this.playPromise;
 
     // Stop/code-change invalidation leaves the old evaluate promise alive until
     // its own cleanup finishes. Queue a new request behind it so the two
     // operations never share scheduler callbacks or stale stop handling.
-    this.queuedPlayRequest = true;
+    this.queuedPlayRequest = { source, context, signal };
     if (!this.queuedPlayPromise) {
       const previous = this.playPromise;
       this.queuedPlayPromise = previous.then(
@@ -1686,14 +2036,27 @@ export class StrudelService {
     return this.queuedPlayPromise;
   };
 
-  private async runPlay(generation: number): Promise<void> {
+  private async runPlay(
+    generation: number,
+    source: PlaybackSource,
+    context: ReturnType<typeof analyticsContext>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted) return false;
+    const playback = this.playbackTelemetry.request(source, context);
     const editor = this.editorInstance;
-    if (!editor) throw new Error('Engine not initialized');
+    if (!editor) {
+      this.playbackTelemetry.finish('startup_failed', playback, undefined, 'engine_unavailable');
+      throw new Error('Engine not initialized');
+    }
     this.activePlayGeneration = generation;
     this.playbackRecovery = {
       generation,
       targetCycle: this.pendingSeekCycle ?? 0,
     };
+    const wasOnboardingPlayback = this.isOnboardingPlayback;
+    this.isOnboardingPlayback = source === 'onboarding';
+    if (this.isOnboardingPlayback !== wasOnboardingPlayback) this.syncSinglePlayback();
     // One transport at a time: a featured audition stops here.
     claimTransport('studio', this.stop);
     // Hand the panel back to oddeNova's palette before evaluating, so the code
@@ -1709,17 +2072,23 @@ export class StrudelService {
     // frame this evaluate() produces, rather than carrying over a colour a
     // piece that changed since the last play() may no longer set.
     this.panelAccent?.reset();
-    this.notify({ error: null });
+    const isCurrent = () => this.isCurrentPlay(generation, editor) && !signal?.aborted;
+    const abort = () => {
+      if (this.playbackGeneration === generation) this.stop();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    this.notify({ error: null, isStarting: !this._state.isPlaying });
     try {
       await this.ensurePlayableAudioGraph();
-      if (!this.isCurrentPlay(generation, editor)) {
+      if (!isCurrent()) {
         this.stopStalePlay(editor);
-        return;
+        return false;
       }
-      await this.loadOpening(generation);
-      if (!this.isCurrentPlay(generation, editor)) {
+      await this.loadOpening();
+      // Stopped, or pressed again, while the opening loaded.
+      if (!isCurrent()) {
         this.stopStalePlay(editor);
-        return;
+        return false;
       }
       // A paused Cyclist retains Zyklus's phase. Rebase it before evaluate()
       // starts the scheduler so a long pause cannot be replayed as overdue
@@ -1728,62 +2097,76 @@ export class StrudelService {
       // pass, so the latest user action still wins.
       this.preparePendingSeekForPlayback(editor);
       await editor.evaluate();
-      if (!this.isCurrentPlay(generation, editor)) {
+      if (!isCurrent()) {
         this.stopStalePlay(editor);
-        return;
+        return false;
       }
       if (this.evaluationFailed(editor)) {
         this.preserveRecoveryTarget();
-        return;
+        this.playbackTelemetry.finish('startup_failed', playback);
+        return false;
       }
       this.applyPendingSeek();
       this.playbackRecovery = null;
       this.syncTransportState();
+      if (this._state.isPlaying) this.playbackTelemetry.start(playback);
+      else this.playbackTelemetry.finish('startup_failed', playback);
       this.pageAudioRecovery?.clearResumeIntent();
       void this.setupMasterChain();
+      return this._state.isPlaying;
     } catch (error) {
-      if (!this.isCurrentPlay(generation, editor)) {
+      if (!isCurrent()) {
         this.stopStalePlay(editor);
-        return;
+        return false;
       }
       if (this.isLikelyAudioGraphError(error)) {
         try {
           await this.resetLiveAudioGraph();
-          if (!this.isCurrentPlay(generation, editor)) {
+          if (!isCurrent()) {
             this.stopStalePlay(editor);
-            return;
+            return false;
           }
           this.preparePendingSeekForPlayback(editor);
           await editor.evaluate();
-          if (!this.isCurrentPlay(generation, editor)) {
+          if (!isCurrent()) {
             this.stopStalePlay(editor);
-            return;
+            return false;
           }
           if (this.evaluationFailed(editor)) {
             this.preserveRecoveryTarget();
-            return;
+            this.playbackTelemetry.finish('startup_failed', playback);
+            return false;
           }
           this.applyPendingSeek();
           this.playbackRecovery = null;
           this.syncTransportState();
+          if (this._state.isPlaying) this.playbackTelemetry.start(playback);
+          else this.playbackTelemetry.finish('startup_failed', playback);
           this.pageAudioRecovery?.clearResumeIntent();
           void this.setupMasterChain();
-          return;
+          return this._state.isPlaying;
         } catch (retryError) {
-          if (!this.isCurrentPlay(generation, editor)) {
+          if (!isCurrent()) {
             this.stopStalePlay(editor);
-            return;
+            return false;
           }
           this.preserveRecoveryTarget();
           const message = getErrorMessage(retryError);
           this.notify({ error: message });
+          this.playbackTelemetry.finish('startup_failed', playback, retryError);
           throw retryError;
         }
       }
       this.preserveRecoveryTarget();
       const message = getErrorMessage(error);
       this.notify({ error: message });
+      this.playbackTelemetry.finish('startup_failed', playback, error);
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      if (this.playbackGeneration === generation && this._state.isStarting) {
+        this.notify({ isStarting: false });
+      }
     }
   }
 
@@ -1802,13 +2185,12 @@ export class StrudelService {
    * late is still better than a press that does nothing. Skipped while a piece
    * is already sounding — compiling would swap the new pattern in under it.
    */
-  private loadOpening = async (token: number): Promise<void> => {
+  private loadOpening = async (): Promise<void> => {
     if (this._isVideoMode) return;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const repl = this.editorInstance?.repl as any;
     if (typeof repl?.evaluate !== 'function' || repl.scheduler?.started) return;
 
-    this.notify({ isStarting: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -1819,7 +2201,6 @@ export class StrudelService {
       // A piece that fails to compile fails again, out loud, in evaluate().
     } finally {
       clearTimeout(timer);
-      if (token === this.playbackGeneration) this.notify({ isStarting: false });
     }
   };
 
@@ -1900,11 +2281,13 @@ export class StrudelService {
   };
 
   stop = (): void => {
+    this.playbackTelemetry.finish('stopped');
     this.invalidatePlaybackOperation();
     this.trackPreview.clearSolo();
     if (this._state.isStarting) this.notify({ isStarting: false });
     this.pageAudioRecovery?.clearResumeIntent();
     this.pendingSeekCycle = null;
+    this.announcePendingSeek = false;
     this.lastPlaybackCycle = 0;
     this.acceptedSeekCycle = null;
     // The Drawer stops with the transport, so the painter cannot undo its own
@@ -1945,6 +2328,32 @@ export class StrudelService {
     // Already wholly on screen: leave the reader's view where it is.
     if (top >= scroller.scrollTop && bottom <= scroller.scrollTop + scroller.clientHeight) return;
     scroller.scrollTop = Math.max(0, top - 24);
+  };
+
+  /**
+   * Ease the editor up (or down) just far enough that the line holding `from`
+   * is on screen with a little room above it; nothing when it already is.
+   * Gentle at both ends — a scroll the reader is meant to follow.
+   */
+  scrollCodePositionIntoViewEased = (from: number, durationMs: number): void => {
+    const view = this.editorInstance?.editor as {
+      lineBlockAt?: (pos: number) => { top: number; bottom: number };
+      scrollDOM?: HTMLElement;
+    } | undefined;
+    if (!view?.lineBlockAt || !view.scrollDOM) return;
+    const scroller = view.scrollDOM;
+    const top = view.lineBlockAt(from).top;
+    if (top >= scroller.scrollTop && top < scroller.scrollTop + scroller.clientHeight) return;
+    const startPos = scroller.scrollTop;
+    const endPos = Math.max(0, top - 24);
+    const startTime = performance.now();
+    const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      scroller.scrollTop = startPos + (endPos - startPos) * ease(t);
+      if (t < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   };
 
   /**
@@ -1989,7 +2398,8 @@ export class StrudelService {
     }
   };
 
-  scrollCodeToBottomEased = (durationMs: number): void => {
+  /** `inOut` starts and lands gently — for a scroll the reader is meant to follow. */
+  scrollCodeToBottomEased = (durationMs: number, easing: 'out' | 'inOut' = 'out'): void => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const scrollDOM = ((this.editorInstance as any)?.editor as any)?.scrollDOM as HTMLElement | undefined;
     if (!scrollDOM) return;
@@ -1997,10 +2407,12 @@ export class StrudelService {
     const endPos = scrollDOM.scrollHeight - scrollDOM.clientHeight;
     if (endPos <= startPos) return;
     const startTime = performance.now();
-    const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+    const ease = easing === 'inOut'
+      ? (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+      : (t: number) => 1 - Math.pow(1 - t, 3);
     const tick = (now: number) => {
       const t = Math.min(1, (now - startTime) / durationMs);
-      scrollDOM.scrollTop = startPos + (endPos - startPos) * easeOutCubic(t);
+      scrollDOM.scrollTop = startPos + (endPos - startPos) * ease(t);
       if (t < 1) requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
@@ -2040,51 +2452,140 @@ export class StrudelService {
     scrollDOM.addEventListener('animationend', onEnd);
   };
 
-  exportWav = async (params: {
-    filename: string;
-    beginCycle: number;
-    endCycle: number;
-    sampleRate: number;
-    onProgress?: (progress: number) => void;
-  }): Promise<void> => {
-    const { filename, beginCycle, endCycle, sampleRate, onProgress } = params;
-    if (!this.editorInstance) throw new Error('Engine not initialized');
-    if (endCycle <= beginCycle) throw new Error(t('cycleError'));
+  private mixRenderCacheKey(
+    code: string,
+    startMs: number,
+    endMs: number,
+    sampleRate: number,
+    activeTracks?: readonly string[],
+    masterLpfHz = this.currentMasterLpfHz,
+  ): string {
+    return JSON.stringify({
+      code,
+      startMs,
+      endMs,
+      sampleRate,
+      activeTracks: activeTracks?.length ? [...activeTracks] : null,
+      masterLpfHz,
+    });
+  }
 
+  private runSerializedOfflineTask<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.activeOfflineTask.catch(() => {}).then(task);
+    this.activeOfflineTask = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private renderOfflineJobs = async (params: {
+    code?: string;
+    startMs?: number;
+    endMs?: number;
+    beginCycle?: number;
+    endCycle?: number;
+    sampleRate: number;
+    stems?: ExportStem[];
+    activeTracks?: string[];
+    masterLpfHz?: number;
+    format?: 'wav' | 'mp3' | 'm4a';
+    onJobProgress?: (jobIndex: number, jobCount: number, progress: number) => void;
+    signal?: AbortSignal;
+  }, measurements: ExportMeasurements): Promise<{
+    channels: Float32Array[];
+    fullChannels: Float32Array[];
+    frameCount: number;
+    sampleRate: number;
+  }[]> => {
+    const {
+      code: overrideCode,
+      startMs,
+      endMs,
+      beginCycle: rawBeginCycle,
+      endCycle: rawEndCycle,
+      sampleRate,
+      stems,
+      activeTracks,
+      masterLpfHz = this.currentMasterLpfHz,
+      format = 'wav',
+      onJobProgress,
+      signal,
+    } = params;
+    const useMsRange = startMs !== undefined && endMs !== undefined;
+    signal?.throwIfAborted();
+    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
+    if (useMsRange) {
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
+        throw new AudioExportError('invalid_cycle', t('cycleError'));
+      }
+    } else if (rawBeginCycle === undefined || rawEndCycle === undefined || rawEndCycle <= rawBeginCycle) {
+      throw new AudioExportError('invalid_cycle', t('cycleError'));
+    }
+
+    this.editorInstance.repl.stop();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const editorCode: string = (this.editorInstance as any).code ?? this._state.code;
+    const useCustomCode = typeof overrideCode === 'string' && overrideCode.trim().length > 0 && overrideCode !== editorCode;
+    const code: string = useCustomCode ? overrideCode : editorCode;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let pattern: any;
+    let cps: number;
     this.compileBusy = true;
     try {
-      this.editorInstance.repl.stop();
-      // evaluate() defaults to autostart=true which kicks the scheduler back on
-      // (the user sees playback resume the moment they click Export). We just
-      // need the pattern compiled, not played — pass false.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (this.editorInstance as any).evaluate(false);
+      if (useCustomCode) {
+        const compiled = await compileCodeForExport(code);
+        signal?.throwIfAborted();
+        pattern = compiled.pattern;
+        cps = compiled.cps;
+      } else {
+        // evaluate() defaults to autostart=true which kicks the scheduler back on
+        // (the user sees playback resume the moment they click Export). We just
+        // need the pattern compiled, not played — pass false.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await (this.editorInstance as any).evaluate(false);
+        signal?.throwIfAborted();
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const replAny = this.editorInstance.repl as any;
+        pattern = replAny.scheduler?.pattern;
+        cps = replAny.scheduler?.cps ?? 0.5;
+        if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+      }
     } finally {
       this.compileBusy = false;
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const replAny = this.editorInstance.repl as any;
-    const pattern = replAny.scheduler?.pattern;
-    const cps = replAny.scheduler?.cps ?? 0.5;
-    if (!pattern) throw new Error('Code failed to parse — cannot export');
+    const startFrame = useMsRange ? Math.round((startMs * sampleRate) / 1000) : 0;
+    const endFrame = useMsRange ? Math.round((endMs * sampleRate) / 1000) : 0;
+    const targetFrames = useMsRange
+      ? computeExportFrameCount(startMs, endMs, sampleRate)
+      : Math.max(1, Math.round(((rawEndCycle! - rawBeginCycle!) / cps) * sampleRate));
+    // For non-zero millisecond trims, render continuously from 0 to endFrame
+    // so notes and reverb/delay tails starting before startMs carry across the
+    // cut point, then slice [startFrame, endFrame) with exact frame alignment.
+    const renderBeginCycle = useMsRange ? 0 : rawBeginCycle!;
+    const renderEndCycle = useMsRange ? (endMs / 1000) * cps : rawEndCycle!;
+    const renderFrames = useMsRange ? Math.max(1, endFrame) : targetFrames;
+
+    // What to render, one file each: the whole piece (or active subset), or every chosen stem.
+    const jobs: { isStem: boolean; pattern: QueryablePattern }[] = [];
+    if (stems?.length) {
+      for (const stem of stems) {
+        jobs.push({ isStem: true, pattern: await compileTracks(code, stem.tracks) });
+        signal?.throwIfAborted();
+      }
+    } else if (activeTracks?.length) {
+      jobs.push({ isStem: true, pattern: await compileTracks(code, activeTracks) });
+      signal?.throwIfAborted();
+    } else {
+      jobs.push({ isStem: false, pattern });
+    }
+
+    let jobIndex = 0;
 
     // We inline the offline render (rather than calling @strudel/webaudio's
     // renderPatternAudio) so we can splice the same master Gain + LPF chain that
     // the live path uses — keeping exported audio audibly identical to playback.
     // IMPORTANT: import everything from the bundled `superdough` entry only.
-    // The npm package ships `dist/index.mjs` as its `main`, but its source
-    // files (e.g. `superdough/superdoughoutput.mjs`, `superdough/nodePools.mjs`)
-    // re-import their own copy of `./helpers.mjs` -> `./audioContext.mjs`.
-    // Importing from a source path therefore yields a *second* module graph
-    // with its own `audioContext` module-level variable that the bundled
-    // `setAudioContext()` never touches. When code in that second graph runs
-    // (e.g. `effectSend` -> `gainNode(wet)` inside `Orbit.sendDelay`), it
-    // calls its own `getAudioContext()`, which falls back to `new AudioContext()`
-    // — a fresh live ctx — and then tries to connect that send gain to nodes
-    // living on the OfflineAudioContext, throwing InvalidAccessError. The user-
-    // visible symptom is that all `delay()` / `room()` sends silently fail
-    // during export, so the exported WAV is missing delay/reverb tails.
     const {
       superdough,
       getAudioContext,
@@ -2096,16 +2597,20 @@ export class StrudelService {
       errorLogger,
       clearNodePools,
     } = await import('superdough');
+    signal?.throwIfAborted();
 
+    let renderingCtx: OfflineAudioContext | null = null;
     let progressTimer: ReturnType<typeof setInterval> | null = null;
-    if (onProgress) {
+    if (onJobProgress) {
       progressTimer = setInterval(() => {
         try {
-          const ctx = getAudioContext();
-          if (ctx instanceof OfflineAudioContext) {
+          const ctx = renderingCtx;
+          if (ctx) {
             const total = ctx.length / ctx.sampleRate;
             const p = total > 0 ? ctx.currentTime / total : 0;
-            try { onProgress(Math.max(0, Math.min(1, p))); } catch { /* user callback must not crash polling */ }
+            try {
+              onJobProgress(jobIndex, jobs.length, Math.max(0, Math.min(1, p)) * (format === 'wav' ? 1 : 0.85));
+            } catch { /* user callback must not crash polling */ }
           }
         } catch { /* ignore polling errors */ }
       }, 100);
@@ -2113,148 +2618,357 @@ export class StrudelService {
 
     try {
       const liveCtx = getAudioContext();
-      await liveCtx.close();
-      // Drop every cached audio node before switching to the offline ctx.
-      // `getNodeFromPool` would otherwise hand back nodes bound to the now-
-      // closed live ctx (compressor / filter / etc. cached during a prior
-      // Play), and connecting those to the offline graph throws
-      // InvalidAccessError. The dist filter for `state !== 'closed'` is a
-      // belt-and-suspenders fallback; clearing here is the primary defense
-      // and also covers future offline→live transitions where the prior ctx
-      // never enters the 'closed' state.
-      clearNodePools();
-
-      const offlineCtx = new OfflineAudioContext(
-        2,
-        ((endCycle - beginCycle) / cps) * sampleRate,
-        sampleRate,
-      );
-      setAudioContext(offlineCtx);
-      // Drop the existing controller so getSuperdoughAudioController() lazily
-      // rebuilds a fresh one bound to the offline ctx, using the bundled
-      // SuperdoughAudioController class (which shares the bundled helpers /
-      // audioContext module state — see the comment on the import above).
-      setSuperdoughAudioController(null);
-      await initAudio({ maxPolyphony: 1024, multiChannelOrbits: false });
-
-      // Splice master Gain + LPF between destinationGain and ctx.destination,
-      // mirroring setupMasterChain() on the live ctx so UI master controls
-      // affect the exported audio.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const controller = getSuperdoughAudioController() as any;
-      const destGain: GainNode | undefined = controller?.output?.destinationGain;
-      if (destGain) {
-        safeDisconnect(destGain, offlineCtx.destination);
-        const masterGain = offlineCtx.createGain();
-        masterGain.gain.value = this.currentMasterVolume;
-        const lpf = offlineCtx.createBiquadFilter();
-        lpf.type = 'lowpass';
-        lpf.frequency.value = this.currentMasterLpfHz;
-        destGain.connect(masterGain);
-        masterGain.connect(lpf);
-        lpf.connect(offlineCtx.destination);
+      if (!isOfflineAudioContext(liveCtx) && liveCtx.state !== 'closed') {
+        try {
+          await liveCtx.close();
+        } catch (error) {
+          if (!(error instanceof DOMException && error.name === 'InvalidStateError'
+            && /closed/i.test(error.message))) throw error;
+        }
       }
+      signal?.throwIfAborted();
 
-      // Schedule all haps onto the offline ctx (sorted by onset for `cut` correctness).
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const haps = (pattern as any)
-        .queryArc(beginCycle, endCycle, { _cps: cps })
+      const results: {
+        channels: Float32Array[];
+        fullChannels: Float32Array[];
+        frameCount: number;
+        sampleRate: number;
+      }[] = [];
+
+      for (; jobIndex < jobs.length; jobIndex += 1) {
+        const job = jobs[jobIndex];
+        signal?.throwIfAborted();
+        clearNodePools();
+
+        const offlineCtx = new OfflineAudioContext(2, renderFrames, sampleRate);
+        renderingCtx = offlineCtx;
+        setAudioContext(offlineCtx);
+        setSuperdoughAudioController(null);
+        await initAudio({ maxPolyphony: 1024, multiChannelOrbits: false });
+        signal?.throwIfAborted();
+
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .sort((a: any, b: any) => a.whole.begin.valueOf() - b.whole.begin.valueOf());
-      for (const hap of haps) {
-        if (hap.hasOnset()) {
-          try {
-            hap.ensureObjectValue();
-            await superdough(
-              hap.value,
-              (hap.whole.begin.valueOf() - beginCycle) / cps,
-              hap.duration / cps,
-              cps,
-              (hap.whole.begin.valueOf() - beginCycle) / cps,
-            );
-          } catch (err) {
-            errorLogger(err, 'webaudio');
+        const controller = getSuperdoughAudioController() as any;
+        const destGain: GainNode | undefined = controller?.output?.destinationGain;
+        if (destGain) {
+          if (destGain.gain && 'value' in destGain.gain) {
+            destGain.gain.value = 1;
           }
+          safeDisconnect(destGain, offlineCtx.destination);
+          const masterGain = offlineCtx.createGain();
+          // Offline export and preview-source rendering are decoupled from live monitor
+          // volume/mute: deliverables always render at unity (1.0) master gain.
+          masterGain.gain.value = 1;
+          const lpf = offlineCtx.createBiquadFilter();
+          lpf.type = 'lowpass';
+          lpf.frequency.value = masterLpfHz;
+          destGain.connect(masterGain);
+          masterGain.connect(lpf);
+          lpf.connect(offlineCtx.destination);
         }
-      }
 
-      // Wait for any pending reverb IR generation to finish. Superdough builds
-      // its reverb convolver IR via a *nested* OfflineAudioContext whose
-      // `oncomplete` callback installs `convolver.buffer` (see
-      // strudel/packages/superdough/reverbGen.mjs -> applyGradualLowpass).
-      // If we call startRendering() before that callback fires, the convolver
-      // has an empty buffer and `room()` produces silence — which is exactly
-      // what caused the exported audio to be 12-14 dB quieter in the 500-8kHz
-      // band and to come out mono (no decorrelated reverb tail).
-      //
-      // Poll the controller's per-orbit reverb nodes until their `.buffer` is
-      // populated. Reverb nodes live on `controller.nodes[orbitNum].reverbNode`
-      // (see strudel/packages/superdough/superdoughoutput.mjs: SuperdoughAudioController).
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const controllerForWait = getSuperdoughAudioController() as any;
-      console.log('[exportWav] scheduled', haps.length, 'haps; orbits:', Object.keys(controllerForWait?.nodes ?? {}));
-      const waitForReverbReady = async (): Promise<void> => {
-        const deadline = Date.now() + 5000; // hard cap so we never hang
-        while (true) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const controllerForWait = getSuperdoughAudioController() as any;
+        const waitForReverbReady = async (): Promise<void> => {
+          const deadline = Date.now() + 5000;
+          while (true) {
+            signal?.throwIfAborted();
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const orbits: Record<string, any> = controllerForWait?.nodes ?? {};
+            const reverbs = Object.values(orbits)
+              .map((o) => o?.reverbNode)
+              .filter(Boolean);
+            if (reverbs.length === 0) return;
+            const status = reverbs.map((n) => ({
+              hasBuffer: !!n.buffer,
+              len: n.buffer?.length ?? 0,
+              channels: n.buffer?.numberOfChannels ?? 0,
+              duration: n.duration,
+            }));
+            const ready = reverbs.every((n) => n.buffer && n.buffer.length > 0);
+            if (ready) return;
+            if (Date.now() > deadline) {
+              console.warn('[exportAudio] reverb wait timed out, rendering anyway:', status);
+              return;
+            }
+            await waitForRetryDelay(20, signal);
+          }
+        };
+
+        const scheduleDucking = (from: number, to: number) => {
+          for (const hap of pattern.queryArc(from, to, { _cps: cps })) {
+            const value = hap.value;
+            if (!hap.hasOnset() || value?.duckorbit == null) continue;
+            const onsetCycle = hap.whole.begin.valueOf();
+            if (useMsRange && onsetCycle >= renderEndCycle - 1e-9) continue;
+            const targets = [value.duckorbit].flat();
+            if (!targets.some((orbit) => controllerForWait?.nodes?.[orbit])) continue;
+            try {
+              controllerForWait.duck(
+                value.duckorbit,
+                (onsetCycle - renderBeginCycle) / cps,
+                value.duckonset,
+                value.duckattack,
+                value.duckdepth,
+              );
+            } catch (err) {
+              errorLogger(err, 'webaudio');
+            }
+          }
+        };
+
+        let scheduled = 0;
+        const schedule = async (from: number, to: number) => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const orbits: Record<string, any> = controllerForWait?.nodes ?? {};
-          const reverbs = Object.values(orbits)
-            .map((o) => o?.reverbNode)
-            .filter(Boolean);
-          if (reverbs.length === 0) {
-            console.log('[exportWav] no reverb nodes attached to any orbit; skipping wait');
-            return; // no reverb in this pattern
+          const haps = (job.pattern as any)
+            .queryArc(from, to, { _cps: cps })
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            .sort((a: any, b: any) => a.whole.begin.valueOf() - b.whole.begin.valueOf());
+          for (const hap of haps) {
+            if (++scheduled % 64 === 0) await waitForRetryDelay(0, signal);
+            signal?.throwIfAborted();
+            if (hap.hasOnset()) {
+              const onsetCycle = hap.whole.begin.valueOf();
+              // Strict end cut: never trigger a new onset at or past the end boundary.
+              if (useMsRange && onsetCycle >= renderEndCycle - 1e-9) continue;
+              try {
+                hap.ensureObjectValue();
+                const onsetSec = (onsetCycle - renderBeginCycle) / cps;
+                await superdough(
+                  job.isStem ? { ...hap.value, duckorbit: undefined } : hap.value,
+                  onsetSec,
+                  hap.duration / cps,
+                  cps,
+                  onsetSec,
+                );
+              } catch (err) {
+                errorLogger(err, 'webaudio');
+              }
+            }
           }
-          const status = reverbs.map((n) => ({
-            hasBuffer: !!n.buffer,
-            len: n.buffer?.length ?? 0,
-            channels: n.buffer?.numberOfChannels ?? 0,
-            duration: n.duration,
-          }));
-          const ready = reverbs.every((n) => n.buffer && n.buffer.length > 0);
-          if (ready) {
-            console.log('[exportWav] reverb IRs ready:', status);
-            return;
-          }
-          if (Date.now() > deadline) {
-            console.warn('[exportWav] reverb wait timed out, rendering anyway:', status);
-            return;
-          }
-          await new Promise((r) => setTimeout(r, 20));
-        }
-      };
-      await waitForReverbReady();
+          if (job.isStem) scheduleDucking(from, to);
+          await waitForReverbReady();
+        };
 
-      const renderedBuffer = await offlineCtx.startRendering();
-      const wav = audioBufferToWav16(renderedBuffer);
-      downloadWav(wav, filename);
-      trackWavExportCompleted();
-
-      setAudioContext(null);
-      setSuperdoughAudioController(null);
-      resetGlobalEffects();
+        measurements.stage = 'render';
+        const renderStarted = performance.now();
+        const renderedBuffer = await renderOfflineAudio(
+          offlineCtx,
+          { beginCycle: renderBeginCycle, endCycle: renderEndCycle, cps, schedule },
+          signal,
+        );
+        signal?.throwIfAborted();
+        renderingCtx = null;
+        measurements.render_ms = (measurements.render_ms ?? 0) + Math.round(performance.now() - renderStarted);
+        const sliced = sliceAudioBufferChannels(renderedBuffer, startFrame, endFrame, useMsRange);
+        results.push({ ...sliced, sampleRate: renderedBuffer.sampleRate || sampleRate });
+      }
+      return results;
     } finally {
       if (progressTimer !== null) clearInterval(progressTimer);
-      try { onProgress?.(1); } catch { /* user callback must not crash recovery */ }
       try {
-        // Drop any nodes cached against the offline ctx before rebuilding the
-        // live chain, so the next Play doesn't reuse offline-bound nodes.
+        setAudioContext(null);
+        setSuperdoughAudioController(null);
+        resetGlobalEffects();
         clearNodePools();
         await this.rebuildMasterChain();
-        // registerSoundfonts is synchronous (returns void) — no await needed.
         registerSoundfonts();
         (window as unknown as Record<string, unknown>).getAudioContext = getAudioContext;
         (window as unknown as Record<string, unknown>).getSuperdoughAudioController = getSuperdoughAudioController;
-      } catch { /* best-effort restoration */ }
+        measurements.recovery_outcome = 'success';
+      } catch {
+        measurements.recovery_outcome = 'failed';
+      }
     }
-    // Note: master volume / LPF are reset to defaults after rebuildMasterChain; the calling hook is responsible for re-applying current UI values.
+  };
+
+  exportAudio = async (params: Parameters<StrudelService['renderExport']>[0]): Promise<void> => {
+    const context = analyticsContext(undefined, undefined, params.code ?? this.code);
+    const cycleLength = params.startMs !== undefined && params.endMs !== undefined
+      ? (params.endMs - params.startMs) / 1000
+      : (params.endCycle ?? 0) - (params.beginCycle ?? 0);
+    const base = {
+      operation_id: analyticsId(),
+      format: params.format ?? 'wav',
+      sample_rate: params.sampleRate,
+      cycle_length: cycleLength,
+    };
+    const started = performance.now();
+    const measurements: ExportMeasurements = { stage: 'prepare', recovery_outcome: 'not_required' };
+    emitTelemetry('audio_export_started', base, context);
+    try {
+      await this.renderExport(params, measurements);
+      emitTelemetry('audio_export_finished', {
+        ...base, outcome: 'success', duration_ms: Math.round(performance.now() - started),
+        render_ms: measurements.render_ms, encode_ms: measurements.encode_ms,
+        recovery_outcome: measurements.recovery_outcome,
+      }, context);
+    } catch (error) {
+      markTelemetryError(error);
+      const cancelled = isAbortError(error, params.signal);
+      emitTelemetry('audio_export_finished', {
+        ...base, outcome: cancelled ? 'cancelled' : 'failed', duration_ms: Math.round(performance.now() - started),
+        render_ms: measurements.render_ms, encode_ms: measurements.encode_ms,
+        recovery_outcome: measurements.recovery_outcome,
+        ...(cancelled ? {} : { failure_stage: measurements.stage, error_code: analyticsError(error).error_code }),
+      }, context);
+      throw error;
+    }
+  };
+
+  private renderExport = async (params: {
+    filename: string;
+    code?: string;
+    startMs?: number;
+    endMs?: number;
+    beginCycle?: number;
+    endCycle?: number;
+    sampleRate: number;
+    format?: 'wav' | 'mp3' | 'm4a';
+    /** Export these parts of the piece, one file each, instead of the whole. */
+    stems?: ExportStem[];
+    /** Optional active-track subset for mix export (e.g. solo/mute overrides). */
+    activeTracks?: string[];
+    onProgress?: (progress: number) => void;
+    signal?: AbortSignal;
+  }, measurements: ExportMeasurements): Promise<void> => {
+    const {
+      filename,
+      code: overrideCode,
+      startMs,
+      endMs,
+      beginCycle,
+      endCycle,
+      sampleRate,
+      format = 'wav',
+      stems,
+      activeTracks,
+      onProgress,
+      signal,
+    } = params;
+    const useMsRange = startMs !== undefined && endMs !== undefined;
+    signal?.throwIfAborted();
+    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
+    if (useMsRange) {
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
+        throw new AudioExportError('invalid_cycle', t('cycleError'));
+      }
+    } else if (beginCycle === undefined || endCycle === undefined || endCycle <= beginCycle) {
+      throw new AudioExportError('invalid_cycle', t('cycleError'));
+    }
+
+    // Wait for any in-flight offline context recovery before starting the next export.
+    await this.activeOfflineTask.catch(() => {});
+    signal?.throwIfAborted();
+
+    const encode = async (
+      channels: Float32Array[],
+      bufferSampleRate: number,
+      jobIndex: number,
+      jobCount: number,
+    ): Promise<Blob> => {
+      measurements.stage = 'encode';
+      const encodeStarted = performance.now();
+      const bufferLike = channelsToAudioBufferLike(channels, bufferSampleRate);
+      const onEncodeProgress = (p: number) => onProgress?.((jobIndex + 0.85 + p * 0.15) / jobCount);
+      let blob: Blob;
+      if (format === 'm4a') {
+        const { audioBufferToM4a } = await import('../lib/m4a-export');
+        signal?.throwIfAborted();
+        blob = await audioBufferToM4a(bufferLike, onEncodeProgress, signal);
+      } else if (format === 'mp3') {
+        const { audioBufferToMp3 } = await import('../lib/mp3-export');
+        signal?.throwIfAborted();
+        blob = await audioBufferToMp3(bufferLike, onEncodeProgress, signal);
+      } else {
+        blob = new Blob([encodeWav16(channels, bufferSampleRate)], { type: 'audio/wav' });
+      }
+      signal?.throwIfAborted();
+      measurements.encode_ms = (measurements.encode_ms ?? 0) + Math.round(performance.now() - encodeStarted);
+      return blob;
+    };
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const editorCode: string = (this.editorInstance as any).code ?? this._state.code;
+      const code: string = typeof overrideCode === 'string' && overrideCode.trim().length > 0
+        ? overrideCode
+        : editorCode;
+      const isMix = !stems?.length;
+      const renderLpfHz = this.currentMasterLpfHz;
+      const cacheKey = useMsRange && isMix
+        ? this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks, renderLpfHz)
+        : null;
+
+      const blobs: Blob[] = [];
+      if (cacheKey && this.cachedMixRender?.key === cacheKey) {
+        const cached = this.cachedMixRender;
+        onProgress?.(format === 'wav' ? 0.5 : 0.85);
+        blobs.push(await encode(cached.channels, cached.sampleRate, 0, 1));
+      } else {
+        const renderedJobs = await this.runSerializedOfflineTask(() => this.renderOfflineJobs({
+          code: overrideCode,
+          startMs,
+          endMs,
+          beginCycle,
+          endCycle,
+          sampleRate,
+          stems,
+          activeTracks,
+          masterLpfHz: renderLpfHz,
+          format,
+          onJobProgress: onProgress
+            ? (idx, total, p) => onProgress((idx + p) / total)
+            : undefined,
+          signal,
+        }, measurements));
+
+        if (cacheKey && renderedJobs.length === 1) {
+          this.cachedMixRender = {
+            key: cacheKey,
+            startMs: startMs!,
+            endMs: endMs!,
+            sampleRate: renderedJobs[0].sampleRate,
+            channels: renderedJobs[0].channels,
+            fullChannels: renderedJobs[0].fullChannels,
+            frameCount: renderedJobs[0].frameCount,
+          };
+        }
+
+        for (let i = 0; i < renderedJobs.length; i += 1) {
+          blobs.push(await encode(renderedJobs[i].channels, renderedJobs[i].sampleRate, i, renderedJobs.length));
+        }
+      }
+
+      const baseName = sanitizeFilenameSegment(stripExportExtensions(filename)) || 'oddeNova';
+      const hasExplicitStemNames = Boolean(stems?.length && stems.every(stem => Boolean(stem.filename)));
+      const names = stems?.length
+        ? hasExplicitStemNames
+          ? stems.map(stem => sanitizeFilenameSegment(stem.filename!) || stem.name)
+          : stemFilenames(baseName, stems.map(({ name }) => name))
+        : [baseName];
+
+      if (blobs.length === 1) {
+        measurements.stage = 'download';
+        downloadBlob(blobs[0], `${names[0]}.${format}`);
+      } else {
+        // One archive: browsers block or prompt for a run of separate downloads.
+        const archive = await zipFiles(blobs.map((blob, index) => ({ name: `${names[index]}.${format}`, blob })), signal);
+        measurements.stage = 'download';
+        downloadBlob(archive, `${baseName}.zip`);
+      }
+      if (format === 'wav') trackWavExportCompleted();
+    } finally {
+      try { if (!signal?.aborted) onProgress?.(1); } catch { /* user callback must not crash recovery */ }
+    }
+    // Note: rebuildMasterChain restores currentMasterVolume and currentMasterLpfHz on the live graph; calling hooks may still sync UI values if needed.
   };
 
   /**
    * Record the currently-playing live audio for `durationSec` seconds and download
    * it as a WAV. Tap point is identical to what reaches `ctx.destination` (after
    * master Gain + master LPF), so the recording captures exactly what the user
-   * hears — making it directly comparable with the offline `exportWav` output.
+   * hears — making it directly comparable with the offline `exportAudio` output.
    *
    * Usage from devtools console:
    *   await window.recordLive(8, 'live')   // record 8 seconds → live.wav
@@ -2319,6 +3033,8 @@ export class StrudelService {
   };
 
   reinit = async (): Promise<void> => {
+    this.cachedMixRender = null;
+    this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'reinitialize' };
     if (!this.containerElement) return;
     this.invalidatePlaybackOperation();
     this.editorCallbackToken = null;
@@ -2337,71 +3053,61 @@ export class StrudelService {
 export const strudelService = StrudelService.instance();
 
 
-// --- WAV encoder (16-bit PCM, interleaved stereo / mono) ---
-// Inlined here because @strudel/webaudio doesn't export its internal helper.
-function encodeWav16(channels: Float32Array[], sampleRate: number): ArrayBuffer {
-  const numChannels = channels.length;
-  const bitDepth = 16;
-  const bytesPerSample = bitDepth / 8;
-  const blockAlign = numChannels * bytesPerSample;
-
-  let samples: Float32Array;
-  if (numChannels === 2) {
-    const l = channels[0];
-    const r = channels[1];
-    samples = new Float32Array(l.length * 2);
-    for (let i = 0; i < l.length; i++) {
-      samples[i * 2] = l[i];
-      samples[i * 2 + 1] = r[i];
+function sliceAudioBufferChannels(
+  buffer: AudioBuffer,
+  startFrame: number,
+  endFrame: number,
+  exactLength: boolean,
+): { fullChannels: Float32Array[]; channels: Float32Array[]; frameCount: number } {
+  const fullChannels: Float32Array[] = [];
+  for (let i = 0; i < buffer.numberOfChannels; i += 1) {
+    fullChannels.push(buffer.getChannelData(i));
+  }
+  if (!exactLength) {
+    return { fullChannels, channels: fullChannels, frameCount: fullChannels[0]?.length ?? 0 };
+  }
+  const targetFrames = Math.max(1, endFrame - startFrame);
+  const channels = fullChannels.map((ch) => {
+    if (startFrame === 0 && ch.length === targetFrames) {
+      return ch.slice();
     }
-  } else {
-    samples = channels[0];
-  }
-
-  const dataLength = samples.length * bytesPerSample;
-  const ab = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(ab);
-
-  const writeString = (offset: number, s: string): void => {
-    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+    if (ch.length >= endFrame) {
+      return ch.slice(startFrame, endFrame);
+    }
+    const out = new Float32Array(targetFrames);
+    if (startFrame < ch.length) {
+      const available = Math.min(targetFrames, ch.length - startFrame);
+      out.set(ch.subarray(startFrame, startFrame + available), 0);
+    }
+    return out;
+  });
+  return {
+    fullChannels: fullChannels.map((ch) => ch.slice()),
+    channels,
+    frameCount: targetFrames,
   };
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataLength, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);             // fmt chunk size
-  view.setUint16(20, 1, true);              // PCM format
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitDepth, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataLength, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return ab;
 }
 
-function audioBufferToWav16(buffer: AudioBuffer): ArrayBuffer {
-  const channels: Float32Array[] = [];
-  for (let i = 0; i < buffer.numberOfChannels; i++) {
-    channels.push(buffer.getChannelData(i));
-  }
-  return encodeWav16(channels, buffer.sampleRate);
+function channelsToAudioBufferLike(channels: Float32Array[], sampleRate: number): AudioBuffer {
+  return {
+    numberOfChannels: channels.length,
+    sampleRate,
+    length: channels[0]?.length ?? 0,
+    getChannelData: (index: number) => channels[index],
+  } as unknown as AudioBuffer;
 }
 
 function downloadWav(ab: ArrayBuffer, filename: string): void {
-  const blob = new Blob([ab], { type: 'audio/wav' });
+  downloadBlob(new Blob([ab], { type: 'audio/wav' }), `${filename.replace(AUDIO_EXTENSION, '')}.wav`);
+}
+
+const AUDIO_EXTENSION = /\.(wav|mp3|m4a)$/i;
+
+function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename.endsWith('.wav') ? filename : `${filename}.wav`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -2691,19 +3397,14 @@ function hasNoteVoicingChain(code: string): boolean {
 
 // --- Code validation (no audio engine needed) ---
 
-/** @deprecated Use validateCodeRuntime directly. */
-export async function validateCode(code: string): Promise<{ ok: boolean; error?: string }> {
-  if (!code?.trim()) return { ok: false, error: t('emptyCode') };
-  const result = await validateCodeRuntime(code);
-  return result.ok ? { ok: true } : { ok: false, error: result.error };
-}
-
 export async function validateCodeRuntime(code: string): Promise<ValidationResult> {
   const clean = normalizeCode(stripUIDecorations(code));
   if (!clean.trim()) return { ok: false, error: t('emptyCode'), kind: 'syntax' };
 
   // Proxy dry-run (caller guarantees the engine is ready — see App.tsx handleInstruction guard)
-  const stripped = clean.replace(/^\s*setcps\([^)]*\)\s*;?\s*$/gm, '');
+  // Both tempo forms: setcpm retunes the live scheduler just as setcps does,
+  // and a dry run must not.
+  const stripped = clean.replace(/^\s*setcp[sm]\([^)]*\)\s*;?\s*$/gm, '');
 
   const proxy = new Proxy({}, {
     has() { return true; },
@@ -2754,7 +3455,7 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
       return {
         ok: false,
         kind: 'runtime',
-        error: `Unknown sample name(s): ${quoted}. Only use approved sample names (piano, arpy, bass, bd, sd, hh ...). See the quality gate in your system prompt.`,
+        error: `Unknown sample name(s): ${quoted}. Use names and playback returned by searchSamples, sounds already in the code, or the built-in synths and drum names in the cheat sheet.`,
       };
     }
     // Catch Strudel API misuse that is syntactically valid but crashes during
@@ -2766,6 +3467,19 @@ export async function validateCodeRuntime(code: string): Promise<ValidationResul
         ok: false,
         kind: 'runtime',
         error: `Invalid .arp() argument(s): ${quoted}. Strudel .arp() selects chord tones by numeric indices only, e.g. .arp("0 1 2 3") or .arp("3 2 1 0"); named modes such as "pinkyup" are not supported.`,
+      };
+    }
+    // A chord name the dictionary lacks only logs `unknown chord` and goes silent.
+    const { voicingRegistry } = await import('@strudel/tonal');
+    const unknownChords = findUnknownChords(code, voicingRegistry as VoicingRegistry);
+    if (unknownChords.length > 0) {
+      const listed = unknownChords
+        .map(({ chord, dictionary, suggestion }) => `"${chord}" (${dictionary}${suggestion ? `, write "${suggestion}"` : ''})`)
+        .join(', ');
+      return {
+        ok: false,
+        kind: 'runtime',
+        error: `Unknown chord name(s) for .voicing(): ${listed}. These events would be silent. Use only chord names Strudel's dictionaries define: roots are uppercase (C, Db, F#); iReal symbols include ^7 or M7 (major 7, not maj7), -7 or m7 (minor 7), 7, h7 or m7b5 (half-diminished), o7 (diminished 7, not dim7), sus and 7sus (not sus4), add9, 69 (strudelDocs: voicing).`,
       };
     }
     // note(...).voicing() has no chord field, so Strudel later reports unknown chord "undefined".
@@ -2795,51 +3509,540 @@ export interface LayerEvent { begin: number; end: number }
  * without a stack. Needs the engine's evalScope to have run (the studio is up).
  */
 export async function queryLayerEvents(code: string, cycles: number): Promise<Map<string, LayerEvent[]>> {
-  const clean = normalizeCode(stripUIDecorations(code)).replace(/^\s*setcp[sm]\([^)]*\)\s*;?\s*$/gm, '');
+  const clean = cleanForQuery(code);
   const score = parseScore(clean);
+  // `$:` tracks register through `.p()`; one evaluation yields them in order.
+  if (score.shape === 'tracks' && !score.hasStack) {
+    const tracks = analyzeScore(clean).tracks.map(({ name, muted }) => ({ name, muted }));
+    return queryEvents([{ name: '', code: clean, tracks }], cycles, noKey);
+  }
   const slots = score.hasStack && score.layers.length > 0
     ? score.layers.map(layer => ({
       name: layer.name,
       code: clean.slice(0, score.stackArgsStart) + layer.source + clean.slice(score.stackArgsEnd),
     }))
     : [{ name: '', code: clean }];
+  return queryEvents(slots, cycles, noKey);
+}
+
+const noKey = () => undefined;
+
+/**
+ * Like `queryLayerEvents`, for code whose tracks are marked with
+ * `__track('name', pattern)` (see receipt-tracks): one evaluation, each event
+ * filed under the innermost mark around it. Unmarked events are left out.
+ */
+export async function queryTrackEvents(instrumented: string, cycles: number): Promise<Map<string, LayerEvent[]>> {
+  const events = await queryEvents([{ name: '', code: cleanForQuery(instrumented) }], cycles, value => {
+    const track = value && typeof value === 'object' ? (value as Record<string, unknown>)[TRACK_MARK] : undefined;
+    return typeof track === 'string' ? track : null;
+  });
+  events.delete('');
+  return events;
+}
+
+const cleanForQuery = (code: string) =>
+  normalizeCode(stripUIDecorations(code)).replace(/^\s*setcp[sm]\([^)]*\)\s*;?\s*$/gm, '');
+
+export type TrackViewComparison =
+  | { ok: true }
+  | { ok: false; kind: 'names'; missing: string[]; extra: string[] }
+  | { ok: false; kind: 'events'; track: string; cycle: number };
+
+const SIGNATURE_FIELDS = ['s', 'bank', 'n', 'note', 'freq', 'gain', 'velocity'] as const;
+
+/** Wraps each track expression in `__track(name, …)` so its events carry the name. */
+function instrumentTracks(code: string): { code: string; names: string[]; tracks?: { name: string; muted: boolean }[] } | null {
+  const model = analyzeScore(code);
+  if (model.shape !== 'tracks' && model.shape !== 'sections') return null;
+  let instrumented = code;
+  for (const { name, expression } of [...trackExpressions(model)].sort((a, b) => b.expression.start - a.expression.start)) {
+    instrumented = instrumented.slice(0, expression.start)
+      // Single quotes: the transpiler turns double-quoted strings into mini-notation.
+      + `${TRACK_MARK}('${name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', ` + instrumented.slice(expression.start, expression.end) + ')'
+      + instrumented.slice(expression.end);
+  }
+  return {
+    code: cleanForQuery(instrumented),
+    names: model.tracks.filter(track => !track.muted).map(track => track.name),
+    tracks: model.trackForm === 'dollar' ? model.tracks.map(({ name, muted }) => ({ name, muted })) : undefined,
+  };
+}
+
+/** Each track's onsets as comparable keys (time span, sound, pitch, gain), by @layer name. */
+export type TrackSignatures = Map<string, { begin: number; key: string }[]>;
+
+/**
+ * Queries a track or section view's per-track onsets over [0, cycles); null
+ * when it has no tracks. `cuts` are where the views being compared regroup the
+ * music (section starts), and `spans` limits the query (see QueryWindows).
+ */
+export async function queryTrackSignatures(code: string, cycles: number, windows: QueryWindows = {}): Promise<TrackSignatures | null> {
+  const instrumented = instrumentTracks(code);
+  if (!instrumented) return null;
+  const byTrack: TrackSignatures = new Map(instrumented.names.map(name => [name, []]));
+  await forEachOnset([{ name: '', code: instrumented.code, tracks: instrumented.tracks }], cycles, (_part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : {};
+    const track = value[TRACK_MARK];
+    if (typeof track !== 'string') return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const fields = SIGNATURE_FIELDS.map(field => String(value[field] ?? ''));
+    const key = [begin.toFixed(6), Number(span.end.valueOf()).toFixed(6), ...fields].join('|');
+    if (!byTrack.has(track)) byTrack.set(track, []);
+    byTrack.get(track)!.push({ begin, key });
+  }, windows);
+  return byTrack;
+}
+
+/**
+ * Regrouping a track on whole cycles (arrange, ribbon) cuts any event that
+ * crosses a cut: one shifted past a cycle line by `.late()`/`.nudge()` keeps
+ * its onset but ends at the cut, and leaves a stub under CUT_STUB cycles at
+ * the start of the next stretch. Neither is a musical change, so the
+ * comparison allows exactly these two differences.
+ */
+const CUT_STUB = 1 / 64;
+const onCycleLine = (time: number) => Math.abs(time - Math.round(time)) < 1e-6;
+
+/**
+ * Compares two views' signatures track by track. A track that is silent may be
+ * left out of one view; any track that sounds must sound the same in both,
+ * apart from the cuts at cycle lines described above.
+ */
+export function compareTrackSignatures(tracks: TrackSignatures, sections: TrackSignatures): TrackViewComparison {
+  const sounding = (map: TrackSignatures) => [...map].filter(([, events]) => events.length).map(([name]) => name);
+  const missing = sounding(tracks).filter(name => !sections.has(name));
+  const extra = sounding(sections).filter(name => !tracks.has(name));
+  if (missing.length || extra.length) return { ok: false, kind: 'names', missing, extra };
+  // An onset and its fields, without the end; the end is matched separately.
+  const parse = ({ begin, key }: { begin: number; key: string }) => {
+    const [, endText, ...fields] = key.split('|');
+    return { begin, end: Number(endText), onset: [begin.toFixed(6), ...fields].join('|') };
+  };
+  const stub = (event: { begin: number; end: number }) => onCycleLine(event.begin) && event.end - event.begin < CUT_STUB;
+  const sameEnd = (a: number, b: number) => Math.abs(a - b) < 1e-6
+    || ((onCycleLine(a) || onCycleLine(b)) && Math.abs(a - b) < CUT_STUB);
+  let first: { track: string; cycle: number } | undefined;
+  for (const name of new Set([...tracks.keys(), ...sections.keys()])) {
+    const events = (tracks.get(name) ?? []).map(parse);
+    const other = (sections.get(name) ?? []).map(parse).filter(event => !stub(event));
+    const left = new Map<string, number[]>();
+    for (const event of events) left.set(event.onset, [...(left.get(event.onset) ?? []), event.end]);
+    const unmatched: number[] = [];
+    for (const event of other) {
+      const ends = left.get(event.onset) ?? [];
+      const index = ends.findIndex(end => sameEnd(end, event.end));
+      if (index >= 0) ends.splice(index, 1);
+      else unmatched.push(event.begin);
+    }
+    for (const event of events) {
+      const ends = left.get(event.onset);
+      if (!ends?.length) continue;
+      // An original stub at a cycle line may be cut away in the other view.
+      if (!stub(event)) unmatched.push(event.begin);
+      ends.splice(0, 1);
+    }
+    if (!unmatched.length) continue;
+    const cycle = Math.floor(Math.min(...unmatched));
+    if (!first || cycle < first.cycle) first = { track: name, cycle };
+  }
+  return first ? { ok: false, kind: 'events', ...first } : { ok: true };
+}
+
+/**
+ * Checks that the section view plays the same music as the track view: both
+ * are queried over [0, cycles) and each sounding `@layer` track's onsets (time
+ * span, sound, pitch, gain) must match. Reports the first differing track and
+ * cycle. Needs the engine's evalScope to have run.
+ */
+export async function compareTrackViews(trackCode: string, sectionCode: string, cycles: number, windows: QueryWindows = {}): Promise<TrackViewComparison> {
+  const tracks = await queryTrackSignatures(trackCode, cycles, windows);
+  const sections = await queryTrackSignatures(sectionCode, cycles, windows);
+  if (!tracks || !sections) return { ok: false, kind: 'names', missing: [], extra: [] };
+  return compareTrackSignatures(tracks, sections);
+}
+
+export interface TrackInspection {
+  track: string;
+  /** Onsets over the inspected cycles. */
+  events: number;
+  /** The first cycle that sounds, as note / n / sound per onset, e.g. `c4 e4 g4`. */
+  preview: string;
+  /** Onsets whose pitch falls back to superdough's default: a synth or GM sound with n but no note/freq. */
+  pitchless: number;
+  /** Distinct sound + variant index pairs played by this track (with bank prefix applied). */
+  sounds?: { sound: string; variant: number }[];
+  /** Onsets whose gain is not a number. */
+  nanGain: number;
+  /** Onset times in cycles, in query order (capped), for rhythm checks such as swing. */
+  onsets?: number[];
+  /** Pitched events (note or freq): onset, sounding length in cycles after clip/legato, release in seconds. */
+  notes?: { begin: number; length: number; release: number }[];
+}
+
+const INSPECT_EVENT_CAP = 512;
+
+const PITCHED_SYNTHS = new Set(['sine', 'sin', 'sawtooth', 'saw', 'square', 'sqr', 'triangle', 'tri', 'supersaw', 'pulse']);
+
+/**
+ * Per-track facts the dry run cannot see as errors: tracks that never sound,
+ * synth/GM events with no pitch (superdough then plays a fixed default note),
+ * NaN gain, and a one-line preview of the first sounding cycle. Needs the
+ * engine's evalScope to have run.
+ */
+export async function inspectTracks(code: string, cycles: number): Promise<TrackInspection[]> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const names = instrumented ? instrumented.names : ['main'];
+  const stats = new Map<string, TrackInspection & { firstCycle?: number; tokens: { begin: number; text: string }[]; soundKeys: Set<string> }>(
+    names.map(track => [track, { track, events: 0, preview: '', pitchless: 0, nanGain: 0, tokens: [], onsets: [], notes: [], sounds: [], soundKeys: new Set() }]),
+  );
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !stats.has(track)) return;
+    const entry = stats.get(track)!;
+    const begin = Number((hap.whole ?? hap.part).begin.valueOf());
+    entry.events++;
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    if (sound) {
+      const name = value.bank ? `${value.bank}_${sound}` : sound;
+      const variant = Number(value.n ?? 0);
+      const key = `${name.toLowerCase()}:${variant}`;
+      if (!entry.soundKeys.has(key)) {
+        entry.soundKeys.add(key);
+        entry.sounds!.push({ sound: name, variant });
+      }
+    }
+    if (value.note === undefined && value.freq === undefined && value.n !== undefined
+      && sound && (PITCHED_SYNTHS.has(sound) || sound.startsWith('gm_'))) entry.pitchless++;
+    if (value.gain !== undefined && Number.isNaN(Number(value.gain))) entry.nanGain++;
+    if (entry.onsets!.length < INSPECT_EVENT_CAP) entry.onsets!.push(begin);
+    if ((value.note !== undefined || value.freq !== undefined) && hap.whole && entry.notes!.length < INSPECT_EVENT_CAP) {
+      // Strudel's own rule: an explicit duration, else the whole span, times clip (legato is the same control).
+      const span = typeof value.duration === 'number' ? value.duration : Number(hap.whole.end.valueOf()) - begin;
+      const clip = typeof value.clip === 'number' ? value.clip : typeof value.legato === 'number' ? value.legato : 1;
+      const release = typeof value.release === 'number' ? value.release : 0;
+      entry.notes!.push({ begin, length: span * clip, release });
+    }
+    const cycle = Math.floor(begin);
+    entry.firstCycle ??= cycle;
+    if (cycle === entry.firstCycle && entry.tokens.length < 16) {
+      entry.tokens.push({ begin, text: String(value.note ?? value.freq ?? value.n ?? sound ?? value.value ?? '?') });
+    }
+  });
+  return [...stats.values()].map(({ tokens, firstCycle, soundKeys: _, ...entry }) => ({
+    ...entry,
+    preview: tokens.length
+      ? `${firstCycle ? `cycle ${firstCycle}: ` : ''}${tokens.sort((a, b) => a.begin - b.begin).map(token => token.text).join(' ')}`
+      : '',
+  }));
+}
+
+/**
+ * Every audible onset of each track over [0, cycles), in cycles: the pitch of
+ * a pitched event as a MIDI number, the sound of the rest. The agent reads the
+ * piece's groove from this when it writes a voice against layers it did not
+ * write in this run.
+ */
+export async function soundingEvents(code: string, cycles: number): Promise<SoundingLayers> {
+  const instrumented = instrumentTracks(code);
+  const slot = instrumented
+    ? { name: '', code: instrumented.code, tracks: instrumented.tracks }
+    : { name: 'main', code: cleanForQuery(code) };
+  const { noteToMidi, freqToMidi } = await import('@strudel/core');
+  const layers: SoundingLayers = Object.fromEntries((instrumented ? instrumented.names : ['main']).map(name => [name, []]));
+  await forEachOnset([slot], cycles, (part, hap) => {
+    const value = hap.value && typeof hap.value === 'object' ? hap.value as Record<string, unknown> : { value: hap.value };
+    const track = instrumented ? value[TRACK_MARK] : part;
+    if (typeof track !== 'string' || !layers[track]) return;
+    const span = hap.whole ?? hap.part;
+    const begin = Number(span.begin.valueOf());
+    const end = Number(span.end.valueOf());
+    let midi: number | undefined;
+    try {
+      if (typeof value.note === 'number') midi = value.note;
+      else if (typeof value.note === 'string') midi = noteToMidi(value.note);
+      else if (typeof value.freq === 'number') midi = Math.round(freqToMidi(value.freq));
+    } catch { midi = undefined; }
+    const sound = typeof value.s === 'string' ? value.s : undefined;
+    const factor = (key: string) => (typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] as number : 1);
+    const level = factor('gain') * factor('velocity') * factor('postgain');
+    layers[track].push({ begin, end, level, ...(midi !== undefined && Number.isFinite(midi) && { midi }), ...(sound && { sound }) });
+  });
+  for (const events of Object.values(layers)) events.sort((a, b) => a.begin - b.begin);
+  return layers;
+}
+
+/** Marks every event of `pattern` with `name`, unless an inner mark already did. */
+function markTrack(name: string, pattern: { withValue?: (f: (value: unknown) => unknown) => unknown }) {
+  if (!pattern || typeof pattern.withValue !== 'function') return pattern;
+  return pattern.withValue(value => (value && typeof value === 'object' && !(TRACK_MARK in value)
+    ? { ...value, [TRACK_MARK]: name }
+    : value));
+}
+
+/**
+ * Where to query: `spans` limits the query to those stretches (default
+ * [0, cycles)); `cuts` breaks it at those times (see forEachOnset).
+ */
+export interface QueryWindows {
+  cuts?: number[];
+  spans?: [number, number][];
+  /**
+   * Continuous signals (`sine`, `perlin`, `rand`, …) hold one value. For
+   * comparing two groupings of the same music where a signal may restart with
+   * a section: what must match is the notes, sounds and levels, not where a
+   * slow modulation happens to be.
+   */
+  steady?: boolean;
+}
+
+const STEADY_SIGNALS = ['sine', 'cosine', 'saw', 'isaw', 'tri', 'square', 'perlin', 'rand'];
+const STEADY_BIPOLAR = ['sine2', 'cosine2', 'saw2', 'isaw2', 'tri2', 'square2', 'rand2'];
+
+function queryWindows(cycles: number, { cuts = [], spans = [[0, cycles]] }: Pick<QueryWindows, 'cuts' | 'spans'>): [number, number][] {
+  const windows: [number, number][] = [];
+  for (const [from, to] of spans) {
+    const start = Math.max(0, from);
+    const end = Math.min(cycles, to);
+    if (!(end > start)) continue;
+    const edges = [...new Set([start, ...cuts.filter(cut => cut > start && cut < end), end])].sort((a, b) => a - b);
+    edges.slice(1).forEach((edge, index) => windows.push([edges[index], edge]));
+  }
+  return windows;
+}
+
+type QuerySlot = { name: string; code: string; tracks?: { name: string; muted: boolean }[] };
+type QueryablePattern = { queryArc?: (begin: number, end: number) => StrudelHap[] };
+
+/**
+ * Evaluates each slot with tempo calls, `samples` and `.p()` made inert, and
+ * hands every audible onset over [0, cycles) to `visit` with its part's name.
+ * A slot with `tracks` is a `$:` script: each `$:` registers one pattern
+ * through `.p()`, in source order, and muted tracks are left out.
+ */
+// forEachOnset swaps Pattern.prototype.p for the duration of a query; two
+// overlapping queries would restore each other's stand-in as the live method.
+let onsetQueue: Promise<unknown> = Promise.resolve();
+
+function forEachOnset(
+  slots: QuerySlot[],
+  cycles: number,
+  visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows = {},
+): Promise<void> {
+  return queueEvaluation(() => queryOnsets(slots, cycles, visit, options));
+}
+
+function queueEvaluation<T>(task: () => Promise<T>): Promise<T> {
+  const run = onsetQueue.then(task);
+  onsetQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Runs a script the way the REPL does, but against `scope` instead of the live
+ * engine: `.p()` (what `$:` becomes) only collects, in source order. Call it
+ * through `queueEvaluation`.
+ */
+async function evaluateOutsideRepl(
+  code: string,
+  scope: object,
+): Promise<{ returned: unknown; registered: { id: string; pattern: unknown }[] }> {
+  const { Pattern } = await import('@strudel/core');
+  const transpiler = cachedTranspiler ?? (await import('@strudel/transpiler')).transpiler;
+  cachedTranspiler = transpiler;
+  const livePatternMethod = Object.getOwnPropertyDescriptor(Pattern.prototype, 'p');
+  const registered: { id: string; pattern: unknown }[] = [];
+  Object.defineProperty(Pattern.prototype, 'p', {
+    configurable: true,
+    writable: true,
+    value(this: unknown, id: unknown) { registered.push({ id: String(id), pattern: this }); return this; },
+  });
+  try {
+    const { output } = transpiler(code, { id: undefined, emitMiniLocations: false });
+    const returned = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
+    return { returned, registered };
+  } finally {
+    if (livePatternMethod) Object.defineProperty(Pattern.prototype, 'p', livePatternMethod);
+    else delete Pattern.prototype.p;
+  }
+}
+
+/**
+ * Compiles an explicit Strudel script outside the live REPL so historical chat
+ * cards can export their exact version without overwriting the editor buffer.
+ */
+export async function compileCodeForExport(code: string): Promise<{ pattern: QueryablePattern; cps: number }> {
+  const { stack } = await import('@strudel/core');
+  type Transform = (pattern: unknown) => unknown;
+  const allTransforms: Transform[] = [];
+  let eachTransform: Transform | undefined;
+  let capturedCps: number | undefined;
+  const globalRecord = globalThis as Record<string | symbol, unknown>;
+  const overrides: Record<string, unknown> = {
+    hush: () => {},
+    setcps: (val: unknown) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) capturedCps = n;
+    },
+    setcpm: (val: unknown) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) capturedCps = n / 60;
+    },
+    all: (transform: Transform) => { allTransforms.push(transform); },
+    each: (transform: Transform) => { eachTransform = transform; },
+    samples: async (...args: unknown[]) => {
+      const globalSamples = globalRecord.samples;
+      if (typeof globalSamples === 'function') {
+        try {
+          await (globalSamples as (...a: unknown[]) => unknown)(...args);
+        } catch { /* sample pack fetch errors should not abort offline compilation */ }
+      }
+    },
+  };
+  const scope = new Proxy({}, {
+    has() { return true; },
+    get(_t, key) {
+      if (typeof key === 'string' && Object.hasOwn(overrides, key)) return overrides[key];
+      return globalRecord[key];
+    },
+  });
+  const prepared = normalizeCode(stripUIDecorations(code));
+  let evaluated: { returned: unknown; registered: { id: string; pattern: unknown }[] };
+  try {
+    evaluated = await queueEvaluation(() => evaluateOutsideRepl(prepared, scope));
+  } catch (error) {
+    if (error instanceof AudioExportError) throw error;
+    throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+  }
+  const { returned, registered } = evaluated;
+  const sounding = registered.filter(({ id }) => !id.startsWith('_') && !id.endsWith('_')).map(({ pattern }) => pattern);
+  let pattern: unknown = registered.length
+    ? stack(...sounding.map(item => (eachTransform ? eachTransform(item) : item)))
+    : eachTransform ? eachTransform(returned) : returned;
+  for (const transform of allTransforms) pattern = transform(pattern);
+  if (typeof (pattern as QueryablePattern | undefined)?.queryArc !== 'function') {
+    throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+  }
+  const fallbackCps = parseScore(prepared).cps;
+  const cps = capturedCps ?? (fallbackCps != null && fallbackCps > 0 ? fallbackCps : 0.5);
+  return { pattern: pattern as QueryablePattern, cps };
+}
+
+/**
+ * The pattern of some tracks as they play inside the piece, for exporting them
+ * without the rest. Compiled outside the REPL, whose `code` is the editor's: evaluating
+ * the isolated script there would show and save it as the user's piece.
+ */
+export async function compileTracks(code: string, tracks: readonly string[]): Promise<QueryablePattern> {
+  const isolated = isolateTracks(code, tracks);
+  if (isolated === null) throw new AudioExportError('track_missing', t('exportTrackMissing'));
+  const { stack } = await import('@strudel/core');
+  type Transform = (pattern: unknown) => unknown;
+  const allTransforms: Transform[] = [];
+  let eachTransform: Transform | undefined;
+  const overrides: Record<string, unknown> = {
+    samples: async () => {},
+    setcps: () => {},
+    setcpm: () => {},
+    all: (transform: Transform) => { allTransforms.push(transform); },
+    each: (transform: Transform) => { eachTransform = transform; },
+  };
+  const scope = new Proxy({}, {
+    has() { return true; },
+    get(_t, key) {
+      if (typeof key === 'string' && Object.hasOwn(overrides, key)) return overrides[key];
+      return (globalThis as Record<string | symbol, unknown>)[key];
+    },
+  });
+  const { returned, registered } = await queueEvaluation(() => evaluateOutsideRepl(cleanForQuery(isolated), scope));
+  // The REPL's own assembly: `_$:` is muted, `each` runs per track, `all` on the sum.
+  const sounding = registered.filter(({ id }) => !id.startsWith('_') && !id.endsWith('_')).map(({ pattern }) => pattern);
+  let pattern: unknown = registered.length
+    ? stack(...sounding.map(item => (eachTransform ? eachTransform(item) : item)))
+    : eachTransform ? eachTransform(returned) : returned;
+  for (const transform of allTransforms) pattern = transform(pattern);
+  if (typeof (pattern as QueryablePattern | undefined)?.queryArc !== 'function') throw new AudioExportError('track_missing', t('exportTrackMissing'));
+  return pattern as QueryablePattern;
+}
+
+async function queryOnsets(
+  slots: QuerySlot[],
+  cycles: number,
+  visit: (part: string, hap: StrudelHap) => void,
+  options: QueryWindows,
+): Promise<void> {
+  const windows = queryWindows(cycles, options);
   const inert = new Set(['samples', 'setcps', 'setcpm', 'hush']);
+  const { signal } = await import('@strudel/core');
+  const steady = new Map<string, unknown>(options.steady
+    ? [...STEADY_SIGNALS.map(name => [name, signal(() => 0.5)] as const), ...STEADY_BIPOLAR.map(name => [name, signal(() => 0)] as const)]
+    : []);
   const scope = new Proxy({}, {
     has() { return true; },
     get(_t, key) {
       if (typeof key === 'symbol') return (globalThis as Record<symbol, unknown>)[key as unknown as symbol];
       if (inert.has(key)) return async () => {};
+      if (key === TRACK_MARK) return markTrack;
+      if (steady.has(key)) return steady.get(key);
       return (globalThis as Record<string, unknown>)[key];
     },
   });
-  const transpiler = cachedTranspiler ?? (await import('@strudel/transpiler')).transpiler;
-  cachedTranspiler = transpiler;
-  const { Pattern } = await import('@strudel/core');
-  const livePatternMethod = Object.getOwnPropertyDescriptor(Pattern.prototype, 'p');
-  Object.defineProperty(Pattern.prototype, 'p', { configurable: true, writable: true, value(this: unknown) { return this; } });
-  const result = new Map<string, LayerEvent[]>();
-  try {
-    for (const slot of slots) {
-      const { output } = transpiler(slot.code, { id: undefined, emitMiniLocations: false });
-      const pattern = await new Function('__s__', `with (__s__) {\nreturn (async () => {\n${output}\n})()\n}`)(scope);
-      if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${slot.name || 'main'} is not a pattern`);
-      const events: LayerEvent[] = [];
-      for (const hap of pattern.queryArc(0, cycles) as StrudelHap[]) {
+  for (const slot of slots) {
+    const { returned, registered } = await evaluateOutsideRepl(slot.code, scope);
+    const parts = slot.tracks
+      ? slot.tracks.flatMap((track, index) => {
+        if (index >= registered.length) throw new Error(`Track ${track.name} did not register a pattern`);
+        return track.muted ? [] : [{ name: track.name, pattern: registered[index].pattern as QueryablePattern }];
+      })
+      : [{ name: slot.name, pattern: returned as QueryablePattern }];
+    for (const { name, pattern } of parts) {
+      if (!pattern || typeof pattern.queryArc !== 'function') throw new Error(`Layer ${name || 'main'} is not a pattern`);
+      // A continuous signal (`sine`, `perlin`) used as a patterned argument is
+      // sampled at the start of each query, so where queries begin changes
+      // the events. Callers comparing two groupings of the same music pass
+      // the cuts between them; both are then queried in the same pieces.
+      for (const [from, to] of windows) for (const hap of pattern.queryArc(from, to)) {
         if (hap.hasOnset && !hap.hasOnset()) continue;
         const value = hap.value;
         if (value && typeof value === 'object') {
           const { gain, velocity, postgain } = value as Record<string, unknown>;
           if (gain === 0 || velocity === 0 || postgain === 0) continue;
         }
-        const span = hap.whole ?? hap.part;
-        events.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
+        visit(name, hap);
       }
-      result.set(slot.name, events);
     }
-  } finally {
-    if (livePatternMethod) Object.defineProperty(Pattern.prototype, 'p', livePatternMethod);
-    else delete Pattern.prototype.p;
   }
+}
+
+/**
+ * Collects each slot's onsets over [0, cycles). `keyOf` files an event under
+ * another name than its part's (`null` drops it; `undefined` keeps the part's name).
+ */
+async function queryEvents(
+  slots: QuerySlot[],
+  cycles: number,
+  keyOf: (value: unknown) => string | null | undefined,
+): Promise<Map<string, LayerEvent[]>> {
+  const result = new Map<string, LayerEvent[]>();
+  if (keyOf === noKey) {
+    for (const slot of slots) {
+      for (const name of slot.tracks ? slot.tracks.map(track => track.name) : [slot.name]) result.set(name, []);
+    }
+  }
+  await forEachOnset(slots, cycles, (part, hap) => {
+    const key = keyOf(hap.value);
+    if (key === null) return;
+    const name = key ?? part;
+    const span = hap.whole ?? hap.part;
+    if (!result.has(name)) result.set(name, []);
+    result.get(name)!.push({ begin: Number(span.begin.valueOf()), end: Number(span.end.valueOf()) });
+  });
   return result;
 }
 
@@ -2869,9 +4072,4 @@ export function validateCodeTranspiler(code: string): { ok: boolean; error?: str
     }
     return { ok: true };
   }
-}
-
-// Legacy export for agent tools compatibility
-export function isInitialized(): boolean {
-  return strudelService.isReady;
 }

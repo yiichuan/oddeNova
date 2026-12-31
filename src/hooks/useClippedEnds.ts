@@ -21,8 +21,14 @@ export function useClippedEnds(ref: RefObject<HTMLElement | null>) {
     const scroller = ref.current;
     if (!scroller) return;
     const room = scroller.scrollHeight - scroller.clientHeight;
-    scroller.dataset.clippedTop = String(scroller.scrollTop > 1);
-    scroller.dataset.clippedBottom = String(room - scroller.scrollTop > 1);
+    const clippedTop = String(scroller.scrollTop > 1);
+    const clippedBottom = String(room - scroller.scrollTop > 1);
+    if (scroller.dataset.clippedTop !== clippedTop) {
+      scroller.dataset.clippedTop = clippedTop;
+    }
+    if (scroller.dataset.clippedBottom !== clippedBottom) {
+      scroller.dataset.clippedBottom = clippedBottom;
+    }
   }, [ref]);
 
   /* Every render, and before the frame it is for. Content that grows or

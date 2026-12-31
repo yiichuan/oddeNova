@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { type ProviderType, PROVIDER_PRESETS, getSelectedModel } from '../../services/llm-config';
-import qrCode from '../../assets/oddeNova音乐制作社区二维码.png';
+import { useLanguage } from '../../hooks/useLanguage';
 import { t, zh } from '../../lib/i18n';
-import { getCommunityInviteText, isApiKeyRequiredForProvider } from './apiKeyModalUtils';
+import CommunityInviteCard from './CommunityInviteCard';
+import { isApiKeyRequiredForProvider } from './apiKeyModalUtils';
 
 interface ApiKeyModalProps {
   onClose: () => void;
@@ -11,30 +12,29 @@ interface ApiKeyModalProps {
   required?: boolean;
 }
 
-const PROVIDER_ORDER: ProviderType[] = zh
-  ? ['official', 'deepseek', 'glm', 'kimi', 'anthropic', 'openai']
-  : ['official', 'anthropic', 'openai', 'deepseek', 'glm', 'kimi'];
-
 /** Read the saved API Key for each provider separately. */
 function getProviderKey(p: ProviderType): string {
   return localStorage.getItem(`vibe_api_key_${p}`) || '';
 }
 
 export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiKeyModalProps) {
+  useLanguage();
+  const providerOrder: ProviderType[] = zh
+    ? ['official', 'deepseek', 'glm', 'kimi', 'anthropic', 'openai']
+    : ['official', 'anthropic', 'openai', 'deepseek', 'glm', 'kimi'];
   const rawProvider = localStorage.getItem('vibe_provider');
   const savedProvider: ProviderType =
     rawProvider && rawProvider in PROVIDER_PRESETS ? (rawProvider as ProviderType) : 'official';
   const savedKey = getProviderKey(savedProvider);
 
   const [provider, setProvider] = useState<ProviderType>(
-    PROVIDER_ORDER.includes(savedProvider) ? savedProvider : 'official'
+    providerOrder.includes(savedProvider) ? savedProvider : 'official'
   );
   const [apiKey, setApiKey] = useState(getProviderKey(savedProvider));
   const [model, setModel] = useState(getSelectedModel(
-    PROVIDER_ORDER.includes(savedProvider) ? savedProvider : 'official'
+    providerOrder.includes(savedProvider) ? savedProvider : 'official'
   ));
   const apiKeyRequired = isApiKeyRequiredForProvider(provider);
-  const communityInvite = getCommunityInviteText();
 
   const handleProviderChange = (p: ProviderType) => {
     if (apiKey.trim()) {
@@ -74,7 +74,7 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-overlay-backdrop)] backdrop-blur-[2px]">
-      <div className="bg-bg-secondary border border-border rounded-2xl p-6 w-[420px] max-w-[90vw] shadow-dialog-overlay">
+      <div className="bg-bg-secondary border border-border rounded-dialog p-6 w-[420px] max-w-[90vw] shadow-dialog-overlay">
         <h2 className="text-lg font-semibold text-text-primary mb-2">{t('setApiKey')}</h2>
         <p className="text-xs text-text-muted mb-7">
           {t('apiKeyDesc')}
@@ -105,7 +105,7 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
                 onChange={(e) => handleProviderChange(e.target.value as ProviderType)}
                 className="w-full appearance-none bg-bg-primary text-text-primary text-base rounded-lg px-3 py-2.5 pr-9 outline-none border border-border focus:border-accent/50 cursor-pointer"
               >
-                {PROVIDER_ORDER.map((p) => (
+                {providerOrder.map((p) => (
                   <option key={p} value={p}>{p === 'official' ? t('officialLabel') : PROVIDER_PRESETS[p].label}</option>
                 ))}
               </select>
@@ -158,13 +158,8 @@ export default function ApiKeyModal({ onClose, onSaved, required = false }: ApiK
           )}
         </div>
 
-        {/* QR code banner */}
-        <div className="flex items-center gap-3 mt-5 pt-5 border-t border-border">
-          <img src={qrCode} alt={communityInvite.alt} className="qr-plate w-16 h-16 rounded-lg p-1 shrink-0 object-contain" />
-          <div>
-            <p className="text-sm font-medium text-text-secondary">{communityInvite.title}</p>
-          </div>
-        </div>
+        {/* Community invite banner */}
+        <CommunityInviteCard variant="inline" />
 
         <div className="flex gap-3 mt-5">
           {!required && (

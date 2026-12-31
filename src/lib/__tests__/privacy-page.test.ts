@@ -42,7 +42,7 @@ describe('privacy policy page', () => {
     expect(source).not.toMatch(/<script/i);
     expect(source).not.toContain('src/main.tsx');
     expect(source).not.toContain('posthog');
-    expect(source).toContain('https://oddenova.com/privacy');
+    expect(source).toContain('<link rel="canonical" href="https://www.oddenova.com/privacy" />');
     expect(source).toContain('id="privacy-zh"');
     expect(source).toContain('id="privacy-en"');
     // Both language blocks carry the full section list, numbered alike, and
@@ -64,20 +64,9 @@ describe('privacy policy page', () => {
     // The date fields must appear as readable text, not only inside comments.
     expect(source).toContain('oddenova@gmail.com');
     expect(source).toContain('href="mailto:oddenova@gmail.com"');
-    expect(source).toContain('生效日期：2026年9月15日 · 最后更新：2026年9月15日');
+    expect(source).toContain('生效日期：2026年9月15日 · 最后更新：2026年11月15日');
     expect(source).not.toContain('【正式生效日期】');
     expect(source).not.toContain('【最后更新日期】');
     expect(source).not.toMatch(/airjelly/i);
-  });
-
-  it('is rewritten by the exact production rules ahead of the SPA fallback', async () => {
-    const config = JSON.parse(await readFile('vercel.json', 'utf8')) as {
-      rewrites: Array<{ source: string; destination: string }>;
-    };
-
-    expect(config.rewrites.slice(0, 2)).toEqual([
-      { source: '/privacy', destination: '/privacy.html' },
-      { source: '/privacy/', destination: '/privacy.html' },
-    ]);
   });
 });

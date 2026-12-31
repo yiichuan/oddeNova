@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChatMessage, InputMode, ProgressKind } from './useChat';
+import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-context';
+import type { ImageAttachment } from '../lib/image-attachments';
+import type { TurnRef } from '../agent/router';
+import type { PieceIntent } from '../agent/piece-form';
+import type { ScoreSource } from '../agent/score-source';
+import type { LiveRouterProgress } from '../agent/progress';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { AddUserMessageOptions, ChatMessage, InputMode, MessageFindings, ProgressKind } from './useChat';
 import {
   openDB,
   getAllSessions,
@@ -8,14 +14,16 @@ import {
   putCurrentSessionId as dbPutCurrentSessionId,
   putImportedSession as dbPutImportedSession,
   putImportedSessionBranch as dbPutImportedSessionBranch,
-  deleteSession as dbDeleteSession,
   deleteSessionStrict as dbDeleteSessionStrict,
   isSessionStoragePersistent,
   commitBridgeSessionState as dbCommitBridgeSessionState,
   rebindBridgeSessionState as dbRebindBridgeSessionState,
   type StoredBridgeCheckpoint,
 } from '../lib/session-storage';
-import { t } from '../lib/i18n';
+import { isNewSessionTitle, t } from '../lib/i18n';
+import { turnStatus } from '../lib/turn-status';
+import type { SystemNoticeKey } from '../lib/system-notice';
+import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 import { deriveSessionTitle, normalizeSessionTitle, titleWithSuffix } from '../lib/session-title';
 import { pickGreeting } from '../lib/greetings';
 import {
@@ -44,6 +52,21 @@ import {
   type PendingSessionOperations,
 } from '../lib/session-sync-storage';
 import { createSessionWriteThrottle } from '../lib/session-write-throttle';
+import { acceptTurn as storeTurn, sameTurnBase, type Acceptance } from '../lib/turn-storage';
+import { TurnSubmissionError } from '../lib/errors';
+import type { HummingInputController } from './useHummingInput';
+import { deleteHummingDataForSession } from '../lib/humming-storage';
+import { draftBaseCode } from '../lib/draft-diff';
+import type { IssueFailure } from '../../shared/issue-report';
+
+async function deleteLocalSessionAndHummingData(
+  id: string,
+  ownerKey: string,
+  survivingSessions: readonly Session[] = [],
+): Promise<void> {
+  await dbDeleteSessionStrict(id, ownerKey);
+  await deleteHummingDataForSession(ownerKey, id, survivingSessions);
+}
 
 export interface ExternalSessionSource {
   type: 'oddenova-strudel-skill';
@@ -127,6 +150,21 @@ export interface CodeRevision {
 
 export type CodeRevisionDraft = Omit<CodeRevision, 'id' | 'createdAt'>;
 
+export interface AgentRevisionCommit {
+  ref: TurnRef;
+  expectedCode: string;
+  expectedRevisionId?: string;
+  beforeCode: string;
+  code: string;
+  summary: string;
+  systemNotice?: SystemNoticeKey;
+  layerNotes?: Record<string, string>;
+  intent?: PieceIntent;
+  scoreSource?: ScoreSource;
+  inputMode: InputMode;
+  suggestions: string[];
+}
+
 export interface Session {
   id: string;
   title: string;
@@ -137,6 +175,12 @@ export interface Session {
   externalSource?: ExternalSessionSource;
   /** Optional for backward compatibility with sessions saved before revisions existed. */
   revisions?: CodeRevision[];
+  /** Local recovery marker for a routed turn whose reply has not been saved. */
+  pendingAgentMessageId?: string;
+  /** Local write generation. Retries reuse the message ID but never the turn ID. */
+  localTurnId?: string;
+  /** Attempt identity of the first user message. Retrying that message changes it so an earlier title request cannot overwrite the retry. */
+  firstTurnId?: string;
   /**
    * Next-step suggestion chips, bound to the code they were generated for.
    * Persisted so a page refresh can restore them without regenerating.
@@ -156,6 +200,7 @@ export interface CloudSessionRepository {
 }
 
 export interface UseSessionsOptions {
+  inMemory?: boolean;
   ownerKey?: string;
   syncEnabled?: boolean;
   cloud?: CloudSessionRepository;
@@ -315,6 +360,23 @@ export function makeGreetingMessage(): ChatMessage {
   };
 }
 
+export function recoverInterruptedAgentTurn(session: Session): Session {
+  const pendingId = session.pendingAgentMessageId;
+  if (!pendingId) return session;
+  const lastConversation = session.messages.findLast(message => message.role !== 'progress');
+  if (lastConversation?.role !== 'user' || lastConversation.id !== pendingId) {
+    return { ...session, pendingAgentMessageId: undefined };
+  }
+  return {
+    ...session,
+    pendingAgentMessageId: undefined,
+    messages: [...session.messages, {
+      id: `interrupted-${pendingId}`, role: 'assistant',
+      content: turnStatus('agentTurnRecovered'), systemNotice: 'agentTurnRecovered', timestamp: lastConversation.timestamp,
+    }],
+  };
+}
+
 function isEffectivelyEmpty(s: Session): boolean {
   return !s.code && s.messages.every((m) => m.isGreeting === true);
 }
@@ -359,10 +421,29 @@ function inputModeReferencedBy(messages: ChatMessage[]): InputMode {
   )?.inputMode ?? 'normal';
 }
 
+function preserveLocalHummingAttachments(cloudSession: Session, localSession?: Session): Session {
+  if (!localSession) return cloudSession;
+  const localById = new Map(localSession.messages.map((message) => [message.id, message]));
+  let changed = false;
+  const messages = cloudSession.messages.map((message) => {
+    const local = localById.get(message.id);
+    if (
+      !local?.humming
+      || local.role !== message.role
+      || local.content !== message.content
+      || message.humming
+    ) return message;
+    changed = true;
+    return { ...message, humming: local.humming };
+  });
+  return changed ? { ...cloudSession, messages } : cloudSession;
+}
+
 function deriveTitle(messages: ChatMessage[]): string {
   const firstUser = messages.find((m) => m.role === 'user');
   if (!firstUser) return t('newSessionTitle');
   const text = firstUser.content.trim();
+  if (!text && firstUser.humming) return t('hummingRecording');
   return deriveSessionTitle(text, t('newSessionTitle'));
 }
 
@@ -422,14 +503,20 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
     ...s.messages[index],
     role: 'user' as const,
     content: newContent,
+    // Resent now: the turn's elapsed time starts here, not at the first send.
+    timestamp: Date.now(),
+    ...(newContent !== s.messages[index].content ? { selectedChoice: undefined } : {}),
   };
   const messages = [...before, newMsg];
-  const shouldDeriveTitle = !before.some((m) => m.role === 'user') && s.title === t('newSessionTitle');
+  const isFirstUser = !before.some((m) => m.role === 'user');
+  const shouldDeriveTitle = isFirstUser && isNewSessionTitle(s.title);
   const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
   return {
     ...s,
     messages,
     revisions: revisionsReferencedBy(messages, s.revisions),
+    pendingAgentMessageId: undefined,
+    ...(isFirstUser ? { firstTurnId: crypto.randomUUID() } : {}),
     inputMode: inputModeReferencedBy(messages),
     title,
   };
@@ -438,11 +525,17 @@ export function applyTruncateAndEdit(s: Session, targetMessageId: string, newCon
 export function applyTruncate(s: Session, targetMessageId: string): Session {
   const index = s.messages.findIndex((m) => m.id === targetMessageId);
   if (index === -1) return s;
-  const messages = s.messages.slice(0, index);
+  // The edit version immediately before its user message belongs to that send.
+  // Rolling back the send returns the edit to the working draft.
+  const submittedEdit = s.messages[index].role === 'user' && s.messages[index - 1]?.manualEdit;
+  const messages = s.messages.slice(0, submittedEdit ? index - 1 : index);
+  const hasUser = messages.some((m) => m.role === 'user');
   return {
     ...s,
     messages,
     revisions: revisionsReferencedBy(messages, s.revisions),
+    pendingAgentMessageId: undefined,
+    ...(hasUser ? {} : { firstTurnId: undefined }),
     inputMode: inputModeReferencedBy(messages),
   };
 }
@@ -543,12 +636,16 @@ export function applyFinalizeAgentAttempt(s: Session, attemptId: string): Sessio
 export function applyFinalizeLastAssistantMessage(
   s: Session,
   content: string,
+  systemNotice?: SystemNoticeKey,
 ): Session {
   const messages = [...s.messages];
   const last = messages[messages.length - 1];
 
   if (last?.role === 'assistant' && !last.code) {
-    messages[messages.length - 1] = { ...last, content };
+    const updated: ChatMessage = { ...last, content, timestamp: Math.max(last.timestamp, Date.now()) };
+    if (systemNotice) updated.systemNotice = systemNotice;
+    else delete updated.systemNotice;
+    messages[messages.length - 1] = updated;
     return { ...s, messages };
   }
 
@@ -560,6 +657,7 @@ export function applyFinalizeLastAssistantMessage(
         id: newMessageId(),
         role: 'assistant' as const,
         content,
+        ...(systemNotice ? { systemNotice } : {}),
         timestamp: Date.now(),
       },
     ],
@@ -567,17 +665,47 @@ export function applyFinalizeLastAssistantMessage(
 }
 
 export function useSessions(options: UseSessionsOptions = {}) {
+  const inMemory = options.inMemory ?? false;
   const ownerKey = options.ownerKey ?? 'guest';
-  const syncEnabled = options.syncEnabled ?? false;
+  const syncEnabled = !inMemory && (options.syncEnabled ?? false);
   const cloud = options.cloud;
   const startNewSessionToken = options.startNewSessionToken ?? 0;
   const cloudOwnerId = ownerKey.startsWith('user:') ? ownerKey.slice('user:'.length) : undefined;
   const isAccountOwner = ownerKey.startsWith('user:');
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [liveRouterBySession, setLiveRouterBySession] = useState<Record<string, LiveRouterProgress>>({});
+  const updateLiveRouterProgress = useCallback(
+    (id: string, update?: (current: LiveRouterProgress) => LiveRouterProgress | undefined) => {
+      setLiveRouterBySession(previous => {
+        if (!update) {
+          if (!previous[id]) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        }
+        const updated = update(previous[id] ?? {});
+        if (!updated || Object.keys(updated).length === 0) {
+          if (!previous[id]) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        }
+        return { ...previous, [id]: updated };
+      });
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    setLiveRouterBySession({});
+  }, [ownerKey]);
   // Read by callbacks that must see the current list without taking it as a
   // dependency — an identity that changed on every session write would ripple
   // through the cloud library and out to every consumer of a switch handler.
   const sessionsRef = useRef<Session[]>(sessions);
+  // Closes the window before sessionsRef sees a just-queued first user message.
+  const pendingFirstUserMessageSessionIdsRef = useRef(new Set<string>());
+  // A manual rename wins even if the user later puts the exact fallback back.
+  const manuallyNamed = useRef(new Set<string>());
   const [currentId, setCurrentId] = useState<string | null>(null);
   const currentIdRef = useRef<string | null>(currentId);
   const ownerKeyRef = useRef(ownerKey);
@@ -605,13 +733,23 @@ export function useSessions(options: UseSessionsOptions = {}) {
   // small local working-copy index used by subsequent writes.
   const persistedSessionIdsRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     sessionsRef.current = sessions;
+    for (const sessionId of pendingFirstUserMessageSessionIdsRef.current) {
+      const session = sessions.find((item) => item.id === sessionId);
+      if (!session || session.messages.some((message) => message.role === 'user')) {
+        pendingFirstUserMessageSessionIdsRef.current.delete(sessionId);
+      }
+    }
   }, [sessions]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     currentIdRef.current = currentId;
   }, [currentId]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (ownerKeyRef.current !== ownerKey) {
+      pendingFirstUserMessageSessionIdsRef.current.clear();
+      manuallyNamed.current.clear();
+    }
     ownerKeyRef.current = ownerKey;
   }, [ownerKey]);
 
@@ -717,9 +855,17 @@ export function useSessions(options: UseSessionsOptions = {}) {
     };
     (async () => {
       setIsLoading(true);
+      if (inMemory) {
+        const fresh = makeEmptySession();
+        commitSessions([fresh]);
+        setCurrentId(fresh.id);
+        setLoadedOwnerKey(ownerKey);
+        setIsLoading(false);
+        return;
+      }
       await openDB();
       const persistent = isSessionStoragePersistent();
-      let loaded = await getAllSessions(ownerKey);
+      let loaded = (await getAllSessions(ownerKey)).map(recoverInterruptedAgentTurn);
       const storedCurrentId = isAccountOwner
         ? null
         : await getCurrentSessionId(ownerKey);
@@ -742,7 +888,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
           const purgeResults = await Promise.allSettled(
             [...tombstonedIds].map((id) => sessionCloudSync.deleteSession(
               id,
-              () => dbDeleteSessionStrict(id, ownerKey),
+              () => deleteLocalSessionAndHummingData(id, ownerKey),
             )),
           );
           pending = {
@@ -833,9 +979,9 @@ export function useSessions(options: UseSessionsOptions = {}) {
           ...leftovers.map((session) => sessionCloudSync
             ? sessionCloudSync.deleteSession(
               session.id,
-              () => dbDeleteSessionStrict(session.id, ownerKey),
+              () => deleteLocalSessionAndHummingData(session.id, ownerKey),
             )
-            : dbDeleteSession(session.id, ownerKey)),
+            : deleteLocalSessionAndHummingData(session.id, ownerKey)),
         ]);
         if (cancelled) return;
         persistedSessionIdsRef.current.add(fresh.id);
@@ -874,6 +1020,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     })();
     return () => { cancelled = true; };
   }, [
+    inMemory,
     ownerKey,
     isAccountOwner,
     syncEnabled,
@@ -894,12 +1041,37 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   // One rate limiter per owner: the store is keyed by owner, so a sign-in must
   // not let a write scheduled for the previous account land under the new one.
+  // Block only this session's ordinary writes while a checked acceptance
+  // is committing. A pre-acceptance snapshot must never overwrite its receipt.
+  const { writeBarriers, superseded } = useMemo(() => ({
+    ownerKey,
+    writeBarriers: new Map<string, Promise<void>>(),
+    superseded: new Map<string, string | undefined>(),
+  }), [ownerKey]);
+  const replacing = useMemo(() => ({
+    ownerKey, ids: new Set<string>(), rollbacks: new Map<string, Promise<boolean>>(),
+    conflictedTurns: new Map<string, string>(),
+  }), [ownerKey]);
+  const activeBarriers = useRef(writeBarriers);
+  useLayoutEffect(() => {
+    activeBarriers.current = writeBarriers;
+    return () => { activeBarriers.current = new Map(); };
+  }, [writeBarriers]);
   const localWrites = useMemo(
-    () => createSessionWriteThrottle<Session>(
-      (session) => dbPutSession(session, ownerKey),
+    () => createSessionWriteThrottle<{
+      id: string;
+      session: Session;
+      telemetry: NonNullable<Parameters<typeof dbPutSession>[2]>;
+    }>(
+      async ({ session, telemetry }) => {
+        const barrier = writeBarriers.get(session.id);
+        if (barrier) await barrier;
+        if (superseded.has(session.id) && superseded.get(session.id) === session.localTurnId) return;
+        await dbPutSession(session, ownerKey, telemetry);
+      },
       LOCAL_WRITE_THROTTLE_MS,
     ),
-    [ownerKey],
+    [ownerKey, writeBarriers, superseded],
   );
 
   const flushLocalWrites = useCallback(async (sessionId?: string): Promise<void> => {
@@ -972,7 +1144,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       // A late writer (suggestion chips, a finishing agent turn) can fire during
       // that window. Persisting then would file the previous owner's session
       // under the new owner — leaking account history into the guest list.
-      if (!ownerLoaded) return;
+      if (!ownerLoaded || inMemory) return;
       if (
         isAccountOwner
         && !options.force
@@ -982,10 +1154,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
         return;
       }
       persistedSessionIdsRef.current.add(session.id);
-      if (options.streaming) localWrites.schedule(session);
-      else void localWrites.writeNow(session);
+      const write = {
+        id: session.id, session,
+        telemetry: { context: analyticsContext(session.id, ownerKey, session.code), streaming: options.streaming },
+      };
+      if (options.streaming) localWrites.schedule(write);
+      else void localWrites.writeNow(write);
     },
-    [isAccountOwner, ownerLoaded, localWrites],
+    [inMemory, isAccountOwner, ownerLoaded, localWrites, ownerKey],
   );
 
   const persistSession = useCallback(
@@ -1024,6 +1200,60 @@ export function useSessions(options: UseSessionsOptions = {}) {
     await sessionCloudSync?.flush(sessionId);
   }, [sessionCloudSync]);
 
+  const holdsSnapshot = useCallback((base: Session) =>
+    activeBarriers.current === writeBarriers && sessionsRef.current.includes(base), [writeBarriers]);
+
+  // Keep the history stable from recording preparation through the synchronous
+  // rewind. Retry and cloud adoption must not replace it halfway through.
+  const beginRollback = useCallback((base: Session) => {
+    if (!holdsSnapshot(base) || currentIdRef.current !== base.id || writeBarriers.has(base.id)
+      || replacing.ids.has(base.id)) return;
+    replacing.ids.add(base.id);
+    return () => { replacing.ids.delete(base.id); };
+  }, [holdsSnapshot, replacing, writeBarriers]);
+
+  const rollback = useCallback(async (base: Session, messageId: string, code: string,
+    restore: HummingInputController['restoreAttachment']) => {
+    const target = base.messages.find(message => message.id === messageId && message.role === 'user');
+    if (!target) return false;
+    const release = beginRollback(base);
+    if (!release) return false;
+    // A running turn stays alive until its replacement has actually committed.
+    // Hold its history writes and checkpoint together, replaying only on failure.
+    let historyChanged = false;
+    let settle!: (discard: boolean) => void;
+    replacing.rollbacks.set(base.id, new Promise(resolve => { settle = resolve; }));
+    try {
+      const next = { ...applyTruncate(base, messageId), code, updatedAt: Date.now(), localTurnId: crypto.randomUUID() };
+      const restored = await restore(target.humming, {
+        ready: localWrites.flush(base.id), next, persistent: !inMemory && isPersistent,
+        matches: stored => {
+          historyChanged = !sameTurnBase(stored, base);
+          return !historyChanged;
+        },
+        current: () => currentIdRef.current === base.id && holdsSnapshot(base),
+      });
+      if (!restored) return false;
+      // The draft transaction already wrote the session. Never issue a second
+      // unconditional put after another tab can start its next transaction.
+      superseded.set(base.id, base.localTurnId);
+      const publish = (list: Session[]) => list.map(item => item === base ? next : item);
+      sessionsRef.current = publish(sessionsRef.current);
+      setSessions(publish);
+      updateLiveRouterProgress(base.id);
+      manualSyncPresentation.clear(base.id);
+      void sessionCloudSync?.checkpoint(next).catch(() => undefined);
+      return true;
+    } finally {
+      replacing.rollbacks.delete(base.id);
+      release();
+      // A conflict also invalidates buffered writes from this stale tab.
+      if (historyChanged && base.localTurnId) replacing.conflictedTurns.set(base.id, base.localTurnId);
+      settle(historyChanged || activeBarriers.current !== writeBarriers
+        || !sessionsRef.current.some(item => item.id === base.id && item.localTurnId === base.localTurnId));
+    }
+  }, [replacing, writeBarriers, beginRollback, holdsSnapshot, inMemory, isPersistent, localWrites, manualSyncPresentation, sessionCloudSync, superseded, updateLiveRouterProgress]);
+
   /**
    * Open a session on a cloud read. The read is authoritative only where the
    * working copy has nothing the cloud is missing: a copy carrying its own
@@ -1033,32 +1263,79 @@ export function useSessions(options: UseSessionsOptions = {}) {
    * first subsequent editor mutation the only operation that can enqueue a
    * save.
    */
-  const acceptCloudDetail = useCallback(async (session: Session, options: { activate?: boolean } = {}): Promise<Session | undefined> => {
-    if (!ownerLoaded) return;
-    const workingCopy = sessionsRef.current.find((existing) => existing.id === session.id);
+  const adoptCloudDetail = useCallback(async (rawSession: Session, options: { activate?: boolean } = {}): Promise<Session | undefined> => {
+    const sanitizedMessages = sanitizeLegacyMessages(rawSession.messages);
+    const session = sanitizedMessages === rawSession.messages ? rawSession : { ...rawSession, messages: sanitizedMessages };
+    const sameOwner = () => ownerKeyRef.current === ownerKey && activeBarriers.current === writeBarriers;
+    if (!ownerLoaded || !sameOwner()) return;
+    const lookup = (list: Session[]) => list.find(existing => existing.id === session.id);
+    const workingCopy = lookup(sessionsRef.current);
+    // A pending receipt may supersede this generation without a React render.
+    // Wait before registering a synced copy or issuing a throttled write.
+    const valid = () => sameOwner() && !writeBarriers.has(session.id)
+      && lookup(sessionsRef.current) === workingCopy
+      && !(superseded.has(session.id) && superseded.get(session.id) === workingCopy?.localTurnId);
+    const barrier = writeBarriers.get(session.id);
+    if (barrier) await barrier;
+    if (!valid() || replacing.ids.has(session.id)) return;
+    const restored = preserveLocalHummingAttachments(session, workingCopy);
+    // The cloud format omits the local generation. An authoritative refresh
+    // must not put a working copy back into a superseded generation.
+    const adoptedSession = workingCopy?.localTurnId ? { ...restored, localTurnId: workingCopy.localTurnId } : restored;
     const workingCopyIsAhead = workingCopy !== undefined
       && workingCopy.updatedAt > session.updatedAt;
     const adopted = !workingCopyIsAhead
       && (sessionCloudSync?.acceptCloudSession(session) ?? true);
     if (adopted) {
-      await localWrites.writeNow(session);
+      replacing.ids.add(session.id);
+      try {
+        await localWrites.writeNow({ id: adoptedSession.id, session: adoptedSession, telemetry: { context: analyticsContext(session.id, ownerKey, session.code) } });
+      } finally {
+        replacing.ids.delete(session.id);
+      }
+      if (!valid()) return;
       persistedSessionIdsRef.current.add(session.id);
-      setSessions((previous) => [
-        session,
-        ...previous.filter((existing) => existing.id !== session.id),
-      ]);
+      const published = workingCopy ? adoptedSession : recoverInterruptedAgentTurn(adoptedSession);
+      const publish = (previous: Session[]) => sameOwner() && lookup(previous) === workingCopy
+        ? [published, ...previous.filter(existing => existing.id !== session.id)]
+        : previous;
+      sessionsRef.current = publish(sessionsRef.current);
+      setSessions(publish);
     } else if (!workingCopy) {
       // Refused with nothing local to fall back on cannot happen — the sync
       // record that refused is the working copy's own — but opening a session
       // that is not in the list would strand the studio on an empty current id.
       return;
     }
+    const accepted = lookup(sessionsRef.current);
     if (options.activate ?? true) {
       setCurrentId(session.id);
       await dbPutCurrentSessionId(session.id, ownerKey);
+      if (!sameOwner() || writeBarriers.has(session.id)
+        || lookup(sessionsRef.current) !== accepted) return;
     }
-    return adopted ? session : workingCopy;
-  }, [localWrites, ownerKey, ownerLoaded, sessionCloudSync]);
+    return accepted;
+  }, [localWrites, ownerKey, ownerLoaded, replacing, sessionCloudSync, superseded, writeBarriers]);
+
+  // Opening and renaming the same mobile row can share an in-flight adoption.
+  // Each caller still decides whether its navigation is current afterwards.
+  const pendingDetails = useMemo(() => ({ ownerKey, rows: new Map<string, Promise<Session | undefined>>() }), [ownerKey]);
+  const acceptCloudDetail = useCallback(async (detail: Session, options: { activate?: boolean } = {}) => {
+    if (options.activate !== false) return adoptCloudDetail(detail, options);
+    const pending = pendingDetails.rows.get(detail.id);
+    if (pending) {
+      const accepted = await pending;
+      if (!accepted || !holdsSnapshot(accepted)) return;
+      if (accepted.updatedAt >= detail.updatedAt) return accepted;
+    }
+    const request = adoptCloudDetail(detail, options);
+    pendingDetails.rows.set(detail.id, request);
+    try {
+      return await request;
+    } finally {
+      if (pendingDetails.rows.get(detail.id) === request) pendingDetails.rows.delete(detail.id);
+    }
+  }, [adoptCloudDetail, holdsSnapshot, pendingDetails]);
 
   const updateCurrent = useCallback(
     (mut: (s: Session) => Session, intent: CloudIntent = 'deferred') => {
@@ -1111,27 +1388,157 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [updateCurrent, updateSession]
   );
 
+  const getTurnApply = useCallback((sessionId?: string) => {
+    const id = sessionId ?? currentIdRef.current;
+    const apply = getApply(id ?? undefined);
+    return (mutate: (session: Session) => Session) => {
+      const rollback = id && replacing.rollbacks.get(id);
+      if (!rollback) apply(mutate);
+      else void rollback.then(discard => { if (!discard) apply(mutate); });
+    };
+  }, [getApply, replacing]);
+
+  const replaceSessionImages = useCallback((sessionId: string, replacements: Map<string, ImageAttachment>) => {
+    const apply = getApply(sessionId);
+    apply(session => ({ ...session, messages: session.messages.map(message => ({ ...message,
+      ...(message.images ? { images: message.images.map(image => replacements.get(image.id) ?? image) } : {}),
+    })) }));
+  }, [getApply]);
+
   const addUserMessage = useCallback(
-    (content: string, sessionId?: string): void => {
+    (content: string, { sessionId, images, selectedChoice, codeAtSend, humming }: AddUserMessageOptions = {}): {
+      id: string;
+      isFirstUserMessage: boolean;
+    } => {
+      const messageId = newMessageId();
+      const targetSessionId = sessionId ?? currentIdRef.current ?? sessionsRef.current[0]?.id;
+      const targetSession = sessionsRef.current.find((session) => session.id === targetSessionId);
+      const isFirstUserMessage = Boolean(
+        targetSession
+        && !pendingFirstUserMessageSessionIdsRef.current.has(targetSession.id)
+        && isNewSessionTitle(targetSession.title)
+        && !targetSession.messages.some((message) => message.role === 'user'),
+      );
+      if (isFirstUserMessage && targetSession) {
+        pendingFirstUserMessageSessionIdsRef.current.add(targetSession.id);
+      }
       const apply = getApply(sessionId);
       apply((s) => {
+        const baseCode = draftBaseCode(s.messages);
+        const manualEditCode = baseCode !== null && codeAtSend !== baseCode ? codeAtSend : undefined;
         const messages = [
           ...s.messages,
           {
-            id: newMessageId(),
+            id: messageId,
             role: 'user' as const,
+            images,
             content,
+            ...(selectedChoice ? { selectedChoice } : {}),
+            ...(manualEditCode !== undefined ? { manualEditCode } : {}),
             timestamp: Date.now(),
+            ...(humming ? { humming } : {}),
           },
         ];
         // Auto-rename on first user message.
-        const shouldDeriveTitle = !s.messages.some((m) => m.role === 'user') && s.title === t('newSessionTitle');
+        const isFirst = !s.messages.some((m) => m.role === 'user');
+        const shouldDeriveTitle = isFirst && isNewSessionTitle(s.title);
         const title = shouldDeriveTitle ? deriveTitle(messages) : s.title;
-        return { ...s, messages, title };
+        return { ...s, messages, title, ...(isFirst ? { firstTurnId: messageId } : {}) };
       });
+      return { id: messageId, isFirstUserMessage };
     },
     [getApply]
   );
+
+  const acceptTurn = useCallback(async (text: string, options: AddUserMessageOptions, request: {
+    base: Session;
+    snapshot: Session;
+    turnId: string;
+    retryId?: string;
+    draft?: Acceptance['draft'];
+    signal: AbortSignal;
+    replacements?: Map<string, ImageAttachment>;
+  }) => {
+    const { base, snapshot, turnId, retryId, draft, signal, replacements } = request;
+    const id = base.id;
+    const current = () => ownerLoaded && !isLoading && ownerKeyRef.current === ownerKey
+      && currentIdRef.current === id && sessionsRef.current.some(s => sameTurnBase(s, base));
+    if (replacing.ids.has(id)) throw new TurnSubmissionError('send_in_progress');
+    if (!current() || writeBarriers.has(id)) throw new TurnSubmissionError('changed_in_another_tab');
+    const messageId = retryId ?? newMessageId();
+    const { codeAtSend, ...attachments } = options;
+    const first = !retryId && !manuallyNamed.current.has(id) && isNewSessionTitle(base.title) && !base.messages.some(m => m.role === 'user');
+    const isRetryingFirstUser = Boolean(retryId && base.messages.find(m => m.role === 'user')?.id === retryId);
+    const isFirstMessageRetry = Boolean(
+      isRetryingFirstUser
+      && !manuallyNamed.current.has(id)
+      && (isNewSessionTitle(base.title) || base.title === deriveTitle(base.messages)),
+    );
+    const now = Date.now();
+    const manualBase = draftBaseCode(snapshot.messages);
+    const user: ChatMessage = {
+      id: messageId, role: 'user', content: text, timestamp: now,
+      ...(manualBase !== null && manualBase !== codeAtSend ? { manualEditCode: codeAtSend } : {}),
+      ...attachments,
+    };
+    if (retryId && !base.messages.some(m => m.id === retryId && m.role === 'user')) throw new TurnSubmissionError('invalid_target');
+    const prepared = retryId ? applyTruncateAndEdit(base, retryId, text)
+      : { ...snapshot, messages: [...snapshot.messages, user] };
+    const messages = replacements?.size ? prepared.messages.map(message => message.images
+      ? { ...message, images: message.images.map(image => replacements.get(image.id) ?? image) } : message)
+      : prepared.messages;
+    const isFirstUserMessageInSession = !retryId && !base.messages.some(m => m.role === 'user');
+    const next: Session = {
+      ...prepared, messages, updatedAt: now, localTurnId: turnId, pendingAgentMessageId: messageId,
+      ...(isFirstUserMessageInSession || isRetryingFirstUser ? { firstTurnId: turnId } : {}),
+      title: first ? deriveTitle(messages) : prepared.title,
+      code: retryId ? codeAtSend ?? base.code : base.code,
+    };
+    const mode = inMemory ? 'workflow' : isPersistent ? 'persistent' : 'memory';
+    // Drain previously scheduled snapshots only. This is not a receipt.
+    const earlier = localWrites.flush(id);
+    let release!: () => void;
+    writeBarriers.set(id, new Promise(resolve => { release = resolve; }));
+    try {
+      await earlier;
+      await storeTurn({ ownerKey, base, next, mode, draft, retry: Boolean(retryId), signal, current,
+        requireExisting: persistedSessionIdsRef.current.has(id) });
+      superseded.set(id, base.localTurnId);
+      if (ownerKeyRef.current === ownerKey) {
+        replacing.conflictedTurns.delete(id);
+        if (mode === 'persistent') persistedSessionIdsRef.current.add(id);
+        const publish = (session: Session) => {
+          if (session.id !== id || session.localTurnId !== base.localTurnId || ownerKeyRef.current !== ownerKey) return session;
+          // Preserve edits made while IndexedDB was busy. A rollback owns
+          // its replacement history, even if the transaction won cancellation.
+          if (session.messages.at(-1)?.id !== base.messages.at(-1)?.id) return session;
+          const merged = {
+            ...next,
+            ...(session.code !== base.code && { code: session.code }),
+            ...((session.title !== base.title || manuallyNamed.current.has(id)) && { title: session.title }),
+            favoritedAt: session.favoritedAt,
+          };
+          return merged;
+        };
+        sessionsRef.current = sessionsRef.current.map(publish);
+        setSessions(previous => previous.map(session => {
+          const merged = publish(session);
+          if (session !== base && session !== merged) persistLocalSession(merged);
+          return merged;
+        }));
+        // A sync observer cannot turn a committed local receipt into a rejection.
+        try {
+          sessionCloudSync?.noteLocal(next);
+        } catch (error) {
+          console.error('[sessions] unable to register accepted turn for cloud sync', error);
+        }
+      }
+      return { id: messageId, isFirstUserMessage: first, ...(isFirstMessageRetry ? { isFirstMessageRetry: true } : {}) };
+    } finally {
+      writeBarriers.delete(id);
+      release();
+    }
+  }, [inMemory, isLoading, isPersistent, localWrites, ownerKey, ownerLoaded, persistLocalSession, replacing, sessionCloudSync, superseded, writeBarriers]);
 
   const truncateAndEdit = useCallback(
     (targetMessageId: string, newContent: string): void => {
@@ -1142,7 +1549,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const truncate = useCallback(
     (targetMessageId: string): void => {
-      updateCurrent((s) => applyTruncate(s, targetMessageId));
+      const generation = crypto.randomUUID();
+      updateCurrent(s => {
+        const truncated = applyTruncate(s, targetMessageId);
+        return truncated === s ? s : { ...truncated, localTurnId: generation };
+      });
     },
     [updateCurrent]
   );
@@ -1155,6 +1566,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
       revisionDraft?: CodeRevisionDraft,
       inputMode?: InputMode,
       layerNotes?: Record<string, string>,
+      analyticsTurnId?: string,
+      intent?: PieceIntent,
     ): void => {
       const apply = getApply(sessionId);
       apply((s) => {
@@ -1162,6 +1575,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
         const revision: CodeRevision | undefined = revisionDraft
           ? { ...revisionDraft, id: newRevisionId(), createdAt: now }
           : undefined;
+        const messageId = newMessageId();
+        rememberAnalyticsMessage(s.id, messageId, analyticsTurnId);
         return {
           ...s,
           inputMode: inputMode ?? s.inputMode,
@@ -1169,13 +1584,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
           messages: [
             ...s.messages,
             {
-              id: newMessageId(),
+              id: messageId,
               role: 'assistant' as const,
               content,
               code,
               revisionId: revision?.id,
               inputMode,
               ...(layerNotes ? { layerNotes } : {}),
+              ...(intent ? { intent } : {}),
               timestamp: now,
             },
           ],
@@ -1185,9 +1601,161 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [getApply]
   );
 
+  /**
+   * Save the editor's hand edit as a version before a turn builds on it, so the
+   * edit keeps its own place (and widget) in the reading instead of vanishing
+   * into the turn's `beforeCode`. Ids are made here, outside the updater, so
+   * the turn can name this revision as the one its commit must follow.
+   */
+  const recordManualEdit = useCallback((sessionId: string, beforeCode: string, afterCode: string, content: string) => {
+    const revisionId = newRevisionId();
+    const messageId = newMessageId();
+    updateSession(sessionId, (session) => {
+      if (ownerKeyRef.current !== ownerKey) return session;
+      const now = Date.now();
+      return {
+        ...session,
+        revisions: [...(session.revisions ?? []), {
+          id: revisionId, beforeCode, afterCode, playbackStatus: 'not_attempted', createdAt: now,
+        }],
+        messages: [...session.messages, {
+          id: messageId, role: 'assistant', content, code: afterCode, revisionId, manualEdit: true, timestamp: now,
+        }],
+      };
+    });
+    return { revisionId, messageId };
+  }, [ownerKey, updateSession]);
+
+  const commitAgentRevision = useCallback(async (commit: AgentRevisionCommit, canCommit: () => boolean): Promise<string | null> => {
+    const { ref, expectedCode, expectedRevisionId, beforeCode, code, summary, systemNotice, inputMode, layerNotes, intent, scoreSource, suggestions } = commit;
+    const rollback = replacing.rollbacks.get(ref.sessionId);
+    if (rollback && await rollback) return null;
+    const revisionId = `rev-${ref.turnId}`;
+    const messageId = `reply-${ref.turnId}`;
+    const now = Date.now();
+    return new Promise<string | null>(resolve => {
+      setSessions(previous => {
+        const session = previous.find(candidate => candidate.id === ref.sessionId);
+        if (!session || ownerKeyRef.current !== ownerKey || !canCommit()) {
+          resolve(null);
+          return previous;
+        }
+        // Re-running an accepted commit (including a repeated state updater)
+        // cannot append the same receipt or revision again.
+        if (session.revisions?.some(revision => revision.id === revisionId)) {
+          resolve(null);
+          return previous;
+        }
+        const latestUser = session.messages.findLast(message => message.role === 'user');
+        if ((session.localTurnId && session.localTurnId !== ref.turnId)
+          || latestUser?.id !== ref.messageId || session.code !== expectedCode
+          || session.revisions?.at(-1)?.id !== expectedRevisionId) {
+          resolve(null);
+          return previous;
+        }
+        const revision: CodeRevision = {
+          id: revisionId, beforeCode, afterCode: code, playbackStatus: 'not_attempted', createdAt: now,
+        };
+        const updated: Session = {
+          ...session,
+          code,
+          inputMode,
+          pendingAgentMessageId: undefined,
+          updatedAt: now,
+          suggestions: suggestions.length ? { forCode: code, items: suggestions } : undefined,
+          revisions: [...(session.revisions ?? []), revision],
+          messages: [...session.messages, {
+            id: messageId, role: 'assistant', content: summary, ...(systemNotice ? { systemNotice } : {}), code, revisionId, inputMode, layerNotes, ...(intent && { intent }),
+            ...(scoreSource && { scoreSource }), timestamp: now,
+          }],
+        };
+        rememberAnalyticsMessage(session.id, messageId, ref.turnId);
+        persistSession(updated);
+        resolve(revisionId);
+        return previous.map(candidate => candidate === session ? updated : candidate);
+      });
+    });
+  }, [ownerKey, persistSession, replacing]);
+
+  const updateAgentReceipt = useCallback((
+    sessionId: string, revisionId: string, playbackStatus: PlaybackStatus, content: string,
+    metadata?: { inputMode?: InputMode; suggestions?: string[]; systemNotice?: SystemNoticeKey | null; playbackFailedNotice?: boolean },
+  ): void => {
+    getTurnApply(sessionId)(session => {
+      if (activeBarriers.current !== writeBarriers || ownerKeyRef.current !== ownerKey
+        || (session.localTurnId && replacing.conflictedTurns.get(sessionId) === session.localTurnId)
+        || !session.messages.some(message => message.revisionId === revisionId)) return session;
+      const isCurrent = session.revisions?.at(-1)?.id === revisionId
+        && session.revisions.at(-1)?.afterCode === session.code;
+      return {
+        ...session,
+        ...(metadata && isCurrent && {
+          ...(metadata.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          ...(metadata.suggestions !== undefined && {
+            suggestions: metadata.suggestions.length ? { forCode: session.code, items: metadata.suggestions } : undefined,
+          }),
+        }),
+        // The receipt lands after playback and synthesis; stamp it so the
+        // turn's elapsed time covers the whole reply.
+        messages: session.messages.map(message => {
+          if (message.revisionId !== revisionId) return message;
+          const nextMessage: ChatMessage = {
+            ...message,
+            content,
+            timestamp: Math.max(message.timestamp, Date.now()),
+            ...(metadata?.inputMode !== undefined && { inputMode: metadata.inputMode }),
+          };
+          if (metadata?.systemNotice === null) delete nextMessage.systemNotice;
+          else if (metadata?.systemNotice) nextMessage.systemNotice = metadata.systemNotice;
+          if (metadata?.playbackFailedNotice === true) nextMessage.playbackFailedNotice = true;
+          else if (metadata?.playbackFailedNotice === false) delete nextMessage.playbackFailedNotice;
+          return nextMessage;
+        }),
+        revisions: session.revisions?.map(revision => revision.id === revisionId ? { ...revision, playbackStatus } : revision),
+      };
+    });
+  }, [ownerKey, getTurnApply, replacing, writeBarriers]);
+
+  /** Keeps what Router found (on the web, in images) with the user message it was for. */
+  const setMessageFindings = useCallback((ref: TurnRef, findings: MessageFindings): void => {
+    getTurnApply(ref.sessionId)(session => (!session.localTurnId || session.localTurnId === ref.turnId)
+      && session.messages.some(message => message.id === ref.messageId && message.role === 'user')
+      ? { ...session, messages: session.messages.map(message => message.id === ref.messageId ? { ...message, ...findings } : message) }
+      : session);
+  }, [getTurnApply]);
+
+  // Rollback publishes to the ref before React renders and before the caller
+  // aborts the controller. A rejected commit must not finalize that old turn.
+  const hasSession = useCallback((id: string, turnId?: string): boolean =>
+    activeBarriers.current === writeBarriers && ownerKeyRef.current === ownerKey
+    && (!turnId || replacing.conflictedTurns.get(id) !== turnId)
+    && sessionsRef.current.some(session => session.id === id && (!turnId || session.localTurnId === turnId)),
+  [ownerKey, replacing, writeBarriers]);
+
+  // Publishing chips also causes useSuggestions to persist them against the
+  // displayed code. Hold that side effect alongside the revision receipt.
+  const publishRevisionSuggestions = useCallback((ref: TurnRef, revisionId: string, publish: () => void) => {
+    const show = () => {
+      if (currentIdRef.current !== ref.sessionId || !hasSession(ref.sessionId, ref.turnId)) return;
+      const session = sessionsRef.current.find(item => item.id === ref.sessionId);
+      const revision = session?.revisions?.at(-1);
+      if (revision?.id === revisionId && revision.afterCode === session?.code) publish();
+    };
+    const rollback = replacing.rollbacks.get(ref.sessionId);
+    if (!rollback) show();
+    else void rollback.then(discard => { if (!discard) show(); });
+  }, [hasSession, replacing]);
+
+  const markAgentTurnPending = useCallback((ref: TurnRef): void => {
+    updateSession(ref.sessionId, session => {
+      const latestUser = session.messages.findLast(message => message.role === 'user');
+      return latestUser?.id === ref.messageId ? { ...session, pendingAgentMessageId: ref.messageId } : session;
+    });
+  }, [updateSession]);
+
   const addProgress = useCallback(
-    (kind: ProgressKind, content: string, opts?: { toolName?: string; ok?: boolean; sessionId?: string }): void => {
-      const apply = getApply(opts?.sessionId);
+    (kind: ProgressKind, content: string, opts?: Pick<ChatMessage, 'toolName' | 'ok' | 'sampleSearchSummary' | 'routerProgress'> & { sessionId?: string }): void => {
+      const apply = getTurnApply(opts?.sessionId);
       apply((s) => ({
         ...s,
         messages: [
@@ -1198,13 +1766,15 @@ export function useSessions(options: UseSessionsOptions = {}) {
             content,
             timestamp: Date.now(),
             progressKind: kind,
+            ...(opts?.routerProgress && { routerProgress: opts.routerProgress }),
             toolName: opts?.toolName,
             ok: opts?.ok,
+            ...(opts?.sampleSearchSummary && { sampleSearchSummary: opts.sampleSearchSummary }),
           },
         ],
       }));
     },
-    [getApply]
+    [getTurnApply]
   );
 
   // Stream-append progress text: if the last message is already the same progress kind, append in-place; otherwise create a new one
@@ -1258,11 +1828,25 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const finalizeLastAssistantMessage = useCallback(
-    (content: string, sessionId?: string): void => {
-      const apply = getApply(sessionId);
-      apply((s) => applyFinalizeLastAssistantMessage(s, content));
+    (content: string, sessionId?: string, turnId?: string, inputMode?: InputMode, failure?: IssueFailure, systemNotice?: SystemNoticeKey): void => {
+      const apply = getTurnApply(sessionId);
+      apply((s) => {
+        const updated = applyFinalizeLastAssistantMessage(
+          s.pendingAgentMessageId ? { ...s, pendingAgentMessageId: undefined } : s, content, systemNotice,
+        );
+        const message = updated.messages.at(-1);
+        if (!message) return updated;
+        rememberAnalyticsMessage(s.id, message.id, turnId);
+        if (!inputMode && !failure) return updated;
+        const finished = { ...message, ...(inputMode ? { inputMode } : {}), ...(failure ? { failure } : {}) };
+        return {
+          ...updated,
+          ...(inputMode ? { inputMode } : {}),
+          messages: [...updated.messages.slice(0, -1), finished],
+        };
+      });
     },
-    [getApply]
+    [getTurnApply]
   );
 
   const setCurrentCode = useCallback(
@@ -1300,8 +1884,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
   );
 
   const checkpointSession = useCallback(
-    (sessionId: string): Promise<void> =>
-      new Promise((resolve) => {
+    async (sessionId: string): Promise<void> => {
+      const rollback = replacing.rollbacks.get(sessionId);
+      if (rollback && await rollback) return;
+      return new Promise<void>((resolve) => {
         if (!sessionCloudSync) {
           resolve();
           return;
@@ -1315,16 +1901,17 @@ export function useSessions(options: UseSessionsOptions = {}) {
           void sessionCloudSync.checkpoint(snapshot).then(resolve, resolve);
           return previous;
         });
-      }),
-    [sessionCloudSync],
+      });
+    },
+    [replacing, sessionCloudSync],
   );
 
   const activateSession = useCallback((id: string): void => {
     setCurrentId(id);
-    if (!isAccountOwner || persistedSessionIdsRef.current.has(id)) {
+    if (!inMemory && (!isAccountOwner || persistedSessionIdsRef.current.has(id))) {
       void dbPutCurrentSessionId(id, ownerKey);
     }
-  }, [isAccountOwner, ownerKey]);
+  }, [inMemory, isAccountOwner, ownerKey]);
 
   const newSession = useCallback(() => {
     setSessions((prev) => {
@@ -1369,6 +1956,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     (sessionId: string, title: string): Promise<void> => {
       const nextTitle = title.trim();
       if (!nextTitle) return Promise.resolve();
+      manuallyNamed.current.add(sessionId);
       return new Promise((resolve) => {
         setSessions((previous) => {
           const next = previous.map((session) => {
@@ -1384,6 +1972,47 @@ export function useSessions(options: UseSessionsOptions = {}) {
       });
     },
     [persistSession],
+  );
+
+  const renameSessionForFirstMessage = useCallback(
+    async (
+      sessionId: string,
+      firstMessageId: string,
+      firstMessageContent: string,
+      expectedTitle: string,
+      nextTitle: string,
+      expectedTurnId: string,
+    ): Promise<Session | undefined> => {
+      const rollback = replacing.rollbacks.get(sessionId);
+      if (rollback && await rollback) return;
+      return new Promise<Session | undefined>((resolve) => {
+        setSessions((previous) => {
+          let updatedSession: Session | undefined;
+          const next = previous.map((session) => {
+            if (activeBarriers.current !== writeBarriers || ownerKeyRef.current !== ownerKey
+              || (session.localTurnId && replacing.conflictedTurns.get(sessionId) === session.localTurnId)
+              || manuallyNamed.current.has(sessionId)
+              || session.id !== sessionId || session.title !== expectedTitle) return session;
+            const firstUserMessage = session.messages.find((message) => message.role === 'user');
+            if (
+              firstUserMessage?.id !== firstMessageId
+              || firstUserMessage.content !== firstMessageContent
+              // Retrying can keep both the message ID and the original text.
+              || session.firstTurnId !== expectedTurnId
+            ) return session;
+
+            const title = normalizeSessionTitle(nextTitle, session.title);
+            if (title === session.title) return session;
+            updatedSession = { ...session, title, updatedAt: Date.now() };
+            persistSession(updatedSession, 'checkpoint');
+            return updatedSession;
+          });
+          resolve(updatedSession);
+          return next;
+        });
+      });
+    },
+    [ownerKey, persistSession, replacing, writeBarriers],
   );
 
   /**
@@ -1408,6 +2037,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
 
   const deleteSession = useCallback(
     (id: string, onCloudDeleted?: () => void) => {
+      updateLiveRouterProgress(id);
       setSessions((prev) => {
         const next = prev.filter((s) => s.id !== id);
         const wasPersisted = persistedSessionIdsRef.current.has(id);
@@ -1418,13 +2048,15 @@ export function useSessions(options: UseSessionsOptions = {}) {
         if (sessionCloudSync && (wasPersisted || !isAccountOwner)) {
           void sessionCloudSync.deleteSession(
             id,
-            () => dbDeleteSessionStrict(id, ownerKey),
+            () => deleteLocalSessionAndHummingData(id, ownerKey, next),
             onCloudDeleted,
           ).catch((err) => {
             console.warn('[sessions] cloud session delete failed.', err);
           });
         } else if (wasPersisted || !isAccountOwner) {
-          void dbDeleteSession(id, ownerKey);
+          void deleteLocalSessionAndHummingData(id, ownerKey, next).catch((err) => {
+            console.warn('[sessions] local session delete failed.', err);
+          });
         }
         /* Where the studio goes when the conversation it is in is deleted.
            Not simply the next session on the list: a favorite is a session
@@ -1467,6 +2099,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
       ownerKey,
       persistLocalSession,
       sessionCloudSync,
+      updateLiveRouterProgress,
     ],
   );
 
@@ -1479,20 +2112,21 @@ export function useSessions(options: UseSessionsOptions = {}) {
     ): Promise<void> => {
       const id = payload.id && isUuid(payload.id) ? payload.id : newSessionId();
       const now = Date.now();
+      const cleanMessages = sanitizeLegacyMessages(payload.messages);
       const session: Session = {
         id,
         title: normalizeSessionTitle(`${payload.title}`, t('newSessionTitle')),
-        messages: payload.messages,
+        messages: cleanMessages,
         code: payload.code,
-        inputMode: payload.inputMode ?? inputModeReferencedBy(payload.messages),
-        revisions: importedRevisions(payload.messages, payload.revisions),
+        inputMode: payload.inputMode ?? inputModeReferencedBy(cleanMessages),
+        revisions: importedRevisions(cleanMessages, payload.revisions),
         suggestions: payload.suggestions,
         externalSource: payload.externalSource,
         favoritedAt: payload.favoritedAt,
         createdAt: payload.createdAt ?? now,
         updatedAt: payload.updatedAt ?? now,
       };
-      await localWrites.writeNow(session);
+      await localWrites.writeNow({ id: session.id, session, telemetry: { context: analyticsContext(session.id, ownerKey, session.code) } });
       persistedSessionIdsRef.current.add(id);
       noteCreatedSession(id);
       setSessions((prev) => [session, ...prev.filter((existing) => existing.id !== id)]);
@@ -1989,10 +2623,10 @@ export function useSessions(options: UseSessionsOptions = {}) {
       noteCreatedSession(id);
       setSessions((prev) => [branched, ...prev]);
       setCurrentId(id);
-      dbPutCurrentSessionId(id, ownerKey);
+      if (!inMemory) void dbPutCurrentSessionId(id, ownerKey);
       persistSession(branched, 'checkpoint');
     },
-    [sessions, currentId, noteCreatedSession, ownerKey, persistSession]
+    [sessions, currentId, inMemory, noteCreatedSession, ownerKey, persistSession]
   );
 
   const setSuggestions = useCallback(
@@ -2023,6 +2657,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
   return {
     sessions: sessionsForOwner,
     currentSession,
+    // The empty title is interface copy. Never rename a stored conversation
+    // or write a language preference into its history.
+    currentDisplayTitle: currentSession && !manuallyNamed.current.has(currentSession.id)
+      && currentSession.messages.every(message => message.isGreeting)
+      && isNewSessionTitle(currentSession.title) ? t('newSessionTitle') : currentSession?.title,
+    liveRouterProgress: ownerLoaded && currentSession ? liveRouterBySession[currentSession.id] : undefined,
+    updateLiveRouterProgress,
     currentSyncStatus: currentSession
       ? (
           syncState.ownerKey === ownerKey
@@ -2035,11 +2676,25 @@ export function useSessions(options: UseSessionsOptions = {}) {
       : undefined,
     currentId: currentIdForOwner,
     isLoading,
+    // True only once the sessions in memory belong to the current owner. Right
+    // after an owner change, `isLoading` is still the previous owner's `false`
+    // for a render; writing into the store then gets replaced by the new
+    // owner's load.
+    isReadyForOwner: ownerLoaded && !isLoading,
     isPersistent,
     addUserMessage,
+    acceptTurn,
+    replaceSessionImages,
     truncateAndEdit,
     truncate,
     addAssistantMessage,
+    commitAgentRevision,
+    recordManualEdit,
+    updateAgentReceipt,
+    publishRevisionSuggestions,
+    markAgentTurnPending,
+    setMessageFindings,
+    hasSession,
     addProgress,
     appendToLastThinking,
     appendToLastReasoning,
@@ -2051,9 +2706,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
     setManualCode,
     checkpointSession,
     acceptCloudDetail,
+    holdsSnapshot,
+    beginRollback,
+    rollback,
     newSession,
     switchTo,
     renameSession,
+    renameSessionForFirstMessage,
     setSessionFavorite,
     deleteSession,
     importSession,

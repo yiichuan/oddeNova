@@ -50,10 +50,10 @@ const systemScheme = vi.hoisted(() => ({ matches: true }));
 // the whole file, like it does in the browser.
 beforeEach(() => {
   systemScheme.matches = true;
-  vi.stubGlobal('matchMedia', vi.fn(() => ({
-    matches: systemScheme.matches,
+  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+    get matches() { return query === '(prefers-color-scheme: light)' && systemScheme.matches; },
     addEventListener: (_type: string, listener: () => void) => {
-      systemSchemeListeners.push(listener);
+      if (query === '(prefers-color-scheme: light)') systemSchemeListeners.push(listener);
     },
     removeEventListener: vi.fn(),
   })));
@@ -213,12 +213,26 @@ describe('appearance boot', () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it('paints a stored dark preference before React mounts', () => {
+  it('paints a stored dark preference on the first load before React mounts', async () => {
     localStorage.setItem('vibe_theme', 'dark');
-
-    loadAppearancePreferences();
-
-    expect(document.documentElement.dataset.theme).toBe('dark');
+    vi.resetModules();
+    // Keep the fresh module's listeners out of the shared window and OS-scheme list.
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: query === '(prefers-color-scheme: light)',
+      addEventListener: vi.fn(),
+    })));
+    const target: EventTarget = window;
+    const listen = vi.spyOn(target, 'addEventListener').mockImplementation(() => {});
+    try {
+      const fresh = await import('../appearance-preferences');
+      fresh.loadAppearancePreferences();
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(listen).toHaveBeenCalledWith('storage', expect.any(Function));
+      fresh.loadAppearancePreferences();
+      expect(listen.mock.calls.filter(([type]) => type === 'storage')).toHaveLength(1);
+    } finally {
+      listen.mockRestore();
+    }
   });
 
   it('paints a stored light preference before React mounts', () => {

@@ -42,10 +42,45 @@ type FontZone = {
   sampleRate: number;
   loopStart: number;
   loopEnd: number;
+  /** The zone's own volume envelope: a list of points, or `true` for the font player's default. */
+  ahdsr?: boolean | FontEnvelopePoint[];
   file?: string;
   sample?: string;
   buffer?: AudioBuffer;
 };
+
+/** One step of a font envelope: ramp to `volume` (0–1) over `duration` seconds. */
+export type FontEnvelopePoint = { duration: number; volume: number };
+
+/**
+ * WebAudioFont's envelope for zones marked `ahdsr: true` without their own points: full volume for
+ * 0.5 s, down to half by 2 s, silent by 5 s. Plucked, struck and other decaying instruments are
+ * marked this way; organs, pads and other sustained ones are not, and hold for as long as the note.
+ * Without it a looped sample rings at a constant level however long the note is held.
+ */
+const DEFAULT_FONT_ENVELOPE: readonly FontEnvelopePoint[] = [
+  { duration: 0, volume: 1 },
+  { duration: 0.5, volume: 1 },
+  { duration: 1.5, volume: 0.5 },
+  { duration: 3, volume: 0 },
+];
+
+/** The volume envelope a zone asks for, or null if it holds steady while the note is held. */
+export function fontEnvelope(zone: Pick<FontZone, 'ahdsr'>): readonly FontEnvelopePoint[] | null {
+  if (!zone.ahdsr) return null;
+  return Array.isArray(zone.ahdsr) && zone.ahdsr.length > 0 ? zone.ahdsr : DEFAULT_FONT_ENVELOPE;
+}
+
+/** Schedules a font envelope on a gain from `time`; the note's own release still ends it. */
+export function scheduleFontEnvelope(gain: AudioParam, points: readonly FontEnvelopePoint[], time: number): void {
+  let at = time;
+  gain.setValueAtTime(points[0].volume, time);
+  for (const point of points) {
+    if (point.duration <= 0) continue;
+    at += point.duration;
+    gain.linearRampToValueAtTime(point.volume, at);
+  }
+}
 
 const loadCache: Record<string, Promise<FontZone[]> | undefined> = {};
 
@@ -124,7 +159,7 @@ async function getFontBufferSource(
   name: string,
   value: Record<string, unknown>,
   ac: AudioContext,
-): Promise<AudioBufferSourceNode> {
+): Promise<{ src: AudioBufferSourceNode; zone: FontZone }> {
   const rawNote = value.note;
   let note: string | number;
   if (typeof rawNote === 'string' || typeof rawNote === 'number') {
@@ -153,7 +188,7 @@ async function getFontBufferSource(
     src.loopStart = zone.loopStart / zone.sampleRate;
     src.loopEnd = zone.loopEnd / zone.sampleRate;
   }
-  return src;
+  return { src, zone };
 }
 
 /**
@@ -195,10 +230,19 @@ function createGMSoundHandler(fonts: string[]) {
     const n = getSoundIndex(value.n, fonts.length);
     const font = fonts[n];
     const ctx = getAudioContext() as AudioContext;
-    const bufferSource = await getFontBufferSource(font, value, ctx);
+    const { src: bufferSource, zone } = await getFontBufferSource(font, value, ctx);
     bufferSource.start(time);
     const envGain = ctx.createGain();
-    const node = bufferSource.connect(envGain);
+    // The font's own decay (a piano or pizzicato dies away while held), under the note's ADSR.
+    const fontDecay = fontEnvelope(zone);
+    let node: AudioNode;
+    if (fontDecay) {
+      const fontGain = ctx.createGain();
+      scheduleFontEnvelope(fontGain.gain, fontDecay, time);
+      node = bufferSource.connect(fontGain).connect(envGain);
+    } else {
+      node = bufferSource.connect(envGain);
+    }
     const holdEnd = time + duration;
     getParamADSR(envGain.gain, attack, decay, sustain, release, 0, 0.3, time, holdEnd, 'linear');
     const envEnd = holdEnd + release + 0.01;

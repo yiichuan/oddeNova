@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isExplorePath } from '../shared/explore';
+import { applyExploreMetadata, currentPage, navigateWorkspace, syncWorkspaceMetadata } from './lib/explore-navigation';
+import { analyticsContext, analyticsMessageTurn, setAnalyticsWorkspace } from './lib/analytics-context';
+import { emitTelemetry } from './lib/telemetry';
+import { ownImage, type ImageAttachment } from './lib/image-attachments';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { SpeedInsights } from '@vercel/speed-insights/react';
+import { chordNotes, noteNameOf, soundForLayer, strudelNoteName, voiceForChord, voiceForNote } from './lib/note-voice';
+import type { CandidateSound } from './lib/conversation-sounds';
+import { isAbortError, mapTurnSubmissionErrorKey, TurnSubmissionError } from './lib/errors';
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
 import StudioVisualizer from './components/studio/StudioVisualizer';
 import VizPlaceholder from './components/studio/VizPlaceholder';
 import { useStrudel } from './hooks/useStrudel';
+import { useArrangeView } from './hooks/useArrangeView';
 import {
   makeGreetingMessage,
   useSessions,
@@ -22,12 +31,16 @@ import { useSuggestions } from './hooks/useSuggestions';
 import { useDailySuggestions } from './hooks/useDailySuggestions';
 import { fetchMoodContext } from './services/airjelly';
 import { generateSongTitle } from './services/song-title';
+import { generateConversationTitle } from './services/conversation-title';
+import { parseStepwiseChoice } from './services/suggestions';
 import type { ConversationTurn } from './services/llm-loader';
-import { conversationHistoryBefore } from './lib/conversation-history';
-import { createAgentProgressHandler } from './lib/agent-progress-handler';
+import { conversationHistoryBefore, conversationHistoryFromMessages } from './lib/conversation-history';
+import { createBatchedAgentProgressHandler } from './lib/agent-progress-handler';
 import { isDemoMode, getActiveDemoSet, getDemoMoodInstruction } from './demo/demo-config';
-import { hasApiKeyConfigured } from './services/llm-config';
-import { resetClient } from './services/llm-loader';
+import { getActiveModelConfig, hasApiKeyConfigured } from './services/llm-config';
+import { beginLocalAgentTrace, exportLocalAgentTrace, maintainLocalAgentTraces, readLocalAgentTrace } from './lib/local-agent-trace';
+import { isLoopbackHost } from './lib/routes';
+import { chatOnce } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
 import { DownloadIcon, EllipsisIcon, ListIcon, SquareTerminalIcon, XIcon } from './components/icons';
@@ -37,44 +50,52 @@ import { useOddeNovaImport } from './hooks/useOddeNovaImport';
 import { useOddeNovaBridge, type OddeNovaBridgePresentationReason } from './hooks/useOddeNovaBridge';
 import { useReplay } from './hooks/useReplay';
 import { useAgentRunner } from './hooks/useAgentRunner';
+import { useHummingInput } from './hooks/useHummingInput';
 import { useVideoDemo } from './hooks/useVideoDemo';
 import { useLayout, VIZ_DIVIDER_HEIGHT } from './hooks/useLayout';
 import type { TrackRevealTiming } from './components/studio/StudioVisualizer';
 import { getPlaybackTimeline } from './lib/strudel-timing';
-import ConversationView, { type GuidedReply } from './components/conversation/ConversationView';
-import ChatInput from './components/conversation/ChatInput';
+import ConversationView from './components/conversation/ConversationView';
+import ChatInput, { type PendingDrafts } from './components/conversation/ChatInput';
 import { ExportPopover, ShareButton } from './components/studio/TopActionBar';
 import { useExportPopoverController } from './hooks/useExportPopoverController';
-import WelcomeModal from './components/overlays/WelcomeModal';
 import OddeNovaImportNotice from './components/overlays/OddeNovaImportNotice';
 import OddeNovaBridgeNotice from './components/overlays/OddeNovaBridgeNotice';
 import { type FavoriteActionKind } from './components/overlays/FavoriteActionDialog';
 import PrimaryNav, { type PrimaryNavItem } from './components/nav/PrimaryNav';
 import MobileNavDrawer from './components/nav/MobileNavDrawer';
-import { zh, t } from './lib/i18n';
+import { isNewSessionTitle, t } from './lib/i18n';
+import { useLanguage } from './hooks/useLanguage';
 import { getEngineUnavailableMessage } from './lib/engine-status';
-import { hasSeenWelcome, markWelcomeSeen, shouldAutoOpenWelcomeModal } from './lib/welcome-modal';
+import { hasSeenWelcome, markWelcomeSeen } from './lib/welcome-modal';
 import type { AgentEntryPoint } from './lib/analytics';
+import type { ChatEntryPoint } from './hooks/useChat';
+import { useAccountActivity } from './hooks/useAccountActivity';
+import type { HummingAttachment } from './types/humming';
 import { conversationTitle, type FavoriteConversation } from './lib/favorite-conversations';
 import { sessionAsFavorite } from './lib/session-favorites';
 import { fullSessionTitle } from './lib/full-session-title';
-import { useVisualViewport } from './hooks/useVisualViewport';
+import { deriveSessionTitle } from './lib/session-title';
+import { imageOwner } from './lib/image-owner';
+import type { Submission } from './lib/turn-storage';
+import { withSessionTurnLock } from './lib/session-turn-lock';
+import { useVisualViewportSync } from './hooks/useVisualViewport';
 import { useBrowserChromeColor } from './hooks/useBrowserChromeColor';
 import { useFeaturedPreview } from './hooks/useFeaturedPreview';
-import { featuredPlayer, onboardingPlayer } from './services/featured-player';
-import { useOnboarding } from './onboarding/useOnboarding';
-import OnboardingTour, { type TourTarget } from './onboarding/OnboardingTour';
-import MobileOnboardingTour from './onboarding/MobileOnboardingTour';
+import { featuredPlayer } from './services/featured-player';
+import { useFirstCreation, type CreationTurnWriter, type FirstCreation } from './onboarding/useFirstCreation';
+import FirstCreationTour, { type TourTarget } from './onboarding/FirstCreationTour';
+import MobileFirstCreationTour from './onboarding/MobileFirstCreationTour';
 import OnboardingExitHint from './onboarding/OnboardingExitHint';
-import { advancesOnWindowClose, mobilePhaseOf, needsMobileRecovery } from './onboarding/mobile-tour-model';
-import type { OnboardingStep } from './onboarding/onboarding-state';
 import { visibleRectOf } from './onboarding/tour-geometry';
-import { INTRO_PIANO_CHANGE } from './onboarding/intro-piano-case';
-import { isOnboardingEligible, markOnboardingEligible } from './onboarding/onboarding-state';
+import {
+  isOnboardingEligible,
+  markOnboardingEligible,
+  shouldGrantGuestOnboardingEligibility,
+} from './onboarding/first-creation-state';
 import { ODDENOVA_BRIDGE_BOOTSTRAP_KEY } from './lib/oddenova-bridge';
 import { ODDENOVA_IMPORT_HASH_PREFIX } from './lib/oddenova-import';
 import { featuredSessionDraft } from './lib/featured-session';
-import { useModelSettingsDraft } from './hooks/useModelSettingsDraft';
 import { FEATURED_PIECES, findFeaturedPiece, type FeaturedPiece } from './lib/featured-pieces';
 import { requestDeviceTilt } from './components/featured/featured-device-tilt';
 import { useCoverAccent } from './components/featured/featured-accent';
@@ -85,7 +106,6 @@ import {
   useThemePreference,
 } from './hooks/useAppearance';
 import { ANIMATION_LABEL_KEYS, THEME_LABEL_KEYS } from './lib/appearance-preferences';
-import { providerLabel } from './lib/model-settings';
 import { useAuth } from './hooks/useAuth';
 import { accountInitials } from './lib/account-identity';
 import {
@@ -118,17 +138,20 @@ import { type Session } from './hooks/useSessions';
  * Destinations that take the whole content area, leaving no room for the
  * session column or the divider beside it.
  */
-const FULL_WIDTH_PAGES = new Set<PrimaryNavItem>(['featured', 'favorites']);
+const FULL_WIDTH_PAGES = new Set<PrimaryNavItem>(['featured', 'favorites', 'audition']);
+
+const LazyLocalToolsBubble = import.meta.env.DEV
+  ? retryableLazy(() => import('./local-tools/LocalToolsBubble'))
+  : null;
 
 // Stable shells keep chunks lazy and renew failed loads on a boundary retry.
-const LazyFeaturedPage = retryableLazy(() => import('./components/featured/FeaturedPage'));
-const LazyFavoritesPage = retryableLazy(() => import('./components/favorites/FavoritesPage'));
-const LazySettingsSidebar = retryableLazy(() => import('./components/settings/SettingsSidebar'));
-const LazyModelSettingsPanel = retryableLazy(() => import('./components/settings/ModelSettingsPanel'));
-const LazyAppearanceSettingsPanel = retryableLazy(() => import('./components/settings/AppearanceSettingsPanel'));
-const LazyApiKeyModal = retryableLazy(() => import('./components/overlays/ApiKeyModal'));
-const LazyAccountModal = retryableLazy(() => import('./components/overlays/AccountModal'));
-const LazyFavoriteActionDialog = retryableLazy(() => import('./components/overlays/FavoriteActionDialog'));
+const LazyFeaturedPage = retryableLazy(() => import('./components/featured/FeaturedPage'), 'FeaturedPage');
+const LazyFavoritesPage = retryableLazy(() => import('./components/favorites/FavoritesPage'), 'FavoritesPage');
+const LazyAuditionPage = retryableLazy(() => import('./components/audition/AuditionPage'), 'AuditionPage');
+const LazySettingsSidebar = retryableLazy(() => import('./components/settings/SettingsSidebar'), 'SettingsSidebar');
+const LazyAppearanceSettingsPanel = retryableLazy(() => import('./components/settings/AppearanceSettingsPanel'), 'AppearanceSettingsPanel');
+const LazyAccountModal = retryableLazy(() => import('./components/overlays/AccountModal'), 'AccountModal');
+const LazyFavoriteActionDialog = retryableLazy(() => import('./components/overlays/FavoriteActionDialog'), 'FavoriteActionDialog');
 
 /** Neutral block the lazy shells can suspend on; height set by the container. */
 function LazyOverlayFallback() {
@@ -198,18 +221,24 @@ interface FavoriteNotice {
 }
 
 export default function App() {
+  const { language } = useLanguage();
+  const zh = language === 'zh';
   const strudel = useStrudel();
   const [mobileStudioView, setMobileStudioView] = useState<'code' | 'tracks'>('code');
   const auth = useAuth();
+  useAccountActivity(auth.user?.id ?? null, auth.loading);
   const cloudRepository = useMemo(() => ({
     saveSession: saveCloudSession,
     deleteSession: deleteCloudSession,
   }), []);
   const ownerKey = auth.user ? `user:${auth.user.id}` : 'guest';
+  const draftCache = useMemo(() => ({ ownerKey, drafts: new Map() as PendingDrafts }), [ownerKey]);
+  const [sending, setSending] = useState<Set<string>>(new Set());
+  const titleOwnerScope = useMemo(() => Symbol(ownerKey), [ownerKey]);
   const [accountStartToken, setAccountStartToken] = useState(0);
   const lastAuthUserIdRef = useRef<string | null>(null);
   const { isReplaying, replayMessages, replayInputText, startReplay } = useReplay(
-    (code) => { strudel.play(code); }
+    (code) => { strudel.play(code, 'history'); }
   );
   const sessions = useSessions({
     ownerKey,
@@ -218,23 +247,34 @@ export default function App() {
     startNewSessionToken: accountStartToken,
   });
   const dailySuggestionDefaults = useDailySuggestions(zh);
-  const importStatus = useImportShare(sessions.importSession, !sessions.isLoading);
+  // Wait for the sign-in state too. Until it resolves the store is the guest's,
+  // so a shared piece imported then lands in guest history: after sign-in the
+  // guest-history sync carries it up without opening it, and the account opens
+  // on a fresh session instead of the piece the link was for.
+  const importStatus = useImportShare(
+    sessions.importSession,
+    !auth.loading && sessions.isReadyForOwner,
+  );
   const [loadingSessions, setLoadingSessions] = useState<Set<string>>(new Set());
   const [commitSuggestions, setCommitSuggestions] = useState<string[] | null>(null);
   const [demoStep, setDemoStep] = useState(0);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(new Set());
-  const [rollbackPrefill, setRollbackPrefill] = useState('');
+  const [rollbackDraft, setRollbackDraft] = useState<{ scope: string; text: string; images: ImageAttachment[] }>();
   const [inputFocusTrigger, setInputFocusTrigger] = useState(1);
-  const [primaryNavItem, setPrimaryNavItem] = useState<PrimaryNavItem>('home');
+  const [primaryNavItem, setPrimaryNavItem] = useState<PrimaryNavItem>(() => isExplorePath(location.pathname) ? 'featured' : 'home');
+  useEffect(() => {
+    setAnalyticsWorkspace(primaryNavItem, ownerKey, sessions.currentId);
+  }, [primaryNavItem, ownerKey, sessions.currentId]);
   /* First-visit gates for the lazy full-width pages. A page is mounted on its
      first navigation and stays mounted (hidden) from then on — the pre-existing
      hidden-mount semantics; before that visit the JSX is absent entirely, so
      the chunk is never pulled by hovering or by a screen that is not looking. */
-  const [featuredVisited, setFeaturedVisited] = useState(false);
+  const [featuredVisited, setFeaturedVisited] = useState(primaryNavItem === 'featured');
   const [favoritesVisited, setFavoritesVisited] = useState(false);
+  const [auditionVisited, setAuditionVisited] = useState(false);
   const [settingsVisited, setSettingsVisited] = useState(false);
   const mobileNavigationRef = useRef(0);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('model');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('appearance');
   // The Featured page opens on a piece rather than on an empty panel; there is
   // no browsing state worth preserving in an unpicked list.
   const [featuredId, setFeaturedId] = useState<string | null>(
@@ -252,7 +292,6 @@ export default function App() {
   // Mobile only: the code window standing over the Favorites page — see
   // MobileFavoritesPage's onCodeWindowChange and useBrowserChromeColor.
   const [favoritesCodeOpen, setFavoritesCodeOpen] = useState(false);
-  const modelSettings = useModelSettingsDraft(resetClient);
   const themePreference = useThemePreference();
   const animationPreference = useResolvedAnimation();
   const studioAnimationVisible = useStudioAnimationVisible();
@@ -276,10 +315,20 @@ export default function App() {
   const currentIdRef = useRef<string | null>(sessions.currentId);
   const authUserIdRef = useRef<string | null>(auth.user?.id ?? null);
   authUserIdRef.current = auth.user?.id ?? null;
+  const activeTitleOwnerScopeRef = useRef(titleOwnerScope);
+  const requestedTitleSessionIdsRef = useRef(new Set<string>());
+  useEffect(() => {
+    activeTitleOwnerScopeRef.current = titleOwnerScope;
+    requestedTitleSessionIdsRef.current.clear();
+    return () => {
+      if (activeTitleOwnerScopeRef.current === titleOwnerScope) {
+        activeTitleOwnerScopeRef.current = Symbol('inactive');
+      }
+    };
+  }, [titleOwnerScope]);
   const skipNextManualSyncSessionRef = useRef<string | null>(null);
   const mobileCodeRestoreRef = useRef<{ id: string; code: string } | null>(null);
   /** Set once the guide is wired up below: shutting the code window can be its next step. */
-  const onCodeSheetClosedRef = useRef<() => void>(() => {});
   const prevLoadingRef = useRef<Set<string>>(new Set());
   const importPromptUserRef = useRef<string | null>(null);
   const latestGuestSessionsRef = useRef<Session[]>([]);
@@ -354,6 +403,7 @@ export default function App() {
   const favoriteCloudSession = cloudLibrary.favoriteSession;
   const unfavoriteCloudSession = cloudLibrary.unfavoriteSession;
   const upsertCloudHistorySummary = cloudLibrary.upsertHistorySummary;
+  const refreshCloudSearches = cloudLibrary.refreshSearches;
   const retryCloudDetail = cloudLibrary.retryDetail;
   // Use ref to prevent the postMessage handler from capturing a stale strudel closure
   const strudelRef = useRef(strudel);
@@ -365,7 +415,6 @@ export default function App() {
 
   const {
     isMobile,
-    keyboardHeight,
     sidebarWidth,
     sidebarCollapsed,
     vizHeight,
@@ -380,11 +429,8 @@ export default function App() {
     setCodeSheetOpen,
     navDrawerOpen,
     setNavDrawerOpen,
-    shouldLiftBottomBar,
-    handleChatFocusChange,
-    handleCodeFocusChange,
   } = useLayout();
-  useEffect(() => {
+  useLayoutEffect(() => {
     currentIdRef.current = sessions.currentId;
   }, [sessions.currentId]);
 
@@ -433,30 +479,24 @@ export default function App() {
     prevLoadingRef.current = curr;
   }, [loadingSessions]);
 
+  const preflight = useRef(new Set<string>());
+  const accepting = useRef(new Map<string, AbortController>());
+  useLayoutEffect(() => {
+    const id = sessions.currentId;
+    const pending = accepting.current;
+    return () => { if (id) pending.get(id)?.abort(); };
+  }, [ownerKey, sessions.currentId]);
   const handleStop = useCallback(() => {
     const id = sessions.currentId;
     if (id) {
+      accepting.current.get(id)?.abort();
       abortControllersRef.current.get(id)?.abort();
     }
   }, [sessions]);
 
-  const finishClosingCodeSheet = useCallback(() => {
-    setCodeSheetOpen(false);
-    onCodeSheetClosedRef.current();
-  }, [setCodeSheetOpen]);
-
-  /* The explicit close key puts the transport down with the window. Tapping
-     the surrounding page is a lighter dismissal: it returns to the reading
-     while leaving the take sounding, where its matching conversation widget
-     remains available as the transport. */
-  const closeCodeSheet = useCallback(() => {
-    finishClosingCodeSheet();
-    strudel.stop();
-  }, [finishClosingCodeSheet, strudel]);
-
   const dismissCodeSheet = useCallback(() => {
-    finishClosingCodeSheet();
-  }, [finishClosingCodeSheet]);
+    setCodeSheetOpen(false);
+  }, [setCodeSheetOpen]);
 
   /* The code window's export popover. Driven from here rather than from
      CodePanel because the two controls it belongs with — download and share —
@@ -465,13 +505,10 @@ export default function App() {
      volume afterwards is the audio service's own job (it mirrors the current
      value and re-applies it when the live context comes back), so nothing is
      lost by not going through CodePanel's volume-aware wrapper. */
-  const mobileExport = useExportPopoverController(strudel.exportWav, strudel.resetExportState);
+  const mobileExport = useExportPopoverController(strudel.exportAudio, strudel.resetExportState);
 
-  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
-  // Read once, before the auth session has had a chance to resolve: this is the
-  // very first paint of a first visit, and the flag is what decides it. Waiting
-  // for `auth.loading` would let the studio show through first and then have the
-  // window drop on top of it.
+  // Read once on mount so first-time top-level non-share visitors receive
+  // guest onboarding eligibility without auto-opening any login modal.
   const [isTopWindow] = useState(() => {
     try {
       return window.self === window.top;
@@ -480,18 +517,14 @@ export default function App() {
       return false;
     }
   });
-  const [welcomeAutoOpened] = useState(() =>
-    shouldAutoOpenWelcomeModal({
+  const [firstVisitOnboardingEligible] = useState(() =>
+    shouldGrantGuestOnboardingEligibility({
       isTopWindow,
       hasSeenWelcome: hasSeenWelcome(),
       pathname: window.location.pathname,
     }));
-  const [welcomeOpen, setWelcomeOpen] = useState(welcomeAutoOpened);
-  // The first-run guide invites only a browser meeting oddeNova for the first
-  // time — the same first paint that opens the welcome. Browsers already in use
-  // before the guide shipped have seen the welcome, so they are never marked
-  // and are not interrupted; the menu still offers it.
-  const [onboardingEligible] = useState(() => welcomeAutoOpened || isOnboardingEligible());
+  // Only guests use browser eligibility. Signed-in users have account progress.
+  const [guestOnboardingEligible] = useState(() => firstVisitOnboardingEligible || isOnboardingEligible());
   // Arriving to do something else — open a shared piece, take in an import or
   // a bridge pairing — is not the moment for a practice. Read off the URL
   // before anything consumes it.
@@ -506,29 +539,21 @@ export default function App() {
   });
   const [importErrorDismissed, setImportErrorDismissed] = useState(false);
 
-  const closeApiKeyModal = useCallback(() => {
-    setApiKeyModalOpen(false);
-  }, []);
-
-  const closeWelcomeModal = useCallback(() => setWelcomeOpen(false), []);
-
-  // Seen means shown, not dismissed. Continuing with Google hands the page over
-  // to the provider and returns through a reload, so a flag written on the way
-  // out is a flag that never gets written.
+  // Mark the browser's first visit immediately so refreshing before finishing
+  // onboarding keeps guest eligibility without re-running first-visit detection.
   useEffect(() => {
-    if (!welcomeOpen) return;
+    if (!firstVisitOnboardingEligible) return;
     markWelcomeSeen();
     markOnboardingEligible();
-  }, [welcomeOpen]);
+  }, [firstVisitOnboardingEligible]);
 
   // Each settings entry carries the value it is currently set to, so the column
   // still answers "what am I on?" without opening the section.
-  const settingsHints = useMemo(() => ({
-    model: providerLabel(modelSettings.activeProvider),
+  const settingsHints = {
     appearance: `${t(THEME_LABEL_KEYS[themePreference])} · ${
       studioAnimationVisible ? t(ANIMATION_LABEL_KEYS[animationPreference]) : t('studioAnimationOff')
     }`,
-  }), [animationPreference, modelSettings.activeProvider, studioAnimationVisible, themePreference]);
+  };
 
   // Auditioning a featured piece borrows the studio's engine; `borrowed` is
   // what tells the rest of this file that the code in the editor is on loan
@@ -539,7 +564,7 @@ export default function App() {
   const featuredPausedId = featuredPreview.pausedId;
   const stopStudio = strudel.stop;
 
-  const handlePrimaryNavSelect = useCallback((item: PrimaryNavItem) => {
+  const handlePrimaryNavSelect = useCallback((item: PrimaryNavItem, restoring = false) => {
     if (isMobile) ++mobileNavigationRef.current;
     if (item === 'favorites' && !auth.user) {
       setAccountOpen(true);
@@ -549,19 +574,44 @@ export default function App() {
       setAccountOpen(true);
       return;
     }
-    // A transport belongs to the page its controls are on. Walking away stops
-    // it — music playing on behalf of a bar you can no longer reach is worse
-    // than silence, in either direction.
-    if (item !== 'featured') stopFeaturedPreview();
-    if (item !== 'home') stopStudio();
+    if (!restoring) navigateWorkspace(primaryNavItem, item);
+    // Explore and Studio have independent transports. Starting playback in
+    // either one already hands off audio, so browsing can keep it playing.
+    if (item !== 'featured' && primaryNavItem !== 'featured') {
+      stopFeaturedPreview();
+      if (item !== 'home') stopStudio();
+    }
     // Mount-on-first-visit: the gates read as visited in the same commit that
     // moves the shell, so the first navigation renders the (lazy) page rather
     // than flashing the studio behind it for one frame.
     if (item === 'featured') setFeaturedVisited(true);
     if (item === 'favorites') setFavoritesVisited(true);
+    if (item === 'audition') setAuditionVisited(true);
     if (item === 'settings') setSettingsVisited(true);
     setPrimaryNavItem(item);
-  }, [auth.user, stopFeaturedPreview, stopStudio, isMobile]);
+  }, [auth.user, stopFeaturedPreview, stopStudio, isMobile, primaryNavItem]);
+
+  useEffect(() => {
+    if (primaryNavItem === 'featured') return applyExploreMetadata(language);
+  }, [primaryNavItem, language]);
+
+  useEffect(() => {
+    syncWorkspaceMetadata();
+    const restore = () => {
+      const page = currentPage();
+      if ((page === 'featured') === (primaryNavItem === 'featured')) return;
+      setNavDrawerOpen(false);
+      handlePrimaryNavSelect(page === 'favorites' && !auth.user ? 'home' : page, true);
+    };
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, [auth.user, handlePrimaryNavSelect, primaryNavItem, setNavDrawerOpen]);
+
+  useEffect(() => {
+    // The phone layout has no sound library; a window narrowed into it while
+    // the page is up goes back to the studio.
+    if (isMobile && primaryNavItem === 'audition') setPrimaryNavItem('home');
+  }, [isMobile, primaryNavItem]);
 
   useEffect(() => {
     // A sign-out or expired auth session must not leave the account-only page
@@ -668,6 +718,47 @@ export default function App() {
   }, [guestImportError, guestImportSessions, importGuestHistory]);
 
   const current = sessions.currentSession;
+  const displayTitle = sessions.currentDisplayTitle ?? current?.title ?? t('newSessionTitle');
+  /**
+   * The older take the editor is showing instead of the working draft, named by
+   * the segment in the reading that put it there.
+   *
+   * Deliberately not persisted and not part of the session: it says what is
+   * being *read*, never what is being *changed*. The draft stays where it is —
+   * in `session.code` — for the whole time, which is what lets an edit survive
+   * going back to listen to an earlier version.
+   */
+  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
+  /* A turn outlives renders, so it reads the preview through a ref. While an
+     older take is on screen the draft is still `session.code`: that, not the
+     take being read, is what a turn's revision baseline compares against. */
+  const previewDraftRef = useRef<string | null>(null);
+
+  /**
+   * The arrange() version of the draft, shown and played in the editor on
+   * request (see useArrangeView). Like `preview`, it is read, never saved:
+   * `draftCode` is what the session, the agent and every save see.
+   */
+  const arrangeView = useArrangeView({
+    sessionId: current?.id,
+    trackCode: strudel.code,
+    editorCode: strudel.code,
+    engineReady: strudel.engineReady,
+    busy: (!!current?.id && loadingSessions.has(current.id)) || isReplaying || isVideoMode || preview !== null,
+    zh,
+    isPlaying: strudel.isPlaying,
+    setEditorCode: strudel.setCode,
+    update: strudel.update,
+    chat: isDemoMode() ? undefined : (system, user) => chatOnce(system, user, { thinking: 'disabled', maxTokens: 400 }),
+  });
+  const draftCode = arrangeView.active ? arrangeView.active.trackCode : strudel.code;
+  const { available: arrangeAvailable, active: arrangeActive, pending: arrangePending, select: selectArrangeView, exit: exitArrangeView } = arrangeView;
+  const codeViewControl = useMemo(() => ({
+    available: arrangeAvailable,
+    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
+    pending: arrangePending,
+    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
+  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView]);
   // The bridge resolver is intentionally stable. It reads these refs so a
   // long-poll/read barrier never closes over the session that happened to be
   // first in an older render.
@@ -678,7 +769,7 @@ export default function App() {
   const bridgeDisplayedCodeReaderRef = useRef<() => string | undefined>(() => undefined);
   bridgeSessionsRef.current = sessions.sessions;
   bridgeCurrentRef.current = current;
-  bridgeEditorCodeRef.current = strudel.code;
+  bridgeEditorCodeRef.current = draftCode;
   bridgeDisplayedCodeReaderRef.current = strudel.getDisplayedCode;
   bridgeDisplayedCodeRef.current = strudel.getDisplayedCode();
   const visibleSyncStatus = !sessions.isPersistent
@@ -688,7 +779,7 @@ export default function App() {
   const messages = isReplaying ? replayMessages : (current?.messages ?? []);
   // Session code = last committed/played code (used as agent context)
   // Fall back to live editor code so manually-pasted code is visible to the agent.
-  const currentCode = strudel.code || (current?.code ?? '');
+  const currentCode = draftCode || (current?.code ?? '');
   const currentBpm = parseScore(currentCode).bpm ?? 120;
   // The one timeline the playback bar and the track view share: it names the
   // code the transport measures (activeCode while a piece sounds), its loop
@@ -718,6 +809,8 @@ export default function App() {
     && !isLoading
     && !isReplaying
     && !isVideoMode
+    && preview === null
+    && !arrangeActive
     && Boolean(sessions.currentSession?.id);
   const historyItems: readonly (Session | SessionSummary)[] = auth.user
     ? displayedHistoryItems
@@ -782,6 +875,15 @@ export default function App() {
      the summary claimed cannot ask for itself again; and never over a turn
      being answered here, which is the one thing the cloud cannot know about. */
   const revalidatedVersionRef = useRef<string | null>(null);
+  const refreshWorkingCopy = useCallback(async (summary: SessionSummary, base: Session, navigation: number) => {
+    const detail = await readCloudSession(summary);
+    if (mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(base)) return;
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!isMobile || !accepted || accepted === base || currentIdRef.current !== base.id
+      || mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(accepted)) return;
+    mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
+    strudel.setCode(accepted.code);
+  }, [isMobile, readCloudSession, sessions, strudel]);
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
@@ -789,12 +891,13 @@ export default function App() {
     const version = `${summary.id}:${summary.updatedAt}`;
     if (revalidatedVersionRef.current === version) return;
     revalidatedVersionRef.current = version;
-    void openCloudSession(summary).catch((error) => {
+    void refreshWorkingCopy(summary, current, mobileNavigationRef.current).catch((error) => {
+      if (error instanceof Error && error.name === 'AbortError') return;
       console.warn('[sessions] open conversation revalidation failed.', error);
     });
-  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, openCloudSession]);
+  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, refreshWorkingCopy]);
 
-  const { suggestions } = useSuggestions({
+  const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
     currentCode: current?.code ?? '',
     defaults: dailySuggestionDefaults,
@@ -807,18 +910,17 @@ export default function App() {
     ? (demoStep < activeSet.length ? [activeSet[demoStep].prompt] : [])
     : suggestions;
   const visibleSuggestions = demoSuggestions;
+  // Demo prompts, like default chips, are requests rather than offered options.
+  const suggestionsAreStarters = isDemoMode() || startersOnly;
 
+  const openAccount = useCallback(() => setAccountOpen(true), []);
   const accountLabel = auth.user?.email || (auth.user ? t('account') : t('signIn'));
-  const syncViewport = useVisualViewport(isMobile && Boolean(guestImportSessions));
+  const mobileStudioRef = useRef<HTMLDivElement>(null);
+  const guestImportOverlayRef = useRef<HTMLDivElement>(null);
+  useVisualViewportSync(guestImportOverlayRef, isMobile && Boolean(guestImportSessions));
 
   const accountOverlays = (
     <>
-      {/* The first-entry window stands down for anyone the session already
-          knows, and for a failed Google return — that one has its own window to
-          report itself in. */}
-      {welcomeOpen && !auth.oauthErrorKey && !auth.user && (
-        <WelcomeModal configured={auth.configured} onClose={closeWelcomeModal} />
-      )}
       {(accountOpen || auth.oauthErrorKey) && (
         <FeatureLoadBoundary fallback={null}>
           <LazyAccountModal
@@ -837,10 +939,11 @@ export default function App() {
       {guestImportSessions && (
         // The editor's bottom fade uses z-index 240/250, so this app-level
         // progress dialog must sit above those masks.
-        <div className="fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px]"
-          style={isMobile ? { top: syncViewport?.top ?? 0, height: syncViewport?.height ?? '100dvh', bottom: 'auto' } : undefined}
+        <div
+          ref={guestImportOverlayRef}
+          className={`fixed inset-0 z-[300] flex items-center justify-center bg-[var(--color-overlay-backdrop)] px-4 backdrop-blur-[2px] ${isMobile ? 'top-0 h-[100dvh] bottom-auto' : ''}`}
         >
-          <div className={`bg-bg-secondary border border-border rounded-2xl w-[420px] max-w-[90vw] shadow-dialog-overlay ${isMobile ? 'p-4' : 'p-6'}`}>
+          <div className={`bg-bg-secondary border border-border rounded-dialog w-[420px] max-w-[90vw] shadow-dialog-overlay ${isMobile ? 'p-4' : 'p-6'}`}>
             <h2 className="text-lg font-semibold text-text-primary mb-2">
               {guestImportError ? t('syncLocalHistoryFailed') : t('syncingLocalHistory')}
             </h2>
@@ -888,16 +991,6 @@ export default function App() {
     </>
   );
 
-  /**
-   * The older take the editor is showing instead of the working draft, named by
-   * the segment in the reading that put it there.
-   *
-   * Deliberately not persisted and not part of the session: it says what is
-   * being *read*, never what is being *changed*. The draft stays where it is —
-   * in `session.code` — for the whole time, which is what lets an edit survive
-   * going back to listen to an earlier version.
-   */
-  const [preview, setPreview] = useState<{ segmentId: string; code: string } | null>(null);
 
   /**
    * The key that started what is sounding, and the code it put on.
@@ -910,6 +1003,12 @@ export default function App() {
    * elsewhere puts the light out instead of stranding it.
    */
   const [soundingSegment, setSoundingSegment] = useState<{ id: string; code: string } | null>(null);
+  /* The widget whose play key put on what is still loading. Matched on the
+     editor's code too, so a key pressed long ago does not light up when
+     something else (a commit, the code window) starts the transport. */
+  const startingSegmentId = strudel.isStarting && soundingSegment && soundingSegment.code === strudel.code
+    ? soundingSegment.id
+    : null;
 
   const applyImportedCode = useCallback((sessionId: string, code: string) => {
     skipNextManualSyncSessionRef.current = sessionId;
@@ -1010,7 +1109,7 @@ export default function App() {
   }, [sessions.isLoading]);
   const bridgePageStateVersion = useMemo(() => JSON.stringify({
     currentId: current?.id,
-    editorCode: strudel.code,
+    editorCode: draftCode,
     displayedCode: bridgeDisplayedCodeRef.current,
     sessions: sessions.sessions
       .filter((session) => session.externalSource?.type === 'oddenova-strudel-skill')
@@ -1022,7 +1121,7 @@ export default function App() {
         source: session.externalSource,
         messages: session.messages,
       })),
-  }), [current?.id, sessions.sessions, strudel.code]);
+  }), [current?.id, sessions.sessions, draftCode]);
   const bridgeResult = useOddeNovaBridge({
     importer: importBridgeSnapshot,
     isReady: !sessions.isLoading && !auth.loading && !auth.recoveringPassword,
@@ -1054,9 +1153,13 @@ export default function App() {
   /* Reading an older take is reading, so the editor refuses edits for as long
      as it is showing one. CodeMirror's `readOnly` stops the typist and not the
      program, so `setCode` still puts the next version on screen. */
+  useLayoutEffect(() => {
+    previewDraftRef.current = preview ? current?.code ?? '' : null;
+  }, [preview, current?.code]);
+
   useEffect(() => {
-    strudel.setReadOnly(preview !== null);
-  }, [preview, strudel]);
+    strudel.setReadOnly(preview !== null || arrangeView.active !== null);
+  }, [preview, arrangeView.active, strudel]);
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
@@ -1079,7 +1182,7 @@ export default function App() {
     // moves from the editor through this mirror, so while the editor is showing
     // somebody else's version, the mirror is off and the draft is frozen
     // exactly where the typist left it.
-    if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
+    if (!current?.id || isLoading || isReplaying || isVideoMode || preview || arrangeView.active) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
     if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
@@ -1099,54 +1202,132 @@ export default function App() {
     isReplaying,
     isVideoMode,
     preview,
+    arrangeView.active,
     setManualCode,
     strudel.code,
     isMobile,
   ]);
 
-  // Option+. (Alt+.) global play/stop toggle — matches strudel's Alt+. keybinding
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.altKey && e.code === 'Period' && e.key !== '.') {
-        e.preventDefault();
-        if (strudelRef.current.isPlaying) {
-          strudelRef.current.pause();
-        } else if (strudelRef.current.engineReady) {
-          void strudelRef.current.play();
-        }
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, []);
-
   // Build the agent progress→UI handler for a given session. Shared verbatim by
   // handleInstruction and handleMoodInstruction.
   const makeAgentProgressHandler = useCallback(
-    (sessionId: string) => createAgentProgressHandler(sessions, sessionId),
+    (sessionId: string, canPublish?: () => boolean) => createBatchedAgentProgressHandler(sessions, sessionId, canPublish),
     [sessions]
   );
 
   // One Agent turn (instruction → generation → playback + persistence), shared by
   // the text and mood entry points below. See src/hooks/useAgentRunner.ts.
+  const [localToolsHidden, setLocalToolsHidden] = useState(false);
+  const localTraceEnabled = import.meta.env.DEV
+    && import.meta.env.VITE_APP_ENVIRONMENT === 'development'
+    && isLoopbackHost(window.location.hostname);
+  useEffect(() => {
+    if (localTraceEnabled) return maintainLocalAgentTraces();
+  }, [localTraceEnabled]);
   const runTurn = useAgentRunner({
+    analyticsOwnerKey: ownerKey,
+    beginLocalTrace: localTraceEnabled
+      ? sessionId => beginLocalAgentTrace(ownerKey, sessionId, getActiveModelConfig().apiKey)
+      : undefined,
     strudel,
     sessions,
-    currentCode,
+    getLiveEditorCode: () => previewDraftRef.current ?? strudelRef.current.getDisplayedCode?.()
+      ?? (strudelRef.current.code || sessions.currentSession?.code || ''),
+    isPreviewing: () => previewDraftRef.current !== null,
     abortControllersRef,
     currentIdRef,
     setLoadingSessions,
     setCommitSuggestions,
-    setRollbackPrefill,
     makeProgressHandler: makeAgentProgressHandler,
   });
 
+  const imageScopeRef = useRef('');
+  const agentTraceSessionId = sessions.currentId;
+  const imageScope = `${auth.user?.id ?? 'guest'}:${agentTraceSessionId ?? ''}`;
+  imageScopeRef.current = imageScope;
+  const readCurrentAgentTrace = useCallback(async () => {
+    if (!localTraceEnabled || !agentTraceSessionId) return null;
+    return readLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope);
+  }, [agentTraceSessionId, imageScope, localTraceEnabled, ownerKey]);
+  const currentAgentTraceActions = localTraceEnabled && agentTraceSessionId ? {
+    key: imageScope,
+    read: readCurrentAgentTrace,
+    download: () => exportLocalAgentTrace(ownerKey, agentTraceSessionId, () => imageScopeRef.current === imageScope),
+  } : undefined;
+
+  const requestFirstMessageTitle = useCallback(async (
+    sessionId: string,
+    messageId: string,
+    turnId: string,
+    firstMessage: string,
+    fallbackTitle: string,
+    firstReply: string | undefined,
+    attachmentSummary: string | undefined,
+    uiLanguage: 'zh' | 'en',
+    ownerScope: symbol,
+  ): Promise<void> => {
+    if (!hasApiKeyConfigured()) return;
+    const ownerId = auth.user?.id ?? null;
+    const isScopeActive = (): boolean => (
+      activeTitleOwnerScopeRef.current === ownerScope
+      && authUserIdRef.current === ownerId
+    );
+
+    try {
+      const title = await generateConversationTitle({
+        firstMessage,
+        firstReply,
+        attachmentSummary,
+        uiLanguage,
+      });
+      if (!isScopeActive()) return;
+
+      const updated = await sessions.renameSessionForFirstMessage(
+        sessionId,
+        messageId,
+        firstMessage,
+        fallbackTitle,
+        title,
+        turnId,
+      );
+      if (!updated || !isScopeActive()) return;
+
+      if (!ownerId) return;
+      upsertCloudHistorySummary({
+        id: updated.id,
+        title: updated.title,
+        updatedAt: updated.updatedAt,
+      }, 0);
+      try {
+        await sessions.flushCloudSaves(updated.id);
+        if (isScopeActive()) refreshCloudSearches();
+      } catch (error) {
+        console.warn('[sessions] failed to sync generated conversation title', error);
+      }
+    } catch (error) {
+      if (isScopeActive()) {
+        console.warn('[sessions] failed to generate conversation title', error);
+      }
+    }
+  }, [
+    auth.user?.id,
+    refreshCloudSearches,
+    sessions,
+    upsertCloudHistorySummary,
+  ]);
+
   const handleInstruction = useCallback(
     async (text: string, options?: {
+      submission?: Submission;
       entryPoint?: AgentEntryPoint;
+      selectedChoice?: true;
       skipAddMessage?: boolean;
+      messageId?: string;
+      initialRevisionId?: string;
       initialCode?: string;
       history?: ConversationTurn[];
+      images?: ImageAttachment[];
+      humming?: HummingAttachment;
     }) => {
       if (isDemoMode() && activeSet[demoStep]?.prompt === text) {
         setDemoStep((s) => s + 1);
@@ -1155,19 +1336,103 @@ export default function App() {
       // A turn works on the draft (`getCurrentCode` reads the session), so the
       // editor has to be back on the draft before it starts — otherwise the
       // reader watches an older take sit there while something else is being
-      // rewritten underneath it.
+      // rewritten underneath it. The same holds for the arrange view.
       exitPreview();
+      exitArrangeView();
 
+      const scope = imageScopeRef.current;
+      const source = sessions.currentSession?.externalSource;
+      const signal = options?.submission?.signal;
+      const owner = imageOwner();
+      signal?.throwIfAborted();
+      if (source && (options?.images?.length || sessions.currentSession?.messages.some(message => message.images?.length))) {
+        if (!source.baseUrl) throw new TurnSubmissionError('bridge_image_unsupported');
+        const response = await fetch(`${source.baseUrl.replace(/\/$/, '')}/v2/health`, { signal });
+        const health = response.ok ? await response.json() as { capabilities?: string[] } : undefined;
+        if (!health?.capabilities?.includes('image-attachments')) throw new TurnSubmissionError('bridge_image_unsupported');
+      }
+      if (scope !== imageScopeRef.current) throw new TurnSubmissionError('session_switched');
+      const sessionId = sessions.currentId;
+      const sessionBeforeMessage = sessions.sessions.find((session) => session.id === sessionId);
+      const hasTitleMaterial = Boolean(text.trim() || options?.images?.length || options?.humming);
+      const fallbackTitle = !text.trim() && options?.humming
+        ? t('hummingRecording')
+        : deriveSessionTitle(text, t('newSessionTitle'));
+      const firstExistingUser = sessionBeforeMessage?.messages.find((message) => message.role === 'user');
+      const isInitialFirstMessage = Boolean(
+        !options?.skipAddMessage
+        && sessionBeforeMessage
+        && isNewSessionTitle(sessionBeforeMessage.title)
+        && !firstExistingUser,
+      );
+      const isRetryingUnrenamedFirstMessage = Boolean(
+        options?.skipAddMessage
+        && sessionBeforeMessage
+        && firstExistingUser
+        && options.messageId === firstExistingUser.id
+        && (isNewSessionTitle(sessionBeforeMessage.title) || sessionBeforeMessage.title === fallbackTitle),
+      );
+      const shouldGenerateTitle = Boolean(
+        sessionId
+        && !isDemoMode()
+        && hasTitleMaterial
+        && (isInitialFirstMessage || isRetryingUnrenamedFirstMessage),
+      );
+      const sharedImages = [...(sessions.currentSession?.messages ?? []).flatMap(message => message.images ?? []),
+        ...(options?.images ?? [])].filter(image => image.publicUrl);
+      const replacements = new Map<string, ImageAttachment>();
+      for (const image of sharedImages) {
+        signal?.throwIfAborted();
+        if (!replacements.has(image.id)) replacements.set(image.id, await ownImage(image, owner));
+      }
+      signal?.throwIfAborted();
+      if (scope !== imageScopeRef.current) throw new TurnSubmissionError('session_switched');
+      const history = (options?.history ?? (replacements.size ? conversationHistoryFromMessages(sessions.currentSession?.messages ?? []) : undefined));
       return runTurn({
         text,
+        submission: options?.submission,
+        replacements,
+        images: options?.images?.map(image => replacements.get(image.id) ?? image),
         entryPoint: options?.entryPoint ?? 'text',
+        selectedChoice: options?.selectedChoice,
         includeHistory: true,
         skipAddMessage: options?.skipAddMessage,
+        messageId: options?.messageId,
+        initialRevisionId: options?.initialRevisionId,
         initialCode: options?.initialCode,
-        suppliedHistory: options?.history,
+        suppliedHistory: history?.map(turn => ({ ...turn, images: turn.images?.map(image => replacements.get(image.id) ?? image) })),
+        onFirstTurnCompleted: shouldGenerateTitle && sessionId
+          ? ({ messageId, turnId, firstReply, attachmentSummary, uiLanguage }) => {
+              const attemptKey = `${sessionId}:${turnId}`;
+              if (activeTitleOwnerScopeRef.current !== titleOwnerScope
+                || !hasApiKeyConfigured() || requestedTitleSessionIdsRef.current.has(attemptKey)) return;
+              requestedTitleSessionIdsRef.current.add(attemptKey);
+              void requestFirstMessageTitle(
+                sessionId,
+                messageId,
+                turnId,
+                text,
+                fallbackTitle,
+                firstReply,
+                attachmentSummary,
+                uiLanguage,
+                titleOwnerScope,
+              );
+            }
+          : undefined,
+        humming: options?.humming,
       });
     },
-    [runTurn, demoStep, activeSet, exitPreview]
+    [
+      runTurn,
+      demoStep,
+      activeSet,
+      exitPreview,
+      exitArrangeView,
+      sessions,
+      requestFirstMessageTitle,
+      titleOwnerScope,
+    ]
   );
 
   /**
@@ -1179,50 +1444,213 @@ export default function App() {
    * the editor going to look. The draft's own key is the way back.
    */
   const handlePlaySegment = useCallback(
-    (segmentId: string, code: string) => {
+    (segmentId: string, code: string, startCycle?: number) => {
+      const context = analyticsContext(undefined, undefined, code);
       const draft = current?.code ?? '';
       // A take the draft still is — the latest one, untouched since — has
       // nothing to shield the draft from, so it plays as the draft does.
       if (segmentId === DRAFT_SEGMENT_ID || code === draft) {
         exitPreview();
         setSoundingSegment({ id: segmentId, code: draft });
-        void strudel.play(draft);
-        return;
+        return strudel.play(draft, 'history', context, undefined, startCycle).then(ok => {
+          emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
+        });
       }
       setPreview({ segmentId, code });
       setSoundingSegment({ id: segmentId, code });
-      void strudel.play(code); // play() puts it in the editor on its way through
+      return strudel.play(code, 'history', context, undefined, startCycle).then(ok => {
+        emitTelemetry('creation_action', { action: 'version_preview', outcome: ok ? 'success' : 'failed' }, context);
+      });
     },
     [current?.code, exitPreview, strudel],
   );
 
+  /**
+   * A time key in a reply: the playhead goes to the start of `bar` of the
+   * version the reply is about. Already sounding — just move. Otherwise the
+   * version is put on as its own key would put it on, starting at that bar.
+   */
+  const handleSeekBar = useCallback(
+    (segmentId: string, code: string, bar: number) => {
+      const startCycle = bar - 1;
+      const target = segmentId === DRAFT_SEGMENT_ID ? current?.code ?? '' : code;
+      if (strudel.isPlaying && strudel.activeCode === target) {
+        strudel.seekToCycle(startCycle);
+        return;
+      }
+      return handlePlaySegment(segmentId, code, startCycle);
+    },
+    [current?.code, handlePlaySegment, strudel],
+  );
+
+  /** A note key in a reply: the note alone, on the instrument the reply's version plays it with. */
+  // Engine not ready or the sound failed to load: a key press has nothing to
+  // report, and the key's loading dots end either way.
+  const handlePlayNote = useCallback((code: string, note: string, layer?: string) => {
+    const voice = voiceForNote(code, note, layer);
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: strudelNoteName(note) })
+      .catch(() => {});
+  }, [strudel]);
+
+  /** An instrument key in a reply: the tagged layer's sound, as that version plays it. */
+  const handlePlaySound = useCallback((code: string, layer: string) => {
+    const voice = soundForLayer(code, layer);
+    if (!voice) return;
+    return strudel.previewSound(voice.sound, { variant: voice.variant, note: voice.note })
+      .catch(() => {});
+  }, [strudel]);
+
+  const candidatePreview = useRef<AbortController | null>(null);
+  useEffect(() => () => candidatePreview.current?.abort(), [ownerKey, sessions.currentId, primaryNavItem]);
+  const { previewSound, setError: setPlaybackError } = strudel;
+  const handlePlayCandidateSound = useCallback(async ({ sound, variant, note }: CandidateSound) => {
+    candidatePreview.current?.abort();
+    const controller = new AbortController();
+    candidatePreview.current = controller;
+    try {
+      await previewSound(sound, { variant, note, exact: true, signal: controller.signal });
+    } catch (error) {
+      if (!isAbortError(error, controller.signal)) {
+        console.warn('[sound audition] Playback failed', sound, error);
+        setPlaybackError(t('auditionPlayFailed'));
+      }
+    } finally {
+      if (candidatePreview.current === controller) candidatePreview.current = null;
+    }
+  }, [previewSound, setPlaybackError]);
+
+  /** A chord key in a reply: the chord, on the instrument the reply's version plays chords with. */
+  const handlePlayChord = useCallback((code: string, name: string) => {
+    const notes = chordNotes(name);
+    if (!notes.length) return;
+    const voice = voiceForChord(code, notes);
+    return strudel.previewChord(voice.sound, { variant: voice.variant, notes: notes.map(noteNameOf) })
+      .catch(() => {});
+  }, [strudel]);
+
   // Set once the guide is wired up below; a genuine instruction is what ends
   // a practice left at its last step, and what the funnel counts after it.
   const noteRealInstructionRef = useRef<() => void>(() => {});
+  // The gate spans preparation, acceptance and completion (including the
+  // checkpoint). Only the pre-acceptance work belongs to the visible scope.
+  const withSubmission = useCallback(async (
+    submit: (submission: Submission) => Promise<unknown>, input?: Submission,
+  ) => {
+    const id = sessions.currentId;
+    const session = sessions.currentSession;
+    if (!id || !session || session.id !== id || !sessions.isReadyForOwner) return false;
+    const scope = imageScope;
+    if (scope !== imageScopeRef.current || accepting.current.has(id)) throw new TurnSubmissionError('send_in_progress');
+    const controller = new AbortController();
+    const login = imageOwner().signal;
+    const cancel = () => controller.abort();
+    login.addEventListener('abort', cancel, { once: true });
+    input?.signal?.addEventListener('abort', cancel, { once: true });
+    accepting.current.set(id, controller);
+    preflight.current.add(id);
+    setSending(prev => new Set(prev).add(scope));
+    let accepted = false;
+    try {
+      input?.signal?.throwIfAborted();
+      await withSessionTurnLock(ownerKey, session, async id => {
+        // Do not mistake our own pending edit for a conflicting tab.
+        await sessions.flushLocalWrites(id);
+        return readCachedDetail(id);
+      }, async () => {
+        controller.signal.throwIfAborted();
+        noteRealInstructionRef.current();
+        await submit({ ...input, uiLanguage: language, signal: controller.signal, onAccepted: () => {
+          accepted = true;
+          preflight.current.delete(id);
+          input?.onAccepted?.();
+        } });
+      });
+      return accepted;
+    } catch (error) {
+      if (accepted || controller.signal.aborted) return accepted;
+      throw error;
+    } finally {
+      login.removeEventListener('abort', cancel);
+      input?.signal?.removeEventListener('abort', cancel);
+      preflight.current.delete(id);
+      accepting.current.delete(id);
+      setSending(prev => {
+        const next = new Set(prev);
+        next.delete(scope);
+        return next;
+      });
+    }
+  }, [imageScope, language, ownerKey, readCachedDetail, sessions]);
+
   const handleChatInstruction = useCallback(
-    (text: string, entryPoint: Extract<AgentEntryPoint, 'text' | 'suggestion'>) => {
-      noteRealInstructionRef.current();
-      return handleInstruction(text, { entryPoint });
-    },
-    [handleInstruction],
+    (text: string, entryPoint: ChatEntryPoint, images?: ImageAttachment[], humming?: HummingAttachment, input?: Submission) =>
+      withSubmission(submission => handleInstruction(text, entryPoint === 'choice'
+        ? { entryPoint: 'suggestion', selectedChoice: true, submission }
+        : { entryPoint, images, humming, submission }), {
+          ...input,
+          onAccepted: () => {
+            if (entryPoint !== 'choice' && rollbackDraft?.scope === imageScope) {
+              // An identical rollback is still a fresh draft. The old receipt
+              // can only consume the object the composer started with.
+              setRollbackDraft(current => current === rollbackDraft ? undefined : current);
+            }
+            input?.onAccepted?.();
+          },
+        }),
+    [handleInstruction, imageScope, rollbackDraft, withSubmission],
   );
+  const hummingInput = useHummingInput({
+    ownerKey,
+    sessionId: sessions.currentId,
+    busy: sending.has(imageScope) || isLoading || isReplaying || isVideoMode || isDemoMode(),
+    pauseTransport: strudel.pause,
+    onSend: handleChatInstruction,
+  });
+  const {
+    stopRecording: stopHummingRecording,
+    cancelSubmission: cancelHummingSubmission,
+    restoreAttachment: restoreHummingAttachment,
+    discard: discardHummingDraft,
+  } = hummingInput;
+  useEffect(() => {
+    if (
+      primaryNavItem !== 'home'
+      || sidebarCollapsed
+      || isVideoMode
+      || isReplaying
+      || isDemoMode()
+    ) {
+      stopHummingRecording();
+      cancelHummingSubmission();
+    }
+  }, [
+    cancelHummingSubmission,
+    stopHummingRecording,
+    isReplaying,
+    isVideoMode,
+    primaryNavItem,
+    sidebarCollapsed,
+  ]);
 
   // Abort any in-progress run and rewind strudel/session code state to before messageId was sent.
-  // Shared by handleResend (edit + resend) and handleRollback (rewind only);
-  // they diverge only in what they do after the rewind (overwrite + resend vs. prefill input).
+  // Retry rewinds only when its new task is accepted. Explicit rollback
+  // instead owns a fresh draft immediately.
   const rewindBeforeMessage = useCallback(
-    async (messageId: string) => {
+    (previousCode: string) => {
       const currentSessionId = sessions.currentId;
-      if (currentSessionId) {
-        abortControllersRef.current.get(currentSessionId)?.abort();
+      if (currentSessionId) accepting.current.get(currentSessionId)?.abort();
+      const controller = currentSessionId ? abortControllersRef.current.get(currentSessionId) : undefined;
+      if (currentSessionId && controller) {
+        // Rollback discards the turn, so its cancellation cannot finalize a reply.
+        abortControllersRef.current.delete(currentSessionId);
+        controller.abort();
+        sessions.updateLiveRouterProgress?.(currentSessionId);
+        setLoadingSessions(previous => {
+          const next = new Set(previous);
+          next.delete(currentSessionId);
+          return next;
+        });
       }
-      const session = sessions.currentSession;
-      const allMessages = session?.messages ?? [];
-      const target = allMessages.find((m) => m.id === messageId);
-      // What the editor held when this message was sent — including a script
-      // pasted into an empty session, which no message carries.
-      const previousCode = codeBeforeMessage(allMessages, session?.revisions, messageId, session?.code ?? '');
-      if (!target || previousCode === null) return null;
 
       // Restore the rollback target as the session truth without auto-playing:
       // stop current audio (it belongs to the rolled-away version), put the
@@ -1232,93 +1660,124 @@ export default function App() {
       // it. Clearing the preview hands the editor back; the line below makes
       // the rollback target the draft it is now holding.
       setPreview(null);
+      if (isMobile && currentSessionId) mobileCodeRestoreRef.current = { id: currentSessionId, code: previousCode };
       strudel.setCode(previousCode);
-      if (sessions.currentId) sessions.setCurrentCode(previousCode, sessions.currentId);
-
-      return { target, previousCode };
     },
-    [sessions, strudel]
+    [isMobile, sessions, strudel]
   );
 
   const handleResend = useCallback(
-    async (messageId: string, newContent: string) => {
-      const allMsgs = sessions.currentSession?.messages ?? [];
-      const history = conversationHistoryBefore(allMsgs, messageId);
+    async (messageId: string, newContent: string, action: 'retry' | 'edit_resend' = 'edit_resend', sourceTurn?: string) => {
+      const scope = imageScopeRef.current;
+      try {
+        await withSubmission(async submission => {
+          if (scope !== imageScopeRef.current) return;
+          const context = analyticsContext();
+          const allMessages = sessions.currentSession?.messages ?? [];
+          const targetIndex = allMessages.findIndex(message => message.id === messageId);
+          const followingReply = targetIndex < 0 ? undefined : allMessages[targetIndex + 1];
+          context.turn_id = sourceTurn ?? (followingReply ? analyticsMessageTurn(sessions.currentId, followingReply.id) : undefined);
+          const history = conversationHistoryBefore(allMessages, messageId);
 
-      const rewound = await rewindBeforeMessage(messageId);
-      if (!rewound) return;
-
-      sessions.truncateAndEdit(messageId, newContent);
-      await handleInstruction(newContent, {
-        entryPoint: 'retry',
-        skipAddMessage: true,
-        initialCode: rewound.previousCode,
-        history,
-      });
+          const target = allMessages[targetIndex];
+          const previousCode = codeBeforeMessage(allMessages, sessions.currentSession?.revisions, messageId, sessions.currentSession?.code ?? '');
+          if (!target || previousCode === null) {
+            emitTelemetry('creation_action', { action, outcome: 'invalid_target' }, context);
+            return;
+          }
+          await handleInstruction(newContent, {
+            submission,
+            images: target.images,
+            entryPoint: 'retry',
+            skipAddMessage: true,
+            messageId,
+            initialRevisionId: allMessages.slice(0, targetIndex).findLast(message => message.revisionId)?.revisionId,
+            initialCode: previousCode,
+            history,
+            humming: target.humming,
+          });
+        }, { onAccepted: () => {
+          if (scope !== imageScopeRef.current) return;
+          const session = sessions.currentSession;
+          const previousCode = codeBeforeMessage(session?.messages ?? [], session?.revisions, messageId, session?.code ?? '');
+          if (previousCode === null) return;
+          strudelRef.current.stop();
+          setPreview(null);
+          strudelRef.current.setCode(previousCode);
+          emitTelemetry('creation_action', { action, outcome: 'success' }, analyticsContext());
+        } });
+      } catch (error) {
+        if (scope === imageScopeRef.current) strudelRef.current.setError(t(mapTurnSubmissionErrorKey(error, 'agentResponseFailed')));
+      }
     },
-    [sessions, handleInstruction, rewindBeforeMessage]
+    [sessions, handleInstruction, withSubmission]
   );
 
   const handleRollback = useCallback(
     async (messageId: string) => {
       const currentSessionId = sessions.currentId;
-      const rewound = await rewindBeforeMessage(messageId);
-      if (!rewound) return;
-
-      sessions.truncate(messageId);
-
-      // Hand the instruction back to the input in the same commit as the
-      // truncation. This used to sit behind the checkpoint below, which is a
-      // cloud round trip: a signed-in user pressed rollback and watched the
-      // messages go before their own text arrived to type over.
-      setRollbackPrefill(rewound.target.content);
-      setInputFocusTrigger((n) => n + 1);
-
-      // The checkpoint still goes out, just not in front of the user. Its
-      // snapshot is read inside a state updater queued after the truncation
-      // above, so it carries the rewound conversation either way, and the
-      // durable retry queue is what actually guarantees it lands.
-      if (currentSessionId) {
-        void sessions.checkpointSession(currentSessionId);
+      const context = analyticsContext();
+      const messages = sessions.currentSession?.messages ?? [];
+      const index = messages.findIndex(message => message.id === messageId);
+      const followingReply = index < 0 ? undefined : messages[index + 1];
+      context.turn_id = analyticsMessageTurn(currentSessionId, followingReply?.id ?? messageId);
+      const target = messages[index];
+      const session = sessions.currentSession;
+      const previousCode = codeBeforeMessage(messages, session?.revisions, messageId, session?.code ?? '');
+      if (!session || !target || previousCode === null) {
+        emitTelemetry('creation_action', { action: 'rollback', outcome: 'invalid_target' }, context);
+        return;
       }
+      if (preflight.current.has(session.id)) return;
+      if (!await sessions.rollback(session, messageId, previousCode, restoreHummingAttachment)) return;
+      ++mobileNavigationRef.current;
+      rewindBeforeMessage(previousCode);
+      emitTelemetry('creation_action', { action: 'rollback', outcome: 'success' }, context);
+      setRollbackDraft({
+        scope: imageScopeRef.current, text: target.selectedChoice ? '' : target.content,
+        images: target.images ?? [],
+      });
+      setInputFocusTrigger(n => n + 1);
     },
-    [sessions, rewindBeforeMessage]
+    [restoreHummingAttachment, sessions, rewindBeforeMessage]
   );
 
   const handleRetry = useCallback(
     async (assistantMessageId: string) => {
       const allMessages = sessions.currentSession?.messages ?? [];
       const idx = allMessages.findIndex((m) => m.id === assistantMessageId);
-      if (idx < 0) return;
-      const userMsg = [...allMessages.slice(0, idx)].reverse().find((m) => m.role === 'user');
-      if (!userMsg) return;
-      await handleResend(userMsg.id, userMsg.content);
+      const userMsg = idx < 0 ? undefined : [...allMessages.slice(0, idx)].reverse().find((m) => m.role === 'user');
+      if (!userMsg) {
+        emitTelemetry('creation_action', { action: 'retry', outcome: 'invalid_target' });
+        return;
+      }
+      await handleResend(userMsg.id, userMsg.content, 'retry', analyticsMessageTurn(sessions.currentId, assistantMessageId));
     },
     [sessions, handleResend]
   );
 
-  const handleMoodInstruction = useCallback(async () => {
+  const handleMoodInstruction = useCallback(async (onAccepted?: () => void) => {
     // Pre-flight engine check before the (potentially slow) mood fetch, so we don't
     // fire the mood request when audio is unavailable.
     const engineUnavailableMessage = getEngineUnavailableMessage(strudel.engineStatus);
     if (engineUnavailableMessage) {
       strudel.setError(engineUnavailableMessage);
-      return;
+      return false;
     }
 
-    let moodContext: string | null = null;
-    if (!isDemoMode()) {
-      moodContext = await fetchMoodContext();
+    const instruction = getDemoMoodInstruction();
+    try {
+      return await withSubmission(async submission => {
+        const moodContext = isDemoMode() ? null : await fetchMoodContext();
+        submission.signal?.throwIfAborted();
+        await runTurn({ text: instruction, entryPoint: 'mood',
+          moodContext: moodContext ?? undefined, includeHistory: false, submission });
+      }, { onAccepted });
+    } catch (error) {
+      strudel.setError(t(mapTurnSubmissionErrorKey(error, 'agentResponseFailed')));
+      return false;
     }
-
-    // Mood generation is a one-off creation: deliberately no conversation history.
-    await runTurn({
-      text: getDemoMoodInstruction(),
-      entryPoint: 'mood',
-      moodContext: moodContext ?? undefined,
-      includeHistory: false,
-    });
-  }, [strudel, runTurn]);
+  }, [strudel, runTurn, withSubmission]);
 
   const persistAndFlushOutgoingSession = useCallback(async (id: string, code: string) => {
     try {
@@ -1334,30 +1793,35 @@ export default function App() {
   }, [flushCloudSaves, setManualCode, isMobile]);
 
   const handlePlay = useCallback(async () => {
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
-    await strudel.play();
-  }, [flushCloudSaves, sessions.currentId, setManualCode, strudel]);
+    const ok = await strudel.play(undefined, 'manual', context);
+    if (strudel.isDirty) emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const handlePlayCodeOnly = useCallback(async (code: string) => {
+    const context = analyticsContext(sessions.currentId, ownerKey, code);
     if (sessions.currentId) {
       await setManualCode(code, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
-    await strudel.play(code);
-  }, [flushCloudSaves, sessions.currentId, setManualCode, strudel]);
+    await strudel.play(code, 'manual', context);
+  }, [flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   // Live update: the edit is persisted the same way a play is, then handed to
   // the running transport instead of restarting it.
   const handleUpdate = useCallback(async () => {
+    const context = analyticsContext(sessions.currentId, ownerKey, draftCode);
     if (sessions.currentId) {
-      await setManualCode(strudel.code, sessions.currentId);
+      await setManualCode(draftCode, sessions.currentId);
       await flushCloudSaves(sessions.currentId);
     }
-    await strudel.update();
-  }, [flushCloudSaves, sessions.currentId, setManualCode, strudel]);
+    const ok = await strudel.update();
+    emitTelemetry('creation_action', { action: 'manual_run', outcome: ok ? 'success' : 'failed' }, context);
+  }, [draftCode, flushCloudSaves, ownerKey, sessions.currentId, setManualCode, strudel]);
 
   const importSession = sessions.importSession;
   const playFeatured = featuredPreview.play;
@@ -1388,16 +1852,16 @@ export default function App() {
       // copy of this piece, which the studio's own transport plays.
       stopFeaturedPreview();
       await importSession(featuredSessionDraft(piece));
-      setPrimaryNavItem('home');
+      handlePrimaryNavSelect('home');
     } finally {
       setOpeningFeatured(false);
     }
-  }, [importSession, stopFeaturedPreview]);
+  }, [handlePrimaryNavSelect, importSession, stopFeaturedPreview]);
 
   const handleNewSession = useCallback(async () => {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId) {
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     if (isMobile && mobileNavigationRef.current !== navigation) return;
@@ -1407,7 +1871,7 @@ export default function App() {
     setCommitSuggestions(null);
     sessions.newSession();
     if (isDemoMode()) setDemoStep(0);
-  }, [strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
+  }, [draftCode, strudel, sessions, persistAndFlushOutgoingSession, isMobile]);
 
   /* The notice delays release/delete writes long enough for Undo to remain a
      real cancellation while the session stays in its current collection. */
@@ -1502,7 +1966,9 @@ export default function App() {
     if (!isMobile) return openCloudSession(summary);
     if (sessions.sessions.some((session) => session.id === summary.id)) return undefined;
     const detail = await readCloudSession(summary);
-    return sessions.acceptCloudDetail(detail, { activate: false });
+    const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+    if (!accepted || !sessions.holdsSnapshot(accepted)) throw new DOMException('Stale detail', 'AbortError');
+    return accepted;
   }, [isMobile, openCloudSession, readCloudSession, sessions]);
   const { deleteSession: deleteSessionAction, renameSession: handleRenameSession } = useSessionActions({
     ownerId: auth.user?.id,
@@ -1511,16 +1977,6 @@ export default function App() {
     onError: reportSessionActionError,
     prepareForRename,
   });
-
-  /* A skipped first-run practice is disposable. Create the ordinary blank
-     conversation before removing it, so deleting the current row can never
-     fall back to one of the reader's older conversations. */
-  const discardOnboardingPractice = useCallback((id: string) => {
-    if (sessions.currentId !== id) return;
-    setCommitSuggestions(null);
-    sessions.newSession();
-    deleteSessionAction(id);
-  }, [deleteSessionAction, sessions]);
 
   const commitPendingDelete = useCallback(async (notice: FavoriteNotice | null): Promise<boolean> => {
     if (notice?.kind !== 'released' && notice?.kind !== 'deleted') return false;
@@ -1705,7 +2161,7 @@ export default function App() {
     const navigation = ++mobileNavigationRef.current;
     if (sessions.currentId !== id) {
       if (sessions.currentId) {
-        const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+        const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
         if (!isMobile) await save;
       }
     }
@@ -1732,14 +2188,9 @@ export default function App() {
       const cloudIsAhead = summary !== undefined && summary.updatedAt > workingCopy.updatedAt;
       if (cloudIsAhead && !loadingSessions.has(id)) {
         // Revalidation may update this copy, but cannot activate an old row.
-        const revalidate = isMobile ? readCloudSession(summary).then(async (detail) => {
-          if (mobileNavigationRef.current !== navigation) return;
-          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
-          if (!accepted || mobileNavigationRef.current !== navigation) return;
-          mobileCodeRestoreRef.current = { id, code: accepted.code };
-          strudel.setCode(accepted.code);
-        }) : openCloudSession(summary);
-        void revalidate.catch((error) => {
+        revalidatedVersionRef.current = `${summary.id}:${summary.updatedAt}`;
+        void refreshWorkingCopy(summary, workingCopy, navigation).catch((error) => {
+          if (error instanceof Error && error.name === 'AbortError') return;
           console.warn('[sessions] background session revalidation failed.', error);
           if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         });
@@ -1754,13 +2205,14 @@ export default function App() {
         if (isMobile) {
           const detail = await readCloudSession(summary);
           if (mobileNavigationRef.current !== navigation) return;
-          await sessions.acceptCloudDetail(detail, { activate: false });
-          if (mobileNavigationRef.current !== navigation) return;
+          const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
+          if (!accepted || !sessions.holdsSnapshot(accepted) || mobileNavigationRef.current !== navigation) return;
           sessions.switchTo(id);
         } else {
           await openCloudSession(summary);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') return;
         console.warn('[sessions] failed to open cloud session.', error);
         if (cloudErrorStatus(error) === 401) setAccountOpen(true);
         // Gone from the cloud is gone: the library has already dropped the
@@ -1776,235 +2228,282 @@ export default function App() {
     cloudHistoryItems,
     displayedHistoryItems,
     loadingSessions,
+    refreshWorkingCopy,
     openCloudSession,
     readCloudSession,
     isMobile,
     persistAndFlushOutgoingSession,
     sessions,
     strudel,
+    draftCode,
   ]);
 
-  /* The first-run guide: a tour over the studio's own controls, walking a
-     practice copy of the theme song. See src/onboarding/. */
+  /* The first-run guide: four preset turns of a first creation, on either
+     layout (useFirstCreation; the phone ends in the code window). See
+     src/onboarding/. */
   const leaveSessionForPractice = useCallback(async () => {
     if (sessions.currentId) {
       // Same as a switch: a phone does not wait on the network to move on.
-      const save = persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      const save = persistAndFlushOutgoingSession(sessions.currentId, draftCode);
       if (!isMobile) await save;
     }
     setCommitSuggestions(null);
-  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [isMobile, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
   const focusChatInput = useCallback(() => setInputFocusTrigger((n) => n + 1), []);
-  const onboarding = useOnboarding({
+  const guideEnabled = isTopWindow && !isVideoMode && !isDemoMode();
+  const guideCanAutoInvite = !arrivedForTask
+    && !auth.loading
+    && !auth.recoveringPassword
+    && !sessions.isLoading
+    && importStatus !== 'loading'
+    && !isReplaying;
+  // Anything else that needs the screen — a sign-in, the guest import, a
+  // settings dialog — takes it; the tour steps back and returns after.
+  const guideStudioActive = primaryNavItem === 'home'
+    && !auth.oauthErrorKey
+    && !accountOpen
+    && !guestImportSessions
+    && !importingGuestHistory;
+
+  /* A preset turn of the guide plays out through the same session writers,
+     live Router state and thinking indicator as a real agent turn; its stop
+     key aborts the controller registered here. */
+  const creationWriter = useMemo((): CreationTurnWriter => ({
+    addUserMessage: (text, sessionId) => sessions.addUserMessage(text, { sessionId }),
+    addRouterProgress: (entry, sessionId) =>
+      sessions.addProgress('router_progress', entry.title, { sessionId, routerProgress: entry }),
+    updateLive: (sessionId, update) => sessions.updateLiveRouterProgress(sessionId, update),
+    addAssistantMessage: (text, code, sessionId, revision) =>
+      sessions.addAssistantMessage(text, code, sessionId, revision, 'normal'),
+    setCurrentCode: (code, sessionId) => sessions.setCurrentCode(code, sessionId),
+    checkpoint: (sessionId) => sessions.checkpointSession(sessionId),
+    beginGenerating: (sessionId) => {
+      sessions.updateLiveRouterProgress(sessionId);
+      setLoadingSessions((prev) => new Set(prev).add(sessionId));
+      const controller = new AbortController();
+      abortControllersRef.current.set(sessionId, controller);
+      return controller;
+    },
+    endGenerating: (sessionId, controller) => {
+      if (abortControllersRef.current.get(sessionId) !== controller) return;
+      sessions.updateLiveRouterProgress(sessionId);
+      abortControllersRef.current.delete(sessionId);
+      setLoadingSessions((prev) => {
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
+    },
+  }), [sessions]);
+  const creationStudio = useMemo(() => ({
+    play: (code: string) => strudel.play(code, 'onboarding'),
+    stop: () => strudel.stop(),
+  }), [strudel]);
+  const firstCreation = useFirstCreation({
     ownerKey,
-    enabled: isTopWindow && !isVideoMode && !isDemoMode(),
-    canAutoInvite: !arrivedForTask
-      && !auth.loading
-      && !auth.recoveringPassword
-      && !sessions.isLoading
-      && importStatus !== 'loading'
-      && !isReplaying,
-    // Anything else that needs the screen — a sign-in, the guest import, a
-    // settings dialog — takes it; the tour steps back and returns after.
-    studioActive: primaryNavItem === 'home'
-      && !welcomeOpen
-      && !accountOpen
-      && !apiKeyModalOpen
-      && !guestImportSessions
-      && !importingGuestHistory,
-    eligible: onboardingEligible,
+    layout: isMobile ? 'mobile' : 'desktop',
+    enabled: guideEnabled,
+    canAutoInvite: guideCanAutoInvite,
+    studioActive: guideStudioActive,
+    guestEligible: guestOnboardingEligible,
     sessions: sessions.sessions,
     currentId: sessions.currentId,
     isPersistent: sessions.isPersistent,
     importSession: sessions.importSession,
     switchToSession: handleSwitchSession,
     leaveCurrentSession: leaveSessionForPractice,
-    showCodeInEditor: applyImportedCode,
-    discardPractice: discardOnboardingPractice,
     startNewSession: handleNewSession,
     focusInput: focusChatInput,
-    interruptOnHidden: isMobile,
-    studio: {
-      isPlaying: strudel.isPlaying,
-      engineReady: strudel.engineReady,
-      activeCode: strudel.activeCode,
-      getPlaybackCycle: strudel.getPlaybackCycle,
-      play: handlePlay,
-      pause: strudel.pause,
-      stop: strudel.stop,
-    },
-    comparePlayer: onboardingPlayer,
+    writer: creationWriter,
+    studio: creationStudio,
   });
-  const noteRealInstruction = onboarding.noteRealInstruction;
+
+  const noteRealCreationInstruction = firstCreation.noteRealInstruction;
   useEffect(() => {
-    noteRealInstructionRef.current = noteRealInstruction;
-  }, [noteRealInstruction]);
-  const openOnboarding = onboarding.openFromMenu;
+    noteRealInstructionRef.current = noteRealCreationInstruction;
+  }, [noteRealCreationInstruction]);
+  const openOnboarding = firstCreation.openFromMenu;
   const handleOpenOnboarding = useCallback(() => {
     setNavDrawerOpen(false);
     handlePrimaryNavSelect('home');
     openOnboarding();
   }, [handlePrimaryNavSelect, openOnboarding, setNavDrawerOpen]);
 
-  const onboardingStep = onboarding.view === 'step' ? onboarding.step : null;
-
   /* ── The guide on a phone ──
-     The four-stage reading of the same steps (see MobileOnboardingTour). The
-     first stage is walked through the code window, which the reader opens with
-     its own key and shuts with its own close; shutting it once the original
-     has been heard is that stage's "next". Nothing opens the window for them. */
-  const mobileOnboardingStep = isMobile ? onboardingStep : null;
-  const mobileOnboardingPhase = mobileOnboardingStep === null
-    ? null
-    : mobilePhaseOf(onboarding.progress, { codeWindowOpen: codeSheetOpen });
-  /* The guided reply's code widget, opened out at one step and shut again by
-     moving to the next: remembered with the step it was opened on. */
-  const [mobileChangeOpenAt, setMobileChangeOpenAt] = useState<OnboardingStep | null>(null);
-  const mobileChangeOpen = mobileOnboardingStep !== null && mobileChangeOpenAt === mobileOnboardingStep;
-  const setMobileChangeOpen = useCallback((open: boolean) => {
-    setMobileChangeOpenAt(open ? mobileOnboardingStep : null);
-  }, [mobileOnboardingStep]);
-
-  const onboardingProgress = onboarding.progress;
-  const onboardingNext = onboarding.next;
-  const onboardingPrev = onboarding.prev;
+     Each turn plays from its reply's widget on its own (a committed take is
+     the one the widget lights for). After the fourth, the reader opens the
+     code window with its own key; "Got it" on the code shuts it again, and
+     the close comes up over the conversation. */
+  // The conversation's scrollbars stay out of sight while the guide is on a step (see index.css).
+  const guideOnStep = firstCreation.view === 'step';
   useEffect(() => {
-    onCodeSheetClosedRef.current = () => {
-      if (mobileOnboardingStep !== null && advancesOnWindowClose(onboardingProgress)) onboardingNext();
-    };
-  }, [mobileOnboardingStep, onboardingProgress, onboardingNext]);
+    if (!guideOnStep) return;
+    document.documentElement.setAttribute('data-guide-active', '');
+    return () => document.documentElement.removeAttribute('data-guide-active');
+  }, [guideOnStep]);
 
-  // Past the first stage the conversation is where the guide points, so a
-  // window left open from it is put away once, on arriving at the step. One
-  // the reader opens later is theirs; the guide waits for it to shut.
-  useEffect(() => {
-    if (mobileOnboardingStep === null || mobileOnboardingStep === 'listen-original') return;
-    setCodeSheetOpen(false);
-  }, [mobileOnboardingStep, setCodeSheetOpen]);
-
-  // A stored record at the close without the new version heard goes back for it.
-  useEffect(() => {
-    if (mobileOnboardingStep !== null && needsMobileRecovery(onboardingProgress)) onboardingPrev();
-  }, [mobileOnboardingStep, onboardingProgress, onboardingPrev]);
-
-  // Crossing the phone breakpoint mid-guide (a rotation, a resized pane)
-  // silences a listen under way and keeps the step: the other layout picks up
-  // the same step with its own controls, and the reader plays again there.
-  const interruptOnboardingListening = onboarding.interruptListening;
-  const onboardingOnStep = onboardingStep !== null;
-  const lastOnboardingLayoutRef = useRef(isMobile);
-  useEffect(() => {
-    if (lastOnboardingLayoutRef.current === isMobile) return;
-    lastOnboardingLayoutRef.current = isMobile;
-    if (onboardingOnStep) interruptOnboardingListening();
-  }, [isMobile, onboardingOnStep, interruptOnboardingListening]);
-
-  const mobileReplyId = mobileOnboardingStep !== null ? onboarding.replyMessageId : null;
-  const mobileListenReady = onboarding.listen.status === 'ready';
-  const guidedReply = useMemo((): GuidedReply | undefined => {
-    if (!mobileReplyId || mobileOnboardingStep === null) return undefined;
-    if (mobileOnboardingStep === 'listen-original' || mobileOnboardingStep === 'send-instruction') return undefined;
-    return {
-      id: mobileReplyId,
-      expanded: mobileChangeOpen,
-      onExpandedChange: setMobileChangeOpen,
-      // A thumb's reach round the play key while the guide has the reader
-      // press it; at the close, opened out to be read, nothing of the kind.
-      enlarged: mobileOnboardingStep === 'read-reply' || mobileOnboardingStep === 'listen-adapted',
-      playDisabled: mobileOnboardingStep === 'listen-adapted' && !mobileListenReady,
-      // Only on the step that times the listen: there every play is stopped by
-      // the guide at 5 seconds. Reading the reply, nothing would stop it.
-      stopDisabled: mobileOnboardingStep === 'listen-adapted',
-    };
-  }, [mobileReplyId, mobileOnboardingStep, mobileChangeOpen, setMobileChangeOpen, mobileListenReady]);
-
-  /* The practice reply's own play key, on a phone. That reply is the latest
-     take and the draft both, so it is played as the draft is — no preview of
-     an older version, just the piece from the top — which is what the guide's
-     listen watches for. Any other widget plays the way it always does. */
-  const handleMobilePlaySegment = useCallback((segmentId: string, code: string) => {
-    if (mobileReplyId !== null && segmentId === mobileReplyId && code === (current?.code ?? '')) {
-      exitPreview();
-      setSoundingSegment({ id: segmentId, code });
-      void strudel.play(code);
+  const spacePlayPending = useRef(false);
+  const handlePlaybackShortcut = useEffectEvent((event: KeyboardEvent) => {
+    // Option + period mirrors Strudel's Alt + period binding.
+    if (event.altKey && event.code === 'Period' && event.key !== '.') {
+      event.preventDefault();
+      if (strudel.isPlaying) strudel.pause();
+      else if (strudel.engineReady) void strudel.play();
       return;
     }
-    handlePlaySegment(segmentId, code);
-  }, [mobileReplyId, current?.code, exitPreview, strudel, handlePlaySegment]);
 
-  /* Where the added layer sits in the editor, by its marker — never a line number. */
-  const addedLayerRange = useMemo(() => {
-    if (isMobile || onboardingStep !== 'view-change') return null;
-    const layer = parseScore(strudel.code).layers.find((candidate) => candidate.name === INTRO_PIANO_CHANGE.addedLayer);
-    if (!layer) return null;
-    const slot = strudel.code.slice(layer.rawStart, layer.rawEnd);
-    return {
-      from: layer.rawStart + (slot.length - slot.trimStart().length),
-      to: layer.rawStart + slot.trimEnd().length,
-    };
-  }, [isMobile, onboardingStep, strudel.code]);
+    if (event.key !== ' ' || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!guideStudioActive || guideOnStep || navDrawerOpen || isVideoMode || auth.recoveringPassword) return;
 
-  const listenReady = onboarding.listen.status === 'ready';
-  const onboardingSending = onboarding.sending;
-  const onboardingReplyId = onboarding.replyMessageId;
-  const getCodeRangeRect = strudel.getCodeRangeRect;
-  const scrollCodeRangeIntoView = strudel.scrollCodeRangeIntoView;
-  const onboardingTarget = useMemo((): TourTarget | null => {
-    switch (onboardingStep) {
-      case 'listen-original':
-      case 'listen-adapted':
-        return {
-          key: `${onboardingStep}:play`,
-          resolve: () => visibleRectOf('[data-onboarding-target="play"]'),
-          interactive: listenReady,
-          placement: onboardingStep === 'listen-original' ? 'below-start' : 'above-start',
-        };
-      case 'send-instruction':
-        return {
-          key: 'composer',
-          resolve: () => visibleRectOf('[data-onboarding-target="composer"]'),
-          interactive: !onboardingSending,
-          // The field's own edge, not a margin round it.
-          padding: 0,
-          placement: 'above-start',
-          matchWidth: true,
-        };
-      case 'read-reply': {
-        if (!onboardingReplyId) return null;
-        const selector = `[data-message-id="${onboardingReplyId}"]`;
-        return {
-          key: `reply:${onboardingReplyId}`,
-          resolve: () => visibleRectOf(selector),
-          // Keep the card continuous with the send step. Returning to the
-          // fixed desktop width here can make it choose the opposite side of
-          // the reply as well as visibly growing between the two steps.
-          resolveCardWidth: () => visibleRectOf('[data-onboarding-target="composer"]')?.width ?? null,
-          interactive: false,
-          reveal: () => document.querySelector(selector)?.scrollIntoView({ block: 'nearest' }),
-        };
-      }
-      case 'view-change': {
-        const range = addedLayerRange;
-        return {
-          key: `layer:${range?.from ?? 'none'}`,
-          resolve: () => (range ? getCodeRangeRect(range.from, range.to) : null)
-            ?? visibleRectOf('[data-onboarding-target="code"]'),
-          interactive: false,
-          reveal: () => { if (range) scrollCodeRangeIntoView(range.from, range.to); },
-        };
-      }
-      default:
-        return null;
+    const target = event.target;
+    if (target instanceof Element && target.closest(
+      'input, textarea, select, button, summary, a[href], [contenteditable]:not([contenteditable="false"]), ' +
+      '[role="textbox"], [role="button"], [role="checkbox"], [role="slider"], [role="switch"], ' +
+      '[role="menuitem"], [role="tab"], [role="option"]',
+    )) return;
+
+    if (!strudel.isPlaying && (!strudel.engineReady || strudel.isStarting || !strudel.code.trim())) return;
+    event.preventDefault();
+    if (event.repeat) return;
+
+    if (strudel.isPlaying) {
+      strudel.pause();
+    } else if (!spacePlayPending.current) {
+      spacePlayPending.current = true;
+      void handlePlay().finally(() => { spacePlayPending.current = false; });
     }
-  }, [onboardingStep, listenReady, onboardingSending, onboardingReplyId, addedLayerRange, getCodeRangeRect, scrollCodeRangeIntoView]);
+  });
 
-  const onboardingPresetLock = onboardingStep === 'send-instruction'
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => handlePlaybackShortcut(event);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const creationPhoneStep = isMobile && firstCreation.view === 'step' ? firstCreation.step : null;
+  const creationCodeOpened = firstCreation.codeOpened;
+  useEffect(() => {
+    if (creationPhoneStep === 'open-code' && codeSheetOpen) creationCodeOpened();
+  }, [creationPhoneStep, codeSheetOpen, creationCodeOpened]);
+  const lastPhoneStepRef = useRef(creationPhoneStep);
+  useEffect(() => {
+    const was = lastPhoneStepRef.current;
+    lastPhoneStepRef.current = creationPhoneStep;
+    if (was === 'read-code' && creationPhoneStep === 'done') setCodeSheetOpen(false);
+  }, [creationPhoneStep, setCodeSheetOpen]);
+  /** Slow enough to watch the whole piece go by. */
+  const PHONE_CODE_SCROLL_MS = 3200;
+  const revealPhoneCode = useCallback(() => {
+    strudel.scrollCodeToBottomEased(PHONE_CODE_SCROLL_MS, 'inOut');
+  }, [strudel]);
+
+  /* ── The guide on a desktop ──
+     Where the layers the explained turn added sit in the editor, by their
+     markers — never a line number: from the first one's start to the last
+     one's end. */
+  const creationStep = !isMobile && firstCreation.view === 'step' ? firstCreation.step : null;
+  const creationExplainTurn = creationStep !== null ? firstCreation.explainTurn : null;
+  const creationAddedLayers = firstCreation.addedLayers;
+  const creationAddedRange = useMemo(() => {
+    if (creationExplainTurn === null || creationExplainTurn < 2) return null;
+    const layers = parseScore(strudel.code).layers.filter((layer) => creationAddedLayers.includes(layer.name));
+    if (!layers.length) return null;
+    const first = layers[0];
+    const last = layers[layers.length - 1];
+    const firstSlot = strudel.code.slice(first.rawStart, first.rawEnd);
+    const lastSlot = strudel.code.slice(last.rawStart, last.rawEnd);
+    return {
+      from: first.rawStart + (firstSlot.length - firstSlot.trimStart().length),
+      to: last.rawStart + lastSlot.trimEnd().length,
+    };
+  }, [creationExplainTurn, creationAddedLayers, strudel.code]);
+
+  const creationSending = firstCreation.sending;
+  const creationComposeTurn = creationStep !== null ? firstCreation.composeTurn : null;
+  const getCodeRangeRect = strudel.getCodeRangeRect;
+  const scrollCodeToBottomEased = strudel.scrollCodeToBottomEased;
+  const scrollCodePositionIntoViewEased = strudel.scrollCodePositionIntoViewEased;
+  const CREATION_SCROLL_MS = 1400;
+  /** Room round the framed lines, and the frame's least distance from the code window's top and bottom. */
+  const CREATION_FRAME_PAD = 6;
+  const CREATION_FRAME_INSET = 8;
+  const creationTarget = useMemo((): TourTarget | null => {
+    if (creationComposeTurn !== null) {
+      return {
+        key: `compose-${creationComposeTurn}`,
+        resolve: () => visibleRectOf('[data-onboarding-target="composer"]'),
+        interactive: !creationSending,
+        // The field's own edge, not a margin round it.
+        padding: 0,
+        placement: 'above-start',
+        matchWidth: true,
+      };
+    }
+    if (creationExplainTurn === 1) {
+      return {
+        key: 'explain-1',
+        resolve: () => visibleRectOf('[data-onboarding-target="code"]'),
+        interactive: false,
+      };
+    }
+    if (creationExplainTurn !== null) {
+      const range = creationAddedRange;
+      return {
+        key: `explain-${creationExplainTurn}:${range?.from ?? 'none'}`,
+        resolve: () => {
+          const code = visibleRectOf('[data-onboarding-target="code"]');
+          const lines = range ? getCodeRangeRect(range.from, range.to) : null;
+          if (!code || !lines) return code;
+          // The frame keeps its top and bottom edges inside the code window,
+          // a little in from them, however tall the added layers are.
+          const top = Math.max(lines.top - CREATION_FRAME_PAD, code.top + CREATION_FRAME_INSET);
+          const bottom = Math.min(lines.top + lines.height + CREATION_FRAME_PAD, code.top + code.height - CREATION_FRAME_INSET);
+          const left = lines.left - CREATION_FRAME_PAD;
+          return { left, top, width: lines.width + CREATION_FRAME_PAD * 2, height: Math.max(0, bottom - top) };
+        },
+        padding: 0,
+        interactive: false,
+        // Once the spotlight is up it stays put; only the code scrolls under it.
+        freezeHole: true,
+        // The added layers are at the end of the piece: a scroll slow enough
+        // to follow, and the spotlight only once it has come to rest.
+        reveal: () => scrollCodeToBottomEased(CREATION_SCROLL_MS, 'inOut'),
+        settleMs: CREATION_SCROLL_MS,
+        // When the added layers are taller than the editor (turn 3), the
+        // bottom leaves the first one's marker and comment above the fold:
+        // once the spotlight is up, ease back to where they begin.
+        afterShown: () => { if (range) scrollCodePositionIntoViewEased(range.from, CREATION_SCROLL_MS); },
+      };
+    }
+    return null;
+  }, [creationComposeTurn, creationExplainTurn, creationSending, creationAddedRange, getCodeRangeRect, scrollCodeToBottomEased, scrollCodePositionIntoViewEased]);
+
+  // Every compose step, on either layout, holds the field to its preset,
+  // which types itself in once that step's card has appeared.
+  // While the guide runs, the field shows no placeholder or suggestions of its own.
+  const creationGuiding = firstCreation.view !== 'hidden';
+  const [creationCardShown, setCreationCardShown] = useState<FirstCreation['step'] | null>(null);
+  const creationPresetTurn = firstCreation.view === 'step' ? firstCreation.composeTurn : null;
+  const onboardingPresetLock = creationPresetTurn !== null && firstCreation.presetText !== null
     ? {
-        text: onboarding.presetText,
-        busy: onboarding.sending,
-        onSend: () => { void onboarding.sendPreset(); },
+        text: firstCreation.presetText,
+        busy: firstCreation.sending,
+        onSend: () => { void firstCreation.sendTurn(); },
+        startTyping: creationCardShown === firstCreation.step,
       }
     : undefined;
+  const lastConversationMessage = current?.messages.findLast((message) => message.role !== 'progress');
+  const pendingStepwiseChoice = !isLoading
+    && !isReplaying
+    && !isVideoMode
+    && !creationGuiding
+    && !onboardingPresetLock
+    && lastConversationMessage?.role === 'assistant'
+    && !lastConversationMessage.isGreeting
+    ? parseStepwiseChoice(lastConversationMessage.content)
+    : null;
+  const composerInputMode = pendingStepwiseChoice ? 'choice' : 'normal';
 
   /* The phone's lists are reached through a stack this can unwind under the
      reader — a row deleted from the drawer must not leave a detail view open
@@ -2012,8 +2511,22 @@ export default function App() {
      action runs. See mobileNavigationRef. */
   const handleDeleteSession = useCallback((id: string) => {
     if (isMobile) ++mobileNavigationRef.current;
+    accepting.current.get(id)?.abort();
+    const controller = abortControllersRef.current.get(id);
+    if (controller) {
+      abortControllersRef.current.delete(id);
+      controller.abort();
+      setLoadingSessions(previous => {
+        if (!previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    }
+    sessions.updateLiveRouterProgress?.(id);
+    if (sessions.currentId === id) discardHummingDraft();
     deleteSessionAction(id);
-  }, [deleteSessionAction, isMobile]);
+  }, [deleteSessionAction, discardHummingDraft, isMobile, sessions]);
 
 
   const handleOpenFavoriteInStudio = useCallback((code: string) => {
@@ -2051,13 +2564,13 @@ export default function App() {
        before the first local read is what put a spinner on a page whose
        contents this device already has. */
     if (sessions.currentId && sessions.currentId !== summary.id) {
-      void persistAndFlushOutgoingSession(sessions.currentId, strudel.code);
+      void persistAndFlushOutgoingSession(sessions.currentId, draftCode);
     }
     setSelectedFavoriteId(summary.id);
     void openCloudFavorite(summary).catch((error) => {
       if (cloudErrorStatus(error) === 401) setAccountOpen(true);
     });
-  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, strudel.code]);
+  }, [auth.user, openCloudFavorite, persistAndFlushOutgoingSession, sessions.currentId, draftCode]);
 
   const retrySelectedFavorite = useCallback(() => {
     void retryCloudDetail().catch((error) => {
@@ -2143,9 +2656,14 @@ export default function App() {
      asks it of every part of itself. */
   const onFavoritesPage = primaryNavItem === 'favorites';
   const onFeaturedPage = primaryNavItem === 'featured';
-  /* The studio stands behind both gallery pages rather than in place of
-     either: it holds the editor the audio engine is bound to. */
-  const onStudioPage = !onFavoritesPage && !onFeaturedPage;
+  /* Desktop only: a window narrowed to the phone layout while it is up is
+     back in the studio (see the effect that resets it). */
+  const onAuditionPage = !isMobile && primaryNavItem === 'audition';
+  /* The studio stands behind the gallery pages and the sound library rather
+     than in place of any of them: it holds the editor the audio engine is
+     bound to. */
+  const onStudioPage = !onFavoritesPage && !onFeaturedPage && !onAuditionPage;
+  useVisualViewportSync(mobileStudioRef, isMobile && onStudioPage);
   /* Which conversation the history list draws as open — a question about the
      page in front of the reader, not about which session is loaded.
      `sessions.currentId` is the second of those and stays set while a gallery is
@@ -2164,7 +2682,7 @@ export default function App() {
      scrim — which as a `fixed inset-0` backdrop can only ever reach the
      document — is mixed in by hand so the phone's own notch and toolbar strips
      go dark with the rest of the page instead of staying lit. */
-  const browserChromeOverlay = guestImportSessions || (welcomeOpen && !auth.oauthErrorKey && !auth.user) || accountOpen || auth.oauthErrorKey
+  const browserChromeOverlay = guestImportSessions || accountOpen || auth.oauthErrorKey
     ? 'auth'
     : codeSheetOpen || favoritesCodeOpen
       ? 'code'
@@ -2212,6 +2730,7 @@ export default function App() {
   const favoritesPage = favoritesVisited ? (
     <FeatureLoadBoundary fallback={<LazyOverlayFallback />}>
       <LazyFavoritesPage
+        ownerKey={ownerKey}
         // Hidden rather than unmounted when you leave, so the page has
         // to be told when it is the one being looked at.
         active={primaryNavItem === 'favorites'}
@@ -2256,7 +2775,7 @@ export default function App() {
         onSelect={auth.user && cloudLibraryEnabled ? handleSelectFavorite : undefined}
         isPlaying={strudel.isPlaying}
         playingCode={strudel.code}
-        onPlayCode={auth.user ? (code) => { void strudel.play(code); } : undefined}
+        onPlayCode={auth.user ? (code) => { void strudel.play(code, 'favorite'); } : undefined}
         onStopCode={auth.user ? strudel.stop : undefined}
         /* The phone asks before it acts and so has nothing left to report;
            the desktop reports and holds the undo open. Two handlers, one
@@ -2268,6 +2787,20 @@ export default function App() {
            in it that reaches the rest of the app opens the shell's drawer. */
         onOpenNav={() => setNavDrawerOpen(true)}
         onCodeWindowChange={setFavoritesCodeOpen}
+      />
+    </FeatureLoadBoundary>
+  ) : null;
+
+  /* The sound library — desktop only. It plays through the studio's engine,
+     which has to be up for it to sound. Gated on its first visit like the
+     pages above. */
+  const auditionPage = auditionVisited ? (
+    <FeatureLoadBoundary fallback={<LazyOverlayFallback />}>
+      <LazyAuditionPage
+        active={onAuditionPage}
+        engineReady={strudel.engineReady}
+        previewSound={strudel.previewSound}
+        describeSounds={strudel.describeSounds}
       />
     </FeatureLoadBoundary>
   ) : null;
@@ -2288,6 +2821,19 @@ export default function App() {
    */
   const hasPlayableCode = strudel.code.trim().length > 0;
 
+  const localTools = primaryNavItem === 'home' && currentAgentTraceActions && LazyLocalToolsBubble ? (
+    <FeatureLoadBoundary fallback={null}>
+      <LazyLocalToolsBubble
+        key={currentAgentTraceActions.key}
+        mobile={isMobile}
+        hidden={localToolsHidden}
+        onHiddenChange={setLocalToolsHidden}
+        read={currentAgentTraceActions.read}
+        download={currentAgentTraceActions.download}
+      />
+    </FeatureLoadBoundary>
+  ) : null;
+
   const responsiveLayout = isMobile ? (
       /* The page stands on the conversation surface rather than on the page
          ground the desktop shell uses. On desktop that ground is what the
@@ -2299,24 +2845,15 @@ export default function App() {
          a lighter slab laid on a darker page instead of as part of the
          reading. */
       <div className="flex flex-col bg-conversation-surface overflow-hidden" style={{ height: '100%', width: '100%' }}>
-        {apiKeyModalOpen && (
-          <FeatureLoadBoundary fallback={null}>
-            <LazyApiKeyModal
-              onClose={closeApiKeyModal}
-              onSaved={resetClient}
-              required={!hasApiKeyConfigured()}
-            />
-          </FeatureLoadBoundary>
-        )}
 
         {/* ── Studio ── */}
-        {/* Hidden rather than unmounted when another page is up. The window
-            below holds the editor the audio engine is bound to, so a shell
-            that swapped its pages out would stop the music every time you
-            went to look at something. `display: contents` while it is up, so
-            wrapping the three parts of the studio does not change how the
-            column lays them out. */}
-        <div className={onStudioPage ? 'contents' : 'hidden'}>
+        {/* The keyboard can pan and shrink the visible viewport independently.
+            Size the whole column to it so only the conversation loses space. */}
+        <div
+          ref={mobileStudioRef}
+          data-mobile-studio-viewport={onStudioPage ? 'active' : undefined}
+          className={onStudioPage ? 'fixed inset-x-0 top-0 h-[100dvh] flex flex-col overflow-hidden' : 'hidden'}
+        >
           {/* ── Top Nav ── */}
           {/* Two doors and the mark between them: the navigation drawer on the
               left, the code window on the right. Everything either of them used
@@ -2385,11 +2922,15 @@ export default function App() {
           <div className="flex-1 min-h-0 overflow-hidden mb-5">
             <ConversationView
               key={sessions.currentId ?? 'default'}
+              ownerKey={ownerKey}
               messages={messages}
+              liveRouterProgress={sessions.liveRouterProgress}
+              pendingHumming={hummingInput.pendingSubmission}
               revisions={sessions.currentSession?.revisions}
               isLoading={isLoading}
+              onSelectChoice={pendingStepwiseChoice && !sending.has(imageScope) && !hummingInput.isSubmitting ? text => handleChatInstruction(text, 'choice') : undefined}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               /* The phone only. Its code window is shut behind a key in the
                  corner, so the widget under a reply is the nearest thing the
@@ -2408,12 +2949,22 @@ export default function App() {
                  answered to the buffer would offer to stop a take the reader
                  has already edited away from. */
               playingCode={strudel.activeCode}
-              onPlaySegment={handleMobilePlaySegment}
+              onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}
               pressedSegmentCode={soundingSegment?.code ?? null}
-              guidedReply={guidedReply}
+              startingSegmentId={startingSegmentId}
+              sessionTitle={displayTitle}
+              exportState={strudel.exportState}
+              onExport={strudel.exportAudio}
+              onGenerateTitle={generateSongTitle}
+              onResetExportState={strudel.resetExportState}
             />
           </div>
 
@@ -2424,11 +2975,7 @@ export default function App() {
           <div
             data-mobile-bottom-bar
             className="relative shrink-0 px-3 pt-3"
-            style={{
-              paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
-              transform: shouldLiftBottomBar ? `translateY(-${keyboardHeight}px)` : undefined,
-              transition: 'transform 0.3s ease-out',
-            }}
+            style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
           >
             {/* No rule between the reading and the field. It was drawn for the
                 row of controls that used to straddle it; with those gone the
@@ -2438,19 +2985,28 @@ export default function App() {
                 same as desktop — mobile adopts one by focusing the field rather
                 than with Tab, so no separate chip row. */}
             <ChatInput
+              key={`${auth.user?.id ?? "guest"}:${current?.id ?? "new"}`}
+              recordingScope={`${ownerKey}:${sessions.currentId ?? ''}`}
               presetLock={onboardingPresetLock}
+              guided={creationGuiding}
               isLoading={isLoading}
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
+              pendingDrafts={draftCache.drafts}
+              sendBusy={sending.has(imageScope)}
               onSendText={handleChatInstruction}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onReinitEngine={strudel.reinit}
-              prefill={rollbackPrefill}
+              prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
+              prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               focusTrigger={inputFocusTrigger}
-              onFocusChange={handleChatFocusChange}
-              inputMode={current?.inputMode ?? 'normal'}
+              inputMode={composerInputMode}
               suggestions={isVideoMode ? [] : visibleSuggestions}
+              starterSuggestions={suggestionsAreStarters}
               isVideoMode={isVideoMode}
+              signedIn={Boolean(auth.user)}
+              onRequestSignIn={openAccount}
             />
           </div>
         </div>
@@ -2571,13 +3127,11 @@ export default function App() {
                   buttonClassName="code-window-action flex h-9 w-9 items-center justify-center"
                 />
               </div>
-              {/* Unlike the backdrop's light dismissal, this explicit close
-                  key also stops the take that belongs to the window. */}
               <button
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
-                  closeCodeSheet();
+                  dismissCodeSheet();
                 }}
                 data-onboarding-target="code-close"
                 className="code-window-action -m-1 flex h-11 w-11 items-center justify-center"
@@ -2593,8 +3147,9 @@ export default function App() {
               exportState={strudel.exportState}
               onResetState={strudel.resetExportState}
               onExport={mobileExport.handleExport}
+              onCancelExport={mobileExport.cancelExport}
               code={strudel.code}
-              sessionTitle={sessions.currentSession?.title}
+              sessionTitle={displayTitle}
               messages={messages}
               onGenerateTitle={generateSongTitle}
               bpm={currentBpm}
@@ -2612,6 +3167,8 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
+                codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}
                 isPaused={strudel.isPaused}
@@ -2621,7 +3178,7 @@ export default function App() {
                 session={sessions.currentSession}
                 messages={messages}
                 exportState={strudel.exportState}
-                onExport={strudel.exportWav}
+                onExport={strudel.exportAudio}
                 onGenerateTitle={generateSongTitle}
                 onResetExportState={strudel.resetExportState}
                 bpm={currentBpm}
@@ -2630,19 +3187,17 @@ export default function App() {
                 onPause={strudel.pause}
                 getPlaybackPosition={strudel.getPlaybackPosition}
                 seekPlayback={strudel.seekPlayback}
+                playbackMode={strudel.playbackMode}
+                onTogglePlaybackMode={strudel.togglePlaybackMode}
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
                 playbackTimeline={playbackTimeline}
                 onUpdate={() => { void handleUpdate(); }}
-                onEditorFocusChange={handleCodeFocusChange}
                 vizEnabled={studioAnimationVisible}
                 vizCollapsed={vizCollapsed}
                 onToggleViz={toggleVizCollapsed}
                 syncStatus={visibleSyncStatus}
                 showSyncStatus={showSessionSyncStatus}
-                guidePlay={mobileOnboardingPhase === 'play-in-window'
-                  ? { playDisabled: !mobileListenReady }
-                  : undefined}
               />
             </div>
             <div data-testid="mobile-track-pane" hidden={mobileStudioView !== 'tracks'} className="flex-1 min-h-0">
@@ -2779,6 +3334,7 @@ export default function App() {
           </div>
         )}
         {accountOverlays}
+        {localTools}
       </div>
     ) : (
     <div
@@ -2787,23 +3343,15 @@ export default function App() {
       className="relative z-0 flex h-full w-full overflow-hidden bg-bg-primary p-region"
       style={{ cursor: isDragging === 'h' ? 'col-resize' : isDragging === 'v' ? 'row-resize' : undefined, userSelect: isDragging ? 'none' : undefined }}
     >
-      {apiKeyModalOpen && (
-        <FeatureLoadBoundary fallback={null}>
-          <LazyApiKeyModal
-            onClose={closeApiKeyModal}
-            onSaved={resetClient}
-            required={!hasApiKeyConfigured()}
-          />
-        </FeatureLoadBoundary>
-      )}
       {accountOverlays}
+      {localTools}
       <PrimaryNav
         selectedItem={primaryNavItem}
         onSelect={handlePrimaryNavSelect}
         featuredPieceOpen={featuredPieceOpen}
         accountInitials={accountInitials(auth.user)}
         onOpenOnboarding={handleOpenOnboarding}
-        onboardingExitHintOpen={onboarding.exitHintVisible && !isMobile}
+        onboardingExitHintOpen={firstCreation.exitHintVisible && !isMobile}
       />
 
       <>
@@ -2816,22 +3364,31 @@ export default function App() {
         >
           <div className={primaryNavItem === 'home' ? 'h-full' : 'hidden'}>
             <Sidebar
-              title={isVideoMode && videoTitle ? videoTitle : (isReplaying && !replayMessages.some((m) => m.role === 'user') ? t('newSessionTitle') : (current?.title ?? t('newSessionTitle')))}
+              key={auth.user?.id ?? "guest"}
+              ownerKey={ownerKey}
+              title={isVideoMode && videoTitle ? videoTitle : (isReplaying && !replayMessages.some((m) => m.role === 'user') ? t('newSessionTitle') : displayTitle)}
               messages={videoDemoMsgs ?? messages}
+              liveRouterProgress={sessions.liveRouterProgress}
               revisions={current?.revisions}
               isLoading={isLoading || isReplaying}
               engineReady={strudel.engineReady}
               engineStatus={strudel.engineStatus}
               sessions={historyItems}
               currentId={sessions.currentId}
-              inputMode={current?.inputMode ?? 'normal'}
+              inputMode={composerInputMode}
+              starterSuggestions={suggestionsAreStarters}
               suggestions={isVideoMode ? [] : visibleSuggestions}  // [video] Hide suggestion chips in video mode to avoid obscuring the frame
               isVideoMode={isVideoMode}
               scrollBottom={videoConvScrollBottom}  // [video] Forward the scene-change scroll-to-bottom signal
+              pendingDrafts={draftCache.drafts}
+              sendBusy={sending.has(imageScope)}
               onSendText={handleChatInstruction}
+              humming={!isDemoMode() && !isVideoMode && !isReplaying ? hummingInput : undefined}
               onStop={handleStop}
               onNewSession={handleNewSession}
               onMoodGenerate={handleMoodInstruction}
+              signedIn={Boolean(auth.user)}
+              onRequestSignIn={openAccount}
               onReinitEngine={strudel.reinit}
               loadingSessions={loadingSessions}
               unreadSessions={unreadSessions}
@@ -2852,10 +3409,11 @@ export default function App() {
               onReplay={current ? () => { setPreview(null); strudel.stop(); strudel.setCode(''); startReplay(current); } : undefined}
               isReplaying={isReplaying}
               replayInputText={replayInputText}
-              prefill={rollbackPrefill}
+              prefill={rollbackDraft?.scope === imageScope ? rollbackDraft.text : ''}
+              prefillImages={rollbackDraft?.scope === imageScope ? rollbackDraft.images : undefined}
               prefillTrigger={inputFocusTrigger}
               onRollback={handleRollback}
-              onBranch={sessions.branchFromMessage}
+              onBranch={id => { ++mobileNavigationRef.current; sessions.branchFromMessage(id); }}
               onRetry={handleRetry}
               isStarting={strudel.isStarting}
               isPlaying={strudel.isPlaying}
@@ -2863,11 +3421,21 @@ export default function App() {
               onPauseCode={strudel.pause}
               playingCode={strudel.activeCode}
               onPlaySegment={handlePlaySegment}
+              onSeekBar={handleSeekBar}
+              onPlayNote={handlePlayNote}
+              onPlaySound={handlePlaySound}
+              onPlayCandidateSound={handlePlayCandidateSound}
+              onPlayChord={handlePlayChord}
               onStopCode={strudel.stop}
               draftCode={current?.code ?? ''}
               pressedSegmentId={soundingSegment?.id ?? null}
               pressedSegmentCode={soundingSegment?.code ?? null}
               presetLock={onboardingPresetLock}
+              guided={creationGuiding}
+              exportState={strudel.exportState}
+              onExport={strudel.exportAudio}
+              onGenerateTitle={generateSongTitle}
+              onResetExportState={strudel.resetExportState}
             />
           </div>
           <div className={primaryNavItem === 'settings' ? 'h-full' : 'hidden'}>
@@ -2926,6 +3494,8 @@ export default function App() {
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
                 code={strudel.code}
+                codeView={codeViewControl}
+                codeDraft={sessions.liveRouterProgress?.codeDraft}
                 error={strudel.error}
                 isPlaying={strudel.isPlaying}
                 isPaused={strudel.isPaused}
@@ -2935,7 +3505,7 @@ export default function App() {
                 session={sessions.currentSession}
                 messages={messages}
                 exportState={strudel.exportState}
-                onExport={strudel.exportWav}
+                onExport={strudel.exportAudio}
                 onGenerateTitle={generateSongTitle}
                 onResetExportState={strudel.resetExportState}
                 bpm={currentBpm}
@@ -2944,6 +3514,8 @@ export default function App() {
                 onPause={strudel.pause}
                 getPlaybackPosition={strudel.getPlaybackPosition}
                 seekPlayback={strudel.seekPlayback}
+                playbackMode={strudel.playbackMode}
+                onTogglePlaybackMode={strudel.togglePlaybackMode}
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
                 playbackTimeline={playbackTimeline}
@@ -3004,26 +3576,16 @@ export default function App() {
           <div className={onFeaturedPage ? 'flex h-full min-h-0' : 'hidden'}>
             {featuredPage}
           </div>
+          <div className={onAuditionPage ? 'flex h-full min-h-0' : 'hidden'}>
+            {auditionPage}
+          </div>
           <div className={primaryNavItem === 'favorites' ? 'flex h-full min-h-0' : 'hidden'}>
             {favoritesPage}
           </div>
           <div className={primaryNavItem === 'settings' ? 'flex h-full min-h-0' : 'hidden'}>
             {settingsVisited && (
               <FeatureLoadBoundary fallback={<LazyOverlayFallback />}>
-                {settingsSection === 'model' ? (
-                  <LazyModelSettingsPanel
-                    activeProvider={modelSettings.activeProvider}
-                    draft={modelSettings.draft}
-                    isDirty={modelSettings.selectedIsDirty}
-                    onSave={modelSettings.saveSelectedProvider}
-                    onSelectProvider={modelSettings.selectProvider}
-                    onUpdate={(patch) => modelSettings.updateDraft(modelSettings.selectedProvider, patch)}
-                    provider={modelSettings.selectedProvider}
-                    saveStatus={modelSettings.saveStatus}
-                  />
-                ) : (
-                  <LazyAppearanceSettingsPanel />
-                )}
+                <LazyAppearanceSettingsPanel />
               </FeatureLoadBoundary>
             )}
           </div>
@@ -3082,21 +3644,21 @@ export default function App() {
       )}
       {/* Over both layouts: it points at whichever one is showing. */}
       {isMobile ? (
-        <MobileOnboardingTour
-          onboarding={onboarding}
+        <MobileFirstCreationTour
+          guide={firstCreation}
           codeWindowOpen={codeSheetOpen}
           suspended={navDrawerOpen}
-          changeOpen={mobileChangeOpen}
-          onChangeOpenChange={setMobileChangeOpen}
+          onRevealCode={revealPhoneCode}
+          onCardShown={setCreationCardShown}
         />
       ) : (
-        <OnboardingTour onboarding={onboarding} target={onboardingTarget} />
+        <FirstCreationTour guide={firstCreation} target={creationTarget} onCardShown={setCreationCardShown} />
       )}
-      {onboarding.exitHintVisible && (
+      {firstCreation.exitHintVisible && (
         <OnboardingExitHint
           open
           mobile={isMobile}
-          onClose={onboarding.dismissExitHint}
+          onClose={firstCreation.dismissExitHint}
         />
       )}
     </>

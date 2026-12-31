@@ -1,14 +1,30 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { liveStatusLabel } from '../../components/conversation/router-progress-display';
 import type { RunAgentOptions } from '../../agent/loop';
 import type { ConversationTurn } from '../llm';
+import { hummingAttachment, hummingRecording } from '../../lib/__tests__/fixtures/humming';
+import { HUMMING_AGENT_PREPROCESSING_VERSION, type HummingAttachment } from '../../types/humming';
 
 const runAgentLoopMock = vi.hoisted(() => vi.fn());
-const getActivePersonaSyncMock = vi.hoisted(() => vi.fn(() => ({
+const getActivePersonaSyncMock = vi.hoisted(() => vi.fn((): { id: string; name: string; prompt?: string } => ({
   id: 'persona-1',
   name: 'Nocturne',
   prompt: 'CUSTOM_PERSONA',
 })));
 const openAIChatCreateMock = vi.hoisted(() => vi.fn());
+const loadSampleCatalogMock = vi.hoisted(() => vi.fn());
+const readHummingTakeMock = vi.hoisted(() => vi.fn());
+const soundingEventsMock = vi.hoisted(() => vi.fn());
+
+vi.mock('../../lib/sample-search', async importOriginal => {
+  const sampleSearch = await importOriginal<typeof import('../../lib/sample-search')>();
+  loadSampleCatalogMock.mockImplementation(sampleSearch.loadSampleCatalog);
+  return { ...sampleSearch, loadSampleCatalog: loadSampleCatalogMock };
+});
+
+vi.mock('../auth-service', () => ({ getAccessToken: async () => 'signed-in-token' }));
+vi.mock('../humming-reader', () => ({ readHummingTake: readHummingTakeMock }));
+vi.mock('../strudel', () => ({ soundingEvents: soundingEventsMock }));
 
 vi.mock('../../agent/loop', () => ({
   runAgentLoop: runAgentLoopMock,
@@ -39,12 +55,14 @@ vi.mock('../../lib/persona-storage', () => ({
   getPersonaPrompt: vi.fn(() => 'CUSTOM_PERSONA'),
 }));
 
-vi.mock('../../persona/oddenova', () => ({
+vi.mock('../../prompts/persona/oddenova', () => ({
   buildPersonaBlock: vi.fn(() => 'BUILTIN_PERSONA'),
 }));
 
-vi.mock('../../lib/i18n', () => ({
+vi.mock('../../lib/i18n', async original => ({
+  ...await original<typeof import('../../lib/i18n')>(),
   isZh: vi.fn(() => false),
+  zh: false,
 }));
 
 vi.mock('../../agent/tools', () => ({
@@ -86,11 +104,13 @@ vi.mock('../../demo/demo-llm', () => ({
   createDemoMoodLLMCaller: vi.fn(),
 }));
 
-import { runAgent, classifyIntent } from '../llm';
-import type { LLMCaller } from '../../agent/loop';
+import { getActiveLLMCaller, runConversationTurn, type ConversationRequest } from '../llm';
+import type { ChatMsg } from '../../agent/loop';
 import { isZh } from '../../lib/i18n';
+import { buildPersonaBlock } from '../../prompts/persona/oddenova';
+import * as webSearchPreference from '../../lib/web-search-preference';
 
-describe('runAgent conversationHistory pass-through', () => {
+describe('model callers', () => {
   beforeEach(() => {
     runAgentLoopMock.mockReset();
     openAIChatCreateMock.mockReset();
@@ -113,62 +133,32 @@ describe('runAgent conversationHistory pass-through', () => {
     });
   });
 
-  it('passes the browser locale to the system prompt and agent loop', async () => {
-    vi.mocked(isZh).mockReturnValue(true);
-
-    await runAgent('1', 's("hh")');
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.locale).toBe('zh');
-    expect(opts.systemPrompt).toBe('zh system prompt Nocturne CUSTOM_PERSONA');
+  it('publishes cumulative OpenAI tool arguments before the response finishes', async () => {
+    const onArguments = vi.fn();
+    openAIChatCreateMock.mockImplementationOnce(async function* () {
+      yield { choices: [{ delta: { tool_calls: [{ index: 0, id: 'draft', function: { name: 'setCode', arguments: '{"code":"' } }] } }] };
+      expect(onArguments).toHaveBeenCalledWith('setCode', '{"code":"');
+      yield { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 's(1)"}' } }] } }] };
+    });
+    const response = await getActiveLLMCaller().chatWithTools([], [], undefined, undefined, undefined, false, 'medium', onArguments);
+    expect(onArguments.mock.calls.at(-1)).toEqual(['setCode', '{"code":"s(1)"}']);
+    expect(response.toolCalls[0].arguments).toBe('{"code":"s(1)"}');
   });
 
-  it('passes conversationHistory to runAgentLoop', async () => {
-    const history: ConversationTurn[] = [
-      { role: 'user', content: 'previous request' },
-      { role: 'assistant', content: 'previous answer' },
-    ];
-
-    await runAgent('still wrong', 's("hh")', undefined, undefined, undefined, history);
-
-    expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.instruction).toBe('still wrong');
-    expect(opts.initialCode).toBe('s("hh")');
-    expect(opts.conversationHistory).toBe(history);
-    expect(getActivePersonaSyncMock).toHaveBeenCalledTimes(1);
-    expect(opts.systemPrompt).toBe('en system prompt Nocturne CUSTOM_PERSONA');
-  });
-
-  it('skips classification and enables thinking for mood generation', async () => {
-    await runAgent('根据我的心情生成音乐', '', undefined);
-
-    expect(openAIChatCreateMock).not.toHaveBeenCalled();
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.enableThinking).toBe(true);
-  });
-
-  it('threads getSelectedThinkingLevel() into RunAgentOptions.thinkingLevel', async () => {
-    getSelectedThinkingLevelMock.mockReturnValue('high');
-
-    await runAgent('go', '', undefined);
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.thinkingLevel).toBe('high');
-  });
-
-  it('disables thinking when the classifier returns chat', async () => {
-    async function* contentStream(text: string) {
-      yield { choices: [{ delta: { content: text } }] };
-      yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
-    }
-    openAIChatCreateMock.mockResolvedValue(contentStream('chat'));
-
-    await runAgent('你是谁呀', '', undefined);
-
-    expect(openAIChatCreateMock).toHaveBeenCalledTimes(1);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    expect(opts.enableThinking).toBe(false);
+  it('publishes cumulative Anthropic tool arguments from indexed stream events', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider: 'anthropic', protocol: 'anthropic' });
+    const onArguments = vi.fn();
+    const on = vi.fn();
+    anthropicStreamMock.mockReturnValueOnce({ on, finalMessage: async () => {
+      const stream = on.mock.calls.find(([name]) => name === 'streamEvent')?.[1];
+      stream({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', name: 'setCode' } });
+      stream({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"code":"' } });
+      stream({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: 's(1)"}' } });
+      expect(onArguments.mock.calls).toEqual([['setCode', '{"code":"'], ['setCode', '{"code":"s(1)"}']]);
+      return { content: [{ type: 'tool_use', id: 'draft', name: 'setCode', input: { code: 's(1)' } }], usage: { input_tokens: 1, output_tokens: 1 } };
+    } });
+    const response = await getActiveLLMCaller().chatWithTools([], [], undefined, undefined, undefined, false, 'medium', onArguments);
+    expect(response.toolCalls[0].arguments).toBe('{"code":"s(1)"}');
   });
 
   it('gives the OpenAI-compatible agent call a larger completion budget', async () => {
@@ -178,10 +168,7 @@ describe('runAgent conversationHistory pass-through', () => {
     }
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('写一段热血冒险风格的 BGM', '', undefined);
-
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []);
 
     expect(openAIChatCreateMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -190,49 +177,25 @@ describe('runAgent conversationHistory pass-through', () => {
       expect.any(Object),
     );
   });
-});
 
-describe('classifyIntent parsing', () => {
-  function fakeLLM(content: string | null, throws = false): LLMCaller {
-    return {
-      async chatWithTools() {
-        if (throws) throw new Error('network');
-        return { content, toolCalls: [] };
-      },
-    };
-  }
-
-  it('returns chat when the model says chat', async () => {
-    const intent = await classifyIntent(fakeLLM('chat'), { instruction: '你好', currentCode: '' });
-    expect(intent).toBe('chat');
+  it('names the model that answered, which the official proxy may have chosen', async () => {
+    openAIChatCreateMock.mockImplementation(async () => (async function* () {
+      yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: { content: 'compose' } }] };
+      yield { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic', choices: [{ delta: {} }] };
+    })());
+    expect(await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []))
+      .toMatchObject({ servedBy: { model: 'anthropic/claude-opus-5.5', provider: 'Anthropic' } });
   });
 
-  it('returns compose when the model says compose', async () => {
-    const intent = await classifyIntent(fakeLLM('compose'), { instruction: '写个爵士', currentCode: '' });
-    expect(intent).toBe('compose');
+  it('reads usage from an OpenAI stream tail chunk with no choices', async () => {
+    openAIChatCreateMock.mockResolvedValueOnce((async function* () {
+      yield { choices: [{ delta: { content: 'done' } }] };
+      yield { choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, prompt_cache_hit_tokens: 80 } };
+    })());
+    const response = await getActiveLLMCaller({ role: 'session' }).chatWithTools([], []);
+    expect(response.usage).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 80 });
   });
 
-  it('defaults to compose on unparseable output', async () => {
-    const intent = await classifyIntent(fakeLLM('¯\\_(ツ)_/¯'), { instruction: 'x', currentCode: '' });
-    expect(intent).toBe('compose');
-  });
-
-  it('defaults to compose when the classification call throws', async () => {
-    const intent = await classifyIntent(fakeLLM(null, true), { instruction: 'x', currentCode: '' });
-    expect(intent).toBe('compose');
-  });
-
-  it('disables thinking for the classification call itself', async () => {
-    const seen: Array<boolean | undefined> = [];
-    const llm: LLMCaller = {
-      async chatWithTools(_m, _t, _od, _rd, _s, enableThinking) {
-        seen.push(enableThinking);
-        return { content: 'chat', toolCalls: [] };
-      },
-    };
-    await classifyIntent(llm, { instruction: 'hi', currentCode: '' });
-    expect(seen).toEqual([false]);
-  });
 });
 
 describe('createOpenAILLMCaller thinking params', () => {
@@ -250,9 +213,7 @@ describe('createOpenAILLMCaller thinking params', () => {
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
     }
     openAIChatCreateMock.mockResolvedValue(stream());
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    return opts.llm;
+    return getActiveLLMCaller({ role: 'session' });
   }
 
   it('merges resolved thinking params into the request when thinking is enabled', async () => {
@@ -265,13 +226,14 @@ describe('createOpenAILLMCaller thinking params', () => {
     );
   });
 
-  it('omits thinking params entirely when thinking is disabled (chat intent, unchanged from today)', async () => {
+  it('turns DeepSeek thinking off explicitly for the main agent when the intent is chat', async () => {
     const llm = await captureLLM();
     await llm.chatWithTools([{ role: 'user', content: 'go' }], [], undefined, undefined, undefined, false);
 
-    const body = openAIChatCreateMock.mock.calls[0][0];
+    // DeepSeek thinks when the field is omitted, so "no thinking" has to be said.
+    const body = openAIChatCreateMock.mock.lastCall?.[0];
     expect(body).not.toHaveProperty('reasoning_effort');
-    expect(body).not.toHaveProperty('thinking');
+    expect(body.thinking).toEqual({ type: 'disabled' });
   });
 
   it('defaults thinkingLevel to medium when the caller omits it', async () => {
@@ -282,6 +244,24 @@ describe('createOpenAILLMCaller thinking params', () => {
       expect.objectContaining({ reasoning_effort: 'high' }),
       expect.any(Object),
     );
+  });
+});
+
+describe('DeepSeek thinking params by request type', () => {
+  it.each(['deepseek', 'official'] as const)('disables %s thinking for sample retrieval while retaining it for composition', async provider => {
+    getActiveModelConfigMock.mockReset().mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    function stream(delta: object) {
+      return (async function* () { yield { choices: [{ delta }] }; })();
+    }
+    openAIChatCreateMock.mockReset()
+      .mockResolvedValueOnce(stream({ content: 'retrieved' }))
+      .mockResolvedValueOnce(stream({ content: 'done' }));
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([], []);
+    const [retrieval, composition] = openAIChatCreateMock.mock.calls.map(([body]) => body);
+    expect(retrieval.thinking).toEqual({ type: 'disabled' });
+    expect(retrieval).not.toHaveProperty('reasoning_effort');
+    expect(composition.thinking).toEqual({ type: 'enabled' });
   });
 });
 
@@ -307,9 +287,7 @@ describe('anthropicLLMCaller thinking params', () => {
   });
 
   async function captureLLM() {
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    return opts.llm;
+    return getActiveLLMCaller({ role: 'session' });
   }
 
   function lastBody() {
@@ -452,9 +430,7 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
     }
     openAIChatCreateMock.mockResolvedValue(stream());
-    await runAgent('go', '', undefined);
-    const opts = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
-    await opts.llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    await getActiveLLMCaller({ role: 'session' }).chatWithTools([{ role: 'user', content: 'go' }], []);
     return openAIChatCreateMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
   }
 
@@ -494,7 +470,7 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     expect(body).not.toHaveProperty('max_tokens');
   });
 
-  it('the classification call still sends no thinking params for non-always-thinking models', async () => {
+  it('a no-thinking call sends no thinking params for non-always-thinking models', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -508,15 +484,14 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
-    // The classification call is the only create() here (agent loop is mocked).
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody).not.toHaveProperty('reasoning_effort');
     expect(classifyBody).not.toHaveProperty('thinking');
   });
 
-  it('the classification call for kimi-k3 sends the lowest effective strength instead of a disable', async () => {
+  it('a no-thinking call for kimi-k3 sends the lowest effective strength instead of a disable', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -530,14 +505,14 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody.reasoning_effort).toBe('low');
     expect(classifyBody).not.toHaveProperty('thinking');
   });
 
-  it('the classification call for glm-5.3 sends the lowest effective strength instead of a disable', async () => {
+  it('a no-thinking call for glm-5.3 sends the lowest effective strength instead of a disable', async () => {
     async function* stream() {
       yield { choices: [{ delta: { content: 'chat' } }] };
       yield { choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 1 } };
@@ -551,12 +526,1184 @@ describe('createOpenAILLMCaller provider-shaped requests', () => {
     });
     openAIChatCreateMock.mockResolvedValue(stream());
 
-    await runAgent('你是谁呀', '', undefined);
+    await getActiveLLMCaller({ disableDeepSeekThinking: true, role: 'samples' }).chatWithTools([], [], undefined, undefined, undefined, false);
 
     const classifyBody = openAIChatCreateMock.mock.calls[0][0] as Record<string, unknown>;
     expect(classifyBody).toEqual(expect.objectContaining({
       thinking: { type: 'enabled' },
       reasoning_effort: 'low',
     }));
+  });
+});
+
+describe('Router and Session integration', () => {
+  const humming: HummingAttachment = {
+    ...hummingAttachment(),
+    trimStartSeconds: 0.25,
+    transcription: {
+      engine: 'audio-llm', modelVersion: 'test-transcriber', preprocessingVersion: HUMMING_AGENT_PREPROCESSING_VERSION,
+      modelRhythm: { bpm: 100, timeSignature: '4/4' },
+      notes: [{ pitchMidi: 61, startSeconds: 0, durationSeconds: 0.5 }], warnings: [],
+    },
+  };
+
+  function editTask(needsSynthesis = false) {
+    return { instruction: 'Lower the kick gain only.', needsSynthesis };
+  }
+
+  function request(text: string, over: Partial<ConversationRequest> = {}): ConversationRequest {
+    return {
+      text,
+      ref: { sessionId: 'session-1', turnId: 'turn-1', messageId: 'message-1' },
+      current: { code: 's("bd").gain(0.8)', revisionId: 'rev-current' },
+      previous: { code: 's("bd").gain(1)', revisionId: 'rev-previous' },
+      signal: new AbortController().signal,
+      ...over,
+    };
+  }
+
+  function respond(text: string, name?: string, args?: unknown) {
+    return {
+      on: vi.fn(),
+      finalMessage: async () => ({
+        content: [
+          ...(text ? [{ type: 'text', text }] : []),
+          ...(name ? [{ type: 'tool_use', id: 'call-1', name, input: args }] : []),
+        ],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    runAgentLoopMock.mockReset().mockResolvedValue({
+      code: 's("bd").gain(0.4)', explanation: 'Lowered the kick', iterations: 1, committed: true,
+    });
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider: 'anthropic', protocol: 'anthropic' });
+    anthropicStreamMock.mockReset();
+  });
+
+  it('passes uiLanguage without any replyLanguage field to Router, Session brief, synthesis and progress', async () => {
+    vi.mocked(isZh).mockReturnValue(true);
+    try {
+      anthropicStreamMock
+        .mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+        .mockReturnValueOnce(respond('Done in English.'));
+      const input = request('Lower the kick please', {
+        uiLanguage: 'zh',
+        history: [{ role: 'assistant', content: 'Sure, let us start in English.' }],
+      });
+      const turn = await runConversationTurn(input);
+      if (turn.kind !== 'execute' || !turn.synthesize) throw new Error('Expected synthesis');
+      const reply = await turn.synthesize({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+
+      expect(reply).toBe('Done in English.');
+      expect('replyLanguage' in turn).toBe(false);
+      const [routeReq, replyReq] = anthropicStreamMock.mock.calls.map(([payload]) => payload);
+      expect(routeReq.system).not.toMatch(/\breplyLanguage\b/i);
+      expect(replyReq.system).not.toMatch(/\breplyLanguage\b/i);
+      const sessionBrief = JSON.parse(runAgentLoopMock.mock.calls[0][0].preparedUserContent);
+      expect(sessionBrief.uiLanguage).toBe('zh');
+      expect(sessionBrief).not.toHaveProperty('replyLanguage');
+      const synthesisInput = JSON.parse(replyReq.messages.at(-1).content);
+      expect(synthesisInput.uiLanguage).toBe('zh');
+      expect(synthesisInput).not.toHaveProperty('replyLanguage');
+    } finally {
+      vi.mocked(isZh).mockReturnValue(false);
+    }
+  });
+
+  it.each(['2', '就按第二种来', 'Write out this melody', ''])('passes history, attachment context and uiLanguage without replyLanguage for %s', async text => {
+    const humming = text === 'Write out this melody' ? hummingRecording() : undefined;
+    const images = text ? undefined : [{ id: 'a', name: 'a.png', path: 'a', size: 1, width: 1, height: 1, mimeType: 'image/png' }];
+    anthropicStreamMock.mockReturnValueOnce(respond('はい。')).mockReturnValueOnce(respond('了解です。'));
+    const streamed: string[] = [];
+    const turn = await runConversationTurn(request(text, {
+      uiLanguage: 'en',
+      history: [{ role: 'assistant', content: 'どちらにしますか？' }],
+      humming,
+      images,
+      onProgress: event => {
+        if (event.kind === 'router_reply_delta') streamed.push(event.delta);
+      },
+    }));
+    expect(turn).toEqual({ kind: 'reply', route: 'reply', text: '了解です。' });
+    expect(streamed.join('')).not.toContain('replyLanguage:');
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    const [first, final] = anthropicStreamMock.mock.calls.map(([payload]) => payload);
+    expect(JSON.stringify(first.messages)).toContain('どちらにしますか？');
+    const session = JSON.parse(first.messages.at(-1).content).session;
+    expect(session.uiLanguage).toBe('en');
+    if (humming) expect(session.defaultHummingInstruction).toBe(true);
+    if (images) expect(session.images).toHaveLength(1);
+    const input = JSON.parse(final.messages.at(-1).content);
+    expect(input.uiLanguage).toBe('en');
+    expect(input).not.toHaveProperty('replyLanguage');
+    expect(input.sessionResult.conversationDraft).toBe('はい。');
+  });
+
+  it('strips abnormal replyLanguage lines from streamed delivery and falls back to sanitized draft on header-only delivery', async () => {
+    const draftWithHeader = respond('replyLanguage: en\nTry dawn or sunset.');
+    const splitDelivery = respond('replyLanguage: en\nTry dawn or sunset.');
+    splitDelivery.on.mockImplementation((event, listener) => {
+      if (event === 'text') {
+        listener('reply');
+        listener('Language:');
+        listener(' en\n');
+        listener('Try dawn or sunset.');
+      }
+    });
+    anthropicStreamMock.mockReturnValueOnce(draftWithHeader).mockReturnValueOnce(splitDelivery);
+    const streamed: string[] = [];
+    const turn = await runConversationTurn(request('What mood should I try?', {
+      onProgress: event => {
+        if (event.kind === 'router_reply_delta') streamed.push(event.delta);
+      },
+    }));
+    expect(turn).toEqual({ kind: 'reply', route: 'reply', text: 'Try dawn or sunset.' });
+    expect(streamed.join('')).toBe('Try dawn or sunset.');
+    expect(streamed.join('')).not.toContain('replyLanguage');
+
+    const draftFallback = respond('replyLanguage: en\nTry warm pads.');
+    const headerOnlyDelivery = respond('replyLanguage: en');
+    headerOnlyDelivery.on.mockImplementation((event, listener) => {
+      if (event === 'text') {
+        listener('reply');
+        listener('Language: en');
+      }
+    });
+    anthropicStreamMock.mockReturnValueOnce(draftFallback).mockReturnValueOnce(headerOnlyDelivery);
+    const fallbackStreamed: string[] = [];
+    const fallbackTurn = await runConversationTurn(request('What mood should I try?', {
+      onProgress: event => {
+        if (event.kind === 'router_reply_delta') fallbackStreamed.push(event.delta);
+      },
+    }));
+    expect(fallbackTurn).toEqual({ kind: 'reply', route: 'reply', text: 'Try warm pads.' });
+    expect(fallbackStreamed).toEqual([]);
+  });
+
+  it('passes recent conversation context and uiLanguage to dynamic progress narration without replyLanguage', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', editTask(false)))
+      .mockReturnValueOnce(respond(JSON.stringify([{ index: 0, title: 'Lowering kick', detail: 'Reduced kick gain.', summary: 'Lowered kick.' }])));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      options.onProgress?.({ kind: 'session_progress', entry: { kind: 'operation', facts: { layer: 'drums' } } });
+      return { code: 's("bd").gain(0.4)', explanation: 'Lowered the kick', iterations: 1, committed: true };
+    });
+    const narrated: string[] = [];
+    await runConversationTurn(request('3', {
+      uiLanguage: 'zh',
+      history: [
+        { role: 'user', content: 'Please make a soft lo-fi beat' },
+        { role: 'assistant', content: 'Which kick option do you prefer?' },
+      ],
+      onProgress: event => {
+        if (event.kind === 'router_progress') narrated.push(event.entry.title);
+      },
+    }));
+    expect(narrated).toEqual(['Lowering kick']);
+    const progressPayload = JSON.parse(anthropicStreamMock.mock.calls[1][0].messages.at(-1).content);
+    expect(progressPayload).toMatchObject({
+      message: '3',
+      uiLanguage: 'zh',
+      recentContext: [
+        { role: 'user', text: 'Please make a soft lo-fi beat' },
+        { role: 'assistant', text: 'Which kick option do you prefer?' },
+      ],
+    });
+    expect(progressPayload).not.toHaveProperty('replyLanguage');
+  });
+
+  it('styles a direct reply after neutral routing and never calls the music loop', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('The melody would feel closer.'))
+      .mockReturnValueOnce(respond('The melody would feel closer.'));
+    await expect(runConversationTurn(request('What if the drums were quieter?'))).resolves.toEqual({
+      kind: 'reply', route: 'reply', text: 'The melody would feel closer.',
+    });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    expect(anthropicStreamMock.mock.calls[0][0].system).not.toContain('Nocturne');
+    expect(anthropicStreamMock.mock.calls[1][0].system).toContain('Nocturne');
+    expect(anthropicStreamMock.mock.calls[1][0].system).toContain('CUSTOM_PERSONA');
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('routes an ungrounded audition draft through the catalog before replying', async () => {
+    const text = '主音旋律的音色我想换下，再提供几个选择';
+    const variantId = 'cd'.repeat(32);
+    loadSampleCatalogMock.mockResolvedValueOnce({
+      schemaVersion: 1,
+      samples: [{ key: 'gm_epiano1', aliases: [], summary: 'Electric piano', variants: [
+        { id: variantId, index: 0, playback: 's("gm_epiano1:0")', rootNote: null, features: null },
+      ] }],
+    });
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('点开听 {轻微颤音锯齿@sample:invented}'))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['gm_epiano1'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond(`试试 {柔和电钢琴@sample:${variantId}}。`));
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ gm_epiano1: 'Electric piano' }) })));
+    try {
+      await expect(runConversationTurn(request(text))).resolves.toEqual({
+        kind: 'reply', route: 'inspect', text: `试试 {柔和电钢琴@sample:${variantId}}。`,
+      });
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).toContain(text);
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).not.toContain('invented');
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('offers verified catalog sounds in prose and applies the same variant when the user names one', async () => {
+    const variantId = 'abababababab';
+    const openHat = { id: variantId, index: 2, playback: 's("oh:2")', rootNote: null, articulation: null, features: null };
+    const catalog = { schemaVersion: 1, samples: [{ key: 'oh', aliases: [], category: 'hi-hat', summary: 'short open hat', variants: [openHat] }] };
+    loadSampleCatalogMock.mockResolvedValueOnce(catalog).mockResolvedValueOnce(catalog);
+    const label = `{短尾开镲@sample:${variantId}}`;
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'inspectSession', { question: 'Short, light hi-hat', includeSoundCandidates: true }))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['oh'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond('试试 {短尾开镲@sample:c1}。{沙锤@sample:invented} 也可以作为方向。\n\n[[options]]\n- 换开镲'));
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true,
+      json: async () => url.endsWith('/guide.json') ? { oh: 'short open hat' } : {},
+    })));
+    try {
+      const offer = await runConversationTurn(request('踩镲的声音不好听，给几个选择'));
+      expect(offer).toEqual({ kind: 'reply', route: 'inspect', text: `试试 ${label}。沙锤 也可以作为方向。` });
+      expect(String(anthropicStreamMock.mock.calls[3][0].messages[0].content)).toContain('"variantId":"c1"');
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[3][0].messages)).not.toContain(variantId);
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+        ...editTask(), instruction: 'Replace the hi-hat with the short open hat.', sampleCandidateId: 's1',
+      }));
+      runAgentLoopMock.mockResolvedValueOnce({ code: openHat.playback, explanation: 'Changed the hi-hat', iterations: 1, committed: true });
+      const result = await runConversationTurn(request('用刚才那个短尾开镲', {
+        history: [{ role: 'assistant', content: offer.kind === 'reply' ? offer.text : '' }],
+      }));
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[4][0].messages)).toContain('{短尾开镲@sample:s1}');
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[4][0].messages)).not.toContain(variantId);
+      expect(result).toMatchObject({ kind: 'execute', result: { committed: true, code: openHat.playback } });
+      const brief = JSON.parse(runAgentLoopMock.mock.calls[0][0].instruction);
+      expect(brief.selectedSound).toMatchObject({ variantId, playback: openHat.playback, scoreVoiceSound: 'oh:2' });
+      expect(runAgentLoopMock.mock.calls[0][0].selectedSound).toMatchObject({ sound: 'oh', variant: 2 });
+      expect(anthropicStreamMock).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not edit the score if Router references a candidate it did not offer', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', { ...editTask(), sampleCandidateId: 'invented' }));
+    await expect(runConversationTurn(request('Use that one', {
+      history: [{ role: 'user', content: '{made up@sample:invented}' }],
+    }))).resolves.toMatchObject({ kind: 'reply', route: 'reply' });
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  describe('humming', () => {
+    const recording = hummingRecording();
+    beforeEach(() => {
+      readHummingTakeMock.mockReset().mockResolvedValue(humming);
+    });
+
+    it('lets Router read this message\'s takes, keeps the reading on the message and answers from it', async () => {
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'readHumming', {}))
+        .mockReturnValueOnce(respond('The note is C sharp.'))
+        .mockReturnValueOnce(respond('You hummed C♯4.'));
+      const onHummingRead = vi.fn();
+      await expect(runConversationTurn(request('What pitch did I hum?', {
+        humming: recording, ownerKey: 'user:me', onHummingRead,
+      }))).resolves.toMatchObject({ kind: 'reply', text: 'You hummed C♯4.' });
+
+      const first = anthropicStreamMock.mock.calls[0][0];
+      expect(first.tools.map((tool: { name: string }) => tool.name)).toContain('readHumming');
+      const routed = JSON.parse(first.messages.at(-1).content);
+      expect(routed.message).toContain('[attached humming takes #1]');
+      expect(routed.session.hummingTakes).toEqual([{ number: 1, from: 'this message', durationSeconds: 5, read: false }]);
+      expect(JSON.stringify(first.messages)).not.toContain('C#4');
+      expect(readHummingTakeMock).toHaveBeenCalledWith(recording, 'user:me', expect.any(AbortSignal), undefined);
+      expect(onHummingRead).toHaveBeenCalledWith('message-1', humming);
+      // Router decides from a summary; note timing stays with the Session brief.
+      const reading = anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content;
+      expect(reading).toContain('take #1: ~100 BPM; 4/4; 1 notes over 4.1 s, range C#4; opens C#4');
+      expect(reading).not.toContain('start_seconds');
+      const answer = JSON.stringify(anthropicStreamMock.mock.calls[2][0].messages);
+      expect(answer).toContain('hummingReadings');
+      expect(answer).not.toContain('start_seconds');
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+    });
+
+    it('lets Session read the full take when Router delegates without reading', async () => {
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+        const brief = JSON.parse(String(options.preparedUserContent));
+        expect(brief.userRequest).toBe('Play what I hummed');
+        expect(brief.hummingTakes).toEqual([expect.objectContaining({ number: 1, from: 'this message' })]);
+        expect(readHummingTakeMock).not.toHaveBeenCalled();
+        const reading = JSON.parse(await options.readers!.read('readHumming', { takes: [1] }));
+        expect(reading.takes).toEqual([expect.objectContaining({
+          take: 1, notes: [expect.objectContaining({ pitch: 'C#4', start_seconds: 0.25 })],
+        })]);
+        expect(reading.guidance).toContain('as counts of grid slots, and omit @1');
+        return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+      });
+      await runConversationTurn(request('Play what I hummed', { humming: recording, ownerKey: 'user:me' }));
+      expect(readHummingTakeMock).toHaveBeenCalledOnce();
+    });
+
+    it('offers an earlier message\'s takes and reads them only when Router asks', async () => {
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'readHumming', { takes: [1] }))
+        .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      const onHummingRead = vi.fn();
+      await runConversationTurn(request('Put a bass under the tune I hummed before', {
+        ownerKey: 'user:me', onHummingRead, earlierHumming: [{ messageId: 'user-0', humming: recording }],
+      }));
+      const session = JSON.parse(anthropicStreamMock.mock.calls[0][0].messages.at(-1).content).session;
+      expect(session.hummingTakes).toEqual([{ number: 1, from: 'an earlier message', durationSeconds: 5, read: false }]);
+      expect(onHummingRead).toHaveBeenCalledWith('user-0', humming);
+      expect(JSON.parse(String(runAgentLoopMock.mock.calls[0][0].preparedUserContent)).hummingReadings.takes)
+        .toHaveLength(1);
+    });
+
+    it('shows earlier takes in history as numbered summaries, without their note data', async () => {
+      anthropicStreamMock.mockReturnValueOnce(respond('Sounds good.')).mockReturnValueOnce(respond('Sounds good.'));
+      await runConversationTurn(request('Nice?', { ownerKey: 'user:me',
+        history: [{ role: 'user', content: 'hum', humming }, { role: 'assistant', content: 'Done.' }],
+        earlierHumming: [{ messageId: 'user-0', humming }] }));
+      const messages = anthropicStreamMock.mock.calls[0][0].messages;
+      expect(messages[0].content).toBe('hum\n\n[hummed recording, one take (#1)\n take #1: ~100 BPM; 4/4; 1 notes over 4.1 s, range C#4; opens C#4]');
+      expect(JSON.stringify(messages)).not.toContain('start_seconds');
+    });
+
+    it('does not offer the tool when the recordings cannot be read on this device', async () => {
+      anthropicStreamMock.mockReturnValueOnce(respond('Send it again from this device.'))
+        .mockReturnValueOnce(respond('Send it again from this device.'));
+      await runConversationTurn(request('What did I hum?', { humming: recording }));
+      const first = anthropicStreamMock.mock.calls[0][0];
+      expect(first.tools.map((tool: { name: string }) => tool.name)).not.toContain('readHumming');
+      expect(JSON.parse(first.messages.at(-1).content).message).toContain('[attached humming, which cannot be read on this device]');
+      expect(readHummingTakeMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it('loads the full built-in persona only for the user-facing reply to a greeting', async () => {
+    getActivePersonaSyncMock.mockReturnValueOnce({ id: 'oddenova', name: 'oddeNova' });
+    vi.mocked(isZh).mockReturnValueOnce(true);
+    const draft = '你好！现在还没有任何编曲内容。';
+    const reply = '你好呀。我是 oddeNova。我在这里，听你说。';
+    anthropicStreamMock.mockReturnValueOnce(respond(draft)).mockReturnValueOnce(respond(reply));
+
+    await expect(runConversationTurn(request('你好', {
+      current: { code: '', revisionId: 'rev-empty' },
+    }))).resolves.toEqual({ kind: 'reply', route: 'reply', text: reply });
+
+    expect(buildPersonaBlock).toHaveBeenLastCalledWith('zh');
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    const [route, answer] = anthropicStreamMock.mock.calls.map(([payload]) => payload);
+    expect(route.system).not.toContain('BUILTIN_PERSONA');
+    expect(answer.system).toContain('BUILTIN_PERSONA');
+    expect(answer.tools).toBeUndefined();
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('streams only the user-facing Router reply', async () => {
+    const draft = respond('Neutral draft');
+    const reply = respond('Hello there.');
+    reply.on.mockImplementation((event, listener) => {
+      if (event === 'text') {
+        listener('Hello');
+        listener(' there.');
+      }
+    });
+    anthropicStreamMock.mockReturnValueOnce(draft).mockReturnValueOnce(reply);
+    const onProgress = vi.fn();
+
+    await expect(runConversationTurn(request('Hi', { onProgress }))).resolves.toMatchObject({
+      kind: 'reply', text: 'Hello there.',
+    });
+    expect(draft.on).not.toHaveBeenCalledWith('text', expect.any(Function));
+    expect(onProgress.mock.calls[0][0]).toEqual({ kind: 'router_stage', stage: 'routing' });
+    expect(onProgress.mock.calls.map(([event]) => event).filter(event => event.kind.startsWith('router_reply_'))).toEqual([
+      { kind: 'router_reply_delta', delta: 'Hello' },
+      { kind: 'router_reply_delta', delta: ' there.' },
+      { kind: 'router_reply_complete', text: 'Hello there.' },
+    ]);
+  });
+
+  it('executes a picked option that Router first answered by asking for confirmation', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('你选的是把弦乐提前半拍，确认一下？'))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    await expect(runConversationTurn(request('把第 20 小节第 4 拍的弦乐重入提前半拍', { entryPoint: 'suggestion' })))
+      .resolves.toMatchObject({ kind: 'execute', result: { committed: true } });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    const recheck = anthropicStreamMock.mock.calls[1][0].messages;
+    expect(JSON.stringify(recheck.at(-2))).toContain('确认一下');
+    expect(JSON.stringify(recheck.at(-1))).toContain('choice is already made');
+    expect(runAgentLoopMock).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a direct reply to a picked option that is a question after one recheck', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('The chorus is bars 9–16.'))
+      .mockReturnValueOnce(respond('The chorus is bars 9–16.'))
+      .mockReturnValueOnce(respond('The chorus is bars 9–16.'));
+    await expect(runConversationTurn(request('Where is the chorus?', { entryPoint: 'suggestion' })))
+      .resolves.toMatchObject({ kind: 'reply', route: 'reply' });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(3);
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('does not recheck a typed message that Router answers directly', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('It would feel lighter.'))
+      .mockReturnValueOnce(respond('It would feel lighter.'));
+    await runConversationTurn(request('What if the drums were quieter?', { entryPoint: 'text' }));
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).not.toContain('choice is already made');
+  });
+
+  it('passes the Router brief, original request and recent context to Session', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    const text = '把鼓调轻一点';
+    const history: ConversationTurn[] = [{ role: 'assistant', content: '鼓使用底鼓音色。' }];
+    await expect(runConversationTurn(request(text, { history }))).resolves.toMatchObject({
+      kind: 'execute', result: { committed: true }, synthesize: undefined,
+    });
+    expect(anthropicStreamMock).toHaveBeenCalledOnce();
+    expect(runAgentLoopMock).toHaveBeenCalledOnce();
+    expect(runAgentLoopMock).toHaveBeenCalledWith(expect.objectContaining({
+      instruction: expect.stringContaining('Lower the kick gain only.'),
+      preparedUserContent: expect.stringContaining(text),
+      initialCode: 's("bd").gain(0.8)', preparedHistory: history, enableThinking: true,
+      systemPrompt: expect.not.stringContaining('Nocturne'),
+    }));
+  });
+
+  it.each(['deepseek', 'official'] as const)('runs a %s Session that thinks only in writing rounds, at the selected level', async provider => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    getSelectedThinkingLevelMock.mockReturnValue('high');
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm, enableThinking, thinkingRounds, thinkingLevel } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    expect({ enableThinking, thinkingRounds, thinkingLevel }).toEqual({ enableThinking: true, thinkingRounds: 'writing', thinkingLevel: 'high' });
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' })).mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools([], [], undefined, undefined, undefined, false);
+    await llm.chatWithTools([], [], undefined, undefined, undefined, true, 'high');
+    const [lookup, writing] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body);
+    expect(lookup.thinking).toEqual({ type: 'disabled' });
+    expect(lookup).not.toHaveProperty('reasoning_effort');
+    expect(writing).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: 'max' });
+  });
+
+  it('thinks in the writing rounds of a delegated task, ignoring a stale depth field', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify({ ...editTask(), depth: 'light' }) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { thinkingRounds, instruction } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    expect(thinkingRounds).toBe('writing');
+    expect(JSON.parse(instruction)).not.toHaveProperty('depth');
+  });
+
+  it.each(['deepseek', 'official'] as const)('gives %s an empty reasoning_content for a round that ran without thinking', async provider => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, provider, model: 'deepseek-flash' });
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    const history: ChatMsg[] = [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'styleGuide', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'a', name: 'styleGuide', content: '{}' },
+      { role: 'assistant', content: null, reasoning_content: 'kept', tool_calls: [{ id: 'b', type: 'function', function: { name: 'validate', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'b', name: 'validate', content: '{}' },
+    ];
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' })).mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools(history, [], undefined, undefined, undefined, true);
+    await llm.chatWithTools(history, [], undefined, undefined, undefined, false);
+    const [thinking, plain] = openAIChatCreateMock.mock.calls.slice(-2).map(([body]) => body.messages);
+    expect(thinking.filter((m: ChatMsg) => m.role === 'assistant').map((m: ChatMsg) => m.reasoning_content)).toEqual(['', 'kept']);
+    expect(plain[1]).not.toHaveProperty('reasoning_content');
+  });
+
+  it('names each official call\'s role and sends the signed-in user\'s token with it', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
+    const stream = (delta: object) => (async function* () { yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    expect(openAIChatCreateMock.mock.calls[0][1]).toMatchObject({
+      query: { role: 'router' }, headers: { Authorization: 'Bearer signed-in-token' },
+    });
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    openAIChatCreateMock.mockResolvedValueOnce(stream({ content: 'done' }));
+    await llm.chatWithTools([{ role: 'user', content: 'go' }], []);
+    expect(openAIChatCreateMock.mock.calls.at(-1)![1]).toMatchObject({ query: { role: 'session' } });
+  });
+
+  it('shows OpenRouter reasoning and returns its pieces, put back together, to be sent back', async () => {
+    getActiveModelConfigMock.mockReturnValue({ ...officialModelConfig, model: 'deepseek-flash' });
+    const chunks = (...deltas: object[]) => (async function* () { for (const delta of deltas) yield { choices: [{ delta }] }; })();
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(chunks({ tool_calls: [{
+      index: 0, id: 'route', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+    }] }));
+    await runConversationTurn(request('把鼓调轻一点'));
+    const { llm } = runAgentLoopMock.mock.calls[0][0] as RunAgentOptions;
+    openAIChatCreateMock.mockResolvedValueOnce(chunks(
+      { reasoning: 'Think', reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'Think' }] },
+      { reasoning: 'ing', reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'ing', signature: 'sig' }] },
+      { reasoning_details: [{ type: 'reasoning.encrypted', index: 1, data: 'opaque' }] },
+      { content: 'done' },
+    ));
+    const shown: string[] = [];
+    const response = await llm.chatWithTools([{ role: 'user', content: 'go' }], [], undefined, delta => shown.push(delta));
+    expect(shown.join('')).toBe('Thinking');
+    expect(response.reasoning_content).toBe('Thinking');
+    expect(response.reasoning_details).toEqual([
+      { type: 'reasoning.text', index: 0, text: 'Thinking', signature: 'sig' },
+      { type: 'reasoning.encrypted', index: 1, data: 'opaque' },
+    ]);
+  });
+
+  it('emits the actual Router to Session handoff and evidence before returning the answer', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What gain changed?' }))
+      .mockReturnValueOnce(respond('The gain went from 1 to 0.8.'));
+    const trace = vi.fn();
+    await runConversationTurn(request('What changed?', { trace }));
+    expect(trace.mock.calls.map(([event]) => [event.from, event.to])).toEqual([
+      ['client', undefined], ['client', 'router'], ['router', 'model'], ['model', 'router'], ['router', 'session'],
+      ['session', 'router'], ['router', 'model'], ['model', 'router'], ['router', 'client'],
+    ]);
+    expect(trace.mock.calls[5][0].data).toMatchObject({
+      current: { revisionId: 'rev-current' }, previous: { revisionId: 'rev-previous' },
+    });
+  });
+
+  it('narrows Router inspection to sound-candidate auditions while the score is empty', async () => {
+    const variantId = 'cd'.repeat(32);
+    loadSampleCatalogMock.mockResolvedValueOnce({
+      schemaVersion: 1,
+      samples: [{ key: 'gm_acoustic_bass', aliases: [], summary: 'Warm acoustic bass', variants: [
+        { id: variantId, index: 0, playback: 's("gm_acoustic_bass:0")', rootNote: null, features: null },
+      ] }],
+    });
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'Bass sounds to audition', includeSoundCandidates: true }))
+      .mockReturnValueOnce(respond('', 'readSampleDetails', { names: ['gm_acoustic_bass'] }))
+      .mockReturnValueOnce(respond('', 'returnCandidates', { results: [{ id: 'audition', variantIds: ['v1'] }] }))
+      .mockReturnValueOnce(respond('先听听 {温暖原声贝斯@sample:c1}。'));
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true,
+      json: async () => url.endsWith('/guide.json') ? { gm_acoustic_bass: 'Warm acoustic bass' } : {},
+    })));
+    try {
+      const result = await runConversationTurn(request('先给我听几个贝斯音色', {
+        current: { code: '', revisionId: 'rev-empty' }, previous: undefined,
+      }));
+      const routerTools = anthropicStreamMock.mock.calls[0][0].tools as Array<{
+        name: string;
+        input_schema: { required?: string[] };
+      }>;
+      expect(routerTools.map(tool => tool.name)).toEqual(['inspectSession', 'executeSession']);
+      expect(routerTools[0].input_schema.required).toEqual(['question', 'includeSoundCandidates']);
+      expect(result).toEqual({
+        kind: 'reply',
+        route: 'inspect',
+        text: `先听听 {温暖原声贝斯@sample:${variantId}}。`,
+      });
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('tells the answer outright when the inspected score is empty', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What did the old version have?' }))
+      .mockReturnValueOnce(respond('The current score is empty.'));
+    await runConversationTurn(request('What was in the earlier version?', {
+      current: { code: '', revisionId: 'rev-cleared' },
+    }));
+    expect(JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages)).toContain('\\"empty\\":true');
+  });
+
+  it('passes both versions to a read-only answer, with no generation or write tools', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'inspectSession', { question: 'What gain changed?' }))
+      .mockReturnValueOnce(respond('The gain went from 1 to 0.8.'));
+    await expect(runConversationTurn(request('What changed in the last revision?'))).resolves.toEqual({
+      kind: 'reply', route: 'inspect', text: 'The gain went from 1 to 0.8.',
+    });
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+    const answerRequest = anthropicStreamMock.mock.calls[1][0];
+    expect(answerRequest.tools).toBeUndefined();
+    expect(JSON.stringify(answerRequest.messages)).toContain('rev-previous');
+    expect(JSON.stringify(answerRequest.messages)).toContain('rev-current');
+    expect(JSON.stringify(answerRequest.messages)).toContain('\\"scoreChanged\\":false');
+  });
+
+  it('hands the Session suggestions to Router for the reply options', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+      .mockReturnValue(respond('The kick sits farther back now.'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+      suggestions: ['Add a bass line (recommended)', 'Drop the middle to near silence'],
+    });
+    const input = request('Lower the kick and explain the effect.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+    const answerMessages = JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages);
+    expect(answerMessages).toContain('Add a bass line (recommended)');
+    expect(answerMessages).toContain('Drop the middle to near silence');
+  });
+
+  it('hands Router the Session deviation and replies even when the brief needed no synthesis', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValue(respond('There is no 808 bass in the library, so this is a synth bass.'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+      deviation: 'No 808 bass in the library; used a synth bass instead.',
+    });
+    const input = request('Lower the kick.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    expect(result.synthesize).toBeDefined();
+    await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+    expect(JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages))
+      .toContain('No 808 bass in the library; used a synth bass instead.');
+  });
+
+  it('waits for an execution receipt before synthesizing and gives that call no tools', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('Working on it', 'executeSession', editTask(true)))
+      .mockReturnValueOnce(respond('The kick sits farther back now.'));
+    const input = request('Lower the kick and explain the effect.');
+    const result = await runConversationTurn(input);
+    expect(anthropicStreamMock).toHaveBeenCalledOnce();
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    await expect(result.synthesize?.({
+      ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'failed',
+    })).resolves.toBe('The kick sits farther back now.');
+    expect(anthropicStreamMock.mock.calls[1][0].tools).toBeUndefined();
+    expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).toContain('rev-new');
+  });
+
+  it('hands Session the brief with the current layer IDs and keeps its notes out of the result', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    const trace = vi.fn();
+    const input = request('Lower the kick only.', { trace });
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(options.delegated).toBe(true);
+      expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+        task: 'Lower the kick gain only.', layers: [{ id: 'layer-1' }],
+      });
+      return { code: 's("bd").gain(0.4)', explanation: 'Private working notes', iterations: 1, committed: true };
+    });
+    const result = await runConversationTurn(input);
+    expect(result).toMatchObject({ kind: 'execute', status: 'candidate', created: false });
+    expect(JSON.stringify(result)).not.toContain('Private working notes');
+    expect(trace).toHaveBeenCalledWith(expect.objectContaining({
+      label: '传入实施任务与作品基线',
+      data: expect.objectContaining({ current: input.current }),
+    }));
+  });
+
+  it('reads the same baseline for Router and Session after a contradictory brief', async () => {
+    const baseline = 'setcps(0.5)\nstack(/* @layer kick */ s("bd"), /* @layer melody */ note("c4"))';
+    soundingEventsMock.mockReset().mockResolvedValue({
+      kick: [{ begin: 0, end: 0.2, sound: 'bd' }],
+      melody: [{ begin: 0, end: 0.5, sound: 'piano', note: 'c4', midi: 60 }],
+    });
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'pieceNotes', { from: 1, layers: ['melody'] }))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+        userRequest: 'Keep the kick and change the melody.', task: 'Lower the kick gain only.', baselineRevision: 'test-rev',
+      });
+      const notes = await options.readers!.read('pieceNotes', { from: 1, layers: ['melody'] });
+      expect(notes).toBe(anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content);
+      expect(notes).toContain('C4');
+      return { code: baseline.replace('c4', 'd4'), explanation: '', iterations: 1, committed: true };
+    });
+    await expect(runConversationTurn(request('Keep the kick and change the melody.', {
+      current: { code: baseline, revisionId: 'test-rev' },
+    }))).resolves.toMatchObject({ kind: 'execute', status: 'candidate' });
+    expect(soundingEventsMock).toHaveBeenCalledOnce();
+  });
+
+  it('hands off original words, relevant history and earlier source references', async () => {
+    const research = {
+      query: 'Find the score', answer: 'A source.',
+      sources: [{ title: 'Score', url: 'https://example.com/music' }],
+    };
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    await runConversationTurn(request('Use that source and preserve the melody.', { history: [
+      { role: 'user', content: 'Find the score', webResearch: [research] },
+      { role: 'assistant', content: 'Found a source.' },
+    ] }));
+    const options: RunAgentOptions = runAgentLoopMock.mock.calls[0][0];
+    expect(JSON.parse(String(options.preparedUserContent))).toMatchObject({
+      userRequest: 'Use that source and preserve the melody.',
+      task: 'Lower the kick gain only.',
+      webResearch: [research],
+    });
+    expect(options.preparedHistory).toContainEqual({ role: 'assistant', content: 'Found a source.' });
+  });
+
+  it('shares page reads, lets Session inspect a web image, and only reports read sources it used', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(true);
+    const imageUrl = 'https://example.com/music.png';
+    const page = { url: 'https://example.com/music', title: 'Sheet music',
+      images: [{ number: 1, url: imageUrl }], text: '[image 1]' };
+    const fetchMock = vi.fn(async (_path: string, init: RequestInit) =>
+      Response.json(JSON.parse(String(init.body)).action === 'image' ? { observation: 'Bar 1: G4' } : page));
+    vi.stubGlobal('fetch', fetchMock);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url: page.url }))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValueOnce(respond('Used the sheet music.'));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(JSON.parse(await options.readers!.read('readWebPage', { url: page.url }))).toEqual(page);
+      const image = await options.readers!.read('readImage', { url: imageUrl, page: page.url, focus: 'Read the melody' });
+      expect(JSON.parse(image)).toMatchObject({ observation: 'Bar 1: G4' });
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true,
+        sourceUrls: [imageUrl, 'https://invented.example.com/'] };
+    });
+    try {
+      const input = request(`Use ${page.url}`);
+      const result = await runConversationTurn(input);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      if (result.kind !== 'execute') throw new Error('Expected execution');
+      await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+      const final = JSON.stringify(anthropicStreamMock.mock.calls.at(-1)![0].messages);
+      expect(final).toContain('sourcesUsed');
+      expect(final).toContain(page.url);
+      expect(final).not.toContain('invented.example.com');
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('synthesizes a clarification even when no revision was requested', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValueOnce(respond('Which melody should I keep?'));
+    runAgentLoopMock.mockResolvedValueOnce({
+      code: '', explanation: '', committed: false, iterations: 1, clarification: 'Which melody should I keep?',
+    });
+    const input = request('Change that part.');
+    const result = await runConversationTurn(input);
+    if (result.kind !== 'execute') throw new Error('Expected execution');
+    expect(result.status).toBe('no_change');
+    await expect(result.synthesize?.({ ref: input.ref, status: 'no_change', playback: 'not_attempted' }))
+      .resolves.toBe('Which melody should I keep?');
+  });
+
+  describe('images', () => {
+    const image = {
+      id: 'score', name: 'score.jpg', path: 'owner/score.jpg', mimeType: 'image/jpeg',
+      size: 100, width: 100, height: 100, publicUrl: 'https://storage.test/score.jpg',
+    };
+    const vision = (content: string) => vi.fn(async () => Response.json({ choices: [{ message: { content } }] }));
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('shows the mixed attachment stages while both reads are still pending, before the final decision', async () => {
+      vi.useFakeTimers();
+      try {
+        const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+        const started = Date.now();
+        const stages: [number, string][] = [];
+        vi.stubGlobal('fetch', async () => {
+          await wait(2000);
+          return vision('Flowers')();
+        });
+        readHummingTakeMock.mockImplementationOnce(async () => {
+          await wait(5000);
+          return humming;
+        });
+        anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { focus: 'Mood' }))
+          .mockReturnValueOnce(respond('', 'readHumming', {}))
+          .mockReturnValueOnce(respond('[]'))
+          .mockReturnValueOnce(respond('', 'executeSession', editTask()))
+          .mockReturnValueOnce(respond('[]'));
+        const turn = runConversationTurn(request('use this picture and humming, do some music', {
+          uiLanguage: 'en', images: [image], humming: hummingRecording(), ownerKey: 'user:me',
+          onProgress: event => {
+            if (event.kind === 'router_stage' && (event.stage === 'image' || event.stage === 'humming')) {
+              stages.push([Date.now() - started, liveStatusLabel({ stage: event.stage })]);
+            }
+          },
+        }));
+        await vi.advanceTimersByTimeAsync(6999);
+        expect(stages).toEqual([[0, 'Looking at the image…'], [2000, 'Listening to the humming…']]);
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.runAllTimersAsync();
+        expect(await turn).toMatchObject({ kind: 'execute' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('lets Router read the images for a focus and passes the reading to the user message and the brief', async () => {
+      const fetchMock = vision('Bar 1: G4 A4 B4.');
+      vi.stubGlobal('fetch', fetchMock);
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { focus: 'Transcribe the melody bar by bar' }))
+        .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+        const brief = JSON.parse(String(options.preparedUserContent));
+        expect(brief.imageReadings).toEqual([{ focus: 'Transcribe the melody bar by bar', images: [1], observation: 'Bar 1: G4 A4 B4.' }]);
+        expect(brief.imageReference).toBeUndefined();
+        return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+      });
+      const onFindings = vi.fn();
+
+      await runConversationTurn(request('Play this score', { images: [image], onFindings }));
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body)).messages[0].content[0])
+        .toEqual({ type: 'text', text: 'Transcribe the melody bar by bar' });
+      const first = anthropicStreamMock.mock.calls[0][0];
+      expect(first.tools.map((tool: { name: string }) => tool.name)).toContain('readImage');
+      const routed = JSON.parse(first.messages.at(-1).content);
+      expect(routed.session.images).toEqual([{ number: 1, from: 'this message', name: 'score.jpg' }]);
+      expect(routed.message).toContain('[attached images #1]');
+      expect(JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages)).toContain('Bar 1: G4 A4 B4.');
+      expect(onFindings).toHaveBeenCalledWith({ imageReadings: [
+        { focus: 'Transcribe the melody bar by bar', images: ['score'], observation: 'Bar 1: G4 A4 B4.' },
+      ] });
+    });
+
+    it('shows Router the start of a long reading and gives Session all of it', async () => {
+      const long = `Bar 1: ${'G4 '.repeat(2000)}end`;
+      vi.stubGlobal('fetch', vision(long));
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { focus: 'Transcribe it' }))
+        .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      await runConversationTurn(request('Play this score', { images: [image] }));
+      const seen = anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content as string;
+      expect(seen.length).toBeLessThan(4200);
+      expect(seen).toContain('the full reading goes to the Session Agent with the brief');
+      expect(JSON.parse(String(runAgentLoopMock.mock.calls[0][0].preparedUserContent)).imageReadings[0].observation).toBe(long);
+    });
+
+    it('lets Session look at images for its own purpose when Router delegates without looking', async () => {
+      const fetchMock = vision('A rainy street at night.');
+      vi.stubGlobal('fetch', fetchMock);
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+        expect(JSON.parse(String(options.preparedUserContent)).images)
+          .toEqual([{ number: 1, from: 'this message', name: 'score.jpg' }]);
+        expect(fetchMock).not.toHaveBeenCalled();
+        await expect(options.readers!.read('readImage', { focus: 'Mood for the arrangement', images: [1] }))
+          .resolves.toBe('A rainy street at night.');
+        await options.readers!.read('readImage', { focus: 'Mood for the arrangement', images: [1] });
+        return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+      });
+      await runConversationTurn(request('Music for this', { images: [image] }));
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it('offers an earlier message\'s images and readings without looking at them again', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      const reading = { focus: 'Transcribe the melody', images: ['score'], observation: 'Bar 1: G4 A4 B4.' };
+      anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+      runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+        expect(JSON.parse(String(options.preparedUserContent)).imageReadings)
+          .toEqual([{ focus: reading.focus, images: [1], observation: reading.observation }]);
+        return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+      });
+      await runConversationTurn(request('Now add a bass under it', { history: [
+        { role: 'user', content: 'Play this score', images: [image], imageReadings: [reading] },
+        { role: 'assistant', content: 'Done.' },
+      ] }));
+      expect(fetchMock).not.toHaveBeenCalled();
+      const messages = anthropicStreamMock.mock.calls[0][0].messages;
+      expect(messages[0].content).toBe('Play this score\n\n[attached images #1]');
+      const session = JSON.parse(messages.at(-1).content).session;
+      expect(session.images).toEqual([{ number: 1, from: 'an earlier message', name: 'score.jpg' }]);
+      expect(session.earlierImageReadings).toEqual([{ focus: reading.focus, images: [1], observation: reading.observation }]);
+    });
+  });
+
+  it('replies about a new piece even when Router asks for no synthesis', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+      instruction: 'Compose an improvised jazz piece.', needsSynthesis: false,
+    })).mockReturnValue(respond('[]'));
+    runAgentLoopMock.mockResolvedValueOnce({ code: 's("bd")', explanation: '', iterations: 2, committed: true });
+    const created = await runConversationTurn(request('来一段即兴爵士乐', { current: { code: '' } }));
+    expect(created).toMatchObject({ kind: 'execute', created: true, status: 'candidate' });
+    expect(created.kind === 'execute' && created.synthesize).toBeTypeOf('function');
+
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockResolvedValueOnce({ code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true });
+    const edited = await runConversationTurn(request('Lower the kick only.'));
+    expect(edited).toMatchObject({ kind: 'execute', created: false });
+    expect(edited.kind === 'execute' && edited.synthesize).toBeFalsy();
+  });
+
+  it('accepts a candidate that deletes the requested bass layer', async () => {
+    const baseline = 'setcps(0.55)\nstack(\n  /* @layer DRUMS */ s("bd"),\n  /* @layer BASS */ note("c2"),\n  /* @layer CHORDS */ note("c4")\n)';
+    const candidate = baseline.replace('  /* @layer BASS */ note("c2"),\n', '');
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+      instruction: 'Remove BASS and leave the rest untouched', needsSynthesis: false,
+    }));
+    runAgentLoopMock.mockResolvedValueOnce({ code: candidate, explanation: '', iterations: 2, committed: true });
+    await expect(runConversationTurn(request('去掉 bass 层', { current: { code: baseline } }))).resolves.toMatchObject({
+      kind: 'execute', status: 'candidate', result: { code: candidate, committed: true },
+    });
+  });
+
+  it('displays a search stage only while the sample search tool is running', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValue(respond('[]'));
+    runAgentLoopMock.mockImplementationOnce(async ({ onProgress }: RunAgentOptions) => {
+      onProgress?.({ kind: 'tool_call', name: 'searchSamples', args: { queries: [] } });
+      onProgress?.({ kind: 'tool_result', name: 'searchSamples', ok: true });
+      return {
+        code: 's("bd").gain(0.4)', explanation: 'Lowered the kick', iterations: 1, committed: true,
+      };
+    });
+    const onProgress = vi.fn();
+    await runConversationTurn(request('Find a softer kick.', { onProgress }));
+    expect(onProgress.mock.calls.flat().filter(event => event.kind === 'router_stage').map(event => event.stage))
+      .toEqual(['routing', 'structure', 'search', 'analysis']);
+  });
+
+  it('uses the Session plan as the only opening arrangement plan', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', {
+      instruction: 'Compose a piece.', needsSynthesis: false,
+    })).mockReturnValueOnce(respond('[{"index":0,"title":"I’ll shape the arrangement in three sections.","detail":""}]'));
+    runAgentLoopMock.mockImplementationOnce(async ({ onProgress }: RunAgentOptions) => {
+      onProgress?.({ kind: 'session_progress', entry: { kind: 'plan', facts: { nextStep: 'shape three sections' } } });
+      onProgress?.({ kind: 'session_progress', entry: { kind: 'strategy', facts: { musicalDecisions: 'three contrasting sections' } } });
+      onProgress?.({ kind: 'iteration', index: 2 });
+      onProgress?.({ kind: 'tool_call', name: 'setCode', args: {} });
+      return { code: 's("bd")', explanation: '', iterations: 2, committed: true };
+    });
+    const onProgress = vi.fn();
+    await runConversationTurn(request('Compose a piece.', { current: { code: '' }, onProgress }));
+    expect(onProgress.mock.calls.flat().filter(event => event.kind === 'router_stage').map(event => event.stage))
+      .toEqual(['routing', 'structure', 'composition']);
+    const narration = JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages);
+    expect(narration).toContain('shape three sections');
+    expect(narration).not.toContain('sketch the structure of the composition');
+  });
+
+  it('streams a repair status while omitting repair narration', async () => {
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask()))
+      .mockReturnValue(respond('[]'));
+    runAgentLoopMock.mockImplementationOnce(async ({ onProgress }: RunAgentOptions) => {
+      onProgress?.({ kind: 'tool_call', name: 'validate', args: {} });
+      onProgress?.({ kind: 'tool_result', name: 'validate', ok: false });
+      onProgress?.({ kind: 'session_progress', entry: { kind: 'plan', facts: { nextStep: 'fix private syntax details' } } });
+      onProgress?.({ kind: 'tool_call', name: 'setCode', args: {} });
+      onProgress?.({ kind: 'session_progress', entry: { kind: 'tool', facts: { action: 'setCode', phase: 'finished' } } });
+      onProgress?.({ kind: 'tool_call', name: 'validate', args: {} });
+      onProgress?.({ kind: 'tool_result', name: 'validate', ok: true });
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 2, committed: true };
+    });
+    const onProgress = vi.fn();
+    await runConversationTurn(request('Lower the kick.', { onProgress }));
+    const stages = onProgress.mock.calls.flat().filter(event => event.kind === 'router_stage').map(event => event.stage);
+    expect(stages).toEqual(['routing', 'structure', 'validation', 'repair', 'validation']);
+    const narration = JSON.stringify(anthropicStreamMock.mock.calls[1][0].messages);
+    expect(narration).toContain('setCode');
+    expect(narration).not.toContain('fix private syntax details');
+  });
+
+  it('never delegates on an invalid tool call and recovers on the single retry', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('', 'executeSession', { needsSynthesis: true, sessionId: 'other' }))
+      .mockReturnValueOnce(respond('Which drum do you mean?'))
+      .mockReturnValueOnce(respond('Which drum do you mean?'));
+    const onProgress = vi.fn();
+    await expect(runConversationTurn(request('Do it', { onProgress }))).resolves.toMatchObject({ kind: 'reply' });
+    expect(onProgress).toHaveBeenCalledWith({ kind: 'request_retry' });
+    expect(anthropicStreamMock).toHaveBeenCalledTimes(3);
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+  });
+
+  it('forwards OpenAI-compatible tool results through the same decision parser', async () => {
+    getActiveModelConfigMock.mockReturnValue(officialModelConfig);
+    async function* stream() {
+      yield { choices: [{ delta: { tool_calls: [{
+        index: 0, id: 'call-1', function: { name: 'executeSession', arguments: JSON.stringify(editTask()) },
+      }] } }] };
+    }
+    openAIChatCreateMock.mockReset().mockResolvedValueOnce(stream());
+    await expect(runConversationTurn(request('Lower the kick.'))).resolves.toMatchObject({ kind: 'execute' });
+    expect(openAIChatCreateMock).toHaveBeenCalledOnce();
+    expect(openAIChatCreateMock.mock.calls[0][0].tools.map(({ function: { name } }: { function: { name: string } }) => name))
+      .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
+    expect(runAgentLoopMock).toHaveBeenCalledOnce();
+    expect(openAIChatCreateMock.mock.calls[0][0].tool_choice).toBe('auto');
+  });
+
+  it('uses one official search request for Router and Session even with a different composing provider', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(true);
+    const trace = vi.fn();
+    const query = 'When did the Eiffel Tower open?';
+    const args = { query, allowedDomains: ['example.org'] };
+    const result = { query, answer: 'Opened in 1889.', sources: [{ url: 'https://example.org/tower', title: 'History' }] };
+    const attempts = [{ backend: 'openrouter', model: 'openai/gpt-5.2', durationMs: 15000, outcome: 'failed' },
+      { backend: 'deepseek', model: 'deepseek-flash', durationMs: 400, outcome: 'completed' }];
+    const send = vi.fn(async () => Response.json({ result, attempts }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'webSearch', args))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      await expect(options.readers!.read('webSearch', args)).resolves.toBe(JSON.stringify(result));
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+    });
+    try {
+      await expect(runConversationTurn(request('Make a piece based on this', { trace }))).resolves.toMatchObject({ kind: 'execute' });
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith('/api/official/v1/tools/web-reader', expect.objectContaining({
+        body: JSON.stringify({ action: 'search', ...args }),
+      }));
+      expect(trace).toHaveBeenCalledWith(expect.objectContaining({ label: '联网搜索', data: { ...result, attempts } }));
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('disables all public web tools by default in both roles when the current message has no links', async () => {
+    const send = vi.fn();
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'executeSession', editTask(true)))
+      .mockReturnValueOnce(respond('The notes are unverified.'));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      expect(options.readers?.schemas.map(tool => tool.function.name))
+        .toEqual(['pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
+      const brief = JSON.parse(String(options.preparedUserContent));
+      expect(brief.webAccess).toEqual({ mode: 'user_links_only', allowedUrls: [] });
+      await expect(options.readers!.read('readWebPage', { url: 'https://example.org/earlier' })).rejects.toThrow();
+      await expect(options.readers!.read('readWebPage', { url: 'https://duckduckgo.com/html/?q=bad+guy' })).rejects.toThrow();
+      await expect(options.readers!.read('readImage', { url: 'https://example.org/score.png', focus: 'Read the notes' })).rejects.toThrow();
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true, deviation: 'The search timed out.' };
+    });
+    const input = request('Play the opening riff', {
+      history: [{ role: 'user', content: 'Earlier link: https://example.org/earlier' }],
+    });
+    try {
+      const result = await runConversationTurn(input);
+      expect(result.kind).toBe('execute');
+      if (result.kind !== 'execute') throw new Error('Expected an execution result');
+      expect(anthropicStreamMock.mock.calls[0][0].tools.map((tool: {name: string}) => tool.name))
+        .toEqual(['inspectSession', 'executeSession', 'pieceOverview', 'pieceContour', 'pieceNotes', 'pieceTime']);
+      await result.synthesize?.({ ref: input.ref, revisionId: 'rev-new', status: 'saved', playback: 'played' });
+      const replyRequest = anthropicStreamMock.mock.calls.at(-1)![0];
+      expect(JSON.parse(replyRequest.messages.at(-1).content).sessionResult.webAccess)
+        .toEqual({ mode: 'user_links_only', allowedUrls: [], reads: [] });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('reads only the current user links and forwards the same list to the API with web search off', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const page = 'https://example.org/score?edition=1';
+    const image = 'https://images.example.net/score.png';
+    const other = 'https://example.org/score?edition=2';
+    const send = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.action === 'image') return Response.json({ observation: 'Printed music' });
+      return Response.json({ url: page, title: 'Score', text: 'Notes',
+        images: [{ url: 'https://example.org/derived.png' }] });
+    });
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url: other }))
+      .mockReturnValueOnce(respond('', 'readWebPage', { url: page + '#top' }))
+      .mockReturnValueOnce(respond('', 'executeSession', editTask()));
+    runAgentLoopMock.mockImplementationOnce(async (options: RunAgentOptions) => {
+      await expect(options.readers!.read('readWebPage', { url: page })).resolves.toContain('Notes');
+      await expect(options.readers!.read('readImage', { url: 'https://example.org/derived.png', focus: 'Read it' }))
+        .rejects.toThrow('Only links supplied in the current user message');
+      await expect(options.readers!.read('readImage', { url: image, page: other, focus: 'Read it' })).rejects.toThrow();
+      await expect(options.readers!.read('readImage', { url: image, focus: 'Read it' })).resolves.toContain('Printed music');
+      return { code: 's("bd").gain(0.4)', explanation: '', iterations: 1, committed: true };
+    });
+    try {
+      await expect(runConversationTurn(request(`Play [the score](${page}) and <${image}>`)))
+        .resolves.toMatchObject({ kind: 'execute' });
+      expect(send.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+        { action: 'page', url: page, allowedUrls: [page, image] },
+        { action: 'image', url: image, focus: 'Read it', allowedUrls: [page, image] },
+      ]);
+      const returned = anthropicStreamMock.mock.calls[1][0].messages.at(-1).content[0].content;
+      expect(returned).toContain('Only links supplied in the current user message');
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('gives the final reply the actual timeout for a user-provided link', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const url = 'https://example.org/score';
+    const send = vi.fn(async () => Response.json({ code: 'fetch_failed', error: 'UND_ERR_CONNECT_TIMEOUT' }, { status: 502 }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readWebPage', { url }))
+      .mockReturnValueOnce(respond('I could not read the score.'))
+      .mockReturnValueOnce(respond('The link timed out.'));
+    try {
+      await expect(runConversationTurn(request(`Read ${url}`))).resolves.toMatchObject({ text: 'The link timed out.' });
+      const replyRequest = anthropicStreamMock.mock.calls.at(-1)![0];
+      expect(JSON.parse(replyRequest.messages.at(-1).content).sessionResult.webAccess)
+        .toEqual({ mode: 'user_links_only', allowedUrls: [url], reads: [{ url, kind: 'page', outcome: 'timeout' }] });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('continues to expose attachment analysis without exposing public image URLs', async () => {
+    const preference = vi.spyOn(webSearchPreference, 'isWebSearchEnabled').mockReturnValue(false);
+    const image = {
+      id: 'score', name: 'score.jpg', path: 'owner/score.jpg', mimeType: 'image/jpeg',
+      size: 100, width: 100, height: 100, publicUrl: 'https://storage.test/score.jpg',
+    };
+    const send = vi.fn(async () => Response.json({ choices: [{ message: { content: 'Printed music' } }] }));
+    vi.stubGlobal('fetch', send);
+    anthropicStreamMock.mockReturnValueOnce(respond('', 'readImage', { images: [1], focus: 'Read it' }))
+      .mockReturnValueOnce(respond('Printed music'))
+      .mockReturnValueOnce(respond('Printed music'));
+    try {
+      await runConversationTurn(request('What is in this attachment?', { images: [image] }));
+      const schema = anthropicStreamMock.mock.calls[0][0].tools.find((tool: { name: string }) => tool.name === 'readImage');
+      expect(Object.keys(schema.input_schema.properties)).toEqual(['focus', 'images']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith('/api/official/v1/chat/completions', expect.anything());
+    } finally {
+      preference.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('takes plain text without a tool call as the answer, with no reply tool offered or call forced', async () => {
+    anthropicStreamMock
+      .mockReturnValueOnce(respond('Hi there.'))
+      .mockReturnValueOnce(respond('Hi there.'));
+    await expect(runConversationTurn(request('Hello'))).resolves.toMatchObject({ kind: 'reply' });
+    const routerRequest = anthropicStreamMock.mock.calls[0][0];
+    expect(routerRequest.tool_choice).toBeUndefined();
+    expect(routerRequest.tools.map((tool: { name: string }) => tool.name)).not.toContain('reply');
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
   });
 });

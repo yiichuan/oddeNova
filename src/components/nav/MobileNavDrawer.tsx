@@ -1,8 +1,12 @@
+import { NavAction } from './NavAction';
+import { EXPLORE_PATH } from '../../../shared/explore';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, Disc3, Star } from 'lucide-react';
+import { ChevronRight, Disc3, Info, Star } from 'lucide-react';
 import type { SessionSummary } from '../../../shared/session-api';
 import type { Session } from '../../hooks/useSessions';
 import { t } from '../../lib/i18n';
+import { useLanguage } from '../../hooks/useLanguage';
+import LanguageToggle from './LanguageToggle';
 import { GITHUB_URL, LEARN_URL } from '../../lib/external-links';
 import { PRIVACY_URL } from '../legal/PrivacyPolicyLink';
 import { isWideInitials } from '../../lib/account-identity';
@@ -10,16 +14,12 @@ import {
   BookOpenIcon,
   CompassIcon,
   MessageCirclePlusIcon,
-  MoonIcon,
   SearchIcon,
-  SunIcon,
   UserIcon,
   XIcon,
 } from '../icons';
 import HistoryPanel from '../conversation/HistoryPanel';
 import { useSwipeDismiss } from '../../hooks/useSwipeDismiss';
-import { useResolvedTheme } from '../../hooks/useAppearance';
-import { setThemePreference } from '../../lib/appearance-preferences';
 
 /** How long the panel takes to travel in or out, in ms. */
 const SLIDE_MS = 280;
@@ -50,6 +50,11 @@ const ROW_TEXT = 'text-text-secondary hover:text-text-primary';
    am I" before it is asked. */
 const ROW_CURRENT = 'bg-surface-selected text-text-primary';
 
+// Keep each tap target 44px wide around its 40px disc.
+const FOOTER_BUTTON =
+  'flex min-h-11 w-11 shrink-0 items-center justify-center rounded-full bg-surface-hover bg-clip-content p-0.5'
+  + ' text-text-secondary transition-colors hover:text-text-primary active:bg-surface-selected';
+
 /* The rows inside a section. They are not destinations in the drawer's own
    list — they are the contents of one entry in it — so they are set the way the
    conversation list below is set rather than the way the rows above are: the
@@ -72,6 +77,7 @@ const SUB_ROW_CLASS =
 const SECTION_ROW = 'mt-3 text-text-muted hover:text-text-secondary';
 
 function DrawerRow({
+  href,
   icon: Icon,
   label,
   onClick,
@@ -81,6 +87,7 @@ function DrawerRow({
   /** Set on the row standing for the page that is up. */
   current,
 }: {
+  href?: string;
   icon?: DrawerIcon;
   label: string;
   onClick: () => void;
@@ -89,8 +96,8 @@ function DrawerRow({
   current?: boolean;
 }) {
   return (
-    <button
-      type="button"
+    <NavAction
+      href={href}
       onClick={onClick}
       className={`${ROW_CLASS} ${section ? SECTION_ROW : current ? ROW_CURRENT : ROW_TEXT}`}
       aria-expanded={section ? expanded : undefined}
@@ -111,7 +118,7 @@ function DrawerRow({
           }`}
         />
       )}
-    </button>
+    </NavAction>
   );
 }
 
@@ -277,7 +284,7 @@ export default function MobileNavDrawer({
   onOpenOnboarding,
   history,
 }: MobileNavDrawerProps) {
-  const theme = useResolvedTheme();
+  useLanguage();
   const swipeDismiss = useSwipeDismiss('left', onClose);
   const panelRef = useRef<HTMLDivElement>(null);
   const historyScrollRef = useRef<HTMLDivElement>(null);
@@ -549,6 +556,7 @@ export default function MobileNavDrawer({
               onClick={() => { onOpenFavorites?.(); onClose(); }}
             />
             <DrawerRow
+              href={EXPLORE_PATH}
               icon={Disc3}
               label={t('navFeatured')}
               current={current === 'featured'}
@@ -583,10 +591,6 @@ export default function MobileNavDrawer({
                   onClick={onClose}
                   className={`${SUB_ROW_CLASS} ${ROW_TEXT}`}
                 >
-                  {/* The same cut-out invertocat the desktop column carries. A
-                      branch glyph is a version-control mark, not GitHub's, and
-                      the two navs should not be naming the same destination
-                      with different marks. */}
                   <span className="primary-nav-github-logo size-4" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">GitHub</span>
                 </a>
@@ -607,7 +611,7 @@ export default function MobileNavDrawer({
                   onClick={onClose}
                   className={`${SUB_ROW_CLASS} ${ROW_TEXT}`}
                 >
-                  <span className="flex w-4 shrink-0 justify-center text-base leading-none" aria-hidden="true">§</span>
+                  <Info size={16} className="shrink-0" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">{t('privacyPolicy')}</span>
                 </a>
               </div>
@@ -693,31 +697,14 @@ export default function MobileNavDrawer({
           />
         </div>
 
-        {/* Foot: who you are, and what the room looks like. Both are filled
-            plates rather than list rows — they close the panel off, and a plate
-            reads as a control that stays put while the list above it scrolls.
-            No rule above them: the fade is that line's soft form, and drawing
-            both would be saying it twice. */}
-        <div className="flex shrink-0 items-center justify-between gap-2 pl-2.5 pr-2 pt-2">
-          {/* Just the disc. The address it used to carry is the one thing in
-              the foot nobody needs read back to them — you know whose account
-              you are signed into — and spelled out across a plate it made the
-              account the largest object in the panel's closing row. Drawn as a
-              disc the size of the switch beside it, the foot is two marks of
-              equal weight: who, and what the room looks like. */}
+        <div className="flex shrink-0 items-center justify-between gap-1 pl-2 pr-1.5 pt-1">
           <button
             type="button"
             onClick={() => { onOpenAccount(); onClose(); }}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-hover text-text-secondary transition-colors hover:text-text-primary active:bg-surface-selected"
+            className={FOOTER_BUTTON}
             aria-label={accountLabel}
             title={accountLabel}
           >
-            {/* The letters are the button's mark, not a disc set inside it —
-                the plate is already the switch's plate, and a second filled
-                circle within it would be a badge on a badge. So they are drawn
-                the way the glyph beside them is drawn: in the row's own colour,
-                and small enough that the two controls carry the same weight
-                rather than one shouting the account at the foot of the panel. */}
             {accountInitials ? (
               <span
                 aria-hidden="true"
@@ -731,21 +718,7 @@ export default function MobileNavDrawer({
               <UserIcon size={20} className="shrink-0" />
             )}
           </button>
-          {/* Flips straight between the two palettes rather than cycling
-              through "match system": a one-press switch has two states, and the
-              system option is a third thing that belongs in a settings list
-              where it can say what it means. The glyph shows the palette the
-              press would move to, so it always answers "what does this do"
-              rather than "where am I" — the room itself already says that. */}
-          <button
-            type="button"
-            onClick={() => setThemePreference(theme === 'dark' ? 'light' : 'dark')}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-surface-hover text-text-secondary transition-colors hover:text-text-primary active:bg-surface-selected"
-            aria-label={theme === 'dark' ? t('switchToLight') : t('switchToDark')}
-            title={theme === 'dark' ? t('switchToLight') : t('switchToDark')}
-          >
-            {theme === 'dark' ? <SunIcon size={20} /> : <MoonIcon size={20} />}
-          </button>
+          <LanguageToggle className={FOOTER_BUTTON} />
         </div>
       </div>
     </div>

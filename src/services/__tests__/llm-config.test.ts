@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
+  allowProviderChoice,
   getActiveModelConfig,
   getSelectedModel,
   getSelectedThinkingLevel,
@@ -21,20 +22,19 @@ function installLocalStorage(): void {
 }
 
 beforeEach(() => {
-  vi.unstubAllGlobals();
-  vi.unstubAllEnvs();
   vi.stubEnv('VITE_API_KEY', '');
   vi.stubEnv('VITE_BASE_URL', '');
+  vi.stubEnv('VITE_LLM_MODEL', '');
   installLocalStorage();
+  allowProviderChoice(false);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe('normalizeProvider', () => {
-  it('returns "official" when raw is null', () => {
-    expect(normalizeProvider(null)).toBe('official');
-  });
-
   it('returns "official" when raw is empty string', () => {
     expect(normalizeProvider('')).toBe('official');
   });
@@ -60,13 +60,8 @@ describe('PROVIDER_PRESETS', () => {
   const requiredKeys = ['label', 'baseURL', 'model', 'protocol'] as const;
   const expectedProviders = ['deepseek', 'kimi', 'openai', 'anthropic', 'official', 'glm'] as const;
 
-  it('defines all expected providers', () => {
-    for (const provider of expectedProviders) {
-      expect(PROVIDER_PRESETS).toHaveProperty(provider);
-    }
-  });
-
   it.each(expectedProviders)('"%s" preset has all required fields', (provider) => {
+    expect(PROVIDER_PRESETS).toHaveProperty(provider);
     const preset = PROVIDER_PRESETS[provider];
     for (const key of requiredKeys) {
       expect(preset[key], `${provider}.${key} should be a non-empty string`).toBeTruthy();
@@ -88,12 +83,6 @@ describe('PROVIDER_PRESETS', () => {
 });
 
 describe('PROVIDER_PRESETS models lists', () => {
-  const providersWithModels = ['deepseek', 'kimi', 'openai', 'anthropic', 'glm'] as const;
-
-  it.each(providersWithModels)('"%s" has a non-empty models list', (provider) => {
-    expect(PROVIDER_PRESETS[provider].models?.length).toBeGreaterThan(0);
-  });
-
   it('"official" does not define a models list', () => {
     expect(PROVIDER_PRESETS.official.models).toBeUndefined();
   });
@@ -101,14 +90,6 @@ describe('PROVIDER_PRESETS models lists', () => {
   it.each(['deepseek', 'kimi', 'openai', 'glm'] as const)('"%s" models list includes its preset.model', (provider) => {
     const preset = PROVIDER_PRESETS[provider];
     expect(preset.models).toContain(preset.model);
-  });
-
-  it('glm models list includes glm-5.2 as a selectable model', () => {
-    expect(PROVIDER_PRESETS.glm.models).toContain('glm-5.2');
-  });
-
-  it('anthropic models[0] matches the built-in anthropic default', () => {
-    expect(PROVIDER_PRESETS.anthropic.models?.[0]).toBe('claude-opus-5');
   });
 
   it('drops retired / unconfirmed model ids from every selectable list', () => {
@@ -120,15 +101,15 @@ describe('PROVIDER_PRESETS models lists', () => {
   });
 
   it('lists the catalogued options per provider in display order', () => {
-    expect(PROVIDER_PRESETS.deepseek.models).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
-    expect(PROVIDER_PRESETS.kimi.models).toEqual(['kimi-k2.6', 'kimi-k3', 'kimi-k2.7-code']);
-    expect(PROVIDER_PRESETS.openai.models).toEqual([
+    expect(PROVIDER_PRESETS.deepseek.models, 'deepseek').toEqual(['deepseek-flash', 'deepseek-v4-pro']);
+    expect(PROVIDER_PRESETS.kimi.models, 'kimi').toEqual(['kimi-k2.6', 'kimi-k3', 'kimi-k2.7-code']);
+    expect(PROVIDER_PRESETS.openai.models, 'openai').toEqual([
       'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.1', 'gpt-5',
     ]);
-    expect(PROVIDER_PRESETS.anthropic.models).toEqual([
+    expect(PROVIDER_PRESETS.anthropic.models, 'anthropic').toEqual([
       'claude-opus-5', 'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5', 'claude-haiku-4-5', 'claude-sonnet-4-6', 'claude-opus-4-8',
     ]);
-    expect(PROVIDER_PRESETS.glm.models).toEqual(['glm-5.2', 'glm-5.3', 'glm-5.1', 'glm-5.1-air', 'glm-5']);
+    expect(PROVIDER_PRESETS.glm.models, 'glm').toEqual(['glm-5.2', 'glm-5.3', 'glm-5.1', 'glm-5.1-air', 'glm-5']);
   });
 });
 
@@ -157,7 +138,16 @@ describe('official provider API key defaults', () => {
     expect(getActiveModelConfig().baseURL).toBe('https://www.oddenova.com/api/official/v1');
   });
 
-  it('still requires a user key for non-official providers', () => {
+  it('runs on the official models whatever provider is stored', () => {
+    localStorage.setItem('vibe_provider', 'deepseek');
+    localStorage.setItem('vibe_api_key', 'user-key');
+
+    expect(getActiveModelConfig()).toMatchObject({ provider: 'official', apiKey: 'official-proxy' });
+    expect(hasApiKeyConfigured()).toBe(true);
+  });
+
+  it('still requires a user key for non-official providers in a tool that allows the choice', () => {
+    allowProviderChoice();
     localStorage.setItem('vibe_provider', 'deepseek');
     localStorage.removeItem('vibe_api_key');
 
@@ -198,8 +188,8 @@ describe('getSelectedModel', () => {
   });
 
   it('uses the exact VITE_LLM_MODEL value for anthropic when it is set', () => {
-    vi.stubEnv('VITE_LLM_MODEL', 'claude-opus-5');
-    expect(getSelectedModel('anthropic')).toBe('claude-opus-5');
+    vi.stubEnv('VITE_LLM_MODEL', 'claude-sonnet-5');
+    expect(getSelectedModel('anthropic')).toBe('claude-sonnet-5');
   });
 
   it('does not map legacy anthropic aliases from VITE_LLM_MODEL', () => {
@@ -207,9 +197,10 @@ describe('getSelectedModel', () => {
     expect(getSelectedModel('anthropic')).toBe('sonnet');
   });
 
-  it('returns a valid stored override for anthropic', () => {
-    localStorage.setItem('vibe_model_anthropic', 'claude-opus-5');
-    expect(getSelectedModel('anthropic')).toBe('claude-opus-5');
+  it('prefers a valid stored anthropic model over the environment setting', () => {
+    vi.stubEnv('VITE_LLM_MODEL', 'claude-sonnet-5');
+    localStorage.setItem('vibe_model_anthropic', 'claude-haiku-4-5');
+    expect(getSelectedModel('anthropic')).toBe('claude-haiku-4-5');
   });
 
   it('returns preset.model for official regardless of any stored override', () => {
@@ -219,6 +210,8 @@ describe('getSelectedModel', () => {
 });
 
 describe('getActiveModelConfig with model overrides', () => {
+  beforeEach(() => allowProviderChoice());
+
   it('uses the stored model override for an openai-compat provider', () => {
     localStorage.setItem('vibe_provider', 'deepseek');
     localStorage.setItem('vibe_api_key', 'sk-test');

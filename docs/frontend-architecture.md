@@ -33,7 +33,7 @@ App.tsx handleInstruction()
     │
     ├── sessions.addUserMessage()   → useSessions（IndexedDB 持久化）
     │
-    ├── services/llm.ts runAgent()
+    ├── hooks/useAgentRunner.ts → services/llm.ts runConversationTurn()（Router 判断，交给 Session）
     │       │
     │       └── agent/loop.ts runAgentLoop()
     │               │
@@ -139,7 +139,7 @@ agent/
 | 文件 | 职责 |
 |---|---|
 | `strudel.ts` | 封装 Strudel 音频引擎为单例 `strudelService` |
-| `llm.ts` | LLM 客户端管理（Anthropic SDK / OpenAI SDK 双 provider），`runAgent()` 入口 |
+| `llm.ts` | LLM 客户端管理（Anthropic SDK / OpenAI SDK 双 provider），`runConversationTurn()` 入口（Router → Session） |
 | `llm-config.ts` | 模型配置（provider、baseURL、model），用户 API key 存 localStorage |
 | `airjelly.ts` | AirJelly 心情采集接口（可选功能，失败不影响主流程） |
 | `speech.ts` | 语音识别（Web Speech API） |
@@ -227,14 +227,14 @@ agent/
                   │
                   ├──► useStrudel（音频，内存状态）
                   │
-                  └──► services/llm runAgent（纯函数，无 React 状态）
+                  └──► services/llm runConversationTurn（纯函数，无 React 状态）
 ```
 
 **关键约定：**
 
 - `useSessions` = 唯一的持久化状态，所有会话数据从这里读写
 - `useStrudel` = 音频状态（不持久化），切换会话时会从 `session.code` 恢复
-- `App.tsx` = 唯一真正调用 `runAgent` 的地方；components 通过 props/callbacks 向上传递意图，不直接调 LLM
+- `App.tsx`（经 `useAgentRunner`）= 唯一真正发起 agent 回合的地方；components 通过 props/callbacks 向上传递意图，不直接调 LLM
 - **组件不持有业务状态**：组件只负责渲染和上报事件，状态在 hooks 里
 
 ---
@@ -246,7 +246,7 @@ agent/
 | 从 `superdough/*` 深路径导入 | 破坏模块单例，导致导出 WAV 缺效果（lint 规则已阻断） |
 | `new AudioContext()` | 会产生游离 context，与 superdough 管理的 context 冲突 |
 | 在组件里直接 import `strudelService` | 绕过 `useStrudel` 响应式层，状态不同步 |
-| 在组件里直接调用 `runAgent` | 破坏 abort 控制、loading 状态管理 |
+| 在组件里直接调用 `runConversationTurn` | 破坏 abort 控制、loading 状态管理 |
 | 把 `AudioContext` 存到 React state | 它是单例，多余且危险 |
 
 ---

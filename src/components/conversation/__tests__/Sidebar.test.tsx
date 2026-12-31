@@ -11,7 +11,7 @@ import Sidebar from '../Sidebar';
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 // Provide localStorage mock for happy-dom (Sidebar renders ChatInput, which
-// mounts ThinkingLevelControl and reads localStorage on mount)
+// reads the web search preference on mount)
 if (!globalThis.localStorage) {
   const store: Record<string, string> = {};
   Object.assign(globalThis, {
@@ -26,8 +26,6 @@ if (!globalThis.localStorage) {
   });
 }
 
-// lottie-web crashes at import time in happy-dom (no canvas 2D context)
-vi.mock('lottie-react', () => ({ default: () => null }));
 
 vi.mock('../../../demo/demo-config', () => ({
   isDemoMode: vi.fn(() => false),
@@ -290,15 +288,22 @@ describe('Sidebar session title editing layout', () => {
     expect(container.textContent).not.toContain(t('moodGenerate'));
   });
 
-  it('forwards choice input mode to the composer', () => {
+  it('shows choices in the conversation and the free-text placeholder in the composer', () => {
     const { container, root } = renderSidebar({
       inputMode: 'choice',
+      messages: [{
+        id: 'choice-checkpoint', role: 'assistant', inputMode: 'choice', timestamp: 1,
+        content: 'The choir is in place.\n\n1. Add timpani\n2. Brighten the choir\n\nWhich direction should we take?',
+      }],
       suggestions: ['Try a sparse jazz groove'],
     });
     roots.push(root);
 
     const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
-    expect(textarea?.placeholder).toBe('Reply with a number or describe your idea...');
+    expect(textarea?.placeholder).toBe(t('choiceInputPlaceholder'));
+    const choices = container.querySelectorAll('[data-chat-choice-options] button');
+    expect(Array.from(choices, (button) => button.textContent)).toEqual(['Add timpani', 'Brighten the choir']);
+    expect(choices[0].closest('.conversation-scroll')).not.toBeNull();
   });
 
   it('ends the Sidebar outline at the top edge of ChatInput', () => {

@@ -1,4 +1,4 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DownloadIcon,
@@ -7,11 +7,14 @@ import {
   MutedVolumeIcon,
   PauseIcon,
   PlayIcon,
+  PlayStartingMark,
+  LoopPlaybackIcon,
+  SinglePlaybackIcon,
   UpdateIcon,
   VolumeIcon,
 } from '../icons';
 import { t } from '../../lib/i18n';
-import { strudelService } from '../../services/strudel';
+import { strudelService, type PlaybackMode } from '../../services/strudel';
 import { useTransportRevision } from '../../hooks/useStrudel';
 import { isDemoMode } from '../../demo/demo-config';
 import { useIsMobile } from '../../hooks/useIsMobile';
@@ -30,14 +33,32 @@ import {
 import { useExportPopoverController, type ExportParams } from '../../hooks/useExportPopoverController';
 import type { Session } from '../../hooks/useSessions';
 import type { ChatMessage } from '../../hooks/useChat';
+import ControlHoverButton from './ControlHoverButton';
 import ControlHoverLabel from './ControlHoverLabel';
 import { anchorAbove, type ControlHoverLabelAnchor } from './control-hover-anchor';
 import ControlBarParticles from './ControlBarParticles';
 import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
+import type { LiveCodeDraft } from '../../agent/progress';
+import LiveCodePreview from './LiveCodePreview';
+import { CodeViewToggle, type CodeView } from './CodeViewToggle';
+
+export interface CodeViewControl {
+  /** The arrangement is complex enough to offer the arrange() version. */
+  available: boolean;
+  view: CodeView;
+  pending: boolean;
+  onSelect: (view: CodeView) => void;
+}
 
 interface CodePanelProps {
   code: string;
+  /**
+   * The track / arrange() switch. While the arrange view is on, `code` is the
+   * arrange version: it is what the editor shows and the transport plays.
+   */
+  codeView?: CodeViewControl;
+  codeDraft?: LiveCodeDraft;
   error: string | null;
   isPlaying: boolean;
   isPaused: boolean;
@@ -69,6 +90,8 @@ interface CodePanelProps {
   getPlaybackPosition: () => number;
   /** Accepts a normalized seek and returns whether the service applied it. */
   seekPlayback: (progress: number, loopCycles: number) => boolean;
+  playbackMode: PlaybackMode;
+  onTogglePlaybackMode: () => void;
   /**
    * The editor holds an edit the sounding pattern hasn't heard yet
    * (`StrudelState.isDirty`). Together with `isPlaying` this is what puts the
@@ -275,6 +298,108 @@ function ControlsLightField({ idPrefix }: { idPrefix: string }) {
   );
 }
 
+function PlaybackKeyGlyph({ isPlaying, isStarting, size }: {
+  isPlaying: boolean;
+  isStarting: boolean;
+  size: number;
+}) {
+  const glyphClass = isPlaying
+    ? 'col-start-1 row-start-1 transition-opacity duration-100 motion-reduce:transition-none'
+    : 'col-start-1 row-start-1';
+
+  return (
+    <span aria-hidden="true" className="grid place-items-center">
+      <PlayIcon
+        size={size}
+        className={`${glyphClass} ${isPlaying ? 'opacity-0' : isStarting ? 'code-panel-play-glyph-loading' : ''}`}
+      />
+      <PauseIcon size={size} className={`${glyphClass} ${isPlaying ? '' : 'opacity-0'}`} />
+      {isStarting && !isPlaying && (
+        <span className="code-panel-play-spinner col-start-1 row-start-1">
+          <PlayStartingMark size={size - 2} />
+        </span>
+      )}
+    </span>
+  );
+}
+
+const PLAY_KEY_TOOLTIP_DELAY_MS = 1000;
+
+function PlaybackModeButton({
+  mode,
+  onToggle,
+  mobile = false,
+  folded = false,
+}: {
+  mode: PlaybackMode;
+  onToggle: () => void;
+  mobile?: boolean;
+  /** Merged into the share/export capsule: takes the capsule's icon colours. */
+  folded?: boolean;
+}) {
+  const label = t(mode === 'loop' ? 'playbackLoop' : 'playbackOnce');
+  const Icon = mode === 'loop' ? LoopPlaybackIcon : SinglePlaybackIcon;
+  // On desktop the disc is drawn by the right-hand group's goo layer, so the
+  // button itself is only the glyph.
+  const size = mobile
+    ? 'control-button-surface ml-1 h-7 w-7 text-action-fill'
+    : folded
+      ? 'h-8 w-8 text-icon-idle hover:text-text-primary'
+      : 'h-8 w-8 text-control-icon hover:text-control-icon-hover';
+
+  return (
+    <ControlHoverButton
+      label={label}
+      onClick={(event) => {
+        // A pointer click should leave Space available to the studio transport.
+        // Keyboard activation keeps focus on this button.
+        if (event.detail > 0) event.currentTarget.blur();
+        onToggle();
+      }}
+      className={`flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${size}`}
+    >
+      <Icon size={mobile ? 13 : 16} />
+    </ControlHoverButton>
+  );
+}
+
+/* Apple-style continuous capsule: the curve begins more gradually than a
+   semicircular border-radius, smoothing the transition into the straight run.
+   One shape for any button count — 32px keys, 4px apart, 4px inset, 16px
+   corners — since the capsule grows as the studio animation toggle comes and
+   goes and as volume and loop/once fold in. path() takes no percentages, so the
+   width is written in. */
+function capsuleClipPath(buttons: number): string {
+  const w = buttons * 36 + 4;
+  return `path('M 16 0 H ${w - 16} C ${w - 5.2} 0 ${w} 5.2 ${w} 16 C ${w} 26.8 ${w - 5.2} 32 ${w - 16} 32 H 16 C 5.2 32 0 26.8 0 16 C 0 5.2 5.2 0 16 0 Z')`;
+}
+
+/* As the bar narrows the right-hand keys give the timeline room back, one
+   stage at a time: volume merges into the capsule, then loop/once, then the
+   gap after the time closes up, and last the time readout itself goes (the
+   slider still announces it). Each stage is triggered by the track falling
+   below MIN_TRACK_PX, and undone only once the track would still clear that by
+   UNFOLD_MARGIN_PX without the stage's saving — so no width flips back and
+   forth. Stages are not re-judged mid-transition, while the track is still
+   moving towards its new width. */
+const FOLD_MS = 360;
+const MIN_TRACK_PX = 96;
+const UNFOLD_MARGIN_PX = 16;
+const MAX_FOLD_STAGE = 4;
+/** A loose key leaves 32px plus its 20px gap and costs the capsule 36px. */
+const KEY_FOLD_SAVING_PX = 16;
+/** `--code-panel-time-to-volume-gap`: 72px down to 24px. */
+const COMPACT_SAVING_PX = 48;
+const COMPACT_TIME_GAP_PX = 24;
+/** `--code-panel-progress-to-time-gap`, which leaves with the time. */
+const TIME_GAP_PX = 24;
+
+function foldSaving(step: number, timeWidth: number): number {
+  if (step < 2) return KEY_FOLD_SAVING_PX;
+  if (step === 2) return COMPACT_SAVING_PX;
+  return timeWidth + TIME_GAP_PX;
+}
+
 function PlaybackProgress({
   timeline,
   isPlaying,
@@ -283,6 +408,8 @@ function PlaybackProgress({
   getPlaybackPosition,
   seekPlayback,
   locked = false,
+  compact = false,
+  hideTime = false,
 }: {
   timeline: PlaybackTimeline;
   isPlaying: boolean;
@@ -292,6 +419,10 @@ function PlaybackProgress({
   seekPlayback: (progress: number, loopCycles: number) => boolean;
   /** Shown but not seekable. */
   locked?: boolean;
+  /** Narrow bar: the gap after the time closes up. */
+  compact?: boolean;
+  /** Narrower still: the readout goes; the slider still announces the time. */
+  hideTime?: boolean;
 }) {
   const { code, loopCycles, durationSeconds: totalSeconds } = timeline;
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -335,6 +466,13 @@ function PlaybackProgress({
     return () => window.cancelAnimationFrame(frame);
   }, [code, isPaused, isPlaying, loopCycles, sampleElapsed, totalSeconds, transportRevision]);
 
+  // A seek from elsewhere (a time key in a reply) moves the scheduler and
+  // notifies onSeek in addition to transportRevision; re-sampling here keeps
+  // any caller or test driving onSeek directly synchronized as well.
+  useEffect(() => strudelService.onSeek((cycle) => {
+    setElapsedSeconds(elapsedFromCycle(cycle));
+  }), [elapsedFromCycle]);
+
   // Clamped because a code swap can shorten the loop under a playhead that is
   // already past the new end: the next frame's modulo brings it back, this
   // keeps the one render in between from overrunning the track.
@@ -362,9 +500,13 @@ function PlaybackProgress({
       // stop, or a piece with no hued `.color()`. Leaving the property unset
       // rather than writing the fallback value here too means there is one
       // place (the CSS itself) that says what "no accent" paints as.
-      style={accentColor ? ({ '--code-panel-accent': accentColor } as CSSProperties) : undefined}
+      style={{
+        ...(accentColor ? { '--code-panel-accent': accentColor } : {}),
+        ...(compact ? { '--code-panel-time-to-volume-gap': `${COMPACT_TIME_GAP_PX}px` } : {}),
+      } as CSSProperties}
     >
       <div
+        data-testid="code-panel-playback-room"
         className="group relative flex h-6 min-w-0 flex-1 items-center"
         onPointerLeave={() => {
           if (isDragging || !pointerFocusedRef.current) return;
@@ -415,29 +557,22 @@ function PlaybackProgress({
           aria-valuetext={`${elapsedLabel}/${totalLabel}`}
         />
       </div>
-      <span
-        data-testid="code-panel-playback-time"
-        className="shrink-0 text-[12px] leading-none tabular-nums text-text-primary"
-      >
-        {elapsedLabel}/{totalLabel}
-      </span>
+      {!hideTime && (
+        <span
+          data-testid="code-panel-playback-time"
+          className="shrink-0 text-[12px] leading-none tabular-nums text-text-primary"
+        >
+          {elapsedLabel}/{totalLabel}
+        </span>
+      )}
     </div>
-  );
-}
-
-/** The play key while the opening loads: a ring turning in the key's own colour. */
-function PlayStartingMark({ size }: { size: number }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="block animate-spin rounded-full border-[1.5px] border-current border-t-transparent motion-reduce:animate-none"
-      style={{ width: size, height: size }}
-    />
   );
 }
 
 export default function CodePanel({
   code,
+  codeView,
+  codeDraft,
   error,
   isPlaying,
   isPaused,
@@ -458,6 +593,8 @@ export default function CodePanel({
   onPause,
   getPlaybackPosition,
   seekPlayback,
+  playbackMode,
+  onTogglePlaybackMode,
   onUpdate,
   onEditorFocusChange,
   playbackTimeline,
@@ -471,16 +608,37 @@ export default function CodePanel({
   onExitPreview,
   guidePlay,
 }: CodePanelProps) {
+  const sessionId = session?.id;
+  const [lastEdit, setLastEdit] = useState<{ sessionId?: string; draft: LiveCodeDraft }>();
+  const retainedEdit = !codeDraft && lastEdit?.sessionId === sessionId && lastEdit?.draft.code === code
+    ? lastEdit.draft : undefined;
+  if (codeDraft?.baseline && (lastEdit?.draft !== codeDraft || lastEdit.sessionId !== sessionId)) {
+    setLastEdit({ sessionId, draft: codeDraft });
+  } else if (lastEdit && !retainedEdit && (!codeDraft || !codeDraft.baseline)) {
+    setLastEdit(undefined);
+  }
+  const releaseEdit = useCallback((settled: LiveCodeDraft) => {
+    setLastEdit(current => current?.draft === settled ? undefined : current);
+  }, []);
+  const draft = previewing ? undefined : codeDraft ?? retainedEdit;
+  // The arrange() version is offered only for a complex enough arrangement,
+  // and never over a live edit or an older take.
+  const showToggle = Boolean(codeView?.available) && !draft && !previewing;
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const controlsLayerRef = useRef<HTMLDivElement>(null);
+  // 0: all standing; 1: volume merged; 2: loop/once too; 3: gap after the
+  // time closed; 4: time hidden. See FOLD_MS above.
+  const [foldStage, setFoldStage] = useState(0);
+  const gooFilterId = `code-panel-goo-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const volumeButtonRef = useRef<HTMLButtonElement>(null);
   const volumePopoverRef = useRef<HTMLDivElement>(null);
   const volumeCloseTimerRef = useRef<number | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement>(null);
   const [volume, setVolume] = useState(() => isDemoMode() ? 0.1 : 1);
   const lastNonzeroVolumeRef = useRef(volume > 0 ? volume : 1);
   const [volumeOpen, setVolumeOpen] = useState(false);
   const [volumeAnchor, setVolumeAnchor] = useState<{ right: number; bottom: number } | null>(null);
-  const [exportAnchor, setExportAnchor] = useState<{ right: number; top: number } | null>(null);
   const [exportHoverAnchor, setExportHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
   const [updateHoverAnchor, setUpdateHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
   const [vizHoverAnchor, setVizHoverAnchor] = useState<ControlHoverLabelAnchor | null>(null);
@@ -489,13 +647,8 @@ export default function CodePanel({
   const prefersReducedMotion = usePrefersReducedMotion();
   const [controlsOnly, setControlsOnly] = useState(false);
 
-  const exportWithVolumeRestore = useCallback(async (params: ExportParams) => {
-    const ok = await onExport(params);
-    await strudelService.setMasterVolume(volume);
-    return ok;
-  }, [onExport, volume]);
-  const { exportOpen, setExportOpen, handleExport } = useExportPopoverController(
-    exportWithVolumeRestore,
+  const { exportOpen, setExportOpen, handleExport, cancelExport } = useExportPopoverController(
+    onExport,
     onResetExportState,
   );
 
@@ -643,6 +796,52 @@ export default function CodePanel({
     };
   }, [onEditorFocusChange]);
 
+  useEffect(() => {
+    const bar = controlsLayerRef.current;
+    if (isMobile || !bar || typeof ResizeObserver === 'undefined') return;
+    let stage = 0;
+    let timeWidth = 64;
+    let lockTimer: number | undefined;
+
+    const evaluate = () => {
+      if (lockTimer !== undefined) return;
+      const track = bar.querySelector<HTMLElement>('[data-testid="code-panel-playback-room"]');
+      if (!track) return;
+      const time = bar.querySelector<HTMLElement>('[data-testid="code-panel-playback-time"]');
+      if (time) timeWidth = time.clientWidth;
+
+      let next = stage;
+      let room = track.clientWidth;
+      if (room < MIN_TRACK_PX) {
+        while (room < MIN_TRACK_PX && next < MAX_FOLD_STAGE) {
+          room += foldSaving(next, timeWidth);
+          next += 1;
+        }
+      } else {
+        while (next > 0 && room - foldSaving(next - 1, timeWidth) > MIN_TRACK_PX + UNFOLD_MARGIN_PX) {
+          next -= 1;
+          room -= foldSaving(next, timeWidth);
+        }
+      }
+      if (next === stage) return;
+      stage = next;
+      setFoldStage(next);
+      lockTimer = window.setTimeout(() => {
+        lockTimer = undefined;
+        evaluate();
+      }, FOLD_MS + 40);
+    };
+
+    const observer = new ResizeObserver(evaluate);
+    observer.observe(bar);
+    const track = bar.querySelector('[data-testid="code-panel-playback-room"]');
+    if (track) observer.observe(track);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(lockTimer);
+    };
+  }, [isMobile]);
+
   // Keep the bottom fade above the horizontal scrollbar only when that
   // scrollbar actually exists. Without overflow, the fade reaches the edge.
   useEffect(() => {
@@ -702,8 +901,9 @@ export default function CodePanel({
   // Pausing is always open, except to the guide's listen (see `guidePlay`).
   const playKeyDisabled = isPlaying
     ? Boolean(guidePlay)
-    : !engineReady || !hasPlayableCode || isStarting || Boolean(guidePlay?.playDisabled);
-  const playKeyLabel = isPlaying ? t('pause') : isStarting ? t('playStarting') : t('play');
+    : !engineReady || !hasPlayableCode || Boolean(guidePlay?.playDisabled);
+  const playKeyLabel = isPlaying ? t('pause') : t('play');
+  const playKeyShortcut = !guidePlay ? t('spaceKey') : undefined;
   const actionDisabled = !engineReady || !hasPlayableCode || exportState.status === 'exporting';
   // Only a playing piece with an unheard edit has anything to update into.
   const canUpdate = isPlaying && isDirty;
@@ -714,6 +914,44 @@ export default function CodePanel({
   const timeline = useMemo(
     () => playbackTimeline ?? getPlaybackTimeline(code, activeCode, isPlaying, isPaused),
     [playbackTimeline, code, activeCode, isPlaying, isPaused],
+  );
+
+  const volumeFolded = foldStage >= 1;
+  const modeFolded = foldStage >= 2;
+  const baseCapsuleKeys = vizEnabled ? 3 : 2;
+  const baseCapsuleWidth = baseCapsuleKeys * 36 + 4;
+  const mergedCapsuleKeys = baseCapsuleKeys + Math.min(foldStage, 2);
+  // Where each loose key's disc sits, measured from the capsule's right end:
+  // the margins below are the same ones the buttons stand on, so the discs
+  // and the glyphs travel together.
+  const looseGap = 'var(--code-panel-volume-to-actions-gap)';
+  const volumeMargin = volumeFolded ? '0px' : looseGap;
+  const modeMargin = modeFolded ? '4px' : looseGap;
+  const volumeDiscRight = `calc(${baseCapsuleWidth}px + ${volumeMargin})`;
+  const modeDiscRight = `calc(${baseCapsuleWidth + 32}px + ${volumeMargin} + ${modeMargin})`;
+  const volumeButton = (
+    <button
+      ref={volumeButtonRef}
+      type="button"
+      onClick={() => {
+        clearVolumeCloseTimer();
+        toggleMute();
+      }}
+      onMouseEnter={(event) => openVolumePopover(event.currentTarget)}
+      onMouseLeave={scheduleVolumeClose}
+      onFocus={(event) => openVolumePopover(event.currentTarget)}
+      onBlur={scheduleVolumeClose}
+      className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+        volumeFolded
+          ? 'text-icon-idle hover:text-text-primary'
+          : 'text-control-icon hover:text-control-icon-hover'
+      }`}
+      aria-label={volume > 0 ? t('mute') : t('unmute')}
+      aria-expanded={volumeOpen}
+      aria-pressed={volume === 0}
+    >
+      {volume > 0 ? <VolumeIcon size={18} /> : <MutedVolumeIcon size={18} />}
+    </button>
   );
 
   return (
@@ -774,14 +1012,20 @@ export default function CodePanel({
           </div>
         )}
 
-        <div
-          ref={containerRef}
-          data-testid="code-panel-editor-root"
-          data-onboarding-target="code"
-          className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
-            isMobile ? ' code-scroll-autohide' : ''
-          }`}
-        />
+        <div data-nosnippet="" className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={containerRef}
+            data-testid="code-panel-editor-root"
+            data-onboarding-target="code"
+            inert={Boolean(draft)}
+            className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
+              isMobile ? ' code-scroll-autohide' : ''
+            }`}
+          />
+          {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
+            onSettled={retainedEdit ? releaseEdit : undefined} />}
+          {showToggle && codeView && <CodeViewToggle view={codeView.view} pending={codeView.pending} onChange={codeView.onSelect} />}
+        </div>
 
         {error && (
           <div
@@ -789,7 +1033,8 @@ export default function CodePanel({
             // Above CodeMirror's whole scale, top fade included: the banner
             // lands in exactly the strip the top mask covers, and an error is
             // never the thing that should be washed out.
-            className="absolute right-[8px] top-[8px] z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word"
+            // Below the view toggle when there is one: both live in the top-right corner.
+            className={`absolute right-[8px] ${showToggle ? 'top-[40px]' : 'top-[8px]'} z-[260] w-fit rounded-[4px] border border-diff-remove bg-diff-remove/10 p-2.5 text-xs text-diff-remove font-mono whitespace-pre-wrap wrap-break-word`}
             style={{ maxWidth: 'min(420px, calc(100% - 24px))' }}
           >
             {error}
@@ -832,6 +1077,7 @@ export default function CodePanel({
           negative margins — so the code layer keeps the height it had. */}
       {!isMobile && (
         <div
+          ref={controlsLayerRef}
           data-testid="code-panel-controls-layer"
           className="code-panel-controls relative z-10 -mt-px -mb-px -ml-px flex h-[calc(3rem+1px)] w-[calc(100%+2px)] shrink-0 items-stretch rounded-b-region border bg-conversation-surface"
           style={{ borderColor: 'transparent', fontFamily: "'ABeeZee', monospace" }}
@@ -865,16 +1111,20 @@ export default function CodePanel({
             className="code-panel-transport relative z-10 flex items-center justify-center py-[6px]"
             style={{ marginLeft: 'var(--code-panel-play-button-offset)' }}
           >
-            <button
+            <ControlHoverButton
               onClick={handlePlayClick}
               data-onboarding-target="play"
-              disabled={!isPlaying && (!engineReady || !hasPlayableCode || isStarting)}
+              disabled={playKeyDisabled}
               className="control-button-surface flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-control-icon transition-colors hover:text-control-icon-hover disabled:cursor-not-allowed disabled:text-control-icon-disabled disabled:opacity-100"
-              aria-label={playKeyLabel}
+              label={playKeyLabel}
+              shortcutLabel={playKeyShortcut}
+              hoverDelayMs={PLAY_KEY_TOOLTIP_DELAY_MS}
+              aria-keyshortcuts={!playKeyDisabled && playKeyShortcut ? 'Space' : undefined}
               aria-busy={isStarting || undefined}
+              aria-disabled={isStarting || undefined}
             >
-              {isPlaying ? <PauseIcon size={16} /> : isStarting ? <PlayStartingMark size={14} /> : <PlayIcon size={18} />}
-            </button>
+              <PlaybackKeyGlyph isPlaying={isPlaying} isStarting={isStarting} size={16} />
+            </ControlHoverButton>
 
             {/* Live update: re-evaluates the edited code into the pattern that
                 is already running, so a change lands on the next cycle instead
@@ -924,30 +1174,57 @@ export default function CodePanel({
             accentColor={accentColor}
             getPlaybackPosition={getPlaybackPosition}
             seekPlayback={seekPlayback}
+            compact={foldStage >= 3}
+            hideTime={foldStage >= 4}
           />
 
           <div
             data-testid="code-panel-right-actions"
+            data-fold-stage={foldStage}
             className="code-panel-right-actions relative z-10 ml-auto flex shrink-0 items-center"
           >
-            <button
-              ref={volumeButtonRef}
-              type="button"
-              onClick={() => {
-                clearVolumeCloseTimer();
-                toggleMute();
-              }}
-              onMouseEnter={(event) => openVolumePopover(event.currentTarget)}
-              onMouseLeave={scheduleVolumeClose}
-              onFocus={(event) => openVolumePopover(event.currentTarget)}
-              onBlur={scheduleVolumeClose}
-              className="control-button-surface flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-control-icon transition-colors hover:text-control-icon-hover"
-              aria-label={volume > 0 ? t('mute') : t('unmute')}
-              aria-expanded={volumeOpen}
-              aria-pressed={volume === 0}
+            {/* The grounds of loop/once, volume and the capsule, drawn as one
+                goo field: blurred and thresholded together, a disc sliding
+                into the capsule necks out to meet it and is swallowed, rather
+                than one shape crossing another. The buttons above carry only
+                glyphs. Standing apart (20px gaps) the blur never bridges. */}
+            <svg aria-hidden="true" width="0" height="0" className="absolute">
+              <filter id={gooFilterId} x="-10%" y="-50%" width="120%" height="200%">
+                <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur" />
+                <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -9" result="goo" />
+                <feComposite in="SourceGraphic" in2="goo" operator="atop" />
+              </filter>
+            </svg>
+            <div
+              aria-hidden="true"
+              data-testid="code-panel-goo-field"
+              className="pointer-events-none absolute inset-y-0 left-0"
+              style={{ right: 'var(--code-panel-actions-to-edge-gap)', filter: `url(#${gooFilterId})` }}
             >
-              {volume > 0 ? <VolumeIcon size={18} /> : <MutedVolumeIcon size={18} />}
-            </button>
+              <span
+                className="code-panel-fold-motion control-button-surface absolute top-1/2 h-8 w-8 -translate-y-1/2 rounded-full"
+                style={{ right: modeDiscRight }}
+              />
+              <span
+                className="code-panel-fold-motion control-button-surface absolute top-1/2 h-8 w-8 -translate-y-1/2 rounded-full"
+                style={{ right: volumeDiscRight }}
+              />
+              <span
+                data-testid="code-panel-capsule-ground"
+                className="code-panel-fold-motion control-button-surface absolute top-1/2 right-0 h-8 -translate-y-1/2"
+                style={{ width: mergedCapsuleKeys * 36 + 4, clipPath: capsuleClipPath(mergedCapsuleKeys) }}
+              />
+            </div>
+
+            {/* Left of volume: a setting for how the piece plays, not a key
+                that acts now like play and update. */}
+            <span className="code-panel-fold-motion relative flex" style={{ marginRight: modeMargin }}>
+              <PlaybackModeButton mode={playbackMode} onToggle={onTogglePlaybackMode} folded={modeFolded} />
+            </span>
+
+            <span className="code-panel-fold-motion relative flex" style={{ marginRight: volumeMargin }}>
+              {volumeButton}
+            </span>
 
             {/* Two buttons instead of three when the studio animation is off:
                 the capsule loses exactly the toggle's 32px plus the 4px gap
@@ -958,9 +1235,8 @@ export default function CodePanel({
                 since the group is anchored to the bar's right edge. */}
             <div
               data-testid="code-panel-share-export-capsule"
-              className={`control-button-surface flex h-8 items-center justify-between px-1 rounded-full ${
-                vizEnabled ? 'control-button-capsule w-28' : 'control-button-capsule-pair w-[76px]'
-              }`}
+              className="relative flex h-8 items-center justify-between px-1"
+              style={{ width: baseCapsuleWidth }}
             >
               <ShareButton
                 session={session}
@@ -978,25 +1254,23 @@ export default function CodePanel({
                 onBlurCapture={() => setExportHoverAnchor(null)}
               >
                 <button
+                  ref={exportButtonRef}
                   type="button"
                   onClick={() => {
-                    const rect = panelRef.current?.getBoundingClientRect();
-                    if (!rect) return;
-                    setExportAnchor({
-                      right: window.innerWidth - rect.right,
-                      top: rect.top,
-                    });
+                    setExportHoverAnchor(null);
                     setExportOpen((open) => !open);
                   }}
                   disabled={actionDisabled}
-                  className="flex h-8 w-8 cursor-pointer items-center justify-center text-icon-idle transition-colors hover:text-text-primary disabled:cursor-not-allowed disabled:text-text-muted disabled:opacity-100"
+                  className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed disabled:text-text-muted disabled:opacity-100 ${
+                    exportOpen ? 'text-brand-accent' : 'text-icon-idle hover:text-text-primary'
+                  }`}
                   aria-label={t('download')}
                   aria-expanded={exportOpen}
                 >
                   <DownloadIcon size={18} />
                 </button>
                 <ControlHoverLabel
-                  anchor={exportHoverAnchor}
+                  anchor={exportOpen ? null : exportHoverAnchor}
                   label={t('download')}
                   testId="code-panel-export-hover-label"
                 />
@@ -1033,13 +1307,14 @@ export default function CodePanel({
                 exportState={exportState}
                 onResetState={onResetExportState}
                 onExport={handleExport}
+                onCancelExport={cancelExport}
                 code={code}
                 sessionTitle={session?.title}
                 messages={messages}
                 onGenerateTitle={onGenerateTitle}
                 bpm={bpm}
                 placement="above"
-                anchorPosition={exportAnchor ?? undefined}
+                anchorElement={exportButtonRef.current}
               />
             </div>
           </div>
@@ -1102,19 +1377,26 @@ export default function CodePanel({
               play key's widened reach wins the few pixels it shares with the
               seek track's start. */}
           <div className={`relative ${guidePlay ? 'z-20' : 'z-10'} flex shrink-0 items-center`}>
-            <button
-              type="button"
+            <ControlHoverButton
               onClick={handlePlayClick}
               data-onboarding-target="play"
               disabled={playKeyDisabled}
               className={`control-button-surface flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
                 playKeyDisabled ? 'text-text-muted' : 'text-action-fill'
               }${guidePlay ? " relative before:absolute before:-inset-2 before:content-['']" : ''}`}
-              aria-label={playKeyLabel}
+              label={playKeyLabel}
+              shortcutLabel={playKeyShortcut}
+              hoverDelayMs={PLAY_KEY_TOOLTIP_DELAY_MS}
+              aria-keyshortcuts={!playKeyDisabled && playKeyShortcut ? 'Space' : undefined}
               aria-busy={isStarting || undefined}
+              aria-disabled={isStarting || undefined}
             >
-              {isPlaying ? <PauseIcon size={12} /> : isStarting ? <PlayStartingMark size={11} /> : <PlayIcon size={13} />}
-            </button>
+              <PlaybackKeyGlyph isPlaying={isPlaying} isStarting={isStarting} size={13} />
+            </ControlHoverButton>
+
+            {!guidePlay && (
+              <PlaybackModeButton mode={playbackMode} onToggle={onTogglePlaybackMode} mobile />
+            )}
 
             {/* Same condition as the desktop bar: a piece is sounding and the
                 editor holds an edit it hasn't heard. The pair reads as one

@@ -1,14 +1,26 @@
+import { EXPLORE_PATH, exploreMetadata, exploreMetaTags, isExplorePath } from './shared/explore'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { copyFileSync, mkdirSync, readFileSync, existsSync } from 'fs'
-import { resolve, join } from 'path'
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, existsSync, statSync } from 'fs'
+import { createHash } from 'node:crypto'
+import { resolve, join, sep } from 'path'
 import { homedir } from 'os'
 import type { IncomingMessage, ServerResponse } from 'http'
 import type { Plugin } from 'vite'
+import officialChatHandler from './api/official/v1/chat/completions'
 import sessionsHandler from './api/sessions'
 import onboardingHandler from './api/onboarding'
+import asrHandler from './api/official/v1/tools/asr'
+import musicUnderstandingHandler from './api/official/v1/tools/music-understanding'
+import webReaderHandler from './api/official/v1/tools/web-reader'
+import { MUSIC_UNDERSTANDING_PATH } from './shared/music-understanding'
+import { WEB_READER_PATH } from './shared/web-reader'
 import { privacyRouteMiddleware } from './server/privacy-route'
+import { sampleAnnotationEditor } from './server/sample-annotation-editor'
+import { localDevTools } from './server/local-dev-tools'
+import { vcslProxyHandler } from './server/vcsl-proxy'
+import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
 
 interface AirJellyRuntime {
   port: number
@@ -110,69 +122,34 @@ function airjellyProxy(): Plugin {
   }
 }
 
-// Local dev proxy for /api/official — mirrors the Vercel serverless function at
-// api/official/v1/chat/completions.ts so the 'official' provider works locally.
-// Reads OFFICIAL_API_KEY (or VITE_API_KEY as fallback) from the process env.
+// Use the same official chat routing and streaming in Vite and on Vercel.
 function officialApiDevMiddleware(): Plugin {
-  const UPSTREAM = 'https://api.deepseek.com/v1/chat/completions'
-
   return {
     name: 'official-api-dev-middleware',
     configureServer(server) {
-      server.middlewares.use(
-        '/api/official/v1/chat/completions',
-        async (req: IncomingMessage, res: ServerResponse) => {
-          if (req.method !== 'POST') {
-            res.statusCode = 405
-            res.end(JSON.stringify({ error: 'Method not allowed' }))
-            return
-          }
-
-          const apiKey = process.env.OFFICIAL_API_KEY || process.env.VITE_API_KEY || ''
-          if (!apiKey) {
-            res.statusCode = 500
-            res.setHeader('Content-Type', 'application/json')
-            res.end(JSON.stringify({ error: 'OFFICIAL_API_KEY or VITE_API_KEY is not set in your .env file' }))
-            return
-          }
-
-          let body = ''
-          req.on('data', (chunk: Buffer) => { body += chunk.toString() })
-          req.on('end', async () => {
-            try {
-              const upstream = await fetch(UPSTREAM, {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${apiKey}`,
-                  'Content-Type': 'application/json',
-                },
-                body,
-              })
-
-              const contentType = upstream.headers.get('content-type') || 'application/json'
-              res.setHeader('Content-Type', contentType)
-              res.setHeader('Cache-Control', 'no-cache, no-transform')
-              res.statusCode = upstream.status
-
-              if (upstream.body) {
-                const reader = upstream.body.getReader()
-                const decoder = new TextDecoder()
-                while (true) {
-                  const { done, value } = await reader.read()
-                  if (done) break
-                  res.write(decoder.decode(value, { stream: true }))
-                }
-                res.end(decoder.decode())
-              } else {
-                res.end()
-              }
-            } catch (_err) {
-              res.statusCode = 502
-              res.end(JSON.stringify({ error: 'Official provider proxy failed' }))
-            }
-          })
+      server.middlewares.use(MUSIC_UNDERSTANDING_PATH, (req, res) => {
+        void musicUnderstandingHandler(req, res)
+      })
+      server.middlewares.use(WEB_READER_PATH, (req, res) => {
+        void webReaderHandler(req, res)
+      })
+      server.middlewares.use('/api/official/v1/tools/asr', (req, res) => {
+        void asrHandler(req, res)
+      })
+      // ?role= picks the model; the console (/api/console) shares the function, as on Vercel.
+      const official = (extra: Record<string, string>) => async (req: IncomingMessage, res: ServerResponse) => {
+        try {
+          const body = req.method === 'POST' || req.method === 'PUT' ? await readJsonBody(req) : undefined
+          const query = Object.fromEntries(new URL(req.url ?? '', 'http://localhost').searchParams)
+          await runVercelHandler(officialChatHandler, req, res, { ...query, ...extra }, body)
+        } catch {
+          res.statusCode = 400
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: 'Invalid JSON body' }))
         }
-      )
+      }
+      server.middlewares.use('/api/official/v1/chat/completions', official({}))
+      server.middlewares.use('/api/console', official({ resource: 'console' }))
     },
   }
 }
@@ -263,6 +240,24 @@ function kimiApiDevMiddleware(): Plugin {
   }
 }
 
+// The VCSL sample passthrough, served by the same handler as the Vercel
+// function at api/vcsl.ts — see server/vcsl-proxy.ts for why it exists.
+function vcslDevMiddleware(): Plugin {
+  return {
+    name: 'vcsl-dev-middleware',
+    configureServer(server) {
+      server.middlewares.use('/api/vcsl', (req: IncomingMessage & { originalUrl?: string }, res: ServerResponse) => {
+        // Connect strips the mount path; the handler reads the query off the full URL.
+        req.url = req.originalUrl ?? req.url
+        vcslProxyHandler(req, res).catch(() => {
+          if (!res.headersSent) res.statusCode = 502
+          res.end()
+        })
+      })
+    },
+  }
+}
+
 // Local dev mock for /api/share — uses an in-memory Map instead of Vercel Blob.
 // In production, Vercel routes /api/* to real serverless functions.
 function shareDevMiddleware(): Plugin {
@@ -335,7 +330,8 @@ function shareDevMiddleware(): Plugin {
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let body = ''
-    req.on('data', (chunk: Buffer) => { body += chunk.toString() })
+    req.setEncoding('utf8')
+    req.on('data', (chunk: string) => { body += chunk })
     req.on('error', reject)
     req.on('end', () => {
       if (!body) {
@@ -352,7 +348,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 function runVercelHandler(
-  handler: typeof sessionsHandler | typeof onboardingHandler,
+  handler: typeof sessionsHandler | typeof onboardingHandler | typeof officialChatHandler,
   req: IncomingMessage,
   res: ServerResponse,
   query: Record<string, string> = {},
@@ -360,6 +356,13 @@ function runVercelHandler(
 ): Promise<void> {
   return new Promise((resolve) => {
     const response = {
+      get headersSent() { return res.headersSent },
+      write(chunk: string) { return res.write(chunk) },
+      end(chunk?: string) {
+        res.end(chunk)
+        resolve()
+        return response
+      },
       status(code: number) {
         res.statusCode = code
         return response
@@ -450,6 +453,19 @@ function onboardingDevMiddleware(): Plugin {
       server.middlewares.use('/api/onboarding', async (req, res) => {
         await runVercelHandler(onboardingHandler, req, res)
       })
+      // Mirrors vercel.json's /api/feedback rewrite onto the same function.
+      server.middlewares.use('/api/feedback', async (req, res) => {
+        let body: unknown
+        try {
+          body = req.method === 'POST' ? await readJsonBody(req) : undefined
+        } catch {
+          res.statusCode = 400
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: 'Invalid report' }))
+          return
+        }
+        await runVercelHandler(onboardingHandler, req, res, { resource: 'feedback' }, body)
+      })
     },
   }
 }
@@ -472,6 +488,92 @@ function syncAnimationHtml(): Plugin {
   }
 }
 
+// The model is fetched only by the transcription worker and is always served
+// from this application. Keep the package model as ordinary same-origin
+// assets so production never depends on a third-party model CDN.
+function basicPitchModelAssets(): Plugin {
+  const packageRoot = resolve(__dirname, 'node_modules/@spotify/basic-pitch')
+  const modelRoot = resolve(packageRoot, 'model')
+
+  const filesUnder = (directory: string): string[] =>
+    readdirSync(directory).flatMap((name) => {
+      const path = join(directory, name)
+      return statSync(path).isDirectory() ? filesUnder(path) : [path]
+    })
+
+  return {
+    name: 'basic-pitch-local-model-assets',
+    configureServer(server) {
+      server.middlewares.use('/models/basic-pitch', (req, res, next) => {
+        let requestedPath: string
+        try {
+          requestedPath = decodeURIComponent(new URL(req.url ?? '/', 'http://localhost').pathname)
+        } catch {
+          next()
+          return
+        }
+        const path = resolve(modelRoot, requestedPath.replace(/^\/+/, ''))
+        if (path !== modelRoot && !path.startsWith(modelRoot + sep)) {
+          next()
+          return
+        }
+        if (!existsSync(path) || !statSync(path).isFile()) {
+          next()
+          return
+        }
+        res.setHeader(
+          'Content-Type',
+          path.endsWith('.json') ? 'application/json' : 'application/octet-stream',
+        )
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+        res.end(readFileSync(path))
+      })
+    },
+    generateBundle() {
+      for (const path of filesUnder(modelRoot)) {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'models/basic-pitch/' + path.slice(modelRoot.length + 1).split(sep).join('/'),
+          source: readFileSync(path),
+        })
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: 'models/basic-pitch/LICENSE',
+        source: readFileSync(resolve(packageRoot, 'LICENSE')),
+      })
+    },
+  }
+}
+
+// Reuse the transformed application shell, including its hashed assets.
+function exploreEntry(): Plugin {
+  function render(html: string) {
+    // Keep the shell values for client-side navigation away from a direct entry.
+    const copy = exploreMetadata.en
+    let out = html.replace(/<title>([^<]*)<\/title>/, `<title data-studio="$1">${copy.title}</title>`)
+    for (const [tag, field] of Object.entries(exploreMetaTags)) {
+      out = out.replace(new RegExp(`(<meta\\s+${tag}\\s+content=")([^"]*)"`), `$1${copy[field]}" data-studio="$2"`)
+    }
+    return out.replace(
+      /((?:rel="canonical" href|property="og:url" content)="https:\/\/www\.oddenova\.com)\/"/g,
+      `$1${EXPLORE_PATH}"`,
+    )
+  }
+  return {
+    name: 'explore-entry',
+    enforce: 'post',
+    transformIndexHtml(html, ctx) {
+      if (ctx.server && isExplorePath((ctx.originalUrl ?? ctx.path).split('?')[0])) return render(html)
+    },
+    generateBundle(_, bundle) {
+      const entry = bundle['index.html']
+      if (entry?.type !== 'asset') this.error('Missing application entry')
+      this.emitFile({ type: 'asset', fileName: 'explore.html', source: render(String(entry.source)) })
+    },
+  }
+}
+
 // Exact /privacy paths only — the Vercel rewrite for the same paths is not
 // visible to Vite, so dev and preview servers get this small alias instead of
 // a copy of the routing table. The rewrite itself lives in
@@ -488,18 +590,51 @@ function privacyDevMiddleware(): Plugin {
   }
 }
 
-export default defineConfig(({ mode }) => {
+function useEnvProxyForDevFetch(devProxy?: string) {
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy
+    || process.env.HTTP_PROXY || process.env.http_proxy
+  if (!devProxy && !proxy) return
+
+  // A local Vite override can point to the active proxy even when the shell
+  // still exports an old port. The override is server-side only.
+  const noProxy = [process.env.no_proxy || process.env.NO_PROXY, 'localhost,127.0.0.1,::1']
+    .filter(Boolean).join(',')
+  setGlobalDispatcher(new EnvHttpProxyAgent({
+    noProxy,
+    ...(devProxy ? { httpProxy: devProxy, httpsProxy: devProxy } : {}),
+  }))
+}
+
+export default defineConfig(({ command, isPreview, mode }) => {
+  // Vite hashes the patches directory mtime, not the contents of existing
+  // patch files. Key the cache by their contents so patched package exports
+  // cannot be served from an older prebundle. Keep build-mode caches separate.
+  const patchDir = resolve(__dirname, 'patches')
+  const patchHash = createHash('sha256')
+  for (const name of readdirSync(patchDir).filter(name => name.endsWith('.patch')).sort()) {
+    patchHash.update(name).update(readFileSync(join(patchDir, name)))
+  }
   // Vite only exposes VITE_-prefixed vars to import.meta.env and does not
   // populate process.env from .env files. The dev API middlewares
   // (officialApiDevMiddleware) read server-side keys from process.env, so
   // load the full .env here and merge any missing keys in (shell env wins).
   const env = loadEnv(mode, process.cwd(), '')
-  for (const key of ['OFFICIAL_API_KEY', 'VITE_API_KEY', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY']) {
+  if (command === 'serve' && !isPreview && !process.env.VITEST) {
+    useEnvProxyForDevFetch(env.ODDENOVA_DEV_PROXY?.trim())
+  }
+  // OFFICIAL_<ROLE>_MODEL / _PROVIDERS, OFFICIAL_AI_GATEWAY_* limits and CONSOLE_* (server/official-model-route.ts, server/model-console.ts).
+  const officialRoutes = Object.keys(env).filter(key => /^OFFICIAL_[A-Z]+_(MODEL|PROVIDERS|FALLBACK_MODEL)$|^OFFICIAL_(?:AI_GATEWAY|OPENROUTER)_|^CONSOLE_/.test(key))
+  for (const key of ['OFFICIAL_API_KEY', 'QWEN_OMNI_API_KEY', 'QWEN_OMNI_BASE_URL', 'AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN', 'AI_GATEWAY_VISION_MODEL', 'OPENROUTER_VISION_MODEL', 'OFFICIAL_VISION_API_KEY', 'OFFICIAL_VISION_BASE_URL', 'SUPABASE_URL', 'SUPABASE_ANON_KEY', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', ...officialRoutes]) {
     if (!process.env[key] && env[key]) process.env[key] = env[key]
   }
 
   return {
-    plugins: [react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), syncAnimationHtml(), privacyDevMiddleware()],
+    define: {
+      'import.meta.env.VITE_APP_BUILD_VERSION': JSON.stringify(process.env.VERCEL_GIT_COMMIT_SHA || env.VITE_APP_BUILD_VERSION || 'unknown'),
+      'import.meta.env.VITE_APP_ENVIRONMENT': JSON.stringify(process.env.VERCEL_ENV || (command === 'serve' ? 'development' : 'production')),
+    },
+    cacheDir: `node_modules/.vite/${mode}-${patchHash.digest('hex').slice(0, 12)}`,
+    plugins: [localDevTools(), sampleAnnotationEditor(), react(), tailwindcss(), airjellyProxy(), officialApiDevMiddleware(), kimiApiDevMiddleware(), shareDevMiddleware(), sessionsDevMiddleware(), onboardingDevMiddleware(), vcslDevMiddleware(), syncAnimationHtml(), basicPitchModelAssets(), privacyDevMiddleware(), exploreEntry()],
     build: {
       // Manifest powers scripts/report-bundle-size.mjs (analyze:bundle) so the
       // entry-asset closure can be measured reproducibly. No runtime cost.
