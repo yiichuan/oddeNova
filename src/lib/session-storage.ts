@@ -37,6 +37,8 @@ const LS_CURRENT_KEY = 'vibe-sessions-current-v1';
 let db: IDBPDatabase | null = null;
 let memoryFallback = false;
 let openPromise: Promise<void> | null = null;
+const OPEN_TIMEOUT_MS = 10_000;
+let openIssue: 'blocked' | 'timeout' | null = null;
 const guestNormalizationInFlight = new Map<string, Promise<Session>>();
 
 type StoredSession = Session & { ownerKey?: string; mode?: unknown; tokenStats?: unknown };
@@ -205,28 +207,42 @@ export function isSessionStoragePersistent(): boolean {
   return !memoryFallback && db !== null;
 }
 
+export function getStorageOpenIssue() {
+  return openIssue;
+}
+
+async function requestPersistence(): Promise<void> {
+  // Eviction protection is optional. Even a permission prompt left unanswered
+  // must not hold up the connection, persona cache or first render.
+  try {
+    await globalThis.navigator?.storage?.persist?.();
+  } catch (err) {
+    console.warn('[session-storage] storage.persist() request failed', err);
+  }
+}
+
 export async function openDB(): Promise<void> {
   if (db || memoryFallback) return;
   if (openPromise) return openPromise;
 
   openPromise = (async () => {
-    // Ask the browser not to evict this data under storage pressure. Without
-    // this, IndexedDB is "best-effort" and can be cleared without warning even
-    // though the object stores get silently recreated empty on next open,
-    // making data loss look like the site just "forgot everything". This is
-    // best-effort itself: a missing `navigator` (SSR/tests) or a rejected
-    // persist() request (unsupported/denied) must not prevent the actual
-    // IndexedDB connection below from being attempted.
+    void requestPersistence();
+    let connection: IDBPDatabase | undefined;
+    let blocked = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
-        await navigator.storage.persist();
-      }
-    } catch (err) {
-      console.warn('[session-storage] storage.persist() request failed', err);
-    }
-
-    try {
-      db = await idbOpenDB(DB_NAME, DB_VERSION, {
+      const pending = idbOpenDB(DB_NAME, DB_VERSION, {
+        blocked() {
+          blocked = true;
+        },
+        blocking() {
+          // Yield to the next schema upgrade without interrupting active transactions.
+          connection?.close();
+          if (db === connection) db = null;
+        },
+        terminated() {
+          if (db === connection) db = null;
+        },
         upgrade(database, oldVersion, _newVersion, transaction) {
           if (!database.objectStoreNames.contains(SESSION_STORE_NAME)) {
             database.createObjectStore(SESSION_STORE_NAME, { keyPath: ['ownerKey', 'id'] });
@@ -279,9 +295,23 @@ export async function openDB(): Promise<void> {
           }
         },
       });
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          openIssue = blocked ? 'blocked' : 'timeout';
+          // IndexedDB cannot cancel an open. A late success must neither hold
+          // a lock nor switch a running memory-only session to a different store.
+          void pending.then(late => late.close(), () => {});
+          reject(new DOMException('Opening local storage timed out', 'TimeoutError'));
+        }, OPEN_TIMEOUT_MS);
+      });
+      connection = await Promise.race([pending, deadline]);
+      clearTimeout(timer);
+      db = connection;
       memoryFallback = false;
       await migrateFromLocalStorage();
     } catch (err) {
+      clearTimeout(timer);
+      connection?.close();
       console.warn('[session-storage] IndexedDB unavailable, falling back to memory mode.', err);
       db = null;
       memoryFallback = true;

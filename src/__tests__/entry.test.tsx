@@ -11,6 +11,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   order: [] as string[],
+  getStorageOpenIssue: vi.fn<() => 'blocked' | 'timeout' | null>(() => null),
   initPersonaCache: vi.fn(async () => {
     mocks.order.push('persona');
   }),
@@ -34,6 +35,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../lib/persona-storage', () => ({
   initPersonaCache: mocks.initPersonaCache,
 }));
+vi.mock('../lib/session-storage', () => ({
+  getStorageOpenIssue: mocks.getStorageOpenIssue,
+}));
 vi.mock('../lib/appearance-preferences', () => ({
   loadAppearancePreferences: mocks.loadAppearancePreferences,
 }));
@@ -54,7 +58,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 async function importEntry(): Promise<void> {
   vi.resetModules();
-  await import('../main');
+  const { act } = await import('react');
+  await act(async () => { await import('../main'); });
   // Let the dynamic import chain settle inside act.
   await actFlush();
 }
@@ -114,6 +119,20 @@ describe('entry bootstrap', () => {
     expect(document.querySelector('[data-testid="mock-app"]')).not.toBeNull();
     expect(document.querySelector('[data-entry-error]')).toBeNull();
     errorSpy.mockRestore();
+  });
+
+  it.each(['blocked', 'timeout'] as const)('offers recovery before using temporary storage on %s', async issue => {
+    mocks.getStorageOpenIssue.mockReturnValueOnce(issue);
+    await importEntry();
+
+    expect(document.querySelector('[data-entry-loading]')).toBeNull();
+    expect(document.querySelector('[data-entry-reload]')).not.toBeNull();
+    expect(document.body.textContent).toMatch(issue === 'blocked' ? /其他 oddeNova 标签页|other oddeNova tabs/ : /超时|too long/);
+    expect(document.body.textContent).toMatch(/不会保存在此设备|save new work on this device/);
+    expect(mocks.App).not.toHaveBeenCalled();
+    const { act } = await import('react');
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-entry-temporary]')!.click());
+    expect(document.querySelector('[data-testid="mock-app"]')).not.toBeNull();
   });
 
   it('shows the entry error view when the App chunk fails to load', async () => {

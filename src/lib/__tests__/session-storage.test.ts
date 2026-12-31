@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  forceCloseDatabase,
   IDBCursor,
   IDBCursorWithValue,
   IDBDatabase,
@@ -273,6 +274,143 @@ describe('session-storage fallback path', () => {
     }
   });
 
+});
+
+describe('session-storage startup', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    stubIndexedDB();
+    stubLocalStorage();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function openV7() {
+    const { openDB } = await import('idb');
+    return openDB('oddenova-db', 7, {
+      upgrade(db) {
+        db.createObjectStore('sessions_by_owner', { keyPath: ['ownerKey', 'id'] })
+          .put({ ...fakeSession, ownerKey: 'guest' });
+        db.createObjectStore('personas', { keyPath: 'id' })
+          .put({ id: 'old', name: 'Old', prompt: '', createdAt: 1, updatedAt: 1 });
+        db.createObjectStore('settings', { keyPath: 'key' })
+          .put({ key: 'activePersonaId', value: 'old' });
+        db.createObjectStore('oddenova_bridge_outbox', { keyPath: ['ownerKey', 'projectKey', 'bindingId', 'changeId'] });
+        db.createObjectStore('oddenova_bridge_checkpoints', { keyPath: ['ownerKey', 'projectKey', 'bindingId'] });
+      },
+    });
+  }
+
+  it('upgrades a populated v7 after a short block and hydrates the original persona and history', async () => {
+    const old = await openV7();
+    const storage = await import('../session-storage');
+    const persona = await import('../persona-storage');
+    const changed = new Promise<void>(resolve => { old.onversionchange = () => resolve(); });
+    const ready = persona.initPersonaCache();
+    await changed;
+    old.close();
+    await ready;
+    expect(persona.getActivePersonaSync().id).toBe('old');
+    expect(await storage.getAllSessions()).toMatchObject([fakeSession]);
+    const db = storage.getStorageDb()!;
+    expect(db.version).toBe(9);
+    expect(db.transaction('humming_assets').store.indexNames.contains('by-owner-session')).toBe(true);
+    expect(db.objectStoreNames.contains('humming_drafts')).toBe(true);
+    db.close();
+  });
+
+  it('unblocks persona and session startup with an uncooperative v7 tab and discards a late connection', async () => {
+    const old = await openV7();
+    const storage = await import('../session-storage');
+    const persona = await import('../persona-storage');
+    const open = vi.spyOn(indexedDB, 'open');
+    localStorage.setItem('vibe-sessions-v1', JSON.stringify([fakeSession]));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const changed = new Promise<void>(resolve => { old.onversionchange = () => resolve(); });
+    const ready = vi.fn();
+    const startup = Promise.all([persona.initPersonaCache(), storage.openDB()]).then(ready);
+    try {
+      await changed;
+      expect(open).toHaveBeenCalledTimes(1);
+      const request = open.mock.results[0].value as IDBOpenDBRequest;
+      await new Promise<void>(resolve => request.addEventListener('blocked', () => resolve()));
+      expect(ready).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ready).toHaveBeenCalledOnce();
+      await startup;
+      expect(storage.isSessionStoragePersistent()).toBe(false);
+      expect(storage.getStorageOpenIssue()).toBe('blocked');
+      const late = new Promise<void>(resolve => request.addEventListener('success', () => resolve()));
+      old.close();
+      await late;
+      await Promise.resolve();
+      expect(() => request.result.transaction('settings')).toThrow();
+      expect(storage.getStorageDb()).toBeNull();
+      expect(localStorage.getItem('vibe-sessions-v1')).not.toBeNull();
+    } finally {
+      old.close();
+    }
+  });
+
+  it('does not wait for a pending storage persistence permission', async () => {
+    const persist = vi.fn(() => new Promise<boolean>(() => {}));
+    vi.stubGlobal('navigator', { storage: { persist } });
+    const storage = await import('../session-storage');
+    const open = vi.spyOn(indexedDB, 'open');
+    const ready = storage.openDB();
+    await Promise.resolve();
+    expect(open).toHaveBeenCalledOnce();
+    await ready;
+    expect(persist).toHaveBeenCalledOnce();
+    expect(storage.isSessionStoragePersistent()).toBe(true);
+    storage.getStorageDb()!.close();
+  });
+
+  it('bounds an open that never emits a blocked or completion event', async () => {
+    const storage = await import('../session-storage');
+    vi.spyOn(indexedDB, 'open').mockReturnValue(new IDBOpenDBRequest());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ready = storage.openDB();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await ready;
+    expect(storage.getStorageOpenIssue()).toBe('timeout');
+    expect(storage.isSessionStoragePersistent()).toBe(false);
+  });
+
+  it('releases its own connection when another tab upgrades', async () => {
+    const storage = await import('../session-storage');
+    await storage.openDB();
+    const current = storage.getStorageDb()!;
+    try {
+      const request = indexedDB.open(storage.DB_NAME, storage.DB_VERSION + 1);
+      await new Promise<void>((resolve, reject) => {
+        request.onblocked = () => reject(new Error('old tab still blocking'));
+        request.onsuccess = () => { request.result.close(); resolve(); };
+        request.onerror = () => reject(request.error);
+      });
+      expect(storage.getStorageDb()).toBeNull();
+    } finally {
+      current.close();
+    }
+  });
+
+  it('forgets an unexpectedly closed connection and reopens it on demand', async () => {
+    const storage = await import('../session-storage');
+    await storage.openDB();
+    const current = storage.getStorageDb()!;
+    const { unwrap } = await import('idb');
+    // fake-indexeddb declares the constructor type but accepts the native instance.
+    forceCloseDatabase(unwrap(current) as unknown as Parameters<typeof forceCloseDatabase>[0]);
+    expect(storage.getStorageDb()).toBeNull();
+    await storage.openDB();
+    expect(storage.getStorageDb()).not.toBe(current);
+    expect(storage.isSessionStoragePersistent()).toBe(true);
+    storage.getStorageDb()!.close();
+  });
 });
 
 describe('session-storage owner namespaces', () => {

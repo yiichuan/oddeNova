@@ -35,20 +35,39 @@ export function entryLoadingView(): ReactNode {
   );
 }
 
-/** Non-fatal failure view; a manual reload is the only exit it offers. */
 export function entryErrorView(_error: unknown): ReactNode {
+  return recoveryView(isZh()
+    ? 'oddeNova 未能启动，请重新加载页面。'
+    : 'oddeNova failed to start. Please reload the page.');
+}
+
+export function storageRecoveryView(issue: 'blocked' | 'timeout', continueInMemory: () => void): ReactNode {
+  const message = issue === 'blocked'
+    ? (isZh()
+      ? '其他页面正在使用本地数据。请保存作品，关闭其他 oddeNova 标签页，再重新加载此页。'
+      : 'Save your work and close other oddeNova tabs so this page can update local storage. Then reload this page.')
+    : (isZh()
+      ? '读取本地数据超时，请重新加载页面。'
+      : 'Local storage took too long to open. Please reload the page.');
+  return recoveryView(message, continueInMemory);
+}
+
+function recoveryView(message: string, continueInMemory?: () => void): ReactNode {
   return (
     <div
       data-entry-error
       data-nosnippet
       className="grid min-h-dvh place-items-center bg-[var(--color-bg-primary,#0D0D0D)] text-center"
     >
-      <div>
-        <p className="text-sm text-[var(--color-text-primary,#E5E5E5)]">
-          {isZh()
-            ? 'oddeNova 未能启动，请重新加载页面。'
-            : 'oddeNova failed to start. Please reload the page.'}
-        </p>
+      <div className="max-w-md px-6">
+        <p className="text-sm text-[var(--color-text-primary,#E5E5E5)]">{message}</p>
+        {continueInMemory && (
+          <p className="mt-2 text-sm text-[var(--color-text-secondary,#A3A3A3)]">
+            {isZh()
+              ? '临时模式下无法读取本地历史，新内容也不会保存在此设备上。'
+              : 'Temporary mode cannot load local history or save new work on this device.'}
+          </p>
+        )}
         <button
           data-entry-reload
           onClick={() => { window.location.reload(); }}
@@ -56,6 +75,15 @@ export function entryErrorView(_error: unknown): ReactNode {
         >
           {isZh() ? '重新加载' : 'Reload'}
         </button>
+        {continueInMemory && (
+          <button
+            data-entry-temporary
+            onClick={continueInMemory}
+            className="mt-4 rounded-lg px-4 py-2 text-sm text-[var(--color-text-primary,#E5E5E5)]"
+          >
+            {isZh() ? '进入临时模式' : 'Continue in temporary mode'}
+          </button>
+        )}
       </div>
     </div>
   );

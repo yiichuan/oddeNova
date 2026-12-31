@@ -3,13 +3,14 @@ import { isAgentWorkflowPath, isConsolePath, isConversationPreviewPath, isLoopba
 import { loadEditorPreferences } from './lib/editor-preferences';
 import { loadAppearancePreferences } from './lib/appearance-preferences';
 import { initPersonaCache } from './lib/persona-storage';
+import { getStorageOpenIssue } from './lib/session-storage';
 import { analyticsError } from './lib/analytics-context';
 import { emitTelemetry } from './lib/telemetry';
 import { installAppErrorTelemetry } from './lib/app-error-telemetry';
 import { initializeAnalytics } from './lib/analytics';
 import { subscribeLanguage, zh } from './lib/language-preferences';
 import { consumeOddeNovaBridgeBootstrapHash } from './lib/oddenova-bridge';
-import { mountEntryRoot, entryLoadingView, entryErrorView } from './lib/entry-view';
+import { mountEntryRoot, entryLoadingView, entryErrorView, storageRecoveryView } from './lib/entry-view';
 
 // Restore user preferences before rendering to avoid layout shift. Appearance
 // goes first: it paints the app theme the editor falls back to when the user
@@ -94,7 +95,10 @@ if (modelConsole) {
   });
   void Promise.all([personaReady, appReady])
     .then(([, appModule]) => {
-      root.render(<appModule.default />)
+      const issue = getStorageOpenIssue();
+      const renderApp = () => root.render(<appModule.default />);
+      if (issue) root.render(storageRecoveryView(issue, renderApp));
+      else renderApp();
     })
     .catch((error) => {
       emitTelemetry('feature_load_finished', { feature: 'studio', source: 'initial', outcome: 'failed', ...analyticsError(error) });
