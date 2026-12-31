@@ -92,8 +92,25 @@ interface ComputedPosition {
   right?: number;
   top?: number;
   bottom?: number;
+  maxHeight?: number;
   caretSide: 'bottom' | 'top' | null;
   caretLeft: number;
+}
+
+function isSameComputedPosition(
+  a: ComputedPosition | null,
+  b: ComputedPosition,
+): boolean {
+  return Boolean(
+    a
+    && a.left === b.left
+    && a.right === b.right
+    && a.top === b.top
+    && a.bottom === b.bottom
+    && a.maxHeight === b.maxHeight
+    && a.caretSide === b.caretSide
+    && a.caretLeft === b.caretLeft,
+  );
 }
 
 const POPOVER_MARGIN = 12;
@@ -263,9 +280,28 @@ export function ExportPopover({
   const isExporting = exportState.status === 'exporting' || pendingKind !== null;
   const isSilent = trackAnalysis.mode === 'silent';
   const hasMultipleTracks = trackAnalysis.tracks.length >= 2 && !isSilent;
+  const isRenamed = titleForm.filename.trim() !== '' && titleForm.filename.trim() !== titleForm.fallbackBase;
 
   // If the piece becomes single-track or silent while stems view is open, fall back cleanly.
   const effectiveStemsOpen = stemsOpen && hasMultipleTracks;
+
+  // Status notice text (matches mockup: silent / muted / solo / export error)
+  const statusNotice = exportState.status === 'error' && exportState.error
+    ? { text: exportState.error, isError: true }
+    : isSilent
+      ? { text: t('exportUnmuteFirst'), isError: false }
+      : !effectiveStemsOpen && trackAnalysis.mode === 'muted'
+        ? { text: t('exportMutedShort').replace('{names}', formatList(trackAnalysis.mutedNames, zhLang)), isError: false }
+        : !effectiveStemsOpen && trackAnalysis.mode === 'solo'
+          ? { text: t('exportSoloShort').replace('{names}', formatList(trackAnalysis.soloNames, zhLang)), isError: false }
+          : null;
+  const statusNoticeText = statusNotice?.text ?? '';
+
+  const showNameHint = Boolean(
+    evaluation.filename.error
+    || titleForm.generateTitleState === 'error'
+    || (isRenamed && !isExporting),
+  );
 
   const mixPlan = useMemo(
     () => buildExportPlan('mix', evaluation, { format, sampleRate, trackAnalysis }),
@@ -294,10 +330,14 @@ export function ExportPopover({
     const popH = popEl?.offsetHeight || 110;
     const narrow = vw < 820;
 
+    const commitPos = (next: ComputedPosition) => {
+      setComputedPos((prev) => (isSameComputedPosition(prev, next) ? prev : next));
+    };
+
     if (narrow) {
       const left = Math.max(POPOVER_MARGIN, Math.round((vw - popW) / 2));
-      const top = Math.max(POPOVER_MARGIN, Math.round(vh - popH - 16));
-      setComputedPos({ left, top, caretSide: null, caretLeft: 0 });
+      const maxHeight = Math.max(120, Math.round(vh - POPOVER_MARGIN - 16));
+      commitPos({ left, bottom: 16, maxHeight, caretSide: null, caretLeft: 0 });
       return;
     }
 
@@ -320,18 +360,23 @@ export function ExportPopover({
           : (spaceBelow < popH && spaceAbove > spaceBelow);
 
         if (placeAbove) {
-          const top = Math.max(POPOVER_MARGIN, Math.round(rect.top - CARET_GAP - popH));
-          setComputedPos({ left, top, caretSide: 'bottom', caretLeft });
+          // Anchor by CSS `bottom` so any internal height change ("恢复原名", errors,
+          // format/stems panes, receipts) expands purely upward in one layout pass
+          // with zero 1-frame jump or caret drift.
+          const bottom = Math.max(POPOVER_MARGIN, Math.round(vh - rect.top + CARET_GAP));
+          const maxHeight = Math.max(120, Math.round(rect.top - CARET_GAP - POPOVER_MARGIN));
+          commitPos({ left, bottom, maxHeight, caretSide: 'bottom', caretLeft });
         } else {
-          const top = Math.min(vh - popH - POPOVER_MARGIN, Math.round(rect.bottom + CARET_GAP));
-          setComputedPos({ left, top: Math.max(POPOVER_MARGIN, top), caretSide: 'top', caretLeft });
+          const top = Math.max(POPOVER_MARGIN, Math.round(rect.bottom + CARET_GAP));
+          const maxHeight = Math.max(120, Math.round(vh - rect.bottom - CARET_GAP - POPOVER_MARGIN));
+          commitPos({ left, top, maxHeight, caretSide: 'top', caretLeft });
         }
         return;
       }
     }
 
     if (anchorPosition) {
-      setComputedPos({
+      commitPos({
         left: anchorPosition.left,
         right: anchorPosition.right,
         top: anchorPosition.top,
@@ -342,19 +387,30 @@ export function ExportPopover({
       return;
     }
 
-    // Fallback: top-right anchored cleanly.
-    setComputedPos({
-      right: 16,
-      top: placement === 'above' ? Math.max(POPOVER_MARGIN, vh - popH - 64) : 48,
-      caretSide: null,
-      caretLeft: 0,
-    });
+    // Fallback: anchored cleanly without trigger rect.
+    if (placement === 'above') {
+      commitPos({
+        right: 16,
+        bottom: 64,
+        maxHeight: Math.max(120, Math.round(vh - 64 - POPOVER_MARGIN)),
+        caretSide: null,
+        caretLeft: 0,
+      });
+    } else {
+      commitPos({
+        right: 16,
+        top: 48,
+        maxHeight: Math.max(120, Math.round(vh - 48 - POPOVER_MARGIN)),
+        caretSide: null,
+        caretLeft: 0,
+      });
+    }
   }, [open, isMobile, anchorElement, anchorPosition, placement]);
 
   useLayoutEffect(() => {
     if (!open) return;
     reposition();
-  }, [open, reposition, settingsOpen, advancedOpen, effectiveStemsOpen, receipt, manifestOpen, evaluation.filename.error]);
+  }, [open, reposition, settingsOpen, advancedOpen, effectiveStemsOpen, receipt, manifestOpen, showNameHint, statusNoticeText]);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') return;
@@ -600,23 +656,11 @@ export function ExportPopover({
   if (!open || typeof document === 'undefined') return null;
 
   const isGeneratingTitle = titleForm.generateTitleState === 'loading';
-  const isRenamed = titleForm.filename.trim() !== '' && titleForm.filename.trim() !== titleForm.fallbackBase;
   const availableCount = evaluation.available.length;
   const selectedCount = evaluation.selected.length;
   const allSelected = availableCount > 0 && selectedCount === availableCount;
   const durationText = formatDrawerDuration(timing.totalMs, lang);
   const formatUpper = format.toUpperCase();
-
-  // Status notice text (matches mockup: silent / muted / solo / export error)
-  const statusNotice = exportState.status === 'error' && exportState.error
-    ? { text: exportState.error, isError: true }
-    : isSilent
-      ? { text: t('exportUnmuteFirst'), isError: false }
-      : !effectiveStemsOpen && trackAnalysis.mode === 'muted'
-        ? { text: t('exportMutedShort').replace('{names}', formatList(trackAnalysis.mutedNames, zhLang)), isError: false }
-        : !effectiveStemsOpen && trackAnalysis.mode === 'solo'
-          ? { text: t('exportSoloShort').replace('{names}', formatList(trackAnalysis.soloNames, zhLang)), isError: false }
-          : null;
 
   const primaryLabel = isExporting
     ? (pendingKind === 'stems' && exportState.progress >= 0.92
@@ -639,13 +683,8 @@ export function ExportPopover({
     ...(computedPos?.right !== undefined ? { right: `${computedPos.right}px` } : {}),
     ...(computedPos?.top !== undefined ? { top: `${computedPos.top}px` } : {}),
     ...(computedPos?.bottom !== undefined ? { bottom: `${computedPos.bottom}px` } : {}),
+    ...(computedPos?.maxHeight !== undefined ? { maxHeight: `${computedPos.maxHeight}px` } : {}),
   };
-
-  const showNameHint = Boolean(
-    evaluation.filename.error
-    || titleForm.generateTitleState === 'error'
-    || (isRenamed && !isExporting),
-  );
 
   // ── Mobile Bottom Sheet Drawer ─────────────────────────────────────────────
   if (isMobile) {

@@ -1020,7 +1020,8 @@ describe('CodePanel editor focus reporting', () => {
     const caret = document.querySelector<HTMLElement>('[data-testid="export-popover-caret"]');
     expect(popover).not.toBeNull();
     expect(caret).not.toBeNull();
-    expect(parseInt(popover.style.top, 10)).toBeLessThan(560);
+    expect(popover.style.top).toBe('');
+    expect(window.innerHeight - parseInt(popover.style.bottom, 10)).toBeLessThan(560);
     expect(popover.style.left).toMatch(/^\d+px$/);
   });
 

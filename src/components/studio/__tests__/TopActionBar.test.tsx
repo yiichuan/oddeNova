@@ -825,6 +825,63 @@ stack(
     expect(stemsToggle.className).toContain('flex-1');
   });
 
+  it('anchors above-placement desktop popover by CSS bottom with safe maxHeight so toggling Reset name, format, and stems produces zero bottom drift', () => {
+    viewport.mobile = false;
+    const vh = window.innerHeight || 768;
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+      top: 600, right: 900, bottom: 632, left: 868, width: 32, height: 32, x: 868, y: 600, toJSON: () => ({}),
+    });
+
+    const { root } = renderPopover(PIANO_15S, {
+      anchorElement: anchor,
+      placement: 'above',
+      sessionTitle: 'Rainy Pages',
+    });
+
+    const pop = getTestId('export-popover');
+    const expectedBottom = `${Math.round(vh - 600 + 10)}px`;
+    const expectedMaxHeight = `${Math.round(600 - 10 - 12)}px`;
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+    expect(pop.style.maxHeight).toBe(expectedMaxHeight);
+
+    // Editing filename shows Reset name; bottom stays identically anchored (0px drift)
+    const input = getFilenameInput();
+    changeInput(input, 'Rainy Pages (Edited)');
+    expect(getTestId('export-reset-name')).not.toBeNull();
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+
+    // Clicking Reset name hides the row; bottom still has 0px drift
+    click(getTestId<HTMLButtonElement>('export-reset-name'));
+    expect(document.body.querySelector('[data-testid="export-reset-name"]')).toBeNull();
+    expect(pop.style.bottom).toBe(expectedBottom);
+    expect(pop.style.top).toBe('');
+
+    // Expanding format and stems panes also preserves identical bottom anchoring
+    click(getTestId<HTMLButtonElement>('export-format-toggle'));
+    expect(pop.style.bottom).toBe(expectedBottom);
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    expect(pop.style.bottom).toBe(expectedBottom);
+
+    act(() => root.unmount());
+    document.body.innerHTML = '';
+
+    // Below-placement anchors by CSS top with safe maxHeight
+    const topAnchor = document.createElement('button');
+    document.body.appendChild(topAnchor);
+    vi.spyOn(topAnchor, 'getBoundingClientRect').mockReturnValue({
+      top: 40, right: 900, bottom: 72, left: 868, width: 32, height: 32, x: 868, y: 40, toJSON: () => ({}),
+    });
+    renderPopover(PIANO_15S, { anchorElement: topAnchor, placement: 'below' });
+    const belowPop = getTestId('export-popover');
+    expect(belowPop.style.top).toBe(`${Math.round(72 + 10)}px`);
+    expect(belowPop.style.bottom).toBe('');
+    expect(belowPop.style.maxHeight).toBe(`${Math.round(vh - 72 - 10 - 12)}px`);
+  });
+
   it('renders a bottom-docked mobile drawer with drag grip, independent title row, duration/format row, 46px buttons, and safe-area padding', async () => {
     viewport.mobile = true;
     const onExport = vi.fn().mockResolvedValue(true);
