@@ -7,12 +7,15 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type TouchEvent as ReactTouchEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Layers, Loader2 } from 'lucide-react';
+import { ArrowLeft, Clock, Layers, Loader2 } from 'lucide-react';
 import type { ChatMessage } from '../../hooks/useChat';
 import type { ExportParams } from '../../hooks/useExportPopoverController';
 import { useIsMobile } from '../../hooks/useIsMobile';
+import { useVisualViewportSync } from '../../hooks/useVisualViewport';
 import { isZh, t } from '../../lib/i18n';
 import { inspectExportTracks } from '../../lib/export-tracks';
 import {
@@ -21,6 +24,7 @@ import {
   DEFAULT_EXPORT_SAMPLE_RATE,
   evaluateExportState,
   formatCompactDuration,
+  formatDrawerDuration,
   resolveInitialExportFilename,
   resolvePieceExportTiming,
   type ExportFormat,
@@ -94,6 +98,9 @@ interface ComputedPosition {
 
 const POPOVER_MARGIN = 12;
 const CARET_GAP = 10;
+const SHEET_DISMISS_THRESHOLD_PX = 56;
+const SHEET_DISMISS_VELOCITY_PX_PER_MS = 0.45;
+const SHEET_QUICK_FLICK_MIN_PX = 28;
 
 function formatList(names: readonly string[], zhLang: boolean): string {
   return names.join(zhLang ? '、' : ', ');
@@ -167,9 +174,22 @@ export function ExportPopover({
   const [computedPos, setComputedPos] = useState<ComputedPosition | null>(null);
 
   const popoverRef = useRef<HTMLElement | null>(null);
+  const mobileShadeRef = useRef<HTMLDivElement | null>(null);
+  const mobileMainRef = useRef<HTMLDivElement | null>(null);
   const filenameInputRef = useRef<HTMLInputElement | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startY: number;
+    startTime: number;
+    lastY: number;
+  }>({ active: false, pointerId: null, startY: 0, startTime: 0, lastY: 0 });
+  const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [isDraggingSheet, setIsDraggingSheet] = useState(false);
   const [prevOpenKey, setPrevOpenKey] = useState<string>('');
   const [prevTrackSignature, setPrevTrackSignature] = useState(availableKey);
+
+  useVisualViewportSync(mobileShadeRef, open && isMobile);
 
   // Reset form cleanly whenever opened or switched to another target (e.g. another chat card).
   const openKey = open ? `${code}\u0001${sessionTitle ?? ''}` : '';
@@ -195,6 +215,9 @@ export function ExportPopover({
       setManifestOpen(false);
       setPendingKind(null);
       setNameFocused(false);
+      setDragOffsetY(0);
+      setIsDraggingSheet(false);
+      dragStateRef.current = { active: false, pointerId: null, startY: 0, startTime: 0, lastY: 0 };
     } else {
       setTitleForm((current) => ({
         ...current,
@@ -203,6 +226,9 @@ export function ExportPopover({
       }));
       setPendingKind(null);
       setNameFocused(false);
+      setDragOffsetY(0);
+      setIsDraggingSheet(false);
+      dragStateRef.current = { active: false, pointerId: null, startY: 0, startTime: 0, lastY: 0 };
     }
   }
 
@@ -260,13 +286,13 @@ export function ExportPopover({
   }, [exportState.status, onResetState]);
 
   const reposition = useCallback(() => {
-    if (!open || typeof window === 'undefined') return;
+    if (!open || isMobile || typeof window === 'undefined') return;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const popEl = popoverRef.current;
     const popW = popEl?.offsetWidth || Math.min(304, vw - 24);
     const popH = popEl?.offsetHeight || 110;
-    const narrow = isMobile || vw < 820;
+    const narrow = vw < 820;
 
     if (narrow) {
       const left = Math.max(POPOVER_MARGIN, Math.round((vw - popW) / 2));
@@ -467,6 +493,110 @@ export function ExportPopover({
     }
   }, [onCancelExport, onClose]);
 
+  const canStartHeaderDrag = useCallback((target: EventTarget | null) => {
+    if (!(target instanceof Element)) return true;
+    // Never hijack drags starting inside interactive inputs/buttons or scrollable lists.
+    if (target.closest('input, textarea, select, button, summary, label, [data-testid="export-track-list"]')) {
+      return false;
+    }
+    if (mobileMainRef.current && mobileMainRef.current.scrollTop > 0) {
+      return false;
+    }
+    return true;
+  }, []);
+
+  const beginSheetDrag = useCallback((clientY: number, pointerId: number | null) => {
+    dragStateRef.current = {
+      active: true,
+      pointerId,
+      startY: clientY,
+      startTime: Date.now(),
+      lastY: clientY,
+    };
+    setIsDraggingSheet(true);
+    setDragOffsetY(0);
+  }, []);
+
+  const moveSheetDrag = useCallback((clientY: number) => {
+    if (!dragStateRef.current.active) return;
+    dragStateRef.current.lastY = clientY;
+    const dy = Math.max(0, clientY - dragStateRef.current.startY);
+    setDragOffsetY(dy);
+  }, []);
+
+  const endSheetDrag = useCallback((clientY: number, cancelled = false) => {
+    const state = dragStateRef.current;
+    if (!state.active) return;
+    dragStateRef.current = { active: false, pointerId: null, startY: 0, startTime: 0, lastY: 0 };
+    setIsDraggingSheet(false);
+    if (cancelled) {
+      setDragOffsetY(0);
+      return;
+    }
+    const dy = Math.max(0, clientY - state.startY);
+    const elapsed = Math.max(1, Date.now() - state.startTime);
+    const velocity = dy / elapsed;
+    if (dy > SHEET_DISMISS_THRESHOLD_PX || (dy >= SHEET_QUICK_FLICK_MIN_PX && velocity >= SHEET_DISMISS_VELOCITY_PX_PER_MS)) {
+      setDragOffsetY(0);
+      onClose();
+    } else {
+      setDragOffsetY(0);
+    }
+  }, [onClose]);
+
+  const handleGripPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch { /* ignore capture failure in synthetic test environments */ }
+    beginSheetDrag(event.clientY, event.pointerId);
+  }, [beginSheetDrag]);
+
+  const handleGripPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active) return;
+    if (dragStateRef.current.pointerId !== null && dragStateRef.current.pointerId !== event.pointerId) return;
+    moveSheetDrag(event.clientY);
+  }, [moveSheetDrag]);
+
+  const handleGripPointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active) return;
+    if (dragStateRef.current.pointerId !== null && dragStateRef.current.pointerId !== event.pointerId) return;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch { /* ignore release failure */ }
+    endSheetDrag(event.clientY, false);
+  }, [endSheetDrag]);
+
+  const handleGripPointerCancel = useCallback(() => {
+    endSheetDrag(dragStateRef.current.startY, true);
+  }, [endSheetDrag]);
+
+  const handleHeaderTouchStart = useCallback((event: ReactTouchEvent<HTMLDivElement>) => {
+    if (event.touches.length !== 1) return;
+    if (!canStartHeaderDrag(event.target)) return;
+    beginSheetDrag(event.touches[0].clientY, null);
+  }, [canStartHeaderDrag, beginSheetDrag]);
+
+  const handleHeaderTouchMove = useCallback((event: ReactTouchEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active || event.touches.length !== 1) return;
+    const dy = event.touches[0].clientY - dragStateRef.current.startY;
+    if (dy <= 0) {
+      setDragOffsetY(0);
+      return;
+    }
+    moveSheetDrag(event.touches[0].clientY);
+  }, [moveSheetDrag]);
+
+  const handleHeaderTouchEnd = useCallback((event: ReactTouchEvent<HTMLDivElement>) => {
+    if (!dragStateRef.current.active) return;
+    const touch = event.changedTouches[0];
+    endSheetDrag(touch ? touch.clientY : dragStateRef.current.lastY, false);
+  }, [endSheetDrag]);
+
+  const handleHeaderTouchCancel = useCallback(() => {
+    endSheetDrag(dragStateRef.current.startY, true);
+  }, [endSheetDrag]);
+
   if (!open || typeof document === 'undefined') return null;
 
   const isGeneratingTitle = titleForm.generateTitleState === 'loading';
@@ -519,6 +649,482 @@ export function ExportPopover({
     || titleForm.generateTitleState === 'error'
     || (isRenamed && !isExporting),
   );
+
+  // ── Mobile Bottom Sheet Drawer ─────────────────────────────────────────────
+  if (isMobile) {
+    const mobileDurationText = formatDrawerDuration(timing.totalMs, lang);
+    const mobileSheetStyle: CSSProperties = {
+      transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined,
+      transition: isDraggingSheet ? 'none' : 'transform 200ms ease-out',
+    };
+
+    return createPortal(
+      <div
+        ref={mobileShadeRef}
+        data-testid="export-popover-backdrop"
+        className="export-mobile-shade fixed inset-0 z-[60] flex items-end bg-[var(--color-export-sheet-scrim)]"
+        onClick={onClose}
+      >
+        <section
+          ref={popoverRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('exportDownloadMusic')}
+          data-testid="export-popover"
+          data-export-layout="mobile-sheet"
+          className="export-mobile-sheet flex max-h-[93%] w-full flex-col rounded-t-[21px] border-t border-border bg-popover-surface text-[14px] text-text-primary shadow-[0_-6px_30px_rgba(10,24,53,0.09)]"
+          style={mobileSheetStyle}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {/* Top drag handle (touch + pointer swipe-down to dismiss) */}
+          <div
+            data-testid="export-sheet-grip"
+            aria-hidden="true"
+            onPointerDown={handleGripPointerDown}
+            onPointerMove={handleGripPointerMove}
+            onPointerUp={handleGripPointerUp}
+            onPointerCancel={handleGripPointerCancel}
+            onTouchStart={(event) => {
+              if (event.touches.length === 1) beginSheetDrag(event.touches[0].clientY, null);
+            }}
+            onTouchMove={handleHeaderTouchMove}
+            onTouchEnd={handleHeaderTouchEnd}
+            onTouchCancel={handleHeaderTouchCancel}
+            className="grid min-h-[26px] shrink-0 cursor-grab touch-none place-items-center active:cursor-grabbing"
+          >
+            <span className="h-[4px] w-[36px] rounded-full bg-[var(--color-border-hover)]" />
+          </div>
+
+          {/* Scrollable drawer content (expands upward above fixed footer) */}
+          <div
+            ref={mobileMainRef}
+            data-testid="export-mobile-main"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-[20px] max-[355px]:px-[15px]"
+          >
+            {/* Header rows (swipeable downward when not interacting with controls or scrolled) */}
+            <div
+              onTouchStart={handleHeaderTouchStart}
+              onTouchMove={handleHeaderTouchMove}
+              onTouchEnd={handleHeaderTouchEnd}
+              onTouchCancel={handleHeaderTouchCancel}
+            >
+              {/* Independent Song Name Row */}
+              <div className="-mr-[11px] flex items-center justify-between gap-[4px]">
+                <div className="flex min-w-0 flex-1 items-center">
+                  <input
+                    ref={filenameInputRef}
+                    data-testid="export-filename-input"
+                    type="text"
+                    value={titleForm.filename}
+                    disabled={isExporting}
+                    autoComplete="off"
+                    spellCheck={false}
+                    enterKeyHint="done"
+                    placeholder={titleForm.fallbackBase}
+                    aria-label={t('exportFilenameLabel')}
+                    aria-invalid={Boolean(evaluation.filename.error)}
+                    aria-describedby={showNameHint ? nameHintId : undefined}
+                    title={t('exportRenameHint')}
+                    onFocus={(event) => {
+                      setNameFocused(true);
+                      requestAnimationFrame(() => {
+                        event.target.scrollIntoView?.({ block: 'nearest' });
+                      });
+                    }}
+                    onBlur={() => setNameFocused(false)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.currentTarget.blur();
+                      }
+                    }}
+                    onChange={(event) => {
+                      clearFeedback();
+                      setTitleForm((current) => ({
+                        ...current,
+                        filename: event.target.value,
+                        generateTitleState: 'idle',
+                        activeGenerateTitleRequest: null,
+                      }));
+                    }}
+                    style={
+                      nameFocused
+                        ? undefined
+                        : ({
+                          width: `min(100%, ${inputChars + 0.5}ch)`,
+                          fieldSizing: 'content',
+                        } as CSSProperties)
+                    }
+                    className={`h-[42px] min-w-[3em] max-w-[calc(100%-44px)] flex-1 border-b bg-transparent text-[17px] font-semibold text-text-primary outline-none transition-colors placeholder:text-text-muted disabled:opacity-50 ${
+                      nameFocused ? 'text-clip' : 'truncate'
+                    } ${
+                      evaluation.filename.error
+                        ? 'border-error'
+                        : 'border-transparent focus:border-brand-accent'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="export-generate-title"
+                    onClick={() => void handleGenerateTitle()}
+                    disabled={isExporting || isGeneratingTitle}
+                    aria-label={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
+                    title={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
+                    className="inline-flex h-[44px] w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] text-text-muted transition-colors active:opacity-65 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {isGeneratingTitle
+                      ? <Loader2 size={17} className="animate-spin" />
+                      : <SparkleIcon size={18} />}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="export-close"
+                  onClick={onClose}
+                  aria-label={t('exportCloseDialog')}
+                  title={t('close')}
+                  className="inline-flex h-[44px] w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] text-text-muted transition-colors active:opacity-65"
+                >
+                  <XIcon size={21} />
+                </button>
+              </div>
+
+              {/* Duration + Format Row */}
+              <div className="-mt-[3px] flex items-center justify-between gap-[10px]">
+                <span
+                  data-testid="export-duration"
+                  className="inline-flex items-center gap-[6px] whitespace-nowrap text-[14px] tabular-nums text-text-muted"
+                >
+                  <Clock size={15} className="shrink-0" aria-hidden="true" />
+                  <span>{mobileDurationText}</span>
+                </span>
+
+                <button
+                  type="button"
+                  data-testid="export-format-toggle"
+                  aria-expanded={settingsOpen}
+                  aria-controls={prefsPaneId}
+                  title={t('exportSelectFormat')}
+                  disabled={isExporting}
+                  onClick={() => setSettingsOpen((openState) => !openState)}
+                  className={`relative isolate inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-[5px] px-[10px] text-[13px] font-semibold transition-colors before:absolute before:inset-x-0 before:inset-y-[6px] before:-z-10 before:rounded-[8px] before:content-[''] active:opacity-65 disabled:cursor-not-allowed disabled:opacity-45 ${
+                    settingsOpen
+                      ? 'text-brand-accent before:bg-[var(--color-export-pill-active-bg)]'
+                      : 'text-text-secondary before:bg-[var(--color-export-pill)]'
+                  }`}
+                >
+                  <span>{formatUpper}</span>
+                  {settingsOpen ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
+                </button>
+              </div>
+            </div>
+
+            {/* Inline filename hint / error / reset */}
+            {showNameHint && (
+              <div
+                id={nameHintId}
+                data-testid="export-name-hint"
+                aria-live="polite"
+                className={`mt-[2px] flex flex-wrap items-center gap-x-[10px] gap-y-[2px] text-[13px] leading-[1.45] ${
+                  evaluation.filename.error || titleForm.generateTitleState === 'error'
+                    ? 'py-[4px] text-error'
+                    : 'text-text-muted'
+                }`}
+              >
+                {evaluation.filename.error ? (
+                  <span>{evaluation.filename.error}</span>
+                ) : titleForm.generateTitleState === 'error' ? (
+                  <span>{t('generateSongTitleFailed')}</span>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="export-reset-name"
+                      onClick={handleResetFilename}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center font-medium text-brand-accent active:opacity-65"
+                    >
+                      {t('exportResetName')}
+                    </button>
+                    {evaluation.filename.info && (
+                      <span className="min-w-0 truncate">{evaluation.filename.info}</span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Upward-expanding format options and/or stems checklist */}
+            {(settingsOpen || effectiveStemsOpen) && (
+              <div
+                id={prefsPaneId}
+                data-testid="export-prefs-pane"
+                className="mt-[8px]"
+              >
+                {settingsOpen && (
+                  <div
+                    data-testid="export-format-pane"
+                    className="border-t border-border pt-[12px]"
+                  >
+                    <div
+                      role="group"
+                      aria-label={t('audioFormat')}
+                      className="grid grid-cols-3 gap-[10px]"
+                    >
+                      {(['wav', 'mp3', 'm4a'] as const).map((item) => {
+                        const active = format === item;
+                        return (
+                          <button
+                            key={item}
+                            type="button"
+                            data-testid={`export-format-${item}`}
+                            aria-pressed={active}
+                            disabled={isExporting}
+                            onClick={() => {
+                              clearFeedback();
+                              setFormat(item);
+                            }}
+                            className={`h-[46px] cursor-pointer rounded-[8px] text-[14px] font-semibold transition-colors active:opacity-70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                              active
+                                ? 'bg-brand-accent text-on-accent'
+                                : 'bg-[var(--color-export-capsule)] text-text-primary'
+                            }`}
+                          >
+                            {item.toUpperCase()}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <details
+                      open={advancedOpen}
+                      onToggle={(event) => {
+                        setAdvancedOpen(event.currentTarget.open);
+                      }}
+                      className="mt-[4px] text-[13px] text-text-muted"
+                    >
+                      <summary
+                        data-testid="export-more-settings"
+                        className="inline-flex min-h-[44px] w-fit cursor-pointer list-none items-center gap-[5px] select-none [&::-webkit-details-marker]:hidden"
+                      >
+                        <span>{t('exportMoreSettings')}</span>
+                        {advancedOpen ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
+                      </summary>
+                      <div className="mb-[4px] flex items-center justify-between gap-[12px]">
+                        <span className="shrink-0 whitespace-nowrap text-text-secondary">{t('sampleRate')}</span>
+                        <div
+                          role="group"
+                          aria-label={t('sampleRate')}
+                          className="grid w-[70%] grid-cols-2 gap-[10px]"
+                        >
+                          {([44100, 48000] as const).map((rate) => {
+                            const active = sampleRate === rate;
+                            return (
+                              <button
+                                key={rate}
+                                type="button"
+                                data-testid={`export-rate-${rate}`}
+                                aria-pressed={active}
+                                disabled={isExporting}
+                                onClick={() => {
+                                  clearFeedback();
+                                  setSampleRate(rate);
+                                }}
+                                className={`h-[46px] cursor-pointer rounded-[8px] text-[14px] font-semibold tabular-nums transition-colors active:opacity-70 disabled:cursor-not-allowed disabled:opacity-45 ${
+                                  active
+                                    ? 'bg-brand-accent text-on-accent'
+                                    : 'bg-[var(--color-export-capsule)] text-text-primary'
+                                }`}
+                              >
+                                {rate === 44100 ? '44.1 kHz' : '48 kHz'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                )}
+
+                {effectiveStemsOpen && (
+                  <div
+                    data-testid="export-stems-pane"
+                    className={settingsOpen ? 'mt-[8px] border-t border-border' : 'border-t border-border'}
+                  >
+                    <div className="flex items-center justify-between text-[13px] text-text-muted">
+                      <span data-testid="export-stems-count" className="tabular-nums">
+                        {t('exportSelectedCount')
+                          .replace('{selected}', String(selectedCount))
+                          .replace('{total}', String(availableCount))}
+                      </span>
+                      {availableCount > 0 && (
+                        <button
+                          type="button"
+                          data-testid="export-toggle-all-tracks"
+                          disabled={isExporting}
+                          onClick={handleToggleAllTracks}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center text-[13px] font-medium text-brand-accent active:opacity-65 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {allSelected ? t('exportDeselectAll') : t('exportSelectAll')}
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      data-testid="export-track-list"
+                      className="max-h-[min(33dvh,258px)] overflow-y-auto overscroll-contain"
+                    >
+                      {trackAnalysis.tracks.map((track) => {
+                        const excluded = Boolean(track.excludedReason);
+                        const checked = !excluded && selectedTrackIds.includes(track.id);
+                        const excludedLabel = track.excludedReason === 'muted'
+                          ? t('exportTrackMuted')
+                          : track.excludedReason === 'not-solo'
+                            ? t('exportTrackNotSolo')
+                            : '';
+                        return (
+                          <label
+                            key={track.id}
+                            data-testid={`export-track-row-${track.id}`}
+                            className={`flex min-h-[46px] items-center gap-[12px] text-[15px] ${
+                              excluded
+                                ? 'cursor-default text-text-muted opacity-50'
+                                : 'cursor-pointer text-text-primary'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={excluded || isExporting}
+                              onChange={(event) => handleToggleTrack(track.id, event.target.checked)}
+                              className="h-[19px] w-[19px] shrink-0 cursor-pointer accent-[var(--color-brand-accent)] disabled:cursor-default"
+                            />
+                            <span className="min-w-0 flex-1 truncate">{track.name}</span>
+                            {excludedLabel && (
+                              <small className="ml-auto shrink-0 text-[13px] text-text-muted">{excludedLabel}</small>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Status / Exception notice */}
+            {statusNotice && (
+              <div
+                role="status"
+                data-testid="export-status-notice"
+                className={`py-[6px] text-[13px] leading-[1.5] ${
+                  statusNotice.isError || isSilent ? 'text-error' : 'text-text-muted'
+                }`}
+              >
+                {statusNotice.text}
+              </div>
+            )}
+
+            {/* Download receipt & ZIP manifest */}
+            {receipt && (
+              <section
+                role="status"
+                aria-live="polite"
+                data-testid="export-receipt"
+                className="mt-[8px] border-t border-border text-[13px] text-text-primary"
+              >
+                <div className="flex min-h-[46px] items-center gap-[6px]">
+                  <CheckIcon size={16} className="shrink-0 text-brand-accent" />
+                  <div className="min-w-0 flex-1 break-words">
+                    {t('exportDownloadedRow').replace('{file}', receipt.downloadName)}
+                  </div>
+                  {receipt.zip && (
+                    <button
+                      type="button"
+                      data-testid="export-manifest-toggle"
+                      onClick={() => setManifestOpen((openState) => !openState)}
+                      className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center font-medium text-brand-accent active:opacity-65"
+                    >
+                      {manifestOpen ? t('exportHideFiles') : t('exportViewFiles')}
+                    </button>
+                  )}
+                </div>
+                {receipt.zip && manifestOpen && (
+                  <div
+                    data-testid="export-manifest-list"
+                    className="pb-[8px] text-[12.5px] leading-[2] text-text-muted"
+                  >
+                    {receipt.files.map((file) => (
+                      <div key={file.id} className="flex items-center justify-between gap-[8px]">
+                        <span className="min-w-0 break-all font-mono">{file.name}</span>
+                        <span className="shrink-0 whitespace-nowrap tabular-nums">
+                          {formatCompactDuration(file.durationMs, lang)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+
+          {/* Fixed bottom action footer (46px buttons + safe-area bottom inset) */}
+          <footer
+            data-testid="export-mobile-footer"
+            className="flex shrink-0 items-center gap-[10px] px-[20px] pt-[13px] pb-[max(20px,env(safe-area-inset-bottom))] max-[355px]:px-[15px]"
+          >
+            {isExporting ? (
+              <button
+                type="button"
+                data-testid="export-cancel-btn"
+                onClick={handleCancel}
+                className="inline-flex h-[46px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[7px] rounded-[10px] bg-[var(--color-export-capsule)] px-[10px] text-[15px] font-semibold text-text-primary transition-opacity active:opacity-65 max-[355px]:text-[14px]"
+              >
+                <span>{t('cancel')}</span>
+              </button>
+            ) : hasMultipleTracks ? (
+              <button
+                type="button"
+                data-testid="export-stems-toggle"
+                aria-expanded={effectiveStemsOpen}
+                onClick={() => {
+                  clearFeedback();
+                  setStemsOpen((openState) => !openState);
+                  setSettingsOpen(false);
+                }}
+                className="inline-flex h-[46px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[7px] rounded-[10px] bg-[var(--color-export-capsule)] px-[8px] text-[15px] font-semibold text-text-primary transition-opacity active:opacity-65 max-[355px]:text-[14px]"
+              >
+                {effectiveStemsOpen
+                  ? <ArrowLeft size={16} className="shrink-0" />
+                  : <Layers size={16} className="shrink-0" />}
+                <span className="truncate">
+                  {effectiveStemsOpen ? t('exportBackToSong') : t('exportDownloadStems')}
+                </span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              data-testid="export-primary-btn"
+              disabled={!activePlan || isExporting}
+              title={activePlan?.downloadName ?? ''}
+              onClick={() => void handleDownload()}
+              className="inline-flex h-[46px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[7px] rounded-[10px] bg-brand-accent px-[8px] text-[15px] font-semibold text-on-accent transition-opacity active:opacity-70 disabled:cursor-not-allowed disabled:opacity-48 max-[355px]:text-[14px]"
+            >
+              {isExporting
+                ? <Loader2 size={16} className="shrink-0 animate-spin" />
+                : (!effectiveStemsOpen || selectedCount > 0)
+                  ? <DownloadIcon size={16} className="shrink-0" />
+                  : null}
+              <span className="truncate">{primaryLabel}</span>
+            </button>
+          </footer>
+        </section>
+      </div>,
+      document.body,
+    );
+  }
+
+  // ── Desktop Anchored Popover (unchanged) ───────────────────────────────────
 
   return createPortal(
     <>

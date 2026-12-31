@@ -6,6 +6,7 @@ import {
   DEFAULT_EXPORT_SAMPLE_RATE,
   evaluateExportState,
   formatCompactDuration,
+  formatDrawerDuration,
   formatSampleRate,
   formatSecondsMs,
   resolveCardExportTitle,
@@ -53,6 +54,12 @@ describe('export-v2 defaults, timing, and formatting', () => {
     expect(formatCompactDuration(15375, 'zh')).toBe('15.375 秒');
     expect(formatCompactDuration(15000, 'en')).toBe('15s');
     expect(formatCompactDuration(15375, 'en')).toBe('15.375s');
+    expect(formatDrawerDuration(80000, 'zh')).toBe('1 分 20 秒');
+    expect(formatDrawerDuration(80000, 'en')).toBe('1m 20s');
+    expect(formatDrawerDuration(60000, 'zh')).toBe('1 分');
+    expect(formatDrawerDuration(60000, 'en')).toBe('1m');
+    expect(formatDrawerDuration(15000, 'zh')).toBe('15 秒');
+    expect(formatDrawerDuration(15375, 'en')).toBe('15.375s');
   });
 });
 

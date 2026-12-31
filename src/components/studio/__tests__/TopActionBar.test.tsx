@@ -770,16 +770,196 @@ _$: note("c3").s("piano")`;
     expect(onCancelExport).toHaveBeenCalledTimes(1);
   });
 
-  it('uses touch-friendly 38px action buttons and centered positioning on narrow mobile screens', () => {
-    viewport.mobile = true;
-    renderPopover(PIANO_15S);
+  it('keeps desktop anchored two-row popover unchanged when not on mobile', () => {
+    viewport.mobile = false;
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+      top: 600, right: 900, bottom: 632, left: 868, width: 32, height: 32, x: 868, y: 600, toJSON: () => ({}),
+    });
+    renderPopover(PIANO_15S, { anchorElement: anchor });
 
     const pop = getTestId('export-popover');
-    expect(pop.parentElement).toBe(document.body);
-    expect(pop.getAttribute('role')).toBe('dialog');
-    expect(pop.getAttribute('aria-modal')).toBe('true');
-    expect(getTestId<HTMLButtonElement>('export-primary-btn').className).toContain('h-[38px]');
-    expect(getTestId<HTMLButtonElement>('export-stems-toggle').className).toContain('h-[38px]');
+    expect(pop.getAttribute('data-export-layout')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-sheet-grip"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-popover-caret"]')).not.toBeNull();
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').className).toContain('h-[33px]');
+    expect(getTestId<HTMLButtonElement>('export-stems-toggle').className).toContain('h-[33px]');
+  });
+
+  it('renders a bottom-docked mobile drawer with drag grip, independent title row, duration/format row, 46px buttons, and safe-area padding', async () => {
+    viewport.mobile = true;
+    const onExport = vi.fn().mockResolvedValue(true);
+    const PIECE_80S = `setcps(0.05)
+stack(
+  /* @layer Lead */
+  note("<c4 d4 e4 f4>").s("piano"),
+  /* @layer Bass */
+  note("<c2 g1 a1 f1>").s("piano")
+)`;
+    renderPopover(PIECE_80S, {
+      onExport,
+      sessionTitle: 'oddeNova beta 1.0 Super Long Theme Song Title For 320px Narrow Screens',
+    });
+
+    const shade = getTestId('export-popover-backdrop');
+    const sheet = getTestId('export-popover');
+    const grip = getTestId('export-sheet-grip');
+    const footer = getTestId('export-mobile-footer');
+    const main = getTestId('export-mobile-main');
+
+    expect(sheet.parentElement).toBe(shade);
+    expect(shade.parentElement).toBe(document.body);
+    expect(sheet.getAttribute('role')).toBe('dialog');
+    expect(sheet.getAttribute('aria-modal')).toBe('true');
+    expect(sheet.getAttribute('data-export-layout')).toBe('mobile-sheet');
+    expect(sheet.className).toContain('rounded-t-[21px]');
+    expect(sheet.className).toContain('w-full');
+    expect(grip).not.toBeNull();
     expect(document.body.querySelector('[data-testid="export-popover-caret"]')).toBeNull();
+
+    // Independent title row vs duration/format row
+    const titleInput = getFilenameInput();
+    const durationEl = getTestId('export-duration');
+    const formatBtn = getTestId<HTMLButtonElement>('export-format-toggle');
+    expect(titleInput.closest('div')?.contains(durationEl)).toBe(false);
+    expect(durationEl.parentElement?.contains(formatBtn)).toBe(true);
+    expect(durationEl.textContent).toContain('1m 20s');
+
+    // 46px action buttons in fixed footer outside scrollable content, with safe-area bottom padding
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    const stemsToggle = getTestId<HTMLButtonElement>('export-stems-toggle');
+    expect(primaryBtn.className).toContain('h-[46px]');
+    expect(stemsToggle.className).toContain('h-[46px]');
+    expect(main.contains(footer)).toBe(false);
+    expect(footer.className).toContain('env(safe-area-inset-bottom)');
+
+    // Expanding stems keeps footer fixed at bottom and scrollable list bounded
+    click(stemsToggle);
+    const trackList = getTestId('export-track-list');
+    expect(trackList.className).toContain('overflow-y-auto');
+    expect(main.contains(trackList)).toBe(true);
+    expect(main.contains(footer)).toBe(false);
+
+    // Format dropdown + More settings work cleanly on mobile
+    click(formatBtn);
+    click(getTestId<HTMLButtonElement>('export-format-mp3'));
+    click(getTestId<HTMLElement>('export-more-settings'));
+    click(getTestId<HTMLButtonElement>('export-rate-44100'));
+    await act(async () => { primaryBtn.click(); });
+    expect(onExport).toHaveBeenCalledWith(expect.objectContaining({
+      format: 'mp3',
+      sampleRate: 44100,
+      stems: [
+        { name: 'Lead', tracks: ['Lead'], filename: '01_Lead' },
+        { name: 'Bass', tracks: ['Bass'], filename: '02_Bass' },
+      ],
+    }));
+  });
+
+  it('supports swipe-down to dismiss on mobile grip and light scrim tap without false dismiss during track list scroll', () => {
+    viewport.mobile = true;
+    const onClose = vi.fn();
+    renderPopover(KIT_CODE, { onClose });
+
+    const grip = getTestId('export-sheet-grip');
+
+    // 1. Small drag (< 56px) does NOT dismiss
+    act(() => {
+      grip.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientY: 100, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientY: 120, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientY: 120, bubbles: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 2. Dragging down > 56px on grip dismisses the drawer
+    act(() => {
+      grip.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 2, clientY: 100, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointermove', { pointerId: 2, clientY: 190, bubbles: true }));
+      grip.dispatchEvent(new PointerEvent('pointerup', { pointerId: 2, clientY: 190, bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 3. Touch drag inside scrollable track list MUST NOT dismiss the drawer!
+    click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+    const trackList = getTestId('export-track-list');
+    const makeTouchEvent = (type: string, y: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [{ clientX: 100, clientY: y }] });
+      Object.defineProperty(ev, 'changedTouches', { value: [{ clientX: 100, clientY: y }] });
+      return ev;
+    };
+    act(() => {
+      trackList.dispatchEvent(makeTouchEvent('touchstart', 200));
+      trackList.dispatchEvent(makeTouchEvent('touchmove', 340));
+      trackList.dispatchEvent(makeTouchEvent('touchend', 340));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 4. Touch drag on grip > 56px dismisses cleanly
+    act(() => {
+      grip.dispatchEvent(makeTouchEvent('touchstart', 100));
+      grip.dispatchEvent(makeTouchEvent('touchmove', 200));
+      grip.dispatchEvent(makeTouchEvent('touchend', 200));
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // 5. Light scrim tap closes drawer
+    click(getTestId('export-popover-backdrop'));
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it('renders full-width 46px primary button for single-track pieces and disabled state when all tracks are muted on mobile', () => {
+    viewport.mobile = true;
+    const r1 = renderPopover('s("bd*4")');
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    const singleBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    expect(singleBtn.disabled).toBe(false);
+    expect(singleBtn.className).toContain('h-[46px]');
+    expect(singleBtn.className).toContain('flex-1');
+    act(() => r1.root.unmount());
+
+    const allMuted = `setcps(0.5)\n_$: note("c4").s("piano")\n_$: note("c3").s("piano")`;
+    renderPopover(allMuted);
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    expect(getTestId<HTMLButtonElement>('export-primary-btn').disabled).toBe(true);
+    expect(getTestId('export-status-notice').textContent).toContain('Unmute');
+  });
+
+  it('syncs mobile drawer overlay height to visualViewport when soft keyboard opens', () => {
+    setDesktopViewport();
+    viewport.mobile = true;
+    const listeners = new Map<string, Set<() => void>>();
+    const mockVV = {
+      offsetTop: 0,
+      offsetLeft: 0,
+      width: 390,
+      height: 844,
+      scale: 1,
+      addEventListener: (type: string, cb: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+    };
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+    try {
+      renderPopover(PIANO_15S);
+      const shade = getTestId('export-popover-backdrop');
+      expect(shade.style.height).toBe('844px');
+
+      // Simulate virtual keyboard shrinking visualViewport to 500px
+      mockVV.height = 500;
+      act(() => {
+        listeners.get('resize')?.forEach((cb) => cb());
+      });
+      expect(shade.style.height).toBe('500px');
+    } finally {
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
   });
 });

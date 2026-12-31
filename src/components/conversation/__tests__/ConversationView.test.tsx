@@ -3070,4 +3070,69 @@ stack(
       code: codeFallback,
     }));
   });
+
+  it('opens the mobile bottom sheet drawer from a historical mobile chat card and exports its exact code and title', async () => {
+    setMobileViewport(true);
+    const codeV1 = `setcps(1 / 3)
+stack(
+  /* @layer RH */
+  note("<c4 d4 e4 f4 g4>").s("piano"),
+  /* @layer LH */
+  note("<c3 g2 a2 f2 g2>").s("piano")
+)`;
+    const codeV2 = 'setcps(0.5)\ns("bd*4")';
+    const messages: ChatMessage[] = [
+      {
+        id: 'm-turn-1',
+        role: 'assistant',
+        content: 'Historical version ready.',
+        code: codeV1,
+        revisionId: 'm-rev-1',
+        scoreSource: { header: { T: 'First Rain' }, voices: {}, generated: {} },
+        timestamp: 1,
+      },
+      {
+        id: 'm-turn-2',
+        role: 'assistant',
+        content: 'Latest version ready.',
+        code: codeV2,
+        revisionId: 'm-rev-2',
+        scoreSource: { header: { T: 'Pulse Study' }, voices: {}, generated: {} },
+        timestamp: 2,
+      },
+    ];
+    const revisions: CodeRevision[] = [
+      { id: 'm-rev-1', beforeCode: '', afterCode: codeV1, playbackStatus: 'played', createdAt: 1 },
+      { id: 'm-rev-2', beforeCode: codeV1, afterCode: codeV2, playbackStatus: 'played', createdAt: 2 },
+    ];
+    const onExport = vi.fn().mockResolvedValue(true);
+
+    const { container, root } = renderConversationView(messages, vi.fn(), false, revisions, {
+      engineReady: true,
+      sessionTitle: 'Rainy Pages',
+      exportState: { status: 'idle', progress: 0 },
+      onExport,
+      onGenerateTitle: vi.fn().mockResolvedValue('Suggested'),
+      onResetExportState: vi.fn(),
+    });
+    roots.push(root);
+
+    const v1Btn = container.querySelector<HTMLButtonElement>('[data-code-diff-download="m-turn-1"]')!;
+    act(() => v1Btn.click());
+
+    const sheet = document.body.querySelector<HTMLElement>('[data-testid="export-popover"]')!;
+    expect(sheet.getAttribute('data-export-layout')).toBe('mobile-sheet');
+    expect(document.body.querySelector('[data-testid="export-sheet-grip"]')).not.toBeNull();
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="export-filename-input"]')?.value).toBe('First Rain');
+
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')?.click();
+    });
+    expect(onExport).toHaveBeenCalledWith(expect.objectContaining({
+      filename: 'First Rain',
+      code: codeV1,
+      startMs: 0,
+      endMs: 15000,
+    }));
+  });
 });

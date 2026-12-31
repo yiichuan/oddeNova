@@ -38,11 +38,29 @@ export function formatSecondsMs(ms: number): string {
   return `${whole}.${String(frac).padStart(3, '0').replace(/0+$/, '')}`;
 }
 
-/** Formats duration with unit for the compact popover header and receipt manifest. */
+/** Formats duration with unit for the compact desktop popover header and receipt manifest. */
 export function formatCompactDuration(ms: number, lang?: string): string {
   const zhLang = lang ? lang === 'zh' : isZh();
   const value = formatSecondsMs(ms);
   return zhLang ? `${value} 秒` : `${value}s`;
+}
+
+/**
+ * Formats duration for the mobile bottom sheet meta row: uses minutes + seconds
+ * when >= 60s (e.g. `80000` -> `"1 分 20 秒"` / `"1m 20s"`), and exact compact
+ * seconds below 60s (e.g. `15000` -> `"15 秒"` / `"15s"`, `15375` -> `"15.375 秒"`).
+ */
+export function formatDrawerDuration(ms: number, lang?: string): string {
+  const zhLang = lang ? lang === 'zh' : isZh();
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 60000) return formatCompactDuration(safe, lang);
+  const totalSec = Math.round(safe / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (zhLang) {
+    return secs === 0 ? `${mins} 分` : `${mins} 分 ${secs} 秒`;
+  }
+  return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
 }
 
 export function defaultTimestampFilename(now = new Date()): string {
