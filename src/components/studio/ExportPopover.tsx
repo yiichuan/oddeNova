@@ -290,7 +290,7 @@ export function ExportPopover({
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const popEl = popoverRef.current;
-    const popW = popEl?.offsetWidth || Math.min(304, vw - 24);
+    const popW = popEl?.offsetWidth || Math.min(344, vw - 24);
     const popH = popEl?.offsetHeight || 110;
     const narrow = vw < 820;
 
@@ -604,7 +604,7 @@ export function ExportPopover({
   const availableCount = evaluation.available.length;
   const selectedCount = evaluation.selected.length;
   const allSelected = availableCount > 0 && selectedCount === availableCount;
-  const durationText = formatCompactDuration(timing.totalMs, lang);
+  const durationText = formatDrawerDuration(timing.totalMs, lang);
   const formatUpper = format.toUpperCase();
 
   // Status notice text (matches mockup: silent / muted / solo / export error)
@@ -635,15 +635,12 @@ export function ExportPopover({
   const inputChars = estimateInputChars(titleForm.filename, titleForm.fallbackBase);
   const popoverStyle: CSSProperties = {
     position: 'fixed',
-    width: 'min(304px, calc(100vw - 24px))',
-    maxHeight: 'calc(100dvh - 32px)',
     ...(computedPos?.left !== undefined ? { left: `${computedPos.left}px` } : {}),
     ...(computedPos?.right !== undefined ? { right: `${computedPos.right}px` } : {}),
     ...(computedPos?.top !== undefined ? { top: `${computedPos.top}px` } : {}),
     ...(computedPos?.bottom !== undefined ? { bottom: `${computedPos.bottom}px` } : {}),
   };
 
-  const actionHeightClass = isMobile ? 'h-[38px] text-[13px]' : 'h-[33px] text-[12px]';
   const showNameHint = Boolean(
     evaluation.filename.error
     || titleForm.generateTitleState === 'error'
@@ -1119,7 +1116,7 @@ export function ExportPopover({
     );
   }
 
-  // ── Desktop Anchored Popover (unchanged) ───────────────────────────────────
+  // ── Desktop Anchored Popover (344px two-row header + equal-width actions) ──
 
   return createPortal(
     <>
@@ -1136,7 +1133,7 @@ export function ExportPopover({
         aria-modal="true"
         aria-label={t('exportDownloadMusic')}
         data-testid="export-popover"
-        className="fixed z-50 flex flex-col rounded-[9px] border border-border bg-popover-surface text-[12px] text-text-primary shadow-menu-overlay"
+        className="fixed z-50 flex max-h-[calc(100dvh-32px)] w-[min(344px,calc(100vw-24px))] flex-col rounded-[9px] border border-border bg-popover-surface text-[12px] text-text-primary shadow-menu-overlay"
         style={popoverStyle}
         onClick={(event) => event.stopPropagation()}
       >
@@ -1155,93 +1152,67 @@ export function ExportPopover({
         )}
 
         {/* Main scrollable body */}
-        <div className="min-h-0 overflow-y-auto px-[12px] pt-[11px]">
-          {/* Row 1: Editable song name + sparkle + duration + format dropdown + close */}
-          <div className="flex items-center gap-[6px]">
-            <div className="flex min-w-0 flex-1 items-center gap-[5px]">
-              <div
-                className={`flex min-w-0 items-center ${
-                  nameFocused ? 'flex-1' : 'flex-[0_1_auto]'
-                }`}
-              >
-                <input
-                  ref={filenameInputRef}
-                  data-testid="export-filename-input"
-                  type="text"
-                  value={titleForm.filename}
-                  disabled={isExporting}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={titleForm.fallbackBase}
-                  aria-label={t('exportFilenameLabel')}
-                  aria-invalid={Boolean(evaluation.filename.error)}
-                  aria-describedby={showNameHint ? nameHintId : undefined}
-                  title={t('exportRenameHint')}
-                  onFocus={() => setNameFocused(true)}
-                  onBlur={() => setNameFocused(false)}
-                  onChange={(event) => {
-                    clearFeedback();
-                    setTitleForm((current) => ({
-                      ...current,
-                      filename: event.target.value,
-                      generateTitleState: 'idle',
-                      activeGenerateTitleRequest: null,
-                    }));
-                  }}
-                  style={
-                    nameFocused
-                      ? undefined
-                      : ({
-                        width: `min(100%, ${inputChars + 0.5}ch)`,
-                        fieldSizing: 'content',
-                      } as CSSProperties)
+        <div className="min-h-0 overflow-y-auto px-[14px] pt-[10px]">
+          {/* Row 1: Editable song name + AI rename sparkle + close */}
+          <div className="flex items-center justify-between gap-[6px]">
+            <div className="flex min-w-0 flex-1 items-center">
+              <input
+                ref={filenameInputRef}
+                data-testid="export-filename-input"
+                type="text"
+                value={titleForm.filename}
+                disabled={isExporting}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={titleForm.fallbackBase}
+                aria-label={t('exportFilenameLabel')}
+                aria-invalid={Boolean(evaluation.filename.error)}
+                aria-describedby={showNameHint ? nameHintId : undefined}
+                title={titleForm.filename || titleForm.fallbackBase}
+                onFocus={() => setNameFocused(true)}
+                onBlur={() => setNameFocused(false)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.currentTarget.blur();
                   }
-                  className={`h-[29px] min-w-[2.5ch] max-w-[calc(100%-24px)] flex-1 truncate border-b bg-transparent px-[1px] text-[15px] font-semibold leading-[28px] tracking-[0.01em] text-text-primary outline-none transition-colors placeholder:text-text-muted disabled:opacity-50 ${
-                    evaluation.filename.error
-                      ? 'border-error'
-                      : 'border-transparent hover:border-border-hover focus:border-brand-accent'
-                  }`}
-                />
-                <button
-                  type="button"
-                  data-testid="export-generate-title"
-                  onClick={() => void handleGenerateTitle()}
-                  disabled={isExporting || isGeneratingTitle}
-                  aria-label={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
-                  title={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
-                  className="inline-flex h-[28px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-text-muted transition-colors hover:bg-surface-hover hover:text-brand-accent disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {isGeneratingTitle
-                    ? <Loader2 size={14} className="animate-spin" />
-                    : <SparkleIcon size={15} />}
-                </button>
-              </div>
-
-              <span
-                data-testid="export-duration"
-                className={`shrink-0 whitespace-nowrap text-[12px] tabular-nums text-text-muted ${
-                  nameFocused ? 'max-[310px]:hidden' : ''
+                }}
+                onChange={(event) => {
+                  clearFeedback();
+                  setTitleForm((current) => ({
+                    ...current,
+                    filename: event.target.value,
+                    generateTitleState: 'idle',
+                    activeGenerateTitleRequest: null,
+                  }));
+                }}
+                style={
+                  nameFocused
+                    ? undefined
+                    : ({
+                      width: 'auto',
+                      fieldSizing: 'content',
+                    } as CSSProperties)
+                }
+                className={`h-[29px] min-w-[2.5ch] max-w-[calc(100%-26px)] border-b bg-transparent px-[1px] text-[15px] font-semibold leading-[28px] tracking-normal text-text-primary outline-none transition-colors placeholder:text-text-muted disabled:opacity-50 ${
+                  nameFocused ? 'flex-1 text-clip' : 'truncate'
+                } ${
+                  evaluation.filename.error
+                    ? 'border-error'
+                    : 'border-transparent hover:border-border-hover focus:border-brand-accent'
                 }`}
-              >
-                {durationText}
-              </span>
-
+              />
               <button
                 type="button"
-                data-testid="export-format-toggle"
-                aria-expanded={settingsOpen}
-                aria-controls={prefsPaneId}
-                title={t('exportSelectFormat')}
-                disabled={isExporting}
-                onClick={() => setSettingsOpen((openState) => !openState)}
-                className={`ml-auto inline-flex h-[28px] shrink-0 cursor-pointer items-center gap-[4px] rounded-[5px] pr-[7px] pl-[9px] text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                  settingsOpen
-                    ? 'bg-[var(--color-export-pill-active-bg)] text-brand-accent'
-                    : 'bg-[var(--color-export-pill)] text-text-secondary hover:bg-[var(--color-export-pill-active-bg)] hover:text-brand-accent'
-                }`}
+                data-testid="export-generate-title"
+                onClick={() => void handleGenerateTitle()}
+                disabled={isExporting || isGeneratingTitle}
+                aria-label={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
+                title={isGeneratingTitle ? t('generatingSongTitle') : t('exportRenameTitle')}
+                className="inline-flex h-[28px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-text-muted transition-colors hover:bg-surface-hover hover:text-brand-accent disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <span>{formatUpper}</span>
-                {settingsOpen ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
+                {isGeneratingTitle
+                  ? <Loader2 size={14} className="animate-spin" />
+                  : <SparkleIcon size={15} />}
               </button>
             </div>
 
@@ -1251,9 +1222,38 @@ export function ExportPopover({
               onClick={onClose}
               aria-label={t('exportCloseDialog')}
               title={t('close')}
-              className="-mr-[4px] -ml-[1px] inline-flex h-[28px] w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+              className="-mr-[4px] inline-flex h-[28px] w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
             >
-              <XIcon size={17} />
+              <XIcon size={18} />
+            </button>
+          </div>
+
+          {/* Row 2: Clock + duration (left) and format dropdown (right) */}
+          <div className="mt-[3px] flex items-center justify-between gap-[8px]">
+            <span
+              data-testid="export-duration"
+              className="inline-flex items-center gap-[5px] pl-[1px] whitespace-nowrap text-[13px] tabular-nums text-text-muted"
+            >
+              <Clock size={14} className="shrink-0" aria-hidden="true" />
+              <span>{durationText}</span>
+            </span>
+
+            <button
+              type="button"
+              data-testid="export-format-toggle"
+              aria-expanded={settingsOpen}
+              aria-controls={prefsPaneId}
+              title={t('exportSelectFormat')}
+              disabled={isExporting}
+              onClick={() => setSettingsOpen((openState) => !openState)}
+              className={`inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-[4px] rounded-[5px] pr-[7px] pl-[9px] text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                settingsOpen
+                  ? 'bg-[var(--color-export-pill-active-bg)] text-brand-accent'
+                  : 'bg-[var(--color-export-pill)] text-text-secondary hover:bg-[var(--color-export-pill-active-bg)] hover:text-brand-accent'
+              }`}
+            >
+              <span>{formatUpper}</span>
+              {settingsOpen ? <ChevronUpIcon size={13} /> : <ChevronDownIcon size={13} />}
             </button>
           </div>
 
@@ -1497,14 +1497,14 @@ export function ExportPopover({
           )}
         </div>
 
-        {/* Row 2: Compact action footer */}
-        <footer className="flex items-center gap-[8px] px-[12px] pt-[10px] pb-[12px]">
+        {/* Equal-width action footer */}
+        <footer className="flex items-center gap-[9px] px-[14px] pt-[11px] pb-[14px]">
           {isExporting ? (
             <button
               type="button"
               data-testid="export-cancel-btn"
               onClick={handleCancel}
-              className={`inline-flex flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-border bg-[var(--color-export-capsule)] px-[8px] font-medium text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)] ${actionHeightClass}`}
+              className="inline-flex h-[35px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-border bg-[var(--color-export-capsule)] px-[8px] text-[13px] font-medium text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)]"
             >
               <span>{t('cancel')}</span>
             </button>
@@ -1518,11 +1518,11 @@ export function ExportPopover({
                 setStemsOpen((openState) => !openState);
                 setSettingsOpen(false);
               }}
-              className={`inline-flex flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-border bg-[var(--color-export-capsule)] px-[6px] font-medium text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)] ${actionHeightClass}`}
+              className="inline-flex h-[35px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-border bg-[var(--color-export-capsule)] px-[6px] text-[13px] font-medium text-text-primary transition-colors hover:bg-[var(--color-export-capsule-hover)]"
             >
               {effectiveStemsOpen
-                ? <ArrowLeft size={14} className="shrink-0" />
-                : <Layers size={14} className="shrink-0" />}
+                ? <ArrowLeft size={15} className="shrink-0" />
+                : <Layers size={15} className="shrink-0" />}
               <span className="truncate">
                 {effectiveStemsOpen ? t('exportBackToSong') : t('exportDownloadStems')}
               </span>
@@ -1535,12 +1535,12 @@ export function ExportPopover({
             disabled={!activePlan || isExporting}
             title={activePlan?.downloadName ?? ''}
             onClick={() => void handleDownload()}
-            className={`inline-flex flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-brand-accent bg-brand-accent px-[6px] font-semibold text-on-accent transition-colors hover:border-brand-accent-hover hover:bg-brand-accent-hover disabled:cursor-not-allowed disabled:opacity-45 ${actionHeightClass}`}
+            className="inline-flex h-[35px] flex-1 min-w-0 cursor-pointer items-center justify-center gap-[6px] rounded-[6px] border border-brand-accent bg-brand-accent px-[6px] text-[13px] font-semibold text-on-accent transition-colors hover:border-brand-accent-hover hover:bg-brand-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
           >
             {isExporting
-              ? <Loader2 size={14} className="shrink-0 animate-spin" />
+              ? <Loader2 size={15} className="shrink-0 animate-spin" />
               : (!effectiveStemsOpen || selectedCount > 0)
-                ? <DownloadIcon size={15} className="shrink-0" />
+                ? <DownloadIcon size={16} className="shrink-0" />
                 : null}
             <span className="truncate">{primaryLabel}</span>
           </button>

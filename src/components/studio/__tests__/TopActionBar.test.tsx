@@ -775,21 +775,54 @@ _$: note("c3").s("piano")`;
     expect(onCancelExport).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps desktop anchored two-row popover unchanged when not on mobile', () => {
+  it('renders 344px desktop anchored popover with two-row header (title/sparkle/close + clock duration/format), hover full-title tooltip, and 35px equal-width actions', () => {
     viewport.mobile = false;
     const anchor = document.createElement('button');
     document.body.appendChild(anchor);
     vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
       top: 600, right: 900, bottom: 632, left: 868, width: 32, height: 32, x: 868, y: 600, toJSON: () => ({}),
     });
-    renderPopover(PIANO_15S, { anchorElement: anchor });
+    const PIECE_80S = `setcps(0.05)
+stack(
+  /* @layer Lead */
+  note("<c4 d4 e4 f4>").s("piano"),
+  /* @layer Bass */
+  note("<c2 g1 a1 f1>").s("piano")
+)`;
+    const longTitle = 'oddeNova beta 1.0 Super Long Symphonic Variation Master Title';
+    renderPopover(PIECE_80S, { anchorElement: anchor, sessionTitle: longTitle });
 
     const pop = getTestId('export-popover');
     expect(pop.getAttribute('data-export-layout')).toBeNull();
+    expect(pop.className).toContain('w-[min(344px,calc(100vw-24px))]');
     expect(document.body.querySelector('[data-testid="export-sheet-grip"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="export-popover-caret"]')).not.toBeNull();
-    expect(getTestId<HTMLButtonElement>('export-primary-btn').className).toContain('h-[33px]');
-    expect(getTestId<HTMLButtonElement>('export-stems-toggle').className).toContain('h-[33px]');
+
+    // Row 1: editable title with full-title hover tooltip + sparkle + close (separate from row 2)
+    const input = getFilenameInput();
+    const durationEl = getTestId('export-duration');
+    const formatBtn = getTestId<HTMLButtonElement>('export-format-toggle');
+    expect(input.title).toBe(longTitle);
+    expect(input.parentElement?.contains(getTestId('export-generate-title'))).toBe(true);
+    expect(input.closest('div')?.contains(durationEl)).toBe(false);
+
+    // Editing updates hover title immediately without mutating session title
+    changeInput(input, 'oddeNova beta 1.0 主题曲');
+    expect(input.title).toBe('oddeNova beta 1.0 主题曲');
+
+    // Row 2: clock icon + formatted duration on left, format pill on right
+    expect(durationEl.querySelector('svg')).not.toBeNull();
+    expect(durationEl.textContent).toContain('1m 20s');
+    expect(durationEl.parentElement?.contains(formatBtn)).toBe(true);
+    expect(formatBtn.className).toContain('h-[26px]');
+
+    // Bottom equal-width 35px action buttons
+    const primaryBtn = getTestId<HTMLButtonElement>('export-primary-btn');
+    const stemsToggle = getTestId<HTMLButtonElement>('export-stems-toggle');
+    expect(primaryBtn.className).toContain('h-[35px]');
+    expect(primaryBtn.className).toContain('flex-1');
+    expect(stemsToggle.className).toContain('h-[35px]');
+    expect(stemsToggle.className).toContain('flex-1');
   });
 
   it('renders a bottom-docked mobile drawer with drag grip, independent title row, duration/format row, 46px buttons, and safe-area padding', async () => {
