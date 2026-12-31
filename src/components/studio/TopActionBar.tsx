@@ -148,7 +148,7 @@ export default function TopActionBar({
   onResetExportState,
   bpm,
 }: TopActionBarProps) {
-  const { exportOpen, setExportOpen, handleExport } = useExportPopoverController(onExport, onResetExportState);
+  const { exportOpen, setExportOpen, handleExport, cancelExport } = useExportPopoverController(onExport, onResetExportState);
   const [menuOpen, setMenuOpen] = useState(false);
   const isMobile = useIsMobile();
   const actionDisabled = !engineReady || !hasCode;
@@ -251,6 +251,7 @@ export default function TopActionBar({
           exportState={exportState}
           onResetState={onResetExportState}
           onExport={handleExport}
+          onCancelExport={cancelExport}
           code={code}
           sessionTitle={session?.title}
           messages={messages}
@@ -323,11 +324,13 @@ export default function TopActionBar({
         exportState={exportState}
         onResetState={onResetExportState}
         onExport={handleExport}
+        onCancelExport={cancelExport}
         code={code}
         sessionTitle={session?.title}
         messages={messages}
         onGenerateTitle={onGenerateTitle}
         bpm={bpm}
+        placement="below"
       />
     </div>
   );

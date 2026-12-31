@@ -3,7 +3,9 @@ import type { ExportStem } from '../lib/export-tracks';
 
 export interface ExportParams {
   filename: string;
-  /** Exact millisecond range (preferred by Export v2). */
+  /** Optional explicit Strudel code to export (used by chat cards so historical versions never read the current editor buffer). */
+  code?: string;
+  /** Exact millisecond range (0..totalMs for whole-piece Export v2). */
   startMs?: number;
   endMs?: number;
   /** Legacy cycle range, retained for backward-compatible callers and tests. */
@@ -25,12 +27,20 @@ export function useExportPopoverController(
   const [exportOpen, updateExportOpen] = useState(false);
   const active = useRef<AbortController | null>(null);
   const setExportOpen = useCallback((value: SetStateAction<boolean>) => {
-    // All close paths, including the rendering Cancel button, cancel the job.
+    // Closing the popover aborts any in-flight export cleanly.
     const open = typeof value === 'function' ? value(exportOpen) : value;
     if (!open) active.current?.abort();
     if (!active.current) onResetExportState();
     updateExportOpen(open);
   }, [exportOpen, onResetExportState]);
+
+  const cancelExport = useCallback(() => {
+    if (active.current) {
+      active.current.abort();
+    } else {
+      onResetExportState();
+    }
+  }, [onResetExportState]);
 
   useEffect(() => () => {
     active.current?.abort();
@@ -43,7 +53,7 @@ export function useExportPopoverController(
     try {
       const ok = await onExport({ ...params, signal: controller.signal });
       if (ok && !controller.signal.aborted) {
-        // Keep the Export v2 dialog open so the user sees the receipt/manifest
+        // Keep the Export v2 popover open so the user sees the receipt/manifest
         // and can immediately export stems or another format without reopening.
         onResetExportState();
       }
@@ -53,5 +63,5 @@ export function useExportPopoverController(
     }
   }, [onExport, onResetExportState]);
 
-  return { exportOpen, setExportOpen, handleExport };
+  return { exportOpen, setExportOpen, handleExport, cancelExport };
 }

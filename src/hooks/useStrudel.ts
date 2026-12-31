@@ -7,7 +7,6 @@ import { t } from '../lib/i18n';
 import {
   strudelService,
   type AudioExportErrorCode,
-  type ExportRangePreviewParams,
   type StrudelState,
 } from '../services/strudel';
 import type { ExportParams } from './useExportPopoverController';
@@ -187,15 +186,6 @@ export function useStrudel() {
     [],
   );
 
-  const playRangePreview = useCallback(
-    (params: ExportRangePreviewParams) => strudelService.playRangePreview(params),
-    [],
-  );
-
-  const stopRangePreview = useCallback(() => {
-    strudelService.stopRangePreview();
-  }, []);
-
   const previewSound = useCallback(
     (name: string, options?: SoundPreviewOptions) => strudelService.previewSound(name, options),
     [],
@@ -245,8 +235,6 @@ export function useStrudel() {
     exportState,
     exportAudio,
     resetExportState,
-    playRangePreview,
-    stopRangePreview,
     previewSound,
     previewChord,
     describeSounds,

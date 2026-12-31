@@ -2925,6 +2925,11 @@ export default function App() {
               pressedSegmentId={soundingSegment?.id ?? null}
               pressedSegmentCode={soundingSegment?.code ?? null}
               startingSegmentId={startingSegmentId}
+              sessionTitle={displayTitle}
+              exportState={strudel.exportState}
+              onExport={strudel.exportAudio}
+              onGenerateTitle={generateSongTitle}
+              onResetExportState={strudel.resetExportState}
             />
           </div>
 
@@ -3097,6 +3102,7 @@ export default function App() {
               exportState={strudel.exportState}
               onResetState={strudel.resetExportState}
               onExport={mobileExport.handleExport}
+              onCancelExport={mobileExport.cancelExport}
               code={strudel.code}
               sessionTitle={displayTitle}
               messages={messages}
@@ -3359,6 +3365,10 @@ export default function App() {
               pressedSegmentCode={soundingSegment?.code ?? null}
               presetLock={onboardingPresetLock}
               guided={creationGuiding}
+              exportState={strudel.exportState}
+              onExport={strudel.exportAudio}
+              onGenerateTitle={generateSongTitle}
+              onResetExportState={strudel.resetExportState}
             />
           </div>
           <div className={primaryNavItem === 'settings' ? 'h-full' : 'hidden'}>

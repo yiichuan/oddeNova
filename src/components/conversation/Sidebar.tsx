@@ -14,6 +14,8 @@ import EditableSessionTitle from './EditableSessionTitle';
 import type { HummingInputController } from '../../hooks/useHummingInput';
 import type { HummingAttachment } from '../../types/humming';
 import type { LiveRouterProgress } from '../../agent/progress';
+import type { ExportParams } from '../../hooks/useExportPopoverController';
+import type { GenerateTitleParams } from '../studio/TopActionBar';
 
 interface SidebarProps {
   ownerKey?: string;
@@ -94,6 +96,10 @@ interface SidebarProps {
   guided?: boolean;
   signedIn?: boolean;
   onRequestSignIn?: () => void;
+  exportState?: { status: 'idle' | 'exporting' | 'error'; progress: number; error?: string };
+  onExport?: (params: ExportParams) => Promise<boolean>;
+  onGenerateTitle?: (params: GenerateTitleParams) => Promise<string>;
+  onResetExportState?: () => void;
 }
 
 export default function Sidebar({
@@ -164,6 +170,10 @@ export default function Sidebar({
   guided,
   signedIn,
   onRequestSignIn,
+  exportState,
+  onExport,
+  onGenerateTitle,
+  onResetExportState,
 }: SidebarProps) {
   const [showHistory, setShowHistory] = useState(false);
   const historyScrollRef = useRef<HTMLDivElement>(null);
@@ -311,6 +321,11 @@ export default function Sidebar({
             draftCode={draftCode}
             pressedSegmentId={pressedSegmentId}
             pressedSegmentCode={pressedSegmentCode}
+            sessionTitle={title}
+            exportState={exportState}
+            onExport={onExport}
+            onGenerateTitle={onGenerateTitle}
+            onResetExportState={onResetExportState}
           />
         </div>
       </div>

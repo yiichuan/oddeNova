@@ -18,14 +18,6 @@ vi.mock('../../../services/strudel', () => ({
     seekPlayback: vi.fn(),
     onSeek: vi.fn((listener: (cycle: number) => void) => { seekListeners.add(listener); return () => { seekListeners.delete(listener); }; }),
     sampleAudioSpectrum: vi.fn(() => null),
-    playRangePreview: vi.fn().mockResolvedValue({
-      sampleRate: 48000,
-      frameCount: 96000,
-      fullChannels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
-      channels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
-    }),
-    stopRangePreview: vi.fn(),
-    getCachedMixWaveform: vi.fn(() => null),
   },
 }));
 
@@ -1004,31 +996,32 @@ describe('CodePanel editor focus reporting', () => {
     expect(particles?.getAttribute('data-active')).toBe('true');
   });
 
-  it('aligns the export popover to the CodePanel top-right corner', () => {
+  it('anchors the compact download popover above the player download button with a pointer caret', () => {
     installMatchMedia(false);
     const { container, root } = renderCodePanel();
     roots.push(root);
 
-    const panel = container.firstElementChild as HTMLElement;
-    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
-    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
-      top: 24,
-      right: 780,
-      bottom: 600,
-      left: 80,
-      width: 700,
-      height: 576,
-      x: 80,
-      y: 24,
+    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+    vi.spyOn(exportButton, 'getBoundingClientRect').mockReturnValue({
+      top: 560,
+      right: 760,
+      bottom: 592,
+      left: 728,
+      width: 32,
+      height: 32,
+      x: 728,
+      y: 560,
       toJSON: () => ({}),
     });
 
-    act(() => exportButton?.click());
+    act(() => exportButton.click());
 
-    const popover = document.querySelector<HTMLElement>('[data-testid="export-popover"]');
-    expect(popover?.style.top).toBe('24px');
-    expect(popover?.style.right).toBe(`${window.innerWidth - 780}px`);
-    expect(popover?.style.bottom).toBe('');
+    const popover = document.querySelector<HTMLElement>('[data-testid="export-popover"]')!;
+    const caret = document.querySelector<HTMLElement>('[data-testid="export-popover-caret"]');
+    expect(popover).not.toBeNull();
+    expect(caret).not.toBeNull();
+    expect(parseInt(popover.style.top, 10)).toBeLessThan(560);
+    expect(popover.style.left).toMatch(/^\d+px$/);
   });
 
   it('opens volume on hover and closes after leaving both trigger and popover', () => {
@@ -1189,7 +1182,7 @@ describe('CodePanel editor focus reporting', () => {
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)?.disabled).toBe(true);
   });
 
-  it('opens the shared export popover above the export icon', () => {
+  it('opens the compact download popover above the export icon', () => {
     installMatchMedia(false);
     const { container, root } = renderCodePanel();
     roots.push(root);
@@ -1197,7 +1190,9 @@ describe('CodePanel editor focus reporting', () => {
     const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`);
     act(() => exportButton?.click());
 
-    expect(document.body.textContent).toContain(t('exportAudio'));
+    const popover = document.querySelector('[data-testid="export-popover"]');
+    expect(popover).not.toBeNull();
+    expect(popover?.textContent).toContain(t('exportDownloadSong'));
   });
 
   it('disables autocompletion on mobile', () => {
@@ -1403,7 +1398,7 @@ describe('CodePanel editor focus reporting', () => {
     expect(overlayWithoutError?.className).toBe(overlay?.className);
   });
 
-  it('keeps export buttons enabled and never auto-unmutes the player when previewing or exporting while muted', async () => {
+  it('keeps export buttons enabled and never auto-unmutes the player when exporting while muted', async () => {
     installMatchMedia(false);
     const onExport = vi.fn().mockResolvedValue(true);
     const multiTrackCode = `setcps(0.5)
@@ -1422,23 +1417,14 @@ stack(
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
     expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
 
-    // Open export popover while player is muted.
+    // Open compact download popover while player is muted.
     const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
     act(() => exportButton.click());
 
-    const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-mix-button"]')!;
-    const stemsBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-stems-button"]')!;
+    const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')!;
+    const stemsToggle = document.querySelector<HTMLButtonElement>('[data-testid="export-stems-toggle"]')!;
     expect(mixBtn.disabled).toBe(false);
-    expect(stemsBtn.disabled).toBe(false);
-
-    // Expand trim and click Preview clip -> player MUST stay muted.
-    act(() => { document.querySelector<HTMLButtonElement>('#export-trim-toggle')?.click(); });
-    const previewBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-preview-button"]')!;
-    expect(previewBtn.disabled).toBe(false);
-    await act(async () => { previewBtn.click(); });
-    expect(strudelService.playRangePreview).toHaveBeenCalled();
-    expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('unmute')}"]`)?.getAttribute('aria-pressed')).toBe('true');
-    expect(strudelService.setMasterVolume).toHaveBeenLastCalledWith(0);
+    expect(stemsToggle.disabled).toBe(false);
 
     // Mix export while muted succeeds and keeps muted monitor volume (0), never unmuting.
     await act(async () => { mixBtn.click(); });
@@ -1459,29 +1445,17 @@ stack(
     async ({ outcome, direction, initialVol, nextVol, initialLpf, nextLpf }) => {
       installMatchMedia(false);
 
-      // Track live monitor gain, live LPF, and preview start gain on the mocked service
-      // so any stale post-export setMasterVolume(oldVolume) writeback immediately fails assertions.
+      // Track live monitor gain and live LPF on the mocked service so any stale
+      // post-export setMasterVolume(oldVolume) writeback immediately fails assertions.
       const serviceState = {
         liveGain: 1,
         liveLpfHz: 20000,
-        lastPreviewStartGain: null as number | null,
-        lastPreviewLpfHz: null as number | null,
       };
       vi.mocked(strudelService.setMasterVolume).mockImplementation(async (val: number) => {
         serviceState.liveGain = val;
       });
       vi.mocked(strudelService.setMasterLPF).mockImplementation(async (hz: number) => {
         serviceState.liveLpfHz = hz;
-      });
-      vi.mocked(strudelService.playRangePreview).mockImplementation(async () => {
-        serviceState.lastPreviewStartGain = serviceState.liveGain;
-        serviceState.lastPreviewLpfHz = serviceState.liveLpfHz;
-        return {
-          sampleRate: 48000,
-          frameCount: 96000,
-          fullChannels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
-          channels: [new Float32Array(96000).fill(0.5), new Float32Array(96000).fill(0.5)],
-        };
       });
 
       let resolveExport!: (ok: boolean) => void;
@@ -1532,7 +1506,7 @@ stack(
       // 2. Open export popover and start mix download (export now in flight).
       const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
       act(() => exportButton.click());
-      const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-mix-button"]')!;
+      const mixBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')!;
       act(() => { mixBtn.click(); });
       expect(onExport).toHaveBeenCalledOnce();
       rerender({ code: multiTrackCode, onExport, exportState: { status: 'exporting', progress: 0.4 } });
@@ -1553,8 +1527,7 @@ stack(
         });
         rerender({ code: multiTrackCode, onExport, exportState: { status: 'idle', progress: 0 } });
       } else if (outcome === 'cancel') {
-        const cancelBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-cancel-button"]')
-          ?? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === t('cancel'));
+        const cancelBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-cancel-btn"]');
         expect(cancelBtn).toBeTruthy();
         await act(async () => {
           cancelBtn!.click();
@@ -1586,17 +1559,6 @@ stack(
       expect(vi.mocked(strudelService.setMasterVolume).mock.calls.length).toBe(volumeCallsBeforeSettle);
       expect(serviceState.liveGain).toBe(nextVol);
       expect(serviceState.liveLpfHz).toBe(nextLpf);
-
-      // 5c. Immediately trigger the next clip preview and assert its starting monitor gain & LPF match the latest values.
-      if (!document.querySelector('#export-trim-toggle')) {
-        act(() => exportButton.click());
-      }
-      act(() => { document.querySelector<HTMLButtonElement>('#export-trim-toggle')?.click(); });
-      const previewBtn = document.querySelector<HTMLButtonElement>('[data-testid="export-preview-button"]')!;
-      await act(async () => { previewBtn.click(); });
-      expect(serviceState.lastPreviewStartGain).toBe(nextVol);
-      expect(serviceState.lastPreviewLpfHz).toBe(nextLpf);
-      expect(getVolumeBtn().getAttribute('aria-pressed')).toBe(expectedMuted ? 'true' : 'false');
     },
   );
 });

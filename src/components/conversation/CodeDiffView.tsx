@@ -4,7 +4,7 @@ import { buildCodeDiff, type DiffRow } from '../../lib/code-diff';
 import { t } from '../../lib/i18n';
 import { turnStatus } from '../../lib/turn-status';
 import { useIsMobile } from '../../hooks/useIsMobile';
-import { CheckIcon, ChevronRightIcon, CopyIcon, PlayOutlineIcon, PlayStartingMark, StopIcon } from '../icons';
+import { CheckIcon, ChevronRightIcon, CopyIcon, DownloadIcon, PlayOutlineIcon, PlayStartingMark, StopIcon } from '../icons';
 
 interface CodeDiffViewProps {
   messageId: string;
@@ -25,6 +25,10 @@ interface CodeDiffViewProps {
    */
   onPlay?: () => void;
   onStop?: () => void;
+  /** Open the compact download popover for this revision's exact code. */
+  onDownload?: (anchor: HTMLElement) => void;
+  downloadOpen?: boolean;
+  downloadDisabled?: boolean;
   /**
    * Play was pressed here and the take's opening is still loading: the key
    * turns into the code window's spinner until the transport starts.
@@ -94,6 +98,9 @@ export function CodeDiffView({
   playing = false,
   onPlay,
   onStop,
+  onDownload,
+  downloadOpen = false,
+  downloadDisabled = false,
   starting = false,
   variant = 'turn',
   animateOnMount = true,
@@ -198,6 +205,24 @@ export function CodeDiffView({
             {copied ? <CheckIcon size={bar.mark} /> : <CopyIcon size={bar.mark} />}
           </button>
         </div>
+        {onDownload && !guided && (
+          <button
+            type="button"
+            data-code-diff-download={messageId}
+            aria-label={t('download')}
+            aria-expanded={downloadOpen}
+            title={t('download')}
+            disabled={downloadDisabled}
+            onClick={(event) => onDownload(event.currentTarget)}
+            className={`conversation-code-bar-part grid ${bar.play} shrink-0 cursor-pointer place-items-center transition-colors disabled:cursor-not-allowed disabled:text-text-muted ${
+              downloadOpen
+                ? 'bg-surface-selected text-brand-accent'
+                : 'bg-settings-surface hover:bg-surface-hover hover:text-text-primary'
+            }`}
+          >
+            <DownloadIcon size={bar.mark} />
+          </button>
+        )}
         {onPlay && (
           <button
             type="button"

@@ -132,24 +132,6 @@ interface ExportMeasurements {
   recovery_outcome: 'not_required' | 'success' | 'failed';
 }
 
-export interface ExportRangePreviewParams {
-  startMs: number;
-  endMs: number;
-  sampleRate: number;
-  offsetMs?: number;
-  activeTracks?: string[];
-  signal?: AbortSignal;
-  onProgress?: (positionMs: number) => void;
-  onEnded?: () => void;
-}
-
-export interface ExportRangePreviewResult {
-  sampleRate: number;
-  frameCount: number;
-  fullChannels: Float32Array[];
-  channels: Float32Array[];
-}
-
 interface CachedMixRender {
   key: string;
   startMs: number;
@@ -437,19 +419,13 @@ export class StrudelService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getSuperdoughAudioController: () => any;
   } | null = null;
-  // Live monitor volume (0..1) is applied ONLY to live playback and clip preview
-  // output — never baked into offline renders or shared render cache keys.
+  // Live monitor volume (0..1) is applied ONLY to live playback output —
+  // never baked into offline renders or shared render cache keys.
   private currentMasterVolume = 1;
   // Live master LPF frequency is mirrored so offline renders reproduce tonal filtering.
   private currentMasterLpfHz = 20000;
   private cachedMixRender: CachedMixRender | null = null;
   private activeOfflineTask: Promise<void> = Promise.resolve();
-  private activePreviewAbort: AbortController | null = null;
-  private activePreviewSource: AudioBufferSourceNode | null = null;
-  private activePreviewGain: GainNode | null = null;
-  private activePreviewTimer: ReturnType<typeof setInterval> | null = null;
-  private activePreviewRaf: number | null = null;
-  private previewPlaybackGeneration = 0;
   private pendingSeekCycle: number | null = null;
   /* Set when the pending seek was asked for by name (`seekToCycle`), so the
      progress bar hears about it once it lands; a rewind or a resume does not. */
@@ -1111,26 +1087,9 @@ export class StrudelService {
     return /AudioContext|AudioNode|InvalidAccessError|interrupted|suspended|closed/i.test(message);
   }
 
-  private applyPreviewGain(value: number): void {
-    const gainNode = this.activePreviewGain;
-    if (!gainNode) return;
-    const clamped = normalizeMonitorVolume(value);
-    const param = gainNode.gain;
-    const ctx = (gainNode as { context?: { currentTime?: number } }).context;
-    if (typeof param.setTargetAtTime === 'function' && typeof ctx?.currentTime === 'number') {
-      if (typeof param.cancelScheduledValues === 'function') {
-        param.cancelScheduledValues(ctx.currentTime);
-      }
-      param.setTargetAtTime(clamped, ctx.currentTime, 0.02);
-    } else if ('value' in param) {
-      param.value = clamped;
-    }
-  }
-
   setMasterVolume = async (value: number): Promise<void> => {
     const clamped = normalizeMonitorVolume(value);
     this.currentMasterVolume = clamped;
-    this.applyPreviewGain(clamped);
     const { getAudioContext, getSuperdoughAudioController } = await import('superdough');
     if (isOfflineAudioContext(getAudioContext())) return;
     await this.setupMasterChain();
@@ -1866,194 +1825,6 @@ export class StrudelService {
     });
   }
 
-  getCachedMixWaveform = (params: {
-    code: string;
-    startMs: number;
-    endMs: number;
-    sampleRate: number;
-    activeTracks?: readonly string[];
-  }): { fullChannels: Float32Array[]; sampleRate: number } | null => {
-    const key = this.mixRenderCacheKey(
-      params.code,
-      params.startMs,
-      params.endMs,
-      params.sampleRate,
-      params.activeTracks,
-    );
-    if (this.cachedMixRender?.key === key) {
-      return {
-        fullChannels: this.cachedMixRender.fullChannels,
-        sampleRate: this.cachedMixRender.sampleRate,
-      };
-    }
-    return null;
-  };
-
-  private stopPreviewPlaybackNodes(): void {
-    if (this.activePreviewRaf !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.activePreviewRaf);
-      this.activePreviewRaf = null;
-    }
-    if (this.activePreviewTimer !== null) {
-      clearInterval(this.activePreviewTimer);
-      this.activePreviewTimer = null;
-    }
-    if (this.activePreviewSource) {
-      const source = this.activePreviewSource;
-      this.activePreviewSource = null;
-      source.onended = null;
-      try { source.stop(); } catch { /* already stopped */ }
-      try { source.disconnect(); } catch { /* already disconnected */ }
-    }
-    if (this.activePreviewGain) {
-      const gain = this.activePreviewGain;
-      this.activePreviewGain = null;
-      try { gain.disconnect(); } catch { /* already disconnected */ }
-    }
-  }
-
-  stopRangePreview = (): void => {
-    this.previewPlaybackGeneration += 1;
-    this.activePreviewAbort?.abort();
-    this.activePreviewAbort = null;
-    this.stopPreviewPlaybackNodes();
-  };
-
-  playRangePreview = async (params: ExportRangePreviewParams): Promise<ExportRangePreviewResult | null> => {
-    const { startMs, endMs, sampleRate, offsetMs = 0, activeTracks, signal, onProgress, onEnded } = params;
-    signal?.throwIfAborted();
-    if (!this.editorInstance) throw new AudioExportError('engine_unavailable', 'Engine not initialized');
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) {
-      throw new AudioExportError('invalid_cycle', t('cycleError'));
-    }
-
-    const generation = ++this.previewPlaybackGeneration;
-    this.activePreviewAbort?.abort();
-    this.activePreviewAbort = null;
-    this.stopPreviewPlaybackNodes();
-
-    const previewAbort = new AbortController();
-    this.activePreviewAbort = previewAbort;
-    const onExternalAbort = () => previewAbort.abort(signal?.reason);
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
-
-    const isStale = () => previewAbort.signal.aborted || Boolean(signal?.aborted) || generation !== this.previewPlaybackGeneration;
-
-    try {
-      await this.activeOfflineTask.catch(() => {});
-      if (isStale()) return null;
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const code: string = (this.editorInstance as any).code ?? this._state.code;
-      const renderLpfHz = this.currentMasterLpfHz;
-      const key = this.mixRenderCacheKey(code, startMs, endMs, sampleRate, activeTracks, renderLpfHz);
-      let rendered = this.cachedMixRender?.key === key ? this.cachedMixRender : null;
-
-      if (!rendered) {
-        const measurements: ExportMeasurements = { stage: 'prepare', recovery_outcome: 'not_required' };
-        const renderedJobs = await this.runSerializedOfflineTask(() => this.renderOfflineJobs({
-          startMs,
-          endMs,
-          sampleRate,
-          activeTracks,
-          masterLpfHz: renderLpfHz,
-          signal: previewAbort.signal,
-        }, measurements));
-        if (isStale()) return null;
-        const mixJob = renderedJobs[0];
-        rendered = {
-          key,
-          startMs,
-          endMs,
-          sampleRate,
-          channels: mixJob.channels,
-          fullChannels: mixJob.fullChannels,
-          frameCount: mixJob.frameCount,
-        };
-        this.cachedMixRender = rendered;
-      }
-
-      if (isStale()) return null;
-
-      // Stop studio transport before playing rendered clip audio so both never overlap.
-      this.editorInstance?.repl.stop();
-
-      const { getAudioContext } = await import('superdough');
-      if (isStale()) return null;
-      const liveCtx = getAudioContext() as AudioContext;
-      if (!isOfflineAudioContext(liveCtx) && liveCtx.state !== 'running' && typeof liveCtx.resume === 'function') {
-        await liveCtx.resume();
-      }
-      if (isStale()) return null;
-
-      const durationMs = endMs - startMs;
-      const clampedOffsetMs = Math.max(0, Math.min(durationMs, offsetMs));
-      const offsetSec = clampedOffsetMs / 1000;
-      const durationSec = rendered.frameCount / rendered.sampleRate;
-      const remainingSec = Math.max(0, durationSec - offsetSec);
-
-      if (typeof liveCtx.createBuffer === 'function' && typeof liveCtx.createBufferSource === 'function') {
-        const audioBuffer = liveCtx.createBuffer(rendered.channels.length, rendered.frameCount, rendered.sampleRate);
-        for (let i = 0; i < rendered.channels.length; i += 1) {
-          audioBuffer.getChannelData(i).set(rendered.channels[i]);
-        }
-        const source = liveCtx.createBufferSource();
-        source.buffer = audioBuffer;
-        // Apply live monitor volume once on preview playback output; cached PCM
-        // stays unity-gain and never passes through superdough's destinationGain/LPF.
-        if (typeof liveCtx.createGain === 'function') {
-          const previewGain = liveCtx.createGain();
-          previewGain.gain.value = normalizeMonitorVolume(this.currentMasterVolume);
-          source.connect(previewGain);
-          previewGain.connect(liveCtx.destination);
-          this.activePreviewGain = previewGain;
-        } else {
-          source.connect(liveCtx.destination);
-        }
-        this.activePreviewSource = source;
-
-        const startedAt = liveCtx.currentTime;
-        const tick = () => {
-          if (generation !== this.previewPlaybackGeneration || this.activePreviewSource !== source) return;
-          const elapsedMs = Math.max(0, (liveCtx.currentTime - startedAt) * 1000);
-          onProgress?.(Math.min(durationMs, clampedOffsetMs + elapsedMs));
-          if (typeof requestAnimationFrame === 'function') {
-            this.activePreviewRaf = requestAnimationFrame(tick);
-          }
-        };
-
-        source.onended = () => {
-          if (generation !== this.previewPlaybackGeneration || this.activePreviewSource !== source) return;
-          this.stopPreviewPlaybackNodes();
-          onProgress?.(durationMs);
-          onEnded?.();
-        };
-
-        source.start(0, offsetSec, remainingSec);
-        if (typeof requestAnimationFrame === 'function') {
-          this.activePreviewRaf = requestAnimationFrame(tick);
-        } else {
-          this.activePreviewTimer = setInterval(tick, 30);
-        }
-      }
-
-      return {
-        sampleRate: rendered.sampleRate,
-        frameCount: rendered.frameCount,
-        fullChannels: rendered.fullChannels,
-        channels: rendered.channels,
-      };
-    } catch (error) {
-      if (isAbortError(error, previewAbort.signal) || isAbortError(error, signal)) {
-        return null;
-      }
-      throw error;
-    } finally {
-      signal?.removeEventListener('abort', onExternalAbort);
-      if (this.activePreviewAbort === previewAbort) this.activePreviewAbort = null;
-    }
-  };
-
   private runSerializedOfflineTask<T>(task: () => Promise<T>): Promise<T> {
     const run = this.activeOfflineTask.catch(() => {}).then(task);
     this.activeOfflineTask = run.then(() => undefined, () => undefined);
@@ -2061,6 +1832,7 @@ export class StrudelService {
   }
 
   private renderOfflineJobs = async (params: {
+    code?: string;
     startMs?: number;
     endMs?: number;
     beginCycle?: number;
@@ -2079,6 +1851,7 @@ export class StrudelService {
     sampleRate: number;
   }[]> => {
     const {
+      code: overrideCode,
       startMs,
       endMs,
       beginCycle: rawBeginCycle,
@@ -2103,18 +1876,33 @@ export class StrudelService {
     }
 
     this.editorInstance.repl.stop();
-    // evaluate() defaults to autostart=true which kicks the scheduler back on
-    // (the user sees playback resume the moment they click Export). We just
-    // need the pattern compiled, not played — pass false.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (this.editorInstance as any).evaluate(false);
-    signal?.throwIfAborted();
+    const editorCode: string = (this.editorInstance as any).code ?? this._state.code;
+    const useCustomCode = typeof overrideCode === 'string' && overrideCode.trim().length > 0 && overrideCode !== editorCode;
+    const code: string = useCustomCode ? overrideCode : editorCode;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const replAny = this.editorInstance.repl as any;
-    const pattern = replAny.scheduler?.pattern;
-    const cps = replAny.scheduler?.cps ?? 0.5;
-    if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+    let pattern: any;
+    let cps: number;
+    if (useCustomCode) {
+      const compiled = await compileCodeForExport(code);
+      signal?.throwIfAborted();
+      pattern = compiled.pattern;
+      cps = compiled.cps;
+    } else {
+      // evaluate() defaults to autostart=true which kicks the scheduler back on
+      // (the user sees playback resume the moment they click Export). We just
+      // need the pattern compiled, not played — pass false.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (this.editorInstance as any).evaluate(false);
+      signal?.throwIfAborted();
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const replAny = this.editorInstance.repl as any;
+      pattern = replAny.scheduler?.pattern;
+      cps = replAny.scheduler?.cps ?? 0.5;
+      if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+    }
 
     const startFrame = useMsRange ? Math.round((startMs * sampleRate) / 1000) : 0;
     const endFrame = useMsRange ? Math.round((endMs * sampleRate) / 1000) : 0;
@@ -2129,8 +1917,6 @@ export class StrudelService {
     const renderFrames = useMsRange ? Math.max(1, endFrame) : targetFrames;
 
     // What to render, one file each: the whole piece (or active subset), or every chosen stem.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const code: string = (this.editorInstance as any).code ?? this._state.code;
     const jobs: { isStem: boolean; pattern: QueryablePattern }[] = [];
     if (stems?.length) {
       for (const stem of stems) {
@@ -2347,7 +2133,7 @@ export class StrudelService {
   };
 
   exportAudio = async (params: Parameters<StrudelService['renderExport']>[0]): Promise<void> => {
-    const context = analyticsContext(undefined, undefined, this.code);
+    const context = analyticsContext(undefined, undefined, params.code ?? this.code);
     const cycleLength = params.startMs !== undefined && params.endMs !== undefined
       ? (params.endMs - params.startMs) / 1000
       : (params.endCycle ?? 0) - (params.beginCycle ?? 0);
@@ -2382,6 +2168,7 @@ export class StrudelService {
 
   private renderExport = async (params: {
     filename: string;
+    code?: string;
     startMs?: number;
     endMs?: number;
     beginCycle?: number;
@@ -2397,6 +2184,7 @@ export class StrudelService {
   }, measurements: ExportMeasurements): Promise<void> => {
     const {
       filename,
+      code: overrideCode,
       startMs,
       endMs,
       beginCycle,
@@ -2419,8 +2207,7 @@ export class StrudelService {
       throw new AudioExportError('invalid_cycle', t('cycleError'));
     }
 
-    // Stop any running preview audio/render and wait for any in-flight offline context recovery.
-    this.stopRangePreview();
+    // Wait for any in-flight offline context recovery before starting the next export.
     await this.activeOfflineTask.catch(() => {});
     signal?.throwIfAborted();
 
@@ -2453,7 +2240,10 @@ export class StrudelService {
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const code: string = (this.editorInstance as any).code ?? this._state.code;
+      const editorCode: string = (this.editorInstance as any).code ?? this._state.code;
+      const code: string = typeof overrideCode === 'string' && overrideCode.trim().length > 0
+        ? overrideCode
+        : editorCode;
       const isMix = !stems?.length;
       const renderLpfHz = this.currentMasterLpfHz;
       const cacheKey = useMsRange && isMix
@@ -2467,6 +2257,7 @@ export class StrudelService {
         blobs.push(await encode(cached.channels, cached.sampleRate, 0, 1));
       } else {
         const renderedJobs = await this.runSerializedOfflineTask(() => this.renderOfflineJobs({
+          code: overrideCode,
           startMs,
           endMs,
           beginCycle,
@@ -2592,7 +2383,6 @@ export class StrudelService {
   };
 
   reinit = async (): Promise<void> => {
-    this.stopRangePreview();
     this.cachedMixRender = null;
     this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'reinitialize' };
     if (!this.containerElement) return;
@@ -3428,6 +3218,67 @@ async function evaluateOutsideRepl(
     if (livePatternMethod) Object.defineProperty(Pattern.prototype, 'p', livePatternMethod);
     else delete Pattern.prototype.p;
   }
+}
+
+/**
+ * Compiles an explicit Strudel script outside the live REPL so historical chat
+ * cards can export their exact version without overwriting the editor buffer.
+ */
+export async function compileCodeForExport(code: string): Promise<{ pattern: QueryablePattern; cps: number }> {
+  const { stack } = await import('@strudel/core');
+  type Transform = (pattern: unknown) => unknown;
+  const allTransforms: Transform[] = [];
+  let eachTransform: Transform | undefined;
+  let capturedCps: number | undefined;
+  const globalRecord = globalThis as Record<string | symbol, unknown>;
+  const overrides: Record<string, unknown> = {
+    hush: () => {},
+    setcps: (val: unknown) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) capturedCps = n;
+    },
+    setcpm: (val: unknown) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > 0) capturedCps = n / 60;
+    },
+    all: (transform: Transform) => { allTransforms.push(transform); },
+    each: (transform: Transform) => { eachTransform = transform; },
+    samples: async (...args: unknown[]) => {
+      const globalSamples = globalRecord.samples;
+      if (typeof globalSamples === 'function') {
+        try {
+          await (globalSamples as (...a: unknown[]) => unknown)(...args);
+        } catch { /* sample pack fetch errors should not abort offline compilation */ }
+      }
+    },
+  };
+  const scope = new Proxy({}, {
+    has() { return true; },
+    get(_t, key) {
+      if (typeof key === 'string' && Object.hasOwn(overrides, key)) return overrides[key];
+      return globalRecord[key];
+    },
+  });
+  const prepared = normalizeCode(stripUIDecorations(code));
+  let evaluated: { returned: unknown; registered: { id: string; pattern: unknown }[] };
+  try {
+    evaluated = await queueEvaluation(() => evaluateOutsideRepl(prepared, scope));
+  } catch (error) {
+    if (error instanceof AudioExportError) throw error;
+    throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+  }
+  const { returned, registered } = evaluated;
+  const sounding = registered.filter(({ id }) => !id.startsWith('_') && !id.endsWith('_')).map(({ pattern }) => pattern);
+  let pattern: unknown = registered.length
+    ? stack(...sounding.map(item => (eachTransform ? eachTransform(item) : item)))
+    : eachTransform ? eachTransform(returned) : returned;
+  for (const transform of allTransforms) pattern = transform(pattern);
+  if (typeof (pattern as QueryablePattern | undefined)?.queryArc !== 'function') {
+    throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+  }
+  const fallbackCps = parseScore(prepared).cps;
+  const cps = capturedCps ?? (fallbackCps != null && fallbackCps > 0 ? fallbackCps : 0.5);
+  return { pattern: pattern as QueryablePattern, cps };
 }
 
 /**

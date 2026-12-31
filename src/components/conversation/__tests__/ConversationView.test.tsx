@@ -69,6 +69,12 @@ type PlaybackProps = {
   pressedSegmentId?: string | null;
   pressedSegmentCode?: string | null;
   guidedReply?: GuidedReply;
+  engineReady?: boolean;
+  sessionTitle?: string;
+  exportState?: React.ComponentProps<typeof ConversationView>['exportState'];
+  onExport?: React.ComponentProps<typeof ConversationView>['onExport'];
+  onGenerateTitle?: React.ComponentProps<typeof ConversationView>['onGenerateTitle'];
+  onResetExportState?: React.ComponentProps<typeof ConversationView>['onResetExportState'];
 };
 
 /** A ResizeObserver whose reports this test fires itself. */
@@ -2952,5 +2958,116 @@ describe('ConversationView humming attachments', () => {
     await act(async () => { await Promise.resolve(); });
     expect(container.querySelector('[data-message-id="reply"] [aria-label="Humming analysis"]')?.textContent).toContain('C4');
     expect(container.querySelector('[data-rollback-bubble="sent"] [aria-label="Humming analysis"]')).toBeNull();
+  });
+
+  it('exports the exact code and title of historical and current chat cards without cross-version mixing', async () => {
+    setMobileViewport(false);
+    const codeV1 = `setcps(1 / 3)
+stack(
+  /* @layer RH */
+  note("<c4 d4 e4 f4 g4>").s("piano"),
+  /* @layer LH */
+  note("<c3 g2 a2 f2 g2>").s("piano")
+)`;
+    const codeV2 = 'setcps(0.5)\ns("bd*4")';
+    const codeFallback = `setcps(0.5)
+stack(
+  /* @layer PAD */
+  note("c4").s("sawtooth"),
+  /* @layer BASS */
+  note("c2").s("triangle")
+)`;
+    const messages: ChatMessage[] = [
+      {
+        id: 'turn-1',
+        role: 'assistant',
+        content: 'First version ready.',
+        code: codeV1,
+        revisionId: 'rev-1',
+        scoreSource: { header: { T: 'First Rain' }, voices: {}, generated: {} },
+        timestamp: 1,
+      },
+      {
+        id: 'turn-2',
+        role: 'assistant',
+        content: 'Second single-track version ready.',
+        code: codeV2,
+        revisionId: 'rev-2',
+        scoreSource: { header: { T: 'Pulse Study' }, voices: {}, generated: {} },
+        timestamp: 2,
+      },
+      {
+        id: 'turn-fallback',
+        role: 'assistant',
+        content: 'Legacy code block without revision.',
+        code: codeFallback,
+        timestamp: 3,
+      },
+    ];
+    const revisions: CodeRevision[] = [
+      { id: 'rev-1', beforeCode: '', afterCode: codeV1, playbackStatus: 'played', createdAt: 1 },
+      { id: 'rev-2', beforeCode: codeV1, afterCode: codeV2, playbackStatus: 'played', createdAt: 2 },
+    ];
+    const onExport = vi.fn().mockResolvedValue(true);
+    const onGenerateTitle = vi.fn().mockResolvedValue('Suggested');
+    const onResetExportState = vi.fn();
+
+    const { container, root } = renderConversationView(messages, vi.fn(), false, revisions, {
+      engineReady: true,
+      sessionTitle: 'Rainy Pages',
+      exportState: { status: 'idle', progress: 0 },
+      onExport,
+      onGenerateTitle,
+      onResetExportState,
+    });
+    roots.push(root);
+
+    // 1. Historical Turn 1 card (multi-track, score title "First Rain", 15s)
+    const v1Btn = container.querySelector<HTMLButtonElement>('[data-code-diff-download="turn-1"]')!;
+    expect(v1Btn).not.toBeNull();
+    act(() => v1Btn.click());
+
+    const input1 = document.body.querySelector<HTMLInputElement>('[data-testid="export-filename-input"]')!;
+    expect(input1.value).toBe('First Rain');
+    expect(document.body.querySelector('[data-testid="export-duration"]')?.textContent).toBe('15s');
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).not.toBeNull();
+    // Stems ZIP export from Turn 1 uses codeV1's RH & LH tracks (NOT codeV2!)
+    act(() => { document.body.querySelector<HTMLButtonElement>('[data-testid="export-stems-toggle"]')?.click(); });
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')?.click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'First Rain',
+      code: codeV1,
+      startMs: 0,
+      endMs: 15000,
+      stems: [
+        { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+        { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+      ],
+    }));
+
+    // 2. Turn 2 card (single-track, score title "Pulse Study") -> hides Stems toggle and exports codeV2
+    const v2Btn = container.querySelector<HTMLButtonElement>('[data-code-diff-download="turn-2"]')!;
+    act(() => v2Btn.click());
+    const input2 = document.body.querySelector<HTMLInputElement>('[data-testid="export-filename-input"]')!;
+    expect(input2.value).toBe('Pulse Study');
+    expect(document.body.querySelector('[data-testid="export-stems-toggle"]')).toBeNull();
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')?.click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'Pulse Study',
+      code: codeV2,
+      stems: undefined,
+    }));
+
+    // 3. Fallback card without revision uses sessionTitle ("Rainy Pages") and exports codeFallback
+    const fallbackBtn = container.querySelector<HTMLButtonElement>('[data-code-bar-download="turn-fallback"]')!;
+    expect(fallbackBtn).not.toBeNull();
+    act(() => fallbackBtn.click());
+    const input3 = document.body.querySelector<HTMLInputElement>('[data-testid="export-filename-input"]')!;
+    expect(input3.value).toBe('Rainy Pages');
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')?.click(); });
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      filename: 'Rainy Pages',
+      code: codeFallback,
+    }));
   });
 });

@@ -709,22 +709,23 @@ stack(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       Object.assign((instance as any).editorInstance, { code: 'setcps(0.5)\ns("piano")' });
 
-      const preview = await instance.playRangePreview({
-        startMs: 0,
-        endMs: 2000,
-        sampleRate: 48000,
-      });
-      expect(preview?.frameCount).toBe(96000);
-      expect(sourceStart).toHaveBeenCalledOnce();
-      expect(synth.created).toHaveLength(1);
-
-      // Export mix with the exact same range & sample rate -> MUST reuse cache (still 1 offline render total!).
+      // First export renders offline once and populates the unity-gain mix cache.
       await instance.exportAudio({
-        filename: 'shared-cache',
+        filename: 'shared-cache-wav',
         startMs: 0,
         endMs: 2000,
         sampleRate: 48000,
         format: 'wav',
+      });
+      expect(synth.created).toHaveLength(1);
+
+      // Re-exporting the exact same piece/range/sampleRate in another format reuses cache (still 1 offline render total!).
+      await instance.exportAudio({
+        filename: 'shared-cache-mp3',
+        startMs: 0,
+        endMs: 2000,
+        sampleRate: 48000,
+        format: 'mp3',
       });
       expect(synth.created).toHaveLength(1);
 
@@ -739,67 +740,79 @@ stack(
       expect(synth.created).toHaveLength(2);
     });
 
-    it('never auto-plays a late preview render after cancellation/range change and restores live AudioContext after cancel or failure', async () => {
-      let resolveRender!: (buffer: Awaited<ReturnType<OfflineContext['startRendering']>>) => void;
-      vi.spyOn(OfflineContext.prototype, 'startRendering').mockImplementationOnce(
-        () => new Promise((resolve) => { resolveRender = resolve; }),
-      );
-      const sourceStart = vi.fn();
-      const makePlaybackLiveCtx = () => ({
-        ...liveContext('running'),
-        currentTime: 0,
-        resume: vi.fn(async () => {}),
-        createBuffer: (channels: number, length: number, sampleRate: number) => {
-          const data = Array.from({ length: channels }, () => new Float32Array(length));
-          return { numberOfChannels: channels, length, sampleRate, getChannelData: (i: number) => data[i] };
-        },
-        createBufferSource: () => ({
-          buffer: null,
-          onended: null,
-          connect: vi.fn(),
-          disconnect: vi.fn(),
-          start: sourceStart,
-          stop: vi.fn(),
-        }),
-      });
-      current = makePlaybackLiveCtx();
+    it('exports explicit historical card code (mix and stems) without touching or bleeding the current editor code', async () => {
+      const { evalScope } = await import('@strudel/core');
+      await evalScope(import('@strudel/core'), import('@strudel/mini'));
+
+      const cardV1Code = `setcps(0.5)
+stack(
+  /* @layer RH */
+  s("piano").gain(0.7),
+  /* @layer LH */
+  s("bass").gain(0.5).mask("<0 1>")
+)`;
+      const editorV2Code = `setcps(1)
+stack(
+  /* @layer LEAD */
+  s("sawtooth").gain(0.9)
+)`;
+
+      const scheduledSounds: string[] = [];
       const superdoughMod = await import('superdough');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      vi.spyOn(superdoughMod, 'getAudioContext').mockImplementation(() => (current ??= makePlaybackLiveCtx()) as any);
-
-      const instance = await service(() => []);
-      const controller = new AbortController();
-      const previewJob = instance.playRangePreview({
-        startMs: 0,
-        endMs: 2000,
-        sampleRate: 48000,
-        signal: controller.signal,
+      vi.mocked(superdoughMod.superdough).mockImplementation(async (val: unknown) => {
+        const sVal = (val as { s?: string })?.s;
+        if (sVal) scheduledSounds.push(sVal);
       });
 
-      await vi.waitFor(() => expect(resolveRender).toBeTypeOf('function'));
-      // User edits range or closes popover -> aborts in-flight preview.
-      controller.abort();
-      instance.stopRangePreview();
-      const result = await previewJob;
-      expect(result).toBeNull();
-      // Live context must be restored and running!
-      expect(current).not.toBeInstanceOf(OfflineContext);
-      expect(current?.state).toBe('running');
+      const instance = await service(() => [{
+        whole: { begin: 0 },
+        duration: 1,
+        hasOnset: () => true,
+        ensureObjectValue: () => {},
+        value: { s: 'sawtooth', gain: 0.9 },
+      }]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      Object.assign((instance as any).editorInstance, { code: editorV2Code });
 
-      // Late render completes after cancel -> MUST NOT start playback!
-      resolveRender({ numberOfChannels: 2, sampleRate: 48000, getChannelData: () => new Float32Array(96000) });
-      await Promise.resolve();
-      expect(sourceStart).not.toHaveBeenCalled();
-
-      // Now verify failure recovery: offline render fails -> live context still recovers to running!
-      OfflineContext.failNextRender = true;
-      await expect(instance.playRangePreview({
+      // 1. Export historical card mix (code = cardV1Code) while editor holds editorV2Code.
+      await instance.exportAudio({
+        filename: 'card-v1-mix',
+        code: cardV1Code,
         startMs: 0,
-        endMs: 2000,
+        endMs: 4000,
         sampleRate: 48000,
-      })).rejects.toThrow('render failed');
-      expect(current).not.toBeInstanceOf(OfflineContext);
-      expect(current?.state).toBe('running');
+        format: 'wav',
+      });
+      expect(scheduledSounds).toContain('piano');
+      expect(scheduledSounds).toContain('bass');
+      expect(scheduledSounds).not.toContain('sawtooth');
+      // Editor code stays completely untouched!
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      expect((instance as any).editorInstance.code).toBe(editorV2Code);
+
+      // 2. Export historical card stems (RH & LH exist ONLY in cardV1Code, not editorV2Code).
+      scheduledSounds.length = 0;
+      const { unzipSync } = await import('fflate');
+      await instance.exportAudio({
+        filename: 'card-v1-stems',
+        code: cardV1Code,
+        startMs: 0,
+        endMs: 4000,
+        sampleRate: 48000,
+        format: 'wav',
+        stems: [
+          { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+          { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+        ],
+      });
+      const zipBlob = vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob;
+      const files = unzipSync(new Uint8Array(await zipBlob.arrayBuffer()));
+      expect(Object.keys(files)).toEqual(['01_RH.wav', '02_LH.wav']);
+      expect(scheduledSounds).toContain('piano');
+      expect(scheduledSounds).toContain('bass');
+      expect(scheduledSounds).not.toContain('sawtooth');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      expect((instance as any).editorInstance.code).toBe(editorV2Code);
     });
   });
 
@@ -1156,7 +1169,7 @@ stack(
       expect(singleStemPcms[0]).toEqual(zipStemPcms[0]['01_RH.wav']);
     });
 
-    it('keeps preview source PCM, waveform cache, and shared render cache key invariant across monitor mute/volume switches without re-rendering', async () => {
+    it('keeps shared render cache key invariant across monitor mute/volume switches without re-rendering', async () => {
       const harness = await installMonitorDecouplingHarness();
       const instance = await service(() => [{
         whole: { begin: 0 },
@@ -1169,35 +1182,18 @@ stack(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       Object.assign((instance as any).editorInstance, { code: CODE });
 
-      // Start muted -> first preview triggers 1 offline render at unity gain.
-      await instance.setMasterVolume(0);
-      const previewMuted = await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
-      expect(previewMuted).not.toBeNull();
-      expect(harness.offlineRenders).toHaveLength(1);
-      expect(harness.offlineRenders[0].masterGainValue).toBe(1);
-      expect(previewMuted!.channels[0].some((s) => Math.abs(s) > 0.1)).toBe(true);
-
-      const cachedAtMuted = instance.getCachedMixWaveform({ code: CODE, startMs: 0, endMs: 2000, sampleRate: 48000 });
-      expect(cachedAtMuted).not.toBeNull();
-
-      // Switch to 0%, 25%, 100%, and back to muted -> cache MUST stay hot (zero re-renders) and waveform PCM identical!
-      for (const vol of [0, 0.25, 1, 0]) {
-        await instance.setMasterVolume(vol);
-        const cached = instance.getCachedMixWaveform({ code: CODE, startMs: 0, endMs: 2000, sampleRate: 48000 });
-        expect(cached).not.toBeNull();
-        expect(cached!.fullChannels[0]).toEqual(cachedAtMuted!.fullChannels[0]);
-        expect(cached!.fullChannels[1]).toEqual(cachedAtMuted!.fullChannels[1]);
-
-        const preview = await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
-        expect(preview).not.toBeNull();
-        expect(preview!.channels[0]).toEqual(previewMuted!.channels[0]);
-        expect(preview!.fullChannels[0]).toEqual(previewMuted!.fullChannels[0]);
-      }
-
-      // Mix export at muted and 100% reuses the exact same cached render (still 1 offline render total!).
+      // Start muted -> first mix export triggers 1 offline render at unity gain and stays muted.
       await instance.setMasterVolume(0);
       await instance.exportAudio({ filename: 'cached-muted', startMs: 0, endMs: 2000, sampleRate: 48000, format: 'wav' });
       const mutedWav = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
+      expect(harness.offlineRenders).toHaveLength(1);
+      expect(harness.offlineRenders[0].masterGainValue).toBe(1);
+      expect(harness.getLiveDestGain().gain.value).toBe(0);
+
+      // Switch to 25% and 100% -> cache MUST stay hot (still 1 offline render total!) and WAV bytes identical!
+      await instance.setMasterVolume(0.25);
+      await instance.exportAudio({ filename: 'cached-25', startMs: 0, endMs: 2000, sampleRate: 48000, format: 'wav' });
+      const quarterWav = await extractWavPcmBytes(vi.mocked(URL.createObjectURL).mock.calls.at(-1)![0] as Blob);
 
       await instance.setMasterVolume(1);
       await instance.exportAudio({ filename: 'cached-full', startMs: 0, endMs: 2000, sampleRate: 48000, format: 'wav' });
@@ -1205,64 +1201,8 @@ stack(
 
       expect(harness.offlineRenders).toHaveLength(1);
       expect(hasNonZeroPcm(mutedWav)).toBe(true);
-      expect(mutedWav).toEqual(fullWav);
-    });
-
-    it('applies monitor volume exactly once on playRangePreview output, tracks live volume changes, and never auto-unmutes', async () => {
-      const harness = await installMonitorDecouplingHarness();
-      const instance = await service(() => [{
-        whole: { begin: 0 },
-        duration: 1,
-        hasOnset: () => true,
-        ensureObjectValue: () => {},
-        value: { s: 'piano', gain: 0.6 },
-      }]);
-      const CODE = 'setcps(0.5)\ns("piano").gain(0.6)';
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      Object.assign((instance as any).editorInstance, { code: CODE });
-
-      // 1. Muted (0) -> preview buffer has full-scale PCM, output gain is 0, applied once, and player stays muted.
-      await instance.setMasterVolume(0);
-      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
-      const mutedPlayback = harness.previewPlaybackRecords.at(-1)!;
-      expect(mutedPlayback.initialGainAtStart).toBe(0);
-      expect(mutedPlayback.sourceConnects).toEqual([mutedPlayback.gainNode]);
-      expect(mutedPlayback.gainConnects).toEqual([harness.getLiveDestination()]);
-      expect(mutedPlayback.gainNode).not.toBe(harness.getLiveDestGain());
-      expect(mutedPlayback.bufferChannels[0].some((s) => Math.abs(s) > 0.1)).toBe(true);
-      // After offline render + rebuildMasterChain, live player destinationGain MUST remain muted (0), never auto-unmuted!
-      expect(harness.getLiveDestGain().gain.value).toBe(0);
-
-      // 2. 25% -> output gain is exactly 0.25 (NOT 0.0625 squared!), buffer PCM identical to muted preview.
-      await instance.setMasterVolume(0.25);
-      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
-      const quarterPlayback = harness.previewPlaybackRecords.at(-1)!;
-      expect(quarterPlayback.initialGainAtStart).toBe(0.25);
-      expect(quarterPlayback.sourceConnects).toEqual([quarterPlayback.gainNode]);
-      expect(quarterPlayback.gainConnects).toEqual([harness.getLiveDestination()]);
-      expect(quarterPlayback.bufferChannels[0]).toEqual(mutedPlayback.bufferChannels[0]);
-
-      // 3. 100% -> output gain is exactly 1.0, buffer PCM identical.
-      await instance.setMasterVolume(1);
-      await instance.playRangePreview({ startMs: 0, endMs: 2000, sampleRate: 48000 });
-      const fullPlayback = harness.previewPlaybackRecords.at(-1)!;
-      expect(fullPlayback.initialGainAtStart).toBe(1);
-      expect(fullPlayback.bufferChannels[0]).toEqual(mutedPlayback.bufferChannels[0]);
-
-      // 4. Mid-playback monitor adjustment updates the active preview gain node live without restarting render.
-      await instance.setMasterVolume(0.25);
-      expect(fullPlayback.gainNode.gain.setTargetAtTime).toHaveBeenLastCalledWith(0.25, 0, 0.02);
-      expect(fullPlayback.gainNode.gain.value).toBe(0.25);
-      await instance.setMasterVolume(0);
-      expect(fullPlayback.gainNode.gain.setTargetAtTime).toHaveBeenLastCalledWith(0, 0, 0.02);
-      expect(fullPlayback.gainNode.gain.value).toBe(0);
-
-      // 5. Stopping preview disconnects the preview gain node so subsequent volume changes do not touch stale nodes.
-      instance.stopRangePreview();
-      expect(fullPlayback.gainNode.disconnect).toHaveBeenCalledOnce();
-      const callsBefore = fullPlayback.gainNode.gain.setTargetAtTime.mock.calls.length;
-      await instance.setMasterVolume(0.8);
-      expect(fullPlayback.gainNode.gain.setTargetAtTime.mock.calls.length).toBe(callsBefore);
+      expect(quarterWav).toEqual(mutedWav);
+      expect(fullWav).toEqual(mutedWav);
     });
 
     it('ignores live setMasterVolume calls while an offline render is in flight so mid-render mute cannot zero the export', async () => {
@@ -1387,14 +1327,16 @@ stack(
         expect(harness.getLiveDestGain().gain.value).toBe(nextVol);
         expect(harness.getLiveLpfNode()?.frequency.value).toBe(nextLpf);
 
-        // Next clip preview MUST start with the LATEST monitor gain (nextVol) and render with the LATEST LPF (nextLpf).
-        await instance.playRangePreview({
+        // Next export MUST use the LATEST LPF (nextLpf) and still restore the LATEST live monitor volume (nextVol).
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (instance as any).cachedMixRender = null;
+        await instance.exportAudio({
+          filename: `after-switch-${outcome}`,
           startMs: 0,
           endMs: 2000,
           sampleRate: 48000,
+          format: 'wav',
         });
-        const nextPreview = harness.previewPlaybackRecords.at(-1)!;
-        expect(nextPreview.initialGainAtStart).toBe(nextVol);
         expect(harness.offlineRenders.at(-1)?.lpfHz).toBe(nextLpf);
         expect(harness.getLiveDestGain().gain.value).toBe(nextVol);
         expect(harness.getLiveLpfNode()?.frequency.value).toBe(nextLpf);
