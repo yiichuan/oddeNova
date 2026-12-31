@@ -242,8 +242,58 @@ describe('track preview playback contract', () => {
     expect(preview.snapshot.mutedIds).toEqual(new Set([originalIds[0]]));
   });
 
+  it.each(['x', 'p'])('maps the five outer slots with helper parameter %s', (param) => {
+    const code = `const hit = ${param} => s(${param})
+const pair = (sound, ${param}) => stack(hit(sound), hit(${param}))
+const instrumental = arrange([1, pair("bd", "hh")], [2, silence])
+const noise_bed = hit("sd"), vocals = hit("cp"), glass = hit("rim"), sizzle = hit("oh")
+stack(instrumental, noise_bed, vocals, glass, sizzle)
+  .theme("<emberText amberText>/2")
+  .color("[#C83D2C #F5D397]")
+  .punchcard({ vertical: 1, flipTime: 1, fold: 0, stroke: 1, playheadColor: 'rgba(0, 0, 0, 0)', blur: 2.5 })`;
+    const result = new TrackPreview().prepare(code, transpiler(code));
+    const tracks: PreviewTrack[] = result.oddenovaTracks?.tracks ?? [];
+    expect(tracks).toHaveLength(5);
+    expect(new Set(tracks.map(track => track.id)).size).toBe(5);
+    const slots = ['instrumental', 'noise_bed', 'vocals', 'glass', 'sizzle'];
+    for (const [index, slot] of slots.entries()) {
+      const from = code.lastIndexOf(slot);
+      expect(tracks[index].id).toBeTruthy();
+      expect(tracks[index].sourceRange).toEqual({ from, to: from + slot.length });
+    }
+  });
+
+  it('keeps events in their outer track when nested helpers capture and shadow p', async () => {
+    const preview = new TrackPreview();
+    const { pattern } = await compile(preview, `function kit(p) {
+  const hit = p => s(p)
+  return other => stack(s(p), hit(other))
+}
+const instrumental = arrange([1, kit("bd")("hh")], [1, silence])
+stack(instrumental, s("sd"), s("cp"), s("rim"), s("oh"))`);
+    const ids = preview.snapshot.tracks.map(track => track.id);
+    const scene = await preview.queryTrackScene(sceneRequest(preview));
+    expect(scene.status).toBe('complete');
+    expect(scene.batch?.lanes.map(lane => lane.trackId)).toEqual(ids);
+    expect(scene.batch?.lanes.map(lane => lane.exact?.length)).toEqual([2, 1, 1, 1, 1]);
+
+    const audible = () => pattern.queryArc(0, 1).filter(preview.isAudible).map(hap => hap.value.s).sort();
+    preview.toggleMute(ids[0]);
+    expect(audible()).toEqual(['cp', 'oh', 'rim', 'sd']);
+    preview.toggleMute(ids[0]);
+    preview.toggleSolo(ids[0]);
+    expect(audible()).toEqual(['bd', 'hh']);
+  });
+
   it.each([
     's("bd")',
+    'const hit = p => s(p).p("kit"); stack(hit("bd"), s("hh"))',
+    'const hit = p => s(p); stack(hit("bd"), p("kit"))',
+    'const hit = p => s(p); stack(hit("bd"), s(p))',
+    'const hit = p => s(p); const other = () => s(p); stack(hit("bd"), other())',
+    'const kit = { [p](p) { return s(p) } }; stack(s("bd"), s("hh"))',
+    'const p = s("bd"); stack(p, s("hh"))',
+    'const hit = q => s(q); stack(hit("bd"), s("hh"))',
     'const stack = (...xs) => xs[0]; stack(s("bd"),s("hh"))',
     'const a = stack(s("bd"),s("hh")); a',
     '$: stack(s("bd"),s("hh"))',
@@ -253,7 +303,9 @@ describe('track preview playback contract', () => {
   ])('leaves unsupported code unchanged: %s', (code) => {
     const preview = new TrackPreview();
     const original = transpiler(code);
-    expect(preview.prepare(code, original).output).toBe(original.output);
+    const result = preview.prepare(code, original);
+    expect(result.output).toBe(original.output);
+    expect(result.oddenovaTracks).toBeUndefined();
   });
 
   it('supports variables and complex argument syntax without confusing nested stacks or commas in strings', async () => {

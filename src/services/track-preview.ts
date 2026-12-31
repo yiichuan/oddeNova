@@ -186,14 +186,30 @@ function children(node: Node): Node[] {
   return result;
 }
 
+// A helper's p parameter can be captured by nested functions. Its scope
+// excludes the method's computed key, and .p(...) still registers a track.
+function isLocalParameterP(node: Node, code: string): boolean {
+  if (node.name === 'VariableDefinition') return node.parent?.name === 'ParamList';
+  if (node.name !== 'VariableName') return false;
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    const params = scope.getChild('ParamList');
+    if (params?.getChildren('VariableDefinition').some(
+      param => param.to <= node.from && code.slice(param.from, param.to) === 'p',
+    )) return true;
+  }
+  return false;
+}
+
 function terminalStack(code: string): Node | null {
   const tree = parser.parse(code);
   let invalid = false;
   tree.iterate({ enter(node) {
-    if (node.name === 'VariableDefinition' && code.slice(node.from, node.to) === 'stack') invalid = true;
     if (node.type.isError || node.name === 'LabeledStatement') invalid = true;
-    if (['PropertyName', 'VariableName', 'VariableDefinition'].includes(node.name)
-      && UNSUPPORTED.has(code.slice(node.from, node.to))) invalid = true;
+    if (!['PropertyName', 'VariableName', 'VariableDefinition'].includes(node.name)) return;
+    const name = code.slice(node.from, node.to);
+    if (node.name === 'VariableDefinition' && name === 'stack') invalid = true;
+    if (name === 'p' && isLocalParameterP(node.node, code)) return;
+    if (UNSUPPORTED.has(name)) invalid = true;
   } });
   if (invalid) return null;
   const statements = children(tree.topNode).filter(n => !['LineComment', 'BlockComment', ';'].includes(n.name));
