@@ -376,3 +376,30 @@ describe('variable-named track rename, reveal, mute/solo, and undo integration',
     expect(service.trackPreview.snapshot.mutedIds.size).toBe(0);
   });
 });
+
+it('shares the live history across section controls and direct editor undo', () => {
+  const { service, view, transportEvents } = makeHarness();
+  expect(service.renameTrack('1:1', '主贝斯').status).toBe('renamed');
+  const renamed = view.state.doc.toString();
+  expect(service.reorderTrack('1:1', 0).status).toBe('reordered');
+  const moved = view.state.doc.toString();
+  expect(service.trackHistory(false)).toBe(true);
+  expect(view.state.doc.toString()).toBe(renamed);
+  expect(undo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe(CODE);
+  expect(service.trackHistory(true)).toBe(true);
+  expect(redo(view)).toBe(true);
+  expect(view.state.doc.toString()).toBe(moved);
+  expect(transportEvents).toEqual(['apply']);
+});
+
+it('rejects a failed editor dispatch without publishing or consuming history', () => {
+  const { service, view } = makeHarness();
+  const before = service.trackPreview.snapshot;
+  vi.spyOn(view, 'dispatch').mockImplementationOnce(() => { throw new Error('write failed'); });
+  expect(service.renameTrack('1:1', '主贝斯').status).toBe('unavailable');
+  expect(view.state.doc.toString()).toBe(CODE);
+  expect(service.trackPreview.snapshot).toBe(before);
+  expect(undo(view)).toBe(false);
+  expect(service.renameTrack('1:1', '主贝斯').status).toBe('renamed');
+});

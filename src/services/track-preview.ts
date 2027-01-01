@@ -497,8 +497,8 @@ export class TrackPreview {
   get mappingStackRange(): TrackSourceRange | null { return this.stackRange; }
   /** The compile generation the current mapping belongs to. */
   get compileGeneration(): number { return this.compileEpochCount; }
-  /** Increments on every committed compile; rename history binds to this. */
-  get mappingEpoch(): number { return this.compileEpochCount; }
+  /** A re-evaluation of the same mapped layers keeps their edit history. */
+  get mappingEpoch(): number { return this.previewGenerationCount; }
 
   /** Everything a rename needs, or null when the preview cannot support one. */
   renameContext = (): { code: string; tracks: PreviewTrack[]; stackRange: TrackSourceRange } | null => {

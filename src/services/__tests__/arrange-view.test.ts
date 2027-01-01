@@ -55,6 +55,15 @@ describe('buildArrangeView with the real Strudel engine', () => {
     await evalScope(import('@strudel/core'), import('@strudel/mini'), import('@strudel/tonal'));
   });
 
+  it('keeps distinct colliding voices across rests and re-entry', async () => {
+    const source = 'stack(/* @layer hit */ s("bd").mask("<1@4 0@4 1@4>"), /* @layer hit */ s("~ hh").mask("<0@4 1@8>"))';
+    const view = await buildArrangeView(source);
+    expect(view?.sections.map(s => s.tracks)).toEqual([['hit'], ['hit'], ['hit', 'hit']]);
+    expect(view?.code).toContain('s("bd")');
+    expect(view?.code).toContain('s("~ hh")');
+    expect(view?.code.match(/@layer hit /g)).toHaveLength(4);
+  });
+
   it('writes voices, then each section\'s own material, then the arrangement', async () => {
     const view = await buildArrangeView(STACK, { zh: false });
     expect(view).not.toBeNull();

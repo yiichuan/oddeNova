@@ -1,3 +1,5 @@
+import { undo, redo } from '@codemirror/commands';
+import type { EditorView } from '@codemirror/view';
 import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
 import { analyticsContext, analyticsError, analyticsId } from '../lib/analytics-context';
 import { emitTelemetry, markTelemetryError } from '../lib/telemetry';
@@ -541,11 +543,32 @@ export class StrudelService {
     return editorCode === context.code && publishedCode === context.code ? 'ready' : 'stale-code';
   };
 
-  /**
-   * Publish one trusted rename version: preview metadata first, then the
-   * service state, so every observer of either sees a consistent pair.
-   */
+  // Only a confirmed editor transaction advances this revision.
+  private editRevision = 0;
+  get trackEditRevision(): number { return this.editRevision; }
+
+  // Use the live editor history even while its document is hidden. Never
+  // dispatch a neighbouring ordinary edit or a different piece's transaction.
+  trackHistory = (forward: boolean, probe = false): boolean => {
+    const view = this.editorInstance?.editor as EditorView | undefined;
+    const source = this.trackPreview.mappingCode;
+    if (!view || !source || this.isRenameBusy() || view.state.doc.toString() !== source) return false;
+    let applied = false;
+    (forward ? redo : undo)({
+      state: view.state,
+      dispatch: transaction => {
+        const next = transaction.newDoc.toString();
+        if (!this.renameLedger.match(source, next, this.trackPreview.mappingEpoch)) return;
+        if (probe) { applied = true; return; }
+        view.dispatch(transaction);
+        applied = view.state.doc.toString() === next;
+      },
+    });
+    return applied;
+  };
+
   private applyRenameVersion(version: RenameVersion<PreviewTrack[]>): void {
+    this.editRevision++;
     this.trackPreview.applyRename(version);
     this._state = {
       ...this._state,
@@ -780,6 +803,7 @@ export class StrudelService {
   } | null = null;
   private stalePlayEditor: StrudelMirrorType | null = null;
   private editorCallbackToken: object | null = null;
+  private sourceRevision = 0;
   private trackPreviewPreparation: { code: string; promise: Promise<void> } | null = null;
   // Set while a compile the rename path must wait out is running (live update,
   // WAV export) — playback operations already have their own guards.
@@ -1142,14 +1166,18 @@ export class StrudelService {
         initialCode: currentCode,
         transpiler: (code: string, options: Parameters<typeof transpiler>[1]) => {
           const result = transpiler(code, options);
-          return isCurrentEditorCallback() ? this.trackPreview.prepare(code, result) : result;
+          if (!isCurrentEditorCallback()) return result;
+          return { ...this.trackPreview.prepare(code, result), sourceRevision: this.sourceRevision };
         },
-        afterEval: ({ pattern, meta }: { pattern: PreviewPattern; meta?: Parameters<TrackPreview['commit']>[1] }) => {
+        afterEval: ({ pattern, meta }: { pattern: PreviewPattern; meta?: Parameters<TrackPreview['commit']>[1] & { sourceRevision?: number } }) => {
           if (!isCurrentEditorCallback()) return;
+          // setCode can replace a work while safeEval is still resolving.
+          if (meta?.sourceRevision !== undefined && meta.sourceRevision !== this.sourceRevision) return;
+          const previous = this.trackPreview.mappingEpoch;
           this.trackPreview.commit(pattern, meta);
           // A committed compile rebuilds the mapping from the new source:
           // pending renames and old-generation history must not leak into it.
-          this.renameLedger.clear();
+          if (previous !== this.trackPreview.mappingEpoch) this.renameLedger.clear();
         },
         defaultOutput: (hap: PreviewHap, deadline: number, duration: number, cps: number, time: number) => {
           if (!isCurrentEditorCallback()) return;
@@ -1665,6 +1693,7 @@ export class StrudelService {
         this.invalidatePlaybackOperation();
         invalidatedPlay = true;
       }
+      this.sourceRevision++;
       this.trackPreviewPreparation = null;
       // A wholesale code replacement ends the current mapping generation:
       // no pending rename and no old history may act on the new document.
@@ -1713,7 +1742,10 @@ export class StrudelService {
       return;
     }
 
-    const promise = Promise.resolve().then(() => editor.evaluate(false));
+    const revision = this.sourceRevision;
+    const promise = Promise.resolve().then(() => {
+      if (editor === this.editorInstance && revision === this.sourceRevision) return editor.evaluate(false);
+    });
     this.trackPreviewPreparation = { code, promise };
     try {
       await promise;

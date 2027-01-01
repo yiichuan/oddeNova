@@ -100,11 +100,12 @@ interface StudioVisualizerProps {
    * it owns on its own; this only gates the entry point.
    */
   renameEnabled?: boolean;
+  sectionView?: boolean;
 }
 
 export default function StudioVisualizer({
   isPlaying, isPaused, visible, animationEnabled, scopeKey, hasCode, engineReady,
-  seekEnabled = true, playbackTimeline, onTrackReveal, renameEnabled = true,
+  seekEnabled = true, playbackTimeline, onTrackReveal, renameEnabled = true, sectionView = false,
 }: StudioVisualizerProps) {
   const [view, setView] = useState<StudioView>('animation');
   const [codeHint, setCodeHint] = useState<string | null>(null);
@@ -148,10 +149,10 @@ export default function StudioVisualizer({
 
   // Mobile has to swap panes first, so the reveal waits for the layout — and
   // gives up if the session or the compile moved meanwhile.
-  const scopeRef = useRef({ scopeKey });
+  const scopeRef = useRef({ scopeKey, sectionView, previewGeneration });
   useEffect(() => {
-    scopeRef.current = { scopeKey };
-  }, [scopeKey]);
+    scopeRef.current = { scopeKey, sectionView, previewGeneration };
+  }, [scopeKey, sectionView, previewGeneration]);
   const pendingRevealRef = useRef(0);
   const handleTrackReveal = useCallback((trackId: string) => {
     const timing = onTrackReveal?.(trackId) ?? 'immediate';
@@ -161,9 +162,9 @@ export default function StudioVisualizer({
     };
     if (timing === 'deferred') {
       const requestId = ++pendingRevealRef.current;
-      const scope = scopeRef.current.scopeKey;
+      const scope = scopeRef.current;
       requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (pendingRevealRef.current !== requestId || scopeRef.current.scopeKey !== scope) return;
+        if (pendingRevealRef.current !== requestId || scopeRef.current !== scope) return;
         attempt();
       }));
     } else {
@@ -216,7 +217,8 @@ export default function StudioVisualizer({
             active={visible && showTracks}
             canSeek={engineReady && seekEnabled}
             seekToCycle={seekToCycle}
-            onNavigateToTrack={handleTrackReveal}
+            sectionView={sectionView}
+            onNavigateToTrack={sectionView ? undefined : handleTrackReveal}
             canRename={renameEnabled}
             renameTrack={renameTrack}
             canReorder={renameEnabled && trackReorderAvailability === 'ready'}

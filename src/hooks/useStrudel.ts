@@ -227,6 +227,8 @@ export function useStrudel() {
   return {
     code: state.code,
     currentCode: state.code,
+    trackEditRevision: strudelService.trackEditRevision,
+    trackHistory: strudelService.trackHistory,
     activeCode: state.activeCode,
     isPlaying: state.isPlaying,
     playbackMode: state.playbackMode,

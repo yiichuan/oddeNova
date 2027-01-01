@@ -320,3 +320,35 @@ describe('useTrackViewport', () => {
     expect(request).toBeDefined();
   });
 });
+
+describe('QA116-07 pinch geometry', () => {
+  it('tracks a translating midpoint at maximum zoom, then zooms out around that time', () => {
+    const hook = renderHook(16);
+    act(() => hook.current.zoomTo(0.5, view(6, 4), 0.5));
+    const start = { begin: 7.75, span: 0.5, pinchAnchor: 8 };
+    const move = (span: number, ratio: number) =>
+      hook.current.zoomTo(span, start, ratio, { enterManual: true });
+    act(() => move(0.2, 0.5));
+    expect(hook.current.request).toEqual(follow(0.5, 16));
+    act(() => move(0.2, 0.25));
+    expect(hook.current.request).toEqual(fixed(7.875, 8.375, 16));
+    act(() => { move(0.1, 0.75); move(0.1, 0.5); });
+    expect(hook.current.request).toEqual(fixed(7.75, 8.25, 16));
+    act(() => move(2, 0.25));
+    expect(hook.current.request).toEqual(fixed(7.5, 9.5, 16));
+  });
+
+  it('clamps at either song edge and pins the whole-song overview', () => {
+    const hook = renderHook(16);
+    const pinch = (pinchAnchor: number, ratio: number, span: number) => act(() =>
+      hook.current.zoomTo(span, { begin: 0, span: 4, pinchAnchor }, ratio, { enterManual: true }));
+    pinch(0.1, 0.9, 0.1);
+    expect(hook.current.request).toEqual(fixed(0, 0.5, 16));
+    pinch(15.9, 0.1, 0.1);
+    expect(hook.current.request).toEqual(fixed(15.5, 16, 16));
+    pinch(15.9, 0.9, 32);
+    expect(hook.current.request).toEqual(fixed(0, 16, 16));
+    pinch(15.9, 0.1, 64);
+    expect(hook.current.request).toEqual(fixed(0, 16, 16));
+  });
+});

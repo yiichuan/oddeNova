@@ -30,7 +30,12 @@ interface ViewportState {
 const INITIAL: ViewportState = { mode: 'follow', span: DEFAULT_TRACK_VIEW_SPAN, manualBegin: 0 };
 
 /** The last displayed window a zoom anchors into, handed over by the caller. */
-export interface ZoomAnchorView { begin: number; span: number }
+export interface ZoomAnchorView {
+  begin: number;
+  span: number;
+  /** Time under the initial pinch midpoint, even as the two fingers move. */
+  pinchAnchor?: number;
+}
 
 /**
  * The track view's browsing request, independent of the transport.
@@ -123,19 +128,23 @@ export function useTrackViewport(loopCycles: number | null | undefined = null) {
       const span = clampZoomSpan(nextSpan, loopCycles);
       const nextEffective = effectiveZoomSpan(span, loopCycles ?? null);
       const prevEffective = effectiveZoomSpan(prev.span, loopCycles ?? null);
-      if (span === prev.span && nextEffective === prevEffective) return prev;
-      // Preference-only: the screen would look the same, so keep the mode
-      // and the window — no re-anchoring and no mode switch for an
-      // invisible change.
-      if (nextEffective === prevEffective) return { ...prev, span };
-      const begin = anchoredWindowBegin(view.begin, view.span, anchorRatio, nextEffective);
-      const clampedBegin = clampCycle(begin, loopCycles ?? null);
+      const begin = view.pinchAnchor === undefined
+        ? anchoredWindowBegin(view.begin, view.span, anchorRatio, nextEffective)
+        : view.pinchAnchor - anchorRatio * nextEffective;
       const maxBegin = validLoopCycles(loopCycles) ? Math.max(0, loopCycles - nextEffective) : Infinity;
+      const manualBegin = Math.min(clampCycle(begin, loopCycles ?? null), maxBegin);
+      // At the zoom limit the fingers can still move the midpoint. Compare
+      // against the last accepted window, including updates batched this frame.
+      const previousBegin = prev.mode === 'manual' ? prev.manualBegin : view.begin;
+      if (nextEffective === prevEffective &&
+          (view.pinchAnchor === undefined || Math.abs(manualBegin - previousBegin) < 1e-9)) {
+        return span === prev.span ? prev : { ...prev, span };
+      }
       if (prev.mode === 'manual' || options?.enterManual) {
         return {
           mode: 'manual',
           span,
-          manualBegin: Math.min(clampedBegin, maxBegin),
+          manualBegin,
         };
       }
       return { ...prev, span };

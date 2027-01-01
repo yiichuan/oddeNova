@@ -1696,6 +1696,9 @@ describe('studio track audition integration', () => {
     service.trackPreview.toggleSolo(service.trackPreview.snapshot.tracks[0].id);
     service.setCode('s("cp")');
     expect(service.trackPreview.snapshot.soloId).toBeNull();
+    const beforeLateResult = service.trackPreview.snapshot;
+    options!.afterEval(result);
+    expect(service.trackPreview.snapshot).toBe(beforeLateResult);
   });
 
   it('compiles the track preview on demand while stopped without starting playback', async () => {

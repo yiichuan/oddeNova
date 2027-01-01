@@ -43,7 +43,7 @@ export function CodeViewToggle({ view, pending, onChange }: {
             <button key={value} type="button" role="radio" aria-checked={view === value}
               aria-label={description}
               data-code-view={value}
-              disabled={pending}
+              disabled={loading}
               onClick={() => onChange(value)}
               className={`group relative flex h-6 w-7 items-center justify-center rounded-full transition-colors disabled:cursor-progress ${view === value
                 ? 'bg-surface-hover text-text-primary'

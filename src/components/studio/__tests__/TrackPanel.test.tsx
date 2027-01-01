@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TrackPanel from '../TrackPanel';
+import { zoomSliderToSpan } from '../../../lib/track-timeline';
 import { t, tf } from '../../../lib/i18n';
 import type { ExactTrackPrimitive, TrackFullSceneSnapshot, TrackLaneSceneData, TrackSceneBatch, TrackSceneRequest } from '../../../lib/track-preview-scene';
 import type { TrackSceneQueryResult } from '../../../services/track-preview';
@@ -1060,9 +1061,9 @@ it('zooms at the pointer with Alt+wheel, entering manual on the first real step'
   expect(tickLabels()).toEqual(['1', '1.5', '2', '2.5']);
   expect(container.querySelector(`button[aria-label="${t('trackReturnToPlayback')}"]`)).not.toBeNull();
 
-  // A pinch-style Ctrl+wheel is never intercepted.
+  // Cmd+wheel remains a browser shortcut.
   const pinch = new WheelEvent('wheel', { deltaY: -400, bubbles: true, cancelable: true });
-  Object.defineProperty(pinch, 'ctrlKey', { value: true });
+  Object.defineProperty(pinch, 'metaKey', { value: true });
   act(() => cell.dispatchEvent(pinch));
   expect(tickLabels()).toEqual(['1', '1.5', '2', '2.5']);
 
@@ -2488,9 +2489,136 @@ it('inspects time over notes without seeking and switches to explicit cycles for
   expect(hint.hidden).toBe(true);
   act(() => ruler().dispatchEvent(pointerEvent('pointerdown', { pointerType: 'touch', clientX: 132.5 })));
   expect(container.querySelector('[data-track-seek-hint]')?.textContent).toBe('00:06.5');
-  expect(seekToCycle).toHaveBeenLastCalledWith(2.6, 'timeline');
+  expect(seekToCycle).not.toHaveBeenCalled();
   act(() => ruler().dispatchEvent(pointerEvent('pointerup', { pointerType: 'touch', clientX: 132.5 })));
+  expect(seekToCycle).toHaveBeenLastCalledWith(2.6, 'timeline');
   await rerender({ timeline: { ...timeline, code: 's("~").cps("<1 2>")', estimatedCps: null } });
   expect(container.textContent).toContain(t('trackTimeUnavailable'));
   expect(tickLabels().join('')).not.toContain(':');
+});
+
+it.each([true, false])('pinches the ruler without seeking and handles local trackpad zoom while playing=%s', async isPlaying => {
+  const seekToCycle = vi.fn(() => true);
+  await renderPanel({ seekToCycle, isPlaying, isPaused: !isPlaying });
+  const area = ruler();
+  vi.spyOn(area, 'getBoundingClientRect').mockReturnValue(dragRect);
+  const touch = (type: string, pointerId: number, clientX: number) => act(() => {
+    area.dispatchEvent(pointerEvent(type, { pointerType: 'touch', pointerId, isPrimary: pointerId === 1, clientX }));
+  });
+  touch('pointerdown', 1, 250);
+  touch('pointerdown', 2, 350);
+  touch('pointermove', 1, 200);
+  touch('pointermove', 2, 400);
+  tick(16);
+  expect(tickLabels()).toEqual(['1', '1.5', '2', '2.5']);
+  touch('pointercancel', 2, 400);
+  touch('pointerup', 1, 200);
+  expect(seekToCycle).not.toHaveBeenCalled();
+  const wheel = new WheelEvent('wheel', { clientX: 300, deltaY: Math.log(2) * 100, ctrlKey: true, bubbles: true, cancelable: true });
+  Object.defineProperties(wheel, { ctrlKey: { value: true }, clientX: { value: 300 } });
+  act(() => area.dispatchEvent(wheel));
+  tick(32);
+  expect(wheel.defaultPrevented).toBe(true);
+  expect(tickLabels()).toEqual(['0', '1', '2', '3']);
+  const outside = new WheelEvent('wheel', { ctrlKey: true, deltaY: 30, bubbles: true, cancelable: true });
+  Object.defineProperty(outside, 'ctrlKey', { value: true });
+  act(() => container.dispatchEvent(outside));
+  expect(outside.defaultPrevented).toBe(false);
+  touch('pointerdown', 1, 200);
+  touch('pointerup', 1, 200);
+  expect(seekToCycle).toHaveBeenCalledTimes(1);
+});
+
+it('drops a dragged row when the session switches even with identical row IDs', async () => {
+  const reorderTrack = vi.fn(() => ({ status: 'reordered' }) as const);
+  const { rerender } = await renderPanel({ sessionKey: 'a', canReorder: true, reorderTrack, sectionView: true });
+  mockHeaderRect('a', 20);
+  mockHeaderRect('b', 100);
+  act(() => trackHeaderFor('a').dispatchEvent(pointerEvent('pointerdown', {
+    pointerId: 42, clientX: 40, clientY: 30,
+  })));
+  act(() => moveTrackPointer(145, 42));
+  await rerender({ sessionKey: 'b' });
+  act(() => releaseTrackPointer(145, 42));
+  expect(reorderTrack).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('anchors both pinch inputs at an off-centre time and clamps their range, section=%s', async sectionView => {
+  const seekToCycle = vi.fn((cycle: number) => Number.isFinite(cycle));
+  const { rerender } = await renderPanel({ sectionView, seekToCycle, isPaused: true });
+  const area = ruler();
+  vi.spyOn(area, 'getBoundingClientRect').mockReturnValue(dragRect);
+  const cell = container.querySelector<HTMLElement>('[data-notes-cell]')!;
+  vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue(dragRect);
+  const touch = (type: string, pointerId: number, clientX: number) => act(() => {
+    cell.dispatchEvent(pointerEvent(type, { pointerType: 'touch', pointerId, isPrimary: pointerId === 1, clientX }));
+  });
+  const wheel = (deltaY: number) => {
+    const event = new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true });
+    Object.defineProperties(event, { ctrlKey: { value: true }, clientX: { value: 200 } });
+    act(() => cell.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(true);
+    tick(16);
+  };
+  const anchor = () => {
+    // At 25% of a 400px viewport, cycle 1 was exactly under the pointer.
+    act(() => area.dispatchEvent(pointerEvent('pointerdown', { clientX: 200 })));
+    const target = seekToCycle.mock.lastCall?.[0];
+    expect(Math.abs(Number(target) - 1) * 400 / 0.5).toBeLessThanOrEqual(1);
+    act(() => area.dispatchEvent(pointerEvent('pointerup', { clientX: 200 })));
+  };
+  touch('pointerdown', 1, 170);
+  touch('pointerdown', 2, 230);
+  wheel(-500);
+  touch('pointermove', 1, 140);
+  touch('pointermove', 2, 260);
+  touch('pointerup', 2, 260);
+  touch('pointermove', 1, 350);
+  touch('pointerup', 1, 350);
+  tick(16);
+  expect(seekToCycle).not.toHaveBeenCalled();
+  const slider = container.querySelector<HTMLInputElement>('[data-track-zoom-slider]')!;
+  const value = slider.value;
+  await rerender({ sectionView: !sectionView });
+  expect(slider.value).toBe(value);
+  anchor();
+  wheel(-1500);
+  expect(slider.value).toBe('1000');
+  anchor();
+  wheel(1500);
+  expect(slider.value).toBe('0');
+});
+
+it.each([false, true].flatMap(sectionView => [false, true].flatMap(isPlaying =>
+  [-1, 1].map(first => ({ sectionView, isPlaying, first })),
+)))('QA116-07 keeps the time under a moving midpoint across saturated frames %o', async ({ sectionView, isPlaying, first }) => {
+  const seekToCycle = vi.fn((cycle: number) => Number.isFinite(cycle));
+  await renderPanel({ sectionView, isPlaying, isPaused: !isPlaying, seekToCycle,
+    getClock: () => ({ absoluteCycle: 8, cps: 2 }) });
+  const area = ruler();
+  vi.spyOn(area, 'getBoundingClientRect').mockReturnValue(dragRect);
+  const center = dragRect.left + 181;
+  const touch = (type: string, side: number, distance: number) => act(() => {
+    area.dispatchEvent(pointerEvent(type, { pointerType: 'touch', pointerId: side + 42,
+      isPrimary: side < 0, clientX: center + side * distance }));
+  });
+  act(() => slideTo(zoomSlider(), '950'));
+  tick(16);
+  const anchor = 8 + (181 / dragRect.width - 0.5) * zoomSliderToSpan(950, LOOP);
+  touch('pointerdown', -1, 50);
+  touch('pointerdown', 1, 50);
+  touch('pointermove', first, 130);
+  tick(96);
+  expect(zoomSlider().value).toBe('1000');
+  touch('pointermove', -first, 130);
+  tick(186);
+  touch(isPlaying ? 'pointerup' : 'pointercancel', 1, 130);
+  touch('pointerup', -1, 130);
+  tick(266);
+  expect(seekToCycle).not.toHaveBeenCalled();
+  // Read back the real time at the final midpoint using an independent tap.
+  touch('pointerdown', -1, 0);
+  touch('pointerup', -1, 0);
+  const actual = Number(seekToCycle.mock.lastCall?.[0]);
+  expect(Math.abs(actual - anchor) * dragRect.width / 0.5).toBeLessThanOrEqual(1);
 });

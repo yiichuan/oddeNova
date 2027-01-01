@@ -40,6 +40,7 @@ import ControlBarParticles from './ControlBarParticles';
 import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
 import type { LiveCodeDraft } from '../../agent/progress';
+import ReadOnlyCodeView from '../common/ReadOnlyCodeView';
 import LiveCodePreview from './LiveCodePreview';
 import { CodeViewToggle, type CodeView } from './CodeViewToggle';
 
@@ -48,14 +49,16 @@ export interface CodeViewControl {
   available: boolean;
   view: CodeView;
   pending: boolean;
+  projection?: { code: string; failed: boolean; refreshing: boolean } | null;
+  retry?: () => void;
+  history?: (redo: boolean, probe?: boolean) => boolean;
   onSelect: (view: CodeView) => void;
 }
 
 interface CodePanelProps {
   code: string;
   /**
-   * The track / arrange() switch. While the arrange view is on, `code` is the
-   * arrange version: it is what the editor shows and the transport plays.
+   * The section projection never replaces the live editor document.
    */
   codeView?: CodeViewControl;
   codeDraft?: LiveCodeDraft;
@@ -621,6 +624,7 @@ export default function CodePanel({
   const draft = previewing ? undefined : codeDraft ?? retainedEdit;
   // The arrange() version is offered only for a complex enough arrangement,
   // and never over a live edit or an older take.
+  const projection = !draft && !previewing ? codeView?.projection : null;
   const showToggle = Boolean(codeView?.available) && !draft && !previewing;
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1015,11 +1019,26 @@ export default function CodePanel({
             ref={containerRef}
             data-testid="code-panel-editor-root"
             data-onboarding-target="code"
-            inert={Boolean(draft)}
+            inert={Boolean(draft || projection)}
+            style={projection ? { visibility: 'hidden' } : undefined}
             className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
               isMobile ? ' code-scroll-autohide' : ''
             }`}
           />
+          {projection && <div className="absolute inset-0" data-testid="section-projection">
+            <div className="absolute left-3 top-2 z-10 flex gap-2 text-xs">
+              <button type="button" className="disabled:opacity-40" disabled={!codeView?.history?.(false, true)} onClick={() => codeView?.history?.(false)}>{t('trackUndo')}</button>
+              <button type="button" className="disabled:opacity-40" disabled={!codeView?.history?.(true, true)} onClick={() => codeView?.history?.(true)}>{t('trackRedo')}</button>
+            </div>
+            <div className="h-full pt-10" hidden={!projection.code} inert={!projection.code}>
+              <ReadOnlyCodeView code={projection.code} preserveScroll active={Boolean(projection.code)} />
+            </div>
+            {!projection.code &&
+              <div role="status" className="flex h-full items-center justify-center gap-2 px-4 text-sm">
+                {projection.failed ? <>{t(projection.refreshing ? 'sectionRefreshFailed' : 'sectionBuildFailed')}
+                  <button type="button" className="underline" onClick={codeView?.retry}>{t('retry')}</button></> : t('codeViewGenerating')}
+              </div>}
+          </div>}
           {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
             onSettled={retainedEdit ? releaseEdit : undefined} />}
           {showToggle && codeView && <CodeViewToggle view={codeView.view} pending={codeView.pending} onChange={codeView.onSelect} />}

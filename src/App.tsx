@@ -735,7 +735,7 @@ export default function App() {
   const previewDraftRef = useRef<string | null>(null);
 
   /**
-   * The arrange() version of the draft, shown and played in the editor on
+   * The arrange() version of the draft, shown separately on
    * request (see useArrangeView). Like `preview`, it is read, never saved:
    * `draftCode` is what the session, the agent and every save see.
    */
@@ -746,19 +746,11 @@ export default function App() {
     engineReady: strudel.engineReady,
     busy: (!!current?.id && loadingSessions.has(current.id)) || isReplaying || isVideoMode || preview !== null,
     zh,
-    isPlaying: strudel.isPlaying,
-    setEditorCode: strudel.setCode,
-    update: strudel.update,
+    editRevision: strudel.trackEditRevision,
     chat: isDemoMode() ? undefined : (system, user) => chatOnce(system, user, { thinking: 'disabled', maxTokens: 400 }),
   });
-  const draftCode = arrangeView.active ? arrangeView.active.trackCode : strudel.code;
+  const draftCode = strudel.code;
   const { available: arrangeAvailable, active: arrangeActive, pending: arrangePending, select: selectArrangeView, exit: exitArrangeView } = arrangeView;
-  const codeViewControl = useMemo(() => ({
-    available: arrangeAvailable,
-    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
-    pending: arrangePending,
-    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
-  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView]);
   // The bridge resolver is intentionally stable. It reads these refs so a
   // long-poll/read barrier never closes over the session that happened to be
   // first in an older render.
@@ -813,8 +805,32 @@ export default function App() {
     && !isReplaying
     && !isVideoMode
     && preview === null
-    && !arrangeActive
     && Boolean(sessions.currentSession?.id);
+  const { trackHistory } = strudel;
+  const codeViewControl = useMemo(() => ({
+    available: arrangeAvailable,
+    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
+    pending: arrangePending,
+    projection: arrangeActive,
+    history: trackRenameEnabled ? trackHistory : undefined,
+    retry: arrangeView.retry,
+    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
+  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView, arrangeView.retry, trackHistory, trackRenameEnabled]);
+  useEffect(() => {
+    if (!trackRenameEnabled) return;
+    const history = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest('input, textarea, [contenteditable=true]')) return;
+      if (!target.closest('.track-panel, [data-testid="section-projection"], [data-testid="code-panel-view-toggle"]')
+        && !(arrangeActive && target === document.body)) return;
+      if (trackHistory(key === 'y' || event.shiftKey)) event.preventDefault();
+    };
+    window.addEventListener('keydown', history);
+    return () => window.removeEventListener('keydown', history);
+  }, [trackRenameEnabled, arrangeActive, trackHistory]);
   const historyItems: readonly (Session | SessionSummary)[] = auth.user
     ? displayedHistoryItems
     : sessions.sessions.filter((session) => session.favoritedAt === undefined);
@@ -1161,8 +1177,8 @@ export default function App() {
   }, [preview, current?.code]);
 
   useEffect(() => {
-    strudel.setReadOnly(preview !== null || arrangeView.active !== null);
-  }, [preview, arrangeView.active, strudel]);
+    strudel.setReadOnly(preview !== null);
+  }, [preview, strudel]);
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
@@ -1185,7 +1201,7 @@ export default function App() {
     // moves from the editor through this mirror, so while the editor is showing
     // somebody else's version, the mirror is off and the draft is frozen
     // exactly where the typist left it.
-    if (!current?.id || isLoading || isReplaying || isVideoMode || preview || arrangeView.active) return;
+    if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
     if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
@@ -1205,7 +1221,6 @@ export default function App() {
     isReplaying,
     isVideoMode,
     preview,
-    arrangeView.active,
     setManualCode,
     strudel.code,
     isMobile,
@@ -3215,6 +3230,7 @@ export default function App() {
                 seekEnabled={trackSeekEnabled}
                 playbackTimeline={playbackTimeline}
                 onTrackReveal={revealTrackInEditor}
+                sectionView={Boolean(arrangeActive)}
                 renameEnabled={trackRenameEnabled}
               />
             </div>
@@ -3571,6 +3587,7 @@ export default function App() {
                   seekEnabled={trackSeekEnabled}
                   playbackTimeline={playbackTimeline}
                   onTrackReveal={revealTrackInEditor}
+                  sectionView={Boolean(arrangeActive)}
                   renameEnabled={trackRenameEnabled}
                 />
               </div>
