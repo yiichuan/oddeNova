@@ -620,8 +620,13 @@ export function getStrudelLoopDurationSeconds(code: string): number {
   return getStrudelLoopCycles(code) / cps;
 }
 
+export function getPlaybackWholeSeconds(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  return Math.max(0, Math.floor(seconds));
+}
+
 export function formatPlaybackTime(seconds: number): string {
-  const wholeSeconds = Math.max(0, Math.floor(seconds));
+  const wholeSeconds = getPlaybackWholeSeconds(seconds);
   const minutes = Math.floor(wholeSeconds / 60);
   const remainder = wholeSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;

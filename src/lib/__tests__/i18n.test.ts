@@ -70,6 +70,12 @@ describe('i18n', () => {
     expect(t('endCycle', 'en').toLowerCase()).toContain('cycle');
     expect(t('cycleError', 'en').toLowerCase()).toContain('cycle');
 
+    // Removed dead export manifest toggle keys stay deleted while receipt copy remains intact
+    expect(t('exportDownloadedRow', 'zh')).toBe('已下载 · {file}');
+    expect(t('exportDownloadedRow', 'en')).toBe('Downloaded · {file}');
+    expect(source).not.toContain('exportViewFiles');
+    expect(source).not.toContain('exportHideFiles');
+
     expect(FAVORITES_EMPTY_ZH).toBeTruthy();
     expect(THEME_SONG_INTRO_ZH).toBeTruthy();
     expect(FEATURED_OPENED_INTRO_ZH).toBeTruthy();

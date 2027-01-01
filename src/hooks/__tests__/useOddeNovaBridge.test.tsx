@@ -113,7 +113,7 @@ async function hashV3Snapshot(snapshot: Omit<OddeNovaBridgeSnapshotV3, 'contentH
   return { ...snapshot, contentHash };
 }
 
-async function waitForCondition(condition: () => boolean, timeout = 1_000): Promise<void> {
+async function waitForCondition(condition: () => boolean, timeout = 2_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!condition() && Date.now() < deadline) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
@@ -167,6 +167,7 @@ describe('useOddeNovaBridge', () => {
   afterEach(() => {
     for (const root of roots.splice(0)) act(() => root.unmount());
     sessionStorage.clear();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -182,7 +183,7 @@ describe('useOddeNovaBridge', () => {
     }));
     const hook = renderHook();
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => hook.getStatus()?.status === 'applied');
 
     expect(hook.importer).toHaveBeenCalledWith(snapshot);
     expect(hook.onApplied).toHaveBeenCalledWith(snapshot, { outcome: 'updated', sessionId: 'session-1' });
@@ -268,10 +269,10 @@ describe('useOddeNovaBridge', () => {
     }
     act(() => root.render(<Probe />));
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => status?.status === 'error');
     expect(status).toEqual({ status: 'error', reason: 'reconnecting' });
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_100)); });
+    await waitForCondition(() => status?.status === 'connected', 3_000);
     expect(status).toEqual({ status: 'connected' });
   });
 
@@ -288,7 +289,7 @@ describe('useOddeNovaBridge', () => {
     const hook = renderHook();
     roots.push(hook.root);
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => hook.getStatus()?.status === expectedStatus.status);
     expect(hook.getStatus()).toEqual(expectedStatus);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     if (httpStatus === 401) expect(sessionStorage.getItem(ODDENOVA_BRIDGE_CONNECTION_KEY)).toBeNull();
@@ -334,10 +335,10 @@ describe('useOddeNovaBridge', () => {
 
     const original = renderHook({ resolvePageState });
     roots.push(original.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => fetchMock.mock.calls.length === 1);
     const copied = renderHook({ resolvePageState });
     roots.push(copied.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => copied.getStatus()?.status === 'occupied');
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(copied.getStatus()).toEqual({ status: 'occupied' });
@@ -351,7 +352,7 @@ describe('useOddeNovaBridge', () => {
 
     const hook = renderHook();
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => hook.getStatus()?.status === 'recovery-required');
 
     expect(hook.getStatus()).toEqual({
       status: 'recovery-required',
@@ -392,7 +393,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await Promise.resolve(); });
+    await waitForCondition(() => status?.status === 'recovery-required');
 
     expect(status).toEqual({ status: 'recovery-required', reason: 'ambiguous_session' });
     expect(fetchMock).not.toHaveBeenCalled();
@@ -485,7 +486,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/read-response'));
 
     const readResponse = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/read-response');
     expect(readResponse).toBeDefined();
@@ -509,12 +510,12 @@ describe('useOddeNovaBridge', () => {
     }));
     const hook = renderHook({ busy: true });
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => hook.getStatus()?.status === 'queued');
     expect(hook.getStatus()).toEqual({ status: 'queued', revision: 2 });
     expect(hook.importer).not.toHaveBeenCalled();
 
     hook.rerender(false);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 275)); });
+    await waitForCondition(() => hook.importer.mock.calls.length === 1);
     expect(hook.importer).toHaveBeenCalledTimes(1);
   });
 
@@ -524,7 +525,7 @@ describe('useOddeNovaBridge', () => {
     vi.stubGlobal('fetch', fetchMock);
     const hook = renderHook({ ownerKey: 'user:new' });
     roots.push(hook.root);
-    await act(async () => { await Promise.resolve(); });
+    await waitForCondition(() => hook.getStatus()?.status === 'owner-changed');
     expect(hook.getStatus()).toEqual({ status: 'owner-changed' });
     expect(sessionStorage.getItem(ODDENOVA_BRIDGE_CONNECTION_KEY)).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -555,7 +556,7 @@ describe('useOddeNovaBridge', () => {
     vi.stubGlobal('fetch', fetchMock);
     const hook = renderHook();
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/pair'));
 
     const pairCall = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/pair');
     expect(pairCall).toBeDefined();
@@ -636,7 +637,7 @@ describe('useOddeNovaBridge', () => {
 
     const hook = renderHook({ rebindSession, resolvePageState, importSessionId: sessionId });
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    await waitForCondition(() => hook.getStatus()?.status === 'applied');
 
     expect(rebindSession).toHaveBeenCalledTimes(1);
     expect(order.indexOf('rebind')).toBeGreaterThan(order.indexOf('/v3/pair'));
@@ -677,7 +678,7 @@ describe('useOddeNovaBridge', () => {
 
     const hook = renderHook({ rebindSession });
     roots.push(hook.root);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    await waitForCondition(() => hook.getStatus()?.status === 'recovery-required');
 
     expect(hook.getStatus()).toEqual(expect.objectContaining({ status: 'recovery-required' }));
     expect(paths).toEqual(['/v3/pair', '/v3/disconnect']);
@@ -738,7 +739,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/upgrade'));
 
     const upgradeCall = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/upgrade');
     expect(upgradeCall).toBeDefined();
@@ -786,7 +787,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await Promise.resolve(); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/disconnect'));
 
     const disconnectCall = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/disconnect');
     expect(disconnectCall).toBeDefined();
@@ -874,7 +875,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/disconnect'));
 
     const disconnectCall = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/disconnect');
     expect(disconnectCall).toBeDefined();
@@ -991,7 +992,7 @@ describe('useOddeNovaBridge', () => {
     }
 
     act(() => root.render(<Probe version={page.code} />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await waitForCondition(() => pollCount >= 2);
     expect(pollCount).toBeGreaterThanOrEqual(2);
 
     // Simulate the user editing after the old hook has been mounted, then
@@ -1006,7 +1007,7 @@ describe('useOddeNovaBridge', () => {
     const remountedRoot = createRoot(remountedContainer);
     roots.push(remountedRoot);
     act(() => remountedRoot.render(<Probe version={page.code} />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    await waitForCondition(() => importerCalls === 1 && status?.status === 'connected');
 
     const pageChange = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/page-change');
     expect(pageChange).toBeDefined();
@@ -1119,7 +1120,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    await waitForCondition(() => importerCalls === 2);
 
     const pageChange = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/page-change');
     expect(pageChange).toBeDefined();
@@ -1242,16 +1243,14 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    await waitForCondition(() => presentAppliedSnapshot.mock.calls.length === 1);
 
     expect(presentAppliedSnapshot).toHaveBeenCalledWith(incoming, expect.anything(), { reason: 'new-skill-version' });
     expect(vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack')).toBe(false);
     expect(pageRef.current.visibleSessionId).toBe('other-session');
 
-    await act(async () => {
-      releasePresentation();
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    });
+    releasePresentation();
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack'));
 
     const ack = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/ack');
     expect(ack).toBeDefined();
@@ -1358,7 +1357,7 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack'));
 
     expect(presentAppliedSnapshot).not.toHaveBeenCalled();
     expect(vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack')).toBe(true);
@@ -1490,7 +1489,7 @@ describe('useOddeNovaBridge', () => {
     // The page turn completes while the import stays queued.
     pageRef.current.messages = [...pageRef.current.messages, { id: 'local-a', role: 'assistant', content: 'local answer', timestamp: 9 }];
     act(() => root.render(<Probe busy={false} version="local-a-done" />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+    await waitForCondition(() => status?.status === 'applied');
 
     const pageChange = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/page-change');
     expect(pageChange).toBeDefined();
@@ -1634,10 +1633,12 @@ describe('useOddeNovaBridge', () => {
     expect(vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/page-change')).toBe(false);
     expect(vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack')).toBe(false);
 
-    await act(async () => {
-      releaseImport();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    });
+    releaseImport();
+    await waitForCondition(() => (
+      queueFails
+        ? status?.status === 'error'
+        : vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack')
+    ));
 
     const pageChange = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/page-change');
     const ackSent = vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack');
@@ -1754,11 +1755,11 @@ describe('useOddeNovaBridge', () => {
     }
 
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    await waitForCondition(() => pollCount >= 2);
     // The local edit is observed and queued, then the send fails.
     version = 'late-c-done';
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+    await waitForCondition(() => status?.status === 'error');
 
     expect(status).toEqual({ status: 'error', reason: 'reconnecting' });
     // The pending message and its outbox entry are both still there, and no
@@ -1877,15 +1878,13 @@ describe('useOddeNovaBridge', () => {
       return null;
     }
     act(() => root.render(<Probe />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    await waitForCondition(() => presentAppliedSnapshot.mock.calls.length === 1);
 
     expect(presentAppliedSnapshot).toHaveBeenCalledWith(pending, expect.anything(), { reason: 'recovery' });
     expect(vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack')).toBe(false);
 
-    await act(async () => {
-      releasePresentation();
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    });
+    releasePresentation();
+    await waitForCondition(() => vi.mocked(fetch).mock.calls.some(([input]) => new URL(String(input)).pathname === '/v3/ack'));
 
     const ack = vi.mocked(fetch).mock.calls.find(([input]) => new URL(String(input)).pathname === '/v3/ack');
     expect(ack).toBeDefined();

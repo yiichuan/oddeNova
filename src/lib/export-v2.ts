@@ -2,7 +2,11 @@
 // whole-piece timing, chat-card title resolution, and export plan generation.
 
 import { parseScore } from '../agent/parser';
-import { getStrudelLoopCycles, getStrudelLoopDurationSeconds } from './strudel-timing';
+import {
+  getPlaybackWholeSeconds,
+  getStrudelLoopCycles,
+  getStrudelLoopDurationSeconds,
+} from './strudel-timing';
 import {
   orderedStemFilenames,
   sanitizeFilenameSegment,
@@ -38,23 +42,30 @@ export function formatSecondsMs(ms: number): string {
   return `${whole}.${String(frac).padStart(3, '0').replace(/0+$/, '')}`;
 }
 
-/** Formats duration with unit for the compact desktop popover header and receipt manifest. */
+/**
+ * Formats whole-second duration with unit using the exact same `Math.floor`
+ * whole-second rounding as the playback progress bar (`formatPlaybackTime`),
+ * e.g. `55385` -> `"55 秒"` / `"55s"`, `400` -> `"0 秒"` / `"0s"`.
+ */
 export function formatCompactDuration(ms: number, lang?: string): string {
   const zhLang = lang ? lang === 'zh' : isZh();
-  const value = formatSecondsMs(ms);
-  return zhLang ? `${value} 秒` : `${value}s`;
+  const wholeSec = getPlaybackWholeSeconds(ms / 1000);
+  return zhLang ? `${wholeSec} 秒` : `${wholeSec}s`;
 }
 
 /**
- * Formats duration for the mobile bottom sheet meta row: uses minutes + seconds
- * when >= 60s (e.g. `80000` -> `"1 分 20 秒"` / `"1m 20s"`), and exact compact
- * seconds below 60s (e.g. `15000` -> `"15 秒"` / `"15s"`, `15375` -> `"15.375 秒"`).
+ * Formats whole-second duration for the export popover and mobile drawer meta
+ * row using the exact same `Math.floor` whole-second rounding as the playback
+ * progress bar (`formatPlaybackTime`): uses minutes + seconds when >= 60s
+ * (e.g. `80600` -> `"1 分 20 秒"` / `"1m 20s"`, `60000` -> `"1 分"` / `"1m"`),
+ * and whole seconds below 60s (e.g. `55385` -> `"55 秒"` / `"55s"`, `400` -> `"0 秒"` / `"0s"`).
  */
 export function formatDrawerDuration(ms: number, lang?: string): string {
   const zhLang = lang ? lang === 'zh' : isZh();
-  const safe = Math.max(0, Math.round(ms));
-  if (safe < 60000) return formatCompactDuration(safe, lang);
-  const totalSec = Math.round(safe / 1000);
+  const totalSec = getPlaybackWholeSeconds(ms / 1000);
+  if (totalSec < 60) {
+    return zhLang ? `${totalSec} 秒` : `${totalSec}s`;
+  }
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   if (zhLang) {
@@ -109,6 +120,7 @@ export function resolveInitialExportFilename(sessionTitle?: string, now = new Da
 
 export interface PieceExportTiming {
   totalMs: number;
+  totalSeconds: number;
   totalCycles: number;
   cps: number;
 }
@@ -124,19 +136,22 @@ export function resolvePieceExportTiming(code: string, bpm: number): PieceExport
   const cps = parsedCps != null && parsedCps > 0 ? parsedCps : fallbackCps;
   if (!trimmed) {
     const totalCycles = FALLBACK_EXPORT_CYCLES;
-    return { totalMs: Math.max(1000, Math.round((totalCycles / cps) * 1000)), totalCycles, cps };
+    const totalSeconds = totalCycles / cps;
+    return { totalMs: Math.max(1000, Math.round(totalSeconds * 1000)), totalSeconds, totalCycles, cps };
   }
   const loopCycles = getStrudelLoopCycles(trimmed);
   const loopSeconds = getStrudelLoopDurationSeconds(trimmed);
   if (loopCycles > 0 && loopSeconds > 0) {
     return {
       totalMs: Math.max(1, Math.round(loopSeconds * 1000)),
+      totalSeconds: loopSeconds,
       totalCycles: loopCycles,
       cps: loopCycles / loopSeconds,
     };
   }
   const totalCycles = FALLBACK_EXPORT_CYCLES;
-  return { totalMs: Math.max(1000, Math.round((totalCycles / cps) * 1000)), totalCycles, cps };
+  const totalSeconds = totalCycles / cps;
+  return { totalMs: Math.max(1000, Math.round(totalSeconds * 1000)), totalSeconds, totalCycles, cps };
 }
 
 export interface FilenameValidationResult {
