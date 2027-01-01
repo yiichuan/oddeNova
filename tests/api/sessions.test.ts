@@ -765,3 +765,332 @@ describe('sessions API auth and collection reads', () => {
     expect(supabaseMocks.from).not.toHaveBeenCalled();
   });
 });
+
+describe('sessions API graceful degradation for unmigrated grid_settings schema', () => {
+  const LEGACY_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at';
+  const FULL_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,grid_settings,external_source,favorited_at,created_at,updated_at';
+
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubEnv('SUPABASE_URL', 'https://example.supabase.co');
+    vi.stubEnv('SUPABASE_ANON_KEY', 'anon-key');
+    supabaseMocks.createClient.mockClear();
+    supabaseMocks.getUser.mockReset();
+    supabaseMocks.from.mockReset();
+    supabaseMocks.rpc.mockReset();
+    supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: 'u-1' } }, error: null });
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+  });
+
+  it.each([
+    { code: '42703', message: 'column sessions.grid_settings does not exist' },
+    { code: 'PGRST204', message: "Could not find the 'grid_settings' column of 'sessions' in the schema cache" },
+  ])('falls back on GET detail when grid_settings column is missing ($code) and omits gridSettings', async (missingColumnError) => {
+    const failedQuery = queryBuilder({ data: null, error: missingColumnError });
+    const legacyQuery = queryBuilder({ data: fullRow({ code: 'setcps(0.5)' }), error: null });
+    supabaseMocks.from
+      .mockReturnValueOnce(failedQuery)
+      .mockReturnValueOnce(legacyQuery);
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'GET',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+    } as never, res as never);
+
+    expect(failedQuery.select).toHaveBeenCalledWith(FULL_COLUMNS);
+    expect(legacyQuery.select).toHaveBeenCalledWith(LEGACY_COLUMNS);
+    expect(res.statusCode).toBe(200);
+    const body = res.body as { session: Record<string, unknown> };
+    expect(body.session).toMatchObject({ id: rowId(1), code: 'setcps(0.5)' });
+    expect(body.session).not.toHaveProperty('gridSettings');
+    expect(body.session).not.toHaveProperty('gridVersion');
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues a favorited session on an unmigrated database without grid_settings', async () => {
+    const source = fullRow({ id: rowId(1), title: 'Saved', code: 's("bd")', favorited_at: '2026-08-29T09:00:00.000Z' });
+    const created = fullRow({ id: rowId(2), title: 'Saved', code: 's("hh")' });
+    const failedSource = queryBuilder({
+      data: null,
+      error: { code: '42703', message: 'column sessions.grid_settings does not exist' },
+    });
+    const legacySource = queryBuilder({ data: source, error: null });
+    const single = vi.fn().mockResolvedValue({ data: created, error: null });
+    const select = vi.fn(() => ({ single }));
+    const insert = vi.fn(() => ({ select }));
+    supabaseMocks.from
+      .mockReturnValueOnce(failedSource)
+      .mockReturnValueOnce(legacySource)
+      .mockReturnValueOnce({ insert });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'POST',
+      query: { resource: 'favorites', id: rowId(1), action: 'continue' },
+      headers: { authorization: 'Bearer token-123' },
+      body: { code: 's("hh")' },
+    } as never, res as never);
+
+    expect(legacySource.select).toHaveBeenCalledWith(LEGACY_COLUMNS);
+    expect(select).toHaveBeenCalledWith(LEGACY_COLUMNS);
+    expect(res.statusCode).toBe(201);
+    const body = res.body as { session: Record<string, unknown> };
+    expect(body.session).toMatchObject({ id: rowId(2), code: 's("hh")' });
+    expect(body.session).not.toHaveProperty('gridSettings');
+  });
+
+  it.each([
+    { label: 'manual meter', gridSettings: { source: 'a'.repeat(64), n: 6, d: 8 } },
+    { label: 'explicit reset', gridSettings: null },
+  ])('falls back on PUT with $label when grid_settings column is missing and persists core fields', async ({ gridSettings }) => {
+    const failedLookup = queryBuilder({
+      data: null,
+      error: { code: '42703', message: 'column sessions.grid_settings does not exist' },
+    });
+    const upsert = vi.fn().mockResolvedValue({ error: null });
+    supabaseMocks.from
+      .mockReturnValueOnce(failedLookup)
+      .mockReturnValueOnce({ upsert });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        id: rowId(1),
+        title: 'Renamed Groove',
+        code: 'setcps(120/60/4)\ns("bd")',
+        messages: [{ id: 'm-1', role: 'user', content: 'faster', timestamp: 1 }],
+        gridSettings,
+        gridVersion: 3,
+        gridBase: 'b'.repeat(64),
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ok: true, gridDegraded: 'column' });
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      id: rowId(1),
+      user_id: 'u-1',
+      title: 'Renamed Groove',
+      code: 'setcps(120/60/4)\ns("bd")',
+    }), { onConflict: 'id' });
+    expect(upsert.mock.calls[0][0]).not.toHaveProperty('grid_settings');
+    expect(supabaseMocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it('falls back on PUT insert when PostgREST schema cache rejects grid_settings column', async () => {
+    const lookup = queryBuilder({ data: null, error: null });
+    const insert = vi.fn()
+      .mockResolvedValueOnce({
+        error: { code: 'PGRST204', message: "Could not find the 'grid_settings' column of 'sessions' in the schema cache" },
+      })
+      .mockResolvedValueOnce({ error: null });
+    supabaseMocks.from.mockReturnValue({ ...lookup, insert });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        id: rowId(1),
+        title: 'New Groove',
+        code: 's("bd")',
+        messages: [],
+        gridSettings: { source: 'a'.repeat(64), n: 5, d: 4 },
+        gridVersion: 1,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ok: true, gridDegraded: 'column' });
+    expect(insert).toHaveBeenCalledTimes(2);
+    expect(insert.mock.calls[1][0]).not.toHaveProperty('grid_settings');
+  });
+
+  it.each([
+    { code: 'PGRST202', message: 'Could not find the function public.save_session_grid(desired, expected, grid_only) in the schema cache' },
+    { code: '42883', message: 'function public.save_session_grid(expected => jsonb, desired => jsonb, grid_only => boolean) does not exist' },
+  ])('falls back on PUT when save_session_grid RPC is missing ($code) without throwing 500 or PT409', async (missingRpcError) => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const row = fullRow({ code: 'setcps(0.5)', grid_settings: null });
+    const remote = rowToSession(row);
+    const lookup = queryBuilder({ data: row, error: null });
+    const upsert = vi.fn().mockResolvedValue({ error: null });
+    supabaseMocks.from
+      .mockReturnValueOnce(lookup)
+      .mockReturnValueOnce({ upsert });
+    supabaseMocks.rpc.mockResolvedValueOnce({ data: null, error: missingRpcError });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: row.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...remote,
+        code: 'setcps(0.6)',
+        gridSettings: { source: 'a'.repeat(64), n: 6, d: 8 },
+        gridVersion: 1,
+        gridBase: gridStamp(remote),
+        updatedAt: remote.updatedAt + 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ok: true, gridDegraded: 'rpc' });
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      id: row.id,
+      code: 'setcps(0.6)',
+    }), { onConflict: 'id' });
+    expect(upsert.mock.calls[0][0]).not.toHaveProperty('grid_settings');
+  });
+
+  it('immediately resumes full grid_settings read and write once migrations are applied (no stale cache)', async () => {
+    const { default: handler } = await import('../../api/sessions.js');
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const grid = { source: 'a'.repeat(64), n: 6, d: 8 };
+
+    // 1. Before migration: GET falls back, PUT falls back.
+    const unmigratedRow = fullRow({ code: 's("bd")' });
+    supabaseMocks.from
+      .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
+      .mockReturnValueOnce(queryBuilder({ data: unmigratedRow, error: null }))
+      .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
+      .mockReturnValueOnce({ upsert: vi.fn().mockResolvedValue({ error: null }) });
+
+    const getBefore = makeResponse();
+    await handler({ method: 'GET', query: { id: rowId(1) }, headers: { authorization: 'Bearer token-123' } } as never, getBefore as never);
+    expect(getBefore.statusCode).toBe(200);
+    const baseBefore = (getBefore.body as { session: ReturnType<typeof rowToSession> }).session;
+    expect(baseBefore).not.toHaveProperty('gridSettings');
+
+    const putBefore = makeResponse();
+    await handler({
+      method: 'PUT',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+      body: { ...baseBefore, gridSettings: grid, gridVersion: 1, gridBase: gridStamp(baseBefore), updatedAt: baseBefore.updatedAt + 1 },
+    } as never, putBefore as never);
+    expect(putBefore.statusCode).toBe(200);
+    expect(putBefore.body).toEqual({ ok: true, gridDegraded: 'column' });
+
+    // 2. Immediately after migration: next GET & PUT succeed through full schema with zero restart.
+    const migratedRow = fullRow({ code: 's("bd")', grid_settings: null });
+    const migratedRemote = rowToSession(migratedRow);
+    const persistedRow = fullRow({ code: 's("bd sd")', grid_settings: { value: grid, version: 1 } });
+    supabaseMocks.from
+      .mockReturnValueOnce(queryBuilder({ data: migratedRow, error: null }))
+      .mockReturnValueOnce(queryBuilder({ data: persistedRow, error: null }));
+    supabaseMocks.rpc.mockResolvedValueOnce({ data: true, error: null });
+
+    const putAfter = makeResponse();
+    await handler({
+      method: 'PUT',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...migratedRemote,
+        code: 's("bd sd")',
+        gridSettings: grid,
+        gridVersion: 1,
+        gridBase: gridStamp(migratedRemote),
+        updatedAt: migratedRemote.updatedAt + 2,
+      },
+    } as never, putAfter as never);
+    expect(putAfter.statusCode).toBe(200);
+    expect(putAfter.body).toEqual({ ok: true });
+    expect(supabaseMocks.rpc).toHaveBeenCalledWith('save_session_grid', expect.objectContaining({
+      desired: expect.objectContaining({ grid_settings: { value: grid, version: 1 } }),
+    }));
+
+    const getAfter = makeResponse();
+    await handler({ method: 'GET', query: { id: rowId(1) }, headers: { authorization: 'Bearer token-123' } } as never, getAfter as never);
+    expect(getAfter.statusCode).toBe(200);
+    expect((getAfter.body as { session: Record<string, unknown> }).session).toMatchObject({
+      code: 's("bd sd")',
+      gridSettings: grid,
+      gridVersion: 1,
+    });
+  });
+
+  it.each([
+    { label: 'permission / RLS error', error: { code: '42501', message: 'permission denied for table sessions' } },
+    { label: 'unrelated missing column', error: { code: '42703', message: 'column sessions.title does not exist' } },
+    { label: 'generic DB failure', error: { code: '57014', message: 'canceling statement due to statement timeout' } },
+  ])('does not swallow $label on GET detail', async ({ error }) => {
+    supabaseMocks.from.mockReturnValueOnce(queryBuilder({ data: null, error }));
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'GET',
+      query: { id: rowId(1) },
+      headers: { authorization: 'Bearer token-123' },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: error.message });
+    expect(supabaseMocks.from).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: 'PT409 stale version conflict', error: { code: 'PT409', message: 'Stale grid version' }, expectedStatus: 409 },
+    { label: 'permission / RLS error', error: { code: '42501', message: 'permission denied for function save_session_grid' }, expectedStatus: 500 },
+    { label: 'unrelated missing RPC', error: { code: 'PGRST202', message: 'Could not find the function public.other_rpc() in the schema cache' }, expectedStatus: 500 },
+    { label: 'generic DB failure', error: { code: '08006', message: 'connection failure' }, expectedStatus: 500 },
+  ])('does not swallow $label from save_session_grid on PUT', async ({ error, expectedStatus }) => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const row = fullRow({ code: 's("bd")', grid_settings: null });
+    const remote = rowToSession(row);
+    supabaseMocks.from.mockReturnValueOnce(queryBuilder({ data: row, error: null }));
+    supabaseMocks.rpc.mockResolvedValueOnce({ data: null, error });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: row.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...remote,
+        gridSettings: { source: 'a'.repeat(64), n: 6, d: 8 },
+        gridVersion: 1,
+        gridBase: gridStamp(remote),
+        updatedAt: remote.updatedAt + 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(expectedStatus);
+    expect(supabaseMocks.from).toHaveBeenCalledTimes(1);
+  });
+});

@@ -15,6 +15,10 @@ export interface CloudSessionListOptions {
   signal?: AbortSignal;
 }
 
+export interface SaveCloudSessionResult {
+  gridDegraded?: 'column' | 'rpc';
+}
+
 export class SessionApiError extends Error {
   readonly status: number;
 
@@ -129,15 +133,27 @@ export async function getCloudSession(
   return messages === body.session.messages ? body.session : { ...body.session, messages };
 }
 
-export async function saveCloudSession(session: Session, expectedUserId?: string): Promise<void> {
-  await requestNoContent(
-    `/api/sessions/${encodeURIComponent(session.id)}`,
-    {
+export async function saveCloudSession(
+  session: Session,
+  expectedUserId?: string,
+): Promise<SaveCloudSessionResult | void> {
+  return withRequestTimeout(undefined, async (signal) => {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, {
       method: 'PUT',
       body: JSON.stringify(sessionForTransfer(session)),
-    },
-    expectedUserId,
-  );
+      signal,
+      headers: await authHeaders(true, expectedUserId),
+    });
+    if (!res.ok) throw await parseError(res);
+    try {
+      const body = await res.json() as { gridDegraded?: unknown };
+      if (body.gridDegraded === 'column' || body.gridDegraded === 'rpc') {
+        return { gridDegraded: body.gridDegraded };
+      }
+    } catch {
+      // Ignore empty or non-JSON success responses.
+    }
+  });
 }
 
 export async function deleteCloudSession(id: string, expectedUserId?: string): Promise<void> {

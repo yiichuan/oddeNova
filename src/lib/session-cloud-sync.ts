@@ -246,8 +246,17 @@ export function createSessionCloudSync(options: {
       const snapshot = envelope.session;
       const guarded = snapshot.gridSettings !== undefined && beforeSave.confirmed
         ? { ...snapshot, gridBase: sessionStamp(beforeSave.confirmed) } : snapshot;
-      await repository.saveSession(guarded, expectedUserId);
-      beforeSave.confirmed = snapshot;
+      const saveResult = await repository.saveSession(guarded, expectedUserId);
+      beforeSave.confirmed = saveResult?.gridDegraded === 'column'
+        ? { ...snapshot, gridSettings: undefined, gridVersion: undefined, gridBase: undefined }
+        : saveResult?.gridDegraded === 'rpc'
+          ? {
+              ...snapshot,
+              gridSettings: beforeSave.confirmed?.gridSettings,
+              gridVersion: beforeSave.confirmed?.gridVersion,
+              gridBase: undefined,
+            }
+          : snapshot;
       recordSave('cloud', context, started, 'success', { retries });
     } catch (error) {
       if (error && typeof error === 'object' && 'status' in error && error.status === 409 &&

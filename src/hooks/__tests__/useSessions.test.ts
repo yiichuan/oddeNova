@@ -853,6 +853,48 @@ describe('useSessions', () => {
     expect(cloud.saveSession).toHaveBeenLastCalledWith(expect.objectContaining({ gridSettings: null }), 'u-1');
   });
 
+  it('preserves local manual grid across degraded cloud saves and legacy cloud reads, then syncs grid once migrated', async () => {
+    vi.useFakeTimers();
+    const { sessionStamp } = await import('../../lib/session-transfer');
+    const cloud = {
+      saveSession: vi.fn()
+        .mockResolvedValueOnce({ gridDegraded: 'column' as const })
+        .mockResolvedValueOnce(undefined),
+      deleteSession: vi.fn(async () => undefined),
+    };
+    const { root, getHook } = await renderUseSessions({ ownerKey: 'user:u-1', syncEnabled: true, cloud });
+    roots.push(root);
+    const detail = makeSession({ id: '00000000-0000-4000-8000-000000000022', code: 'setcps(0.4)' });
+    await act(async () => { await getHook().acceptCloudDetail(detail); });
+
+    const gridSettings = { source: 'a'.repeat(64), n: 6, d: 8 };
+    await act(async () => getHook().setSessionGrid(detail.id, gridSettings));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(getHook().currentSyncStatus).toBe('synced');
+    expect(getHook().currentSession?.gridSettings).toEqual(gridSettings);
+
+    // A degraded cloud read omitting gridSettings must not wipe the local manual meter.
+    await act(async () => { await getHook().acceptCloudDetail({ ...detail, updatedAt: Date.now() + 50 }); });
+    expect(getHook().currentSession?.gridSettings).toEqual(gridSettings);
+    expect(getHook().currentSession?.gridVersion).toBe(1);
+
+    // Once DB migrations complete, the next edit uses a gridBase matching the unmigrated cloud row.
+    await act(async () => { await getHook().setManualCode('setcps(0.5)'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    expect(cloud.saveSession).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        code: 'setcps(0.5)',
+        gridSettings,
+        gridVersion: 1,
+        gridBase: sessionStamp(detail),
+      }),
+      'u-1',
+    );
+    expect(getHook().currentSyncStatus).toBe('synced');
+    vi.useRealTimers();
+  });
+
   it('isolates equal works and retries the newest grid with the newest code only', async () => {
     const a = makeSession({ id: 'A', code: 'setcps(0.4)' });
     const b = { ...a, id: 'B' };

@@ -197,9 +197,13 @@ export interface Session extends SessionGrid {
   updatedAt: number;
 }
 
+export interface CloudSessionSaveResult {
+  gridDegraded?: 'column' | 'rpc';
+}
+
 export interface CloudSessionRepository {
   getSession?: (id: string, expectedUserId?: string) => Promise<Session>;
-  saveSession: (session: Session, expectedUserId?: string) => Promise<void>;
+  saveSession: (session: Session, expectedUserId?: string) => Promise<CloudSessionSaveResult | void>;
   deleteSession: (id: string, expectedUserId?: string) => Promise<void>;
 }
 

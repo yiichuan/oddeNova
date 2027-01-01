@@ -175,3 +175,35 @@ export function getStringQuery(req: VercelRequest, key: string): string | null {
   const value = req.query[key];
   return typeof value === 'string' ? value : null;
 }
+
+interface SchemaErrorLike {
+  code?: unknown;
+  message?: unknown;
+  details?: unknown;
+  hint?: unknown;
+}
+
+function schemaErrorText(error: SchemaErrorLike): string {
+  return [error.message, error.details, error.hint]
+    .filter((part): part is string => typeof part === 'string' && part.length > 0)
+    .join(' ');
+}
+
+export function isMissingGridColumnError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as SchemaErrorLike;
+  if (candidate.code !== '42703' && candidate.code !== 'PGRST204') return false;
+  return /\bgrid_settings\b/i.test(schemaErrorText(candidate));
+}
+
+export function isMissingGridRpcError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as SchemaErrorLike;
+  if (candidate.code !== '42883' && candidate.code !== 'PGRST202') return false;
+  return /\bsave_session_grid\b/i.test(schemaErrorText(candidate));
+}
+
+export function withoutGridSettings<T extends { grid_settings?: unknown }>(row: T): Omit<T, 'grid_settings'> {
+  const { grid_settings: _ignored, ...legacyRow } = row;
+  return legacyRow;
+}

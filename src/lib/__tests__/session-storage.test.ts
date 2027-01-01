@@ -609,6 +609,14 @@ describe('session-storage owner namespaces', () => {
     await putSession({ ...fakeSession, id: first.id }, 'guest');
     expect(await getSession(first.id, 'guest')).toMatchObject({ gridSettings: null, gridVersion: 11 });
     expect((await getSession(first.id, 'user:two'))?.gridSettings?.n).toBe(7);
+
+    // A degraded cloud write omitting gridSettings preserves an active manual meter in IndexedDB.
+    await putSession({ ...fakeSession, id: first.id, code: 'updated-from-unmigrated-cloud' }, 'user:two');
+    expect(await getSession(first.id, 'user:two')).toMatchObject({
+      code: 'updated-from-unmigrated-cloud',
+      gridSettings: { ...first.gridSettings, n: 7 },
+      gridVersion: 10,
+    });
   });
 
   it('loads only sessions for the requested owner key', async () => {

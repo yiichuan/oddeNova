@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Session } from '../../hooks/useSessions';
+import type { CloudSessionSaveResult, Session } from '../../hooks/useSessions';
 import { createSessionCloudSync } from '../session-cloud-sync';
 
 const markerMocks = vi.hoisted(() => ({
@@ -38,7 +38,7 @@ function setup(options: { online?: boolean } = {}) {
   let online = options.online ?? true;
   const repository = {
     listSessions: vi.fn<(_expectedUserId?: string) => Promise<Session[]>>(async () => []),
-    saveSession: vi.fn<(_session: Session, _expectedUserId?: string) => Promise<void>>(async () => undefined),
+    saveSession: vi.fn<(_session: Session, _expectedUserId?: string) => Promise<CloudSessionSaveResult | void>>(async () => undefined),
     deleteSession: vi.fn<(_id: string, _expectedUserId?: string) => Promise<void>>(async () => undefined),
   };
   const statuses = new Map<string, string | undefined>();
@@ -454,5 +454,63 @@ describe('createSessionCloudSync', () => {
       expect.objectContaining({ title: 'Renamed' }),
       'user-1',
     );
+  });
+
+  it('tracks cloud baseline accurately across degraded grid saves so post-migration writes avoid 409', async () => {
+    const { sessionStamp } = await import('../session-transfer');
+    const { repository, statuses, sync } = setup();
+    const initial = session('setcps(0.5)', 10);
+    sync.acceptCloudSession(initial);
+
+    const sixEight = { source: 'a'.repeat(64), n: 6, d: 8 };
+    const sevenEight = { source: 'a'.repeat(64), n: 7, d: 8 };
+
+    // 1. Missing column: cloud persists body only without gridSettings.
+    repository.saveSession.mockResolvedValueOnce({ gridDegraded: 'column' });
+    const afterMeter: Session = { ...initial, gridSettings: sixEight, gridVersion: 1, updatedAt: 11 };
+    sync.debounce(afterMeter);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 2. Migration completes: next save sends gridBase matching the cloud row (no gridSettings).
+    repository.saveSession.mockResolvedValueOnce(undefined);
+    const afterCodeEdit: Session = { ...afterMeter, code: 'setcps(0.6)', updatedAt: 12 };
+    sync.debounce(afterCodeEdit);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        code: 'setcps(0.6)',
+        gridSettings: sixEight,
+        gridVersion: 1,
+        gridBase: sessionStamp({ ...afterMeter, gridSettings: undefined, gridVersion: undefined, gridBase: undefined }),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 3. Missing RPC after column already persisted v1: next edit degrades body-only while keeping v1 as cloud grid baseline.
+    repository.saveSession.mockResolvedValueOnce({ gridDegraded: 'rpc' });
+    const afterSecondMeter: Session = { ...afterCodeEdit, gridSettings: sevenEight, gridVersion: 2, updatedAt: 13 };
+    sync.debounce(afterSecondMeter);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 4. RPC migration completes: next edit's gridBase matches the body + previously persisted v1 grid.
+    repository.saveSession.mockResolvedValueOnce(undefined);
+    const afterFinalEdit: Session = { ...afterSecondMeter, title: 'Final', updatedAt: 14 };
+    sync.debounce(afterFinalEdit);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenNthCalledWith(
+      4,
+      expect.objectContaining({
+        title: 'Final',
+        gridSettings: sevenEight,
+        gridVersion: 2,
+        gridBase: sessionStamp({ ...afterSecondMeter, gridSettings: sixEight, gridVersion: 1, gridBase: undefined }),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(initial.id)).toBe('synced');
   });
 });

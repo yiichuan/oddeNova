@@ -146,4 +146,18 @@ describe('cloud-session-repository', () => {
       signal: expect.any(AbortSignal),
     }));
   });
+
+  it('surfaces gridDegraded from PUT responses while returning undefined on normal saves', async () => {
+    authMocks.getAccessToken.mockResolvedValue('token-123');
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, gridDegraded: 'column' }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, gridDegraded: 'rpc' }));
+
+    const { saveCloudSession } = await import('../cloud-session-repository');
+    const session = makeSession();
+    await expect(saveCloudSession(session, 'user-1')).resolves.toBeUndefined();
+    await expect(saveCloudSession(session, 'user-1')).resolves.toEqual({ gridDegraded: 'column' });
+    await expect(saveCloudSession(session, 'user-1')).resolves.toEqual({ gridDegraded: 'rpc' });
+  });
 });
