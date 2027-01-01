@@ -179,28 +179,31 @@ export function getStringQuery(req: VercelRequest, key: string): string | null {
 interface SchemaErrorLike {
   code?: unknown;
   message?: unknown;
-  details?: unknown;
-  hint?: unknown;
 }
 
-function schemaErrorText(error: SchemaErrorLike): string {
-  return [error.message, error.details, error.hint]
-    .filter((part): part is string => typeof part === 'string' && part.length > 0)
-    .join(' ');
-}
+const PG_MISSING_GRID_COLUMN_MESSAGE = /^(?:column\s+(?:(?:"?public"?\.)?"?sessions"?\.)?"?grid_settings"?(?:\s+of\s+relation\s+(?:"?public"?\.)?"?sessions"?)?\s+does not exist|record\s+"[^"]+"\s+has no field\s+"grid_settings")$/i;
+const PGRST_MISSING_GRID_COLUMN_MESSAGE = /^Could not find the 'grid_settings' column of 'sessions' in the schema cache\.?$/i;
+const PG_MISSING_GRID_RPC_MESSAGE = /^function\s+(?:"?public"?\.)?"?save_session_grid"?\([^)]*\)\s+does not exist$/i;
+const PGRST_MISSING_GRID_RPC_MESSAGE = /^Could not find the function (?:"?public"?\.)?"?save_session_grid"?(?:\([^)]*\)|\s+without parameters)\s+in the schema cache\.?$/i;
 
 export function isMissingGridColumnError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const candidate = error as SchemaErrorLike;
-  if (candidate.code !== '42703' && candidate.code !== 'PGRST204') return false;
-  return /\bgrid_settings\b/i.test(schemaErrorText(candidate));
+  const { code, message } = error as SchemaErrorLike;
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (code === '42703') return PG_MISSING_GRID_COLUMN_MESSAGE.test(trimmed);
+  if (code === 'PGRST204') return PGRST_MISSING_GRID_COLUMN_MESSAGE.test(trimmed);
+  return false;
 }
 
 export function isMissingGridRpcError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const candidate = error as SchemaErrorLike;
-  if (candidate.code !== '42883' && candidate.code !== 'PGRST202') return false;
-  return /\bsave_session_grid\b/i.test(schemaErrorText(candidate));
+  const { code, message } = error as SchemaErrorLike;
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (code === '42883') return PG_MISSING_GRID_RPC_MESSAGE.test(trimmed);
+  if (code === 'PGRST202') return PGRST_MISSING_GRID_RPC_MESSAGE.test(trimmed);
+  return false;
 }
 
 export function withoutGridSettings<T extends { grid_settings?: unknown }>(row: T): Omit<T, 'grid_settings'> {

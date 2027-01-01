@@ -32,6 +32,12 @@ export interface SessionCloudSync {
    * not got yet: a background revalidation must never overwrite those.
    */
   acceptCloudSession: (session: Session) => boolean;
+  /**
+   * Align a cold-hydrated confirmed baseline to the real cloud snapshot without
+   * overwriting a locally preserved manual meter that has not reached the cloud.
+   */
+  reconcileHydratedCloudBase: (session: Session) => boolean;
+  needsHydratedCloudBase: (sessionId: string) => boolean;
   hydrate: (
     sessions: Session[],
     pendingSyncIds: Set<string>,
@@ -46,6 +52,7 @@ export interface SessionCloudSync {
 
 interface SyncRecord {
   confirmed?: Session;
+  confirmedFromLocalHydrate?: boolean;
   telemetryContext?: AnalyticsContext;
   statusSince?: number;
   troubleSince?: number;
@@ -257,6 +264,7 @@ export function createSessionCloudSync(options: {
               gridBase: undefined,
             }
           : snapshot;
+      beforeSave.confirmedFromLocalHydrate = false;
       recordSave('cloud', context, started, 'success', { retries });
     } catch (error) {
       if (error && typeof error === 'object' && 'status' in error && error.status === 409 &&
@@ -522,6 +530,7 @@ export function createSessionCloudSync(options: {
       const pending = pendingSyncIds.has(session.id);
       const record: SyncRecord = {
         confirmed: pending ? undefined : session,
+        confirmedFromLocalHydrate: !pending && !conflictIds.has(session.id) && session.gridVersion !== undefined,
         version: pending ? 1 : 0,
         latest: session,
         status: conflictIds.has(session.id) ? 'conflict' : pending ? 'dirty' : 'synced',
@@ -582,6 +591,7 @@ export function createSessionCloudSync(options: {
       version: 0,
       latest: session,
       confirmed: session,
+      confirmedFromLocalHydrate: false,
       status: 'synced',
       retryIndex: 0,
       markerRetryIndex: 0,
@@ -591,6 +601,32 @@ export function createSessionCloudSync(options: {
     records.set(session.id, record);
     onStatus(session.id, 'synced');
     return true;
+  };
+
+  const reconcileHydratedCloudBase = (session: Session): boolean => {
+    if (disposed) return false;
+    const existing = records.get(session.id);
+    if (
+      !existing
+      || !existing.confirmedFromLocalHydrate
+      || existing.saveRequested
+      || existing.status !== 'synced'
+    ) return false;
+    existing.confirmed = session;
+    existing.confirmedFromLocalHydrate = false;
+    existing.hasCloudCopy = true;
+    return true;
+  };
+
+  const needsHydratedCloudBase = (sessionId: string): boolean => {
+    if (disposed) return false;
+    const existing = records.get(sessionId);
+    return Boolean(
+      existing
+      && existing.confirmedFromLocalHydrate
+      && !existing.saveRequested
+      && existing.status === 'synced',
+    );
   };
 
   const notifyOnline = (): void => {
@@ -639,6 +675,8 @@ export function createSessionCloudSync(options: {
     flush,
     deleteSession,
     acceptCloudSession,
+    reconcileHydratedCloudBase,
+    needsHydratedCloudBase,
     hydrate,
     notifyOnline,
     getStatus: (id) => records.get(id)?.status,

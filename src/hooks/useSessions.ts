@@ -1,5 +1,5 @@
-import { sameGrid, validGrid, validSessionGrid, type GridSettings, type SessionGrid } from '../../shared/session-grid';
-import { gridRecoveryId, sessionStamp } from '../lib/session-transfer';
+import { gridStamp, sameGrid, validGrid, validSessionGrid, type GridSettings, type SessionGrid } from '../../shared/session-grid';
+import { gridRecoveryId, sessionForTransfer, sessionStamp } from '../lib/session-transfer';
 import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-context';
 import type { ImageAttachment } from '../lib/image-attachments';
 import type { TurnRef } from '../agent/router';
@@ -1315,6 +1315,14 @@ export function useSessions(options: UseSessionsOptions = {}) {
     const workingCopyIsAhead = workingCopy !== undefined
       && ((workingCopy.gridVersion ?? 0) > (session.gridVersion ?? 0) ||
         (workingCopy.gridVersion === session.gridVersion && workingCopy.updatedAt > session.updatedAt));
+    if (
+      workingCopyIsAhead
+      && workingCopy !== undefined
+      && (workingCopy.gridVersion ?? 0) > (session.gridVersion ?? 0)
+      && gridStamp(sessionForTransfer(workingCopy), true) === gridStamp(sessionForTransfer(session), true)
+    ) {
+      sessionCloudSync?.reconcileHydratedCloudBase(session);
+    }
     const adopted = !workingCopyIsAhead
       && (sessionCloudSync?.acceptCloudSession(session) ?? true);
     if (adopted) {
@@ -2750,6 +2758,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
       : { ...session, suggestions: undefined });
   }, [getApply]);
 
+  const needsCloudGridRebase = useCallback(
+    (sessionId: string): boolean => sessionCloudSync?.needsHydratedCloudBase(sessionId) ?? false,
+    [sessionCloudSync],
+  );
+
   return {
     sessions: sessionsForOwner,
     currentSession,
@@ -2806,6 +2819,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
     setManualCode,
     checkpointSession,
     acceptCloudDetail,
+    needsCloudGridRebase,
     holdsSnapshot,
     beginRollback,
     rollback,

@@ -854,46 +854,157 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
   it.each([
     { label: 'manual meter', gridSettings: { source: 'a'.repeat(64), n: 6, d: 8 } },
     { label: 'explicit reset', gridSettings: null },
-  ])('falls back on PUT with $label when grid_settings column is missing and persists core fields', async ({ gridSettings }) => {
+  ])('falls back on PUT with $label when grid_settings column is missing and conditionally updates core fields', async ({ gridSettings }) => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const prior = fullRow({
+      title: 'Old Groove',
+      code: 'setcps(100/60/4)\ns("bd")',
+      updated_at: '2026-08-30T10:11:12.123456+00:00',
+    });
+    const remote = rowToSession(prior);
     const failedLookup = queryBuilder({
       data: null,
       error: { code: '42703', message: 'column sessions.grid_settings does not exist' },
     });
-    const upsert = vi.fn().mockResolvedValue({ error: null });
+    const legacyLookup = queryBuilder({ data: prior, error: null });
+    const conditionalUpdate = queryBuilder({ data: { id: prior.id }, error: null });
     supabaseMocks.from
       .mockReturnValueOnce(failedLookup)
-      .mockReturnValueOnce({ upsert });
+      .mockReturnValueOnce(legacyLookup)
+      .mockReturnValueOnce(conditionalUpdate);
 
     const { default: handler } = await import('../../api/sessions.js');
     const res = makeResponse();
 
     await handler({
       method: 'PUT',
-      query: { id: rowId(1) },
+      query: { id: prior.id },
       headers: { authorization: 'Bearer token-123' },
       body: {
-        id: rowId(1),
+        ...remote,
         title: 'Renamed Groove',
         code: 'setcps(120/60/4)\ns("bd")',
         messages: [{ id: 'm-1', role: 'user', content: 'faster', timestamp: 1 }],
         gridSettings,
         gridVersion: 3,
-        gridBase: 'b'.repeat(64),
-        createdAt: 1,
+        gridBase: gridStamp(remote),
         updatedAt: 2,
       },
     } as never, res as never);
 
     expect(res.statusCode).toBe(200);
     expect(res.body).toEqual({ ok: true, gridDegraded: 'column' });
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
-      id: rowId(1),
-      user_id: 'u-1',
+    expect(legacyLookup.select).toHaveBeenCalledWith(LEGACY_COLUMNS);
+    expect(conditionalUpdate.update).toHaveBeenCalledWith(expect.objectContaining({
       title: 'Renamed Groove',
       code: 'setcps(120/60/4)\ns("bd")',
-    }), { onConflict: 'id' });
-    expect(upsert.mock.calls[0][0]).not.toHaveProperty('grid_settings');
+    }));
+    const updatePayload = conditionalUpdate.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(updatePayload).not.toHaveProperty('grid_settings');
+    expect(new Date(updatePayload.updated_at as string).getTime()).toBeGreaterThan(new Date(prior.updated_at).getTime());
+    expect(conditionalUpdate.eq).toHaveBeenCalledWith('id', prior.id);
+    expect(conditionalUpdate.eq).toHaveBeenCalledWith('user_id', 'u-1');
+    expect(conditionalUpdate.eq).toHaveBeenCalledWith('updated_at', prior.updated_at);
+    expect(conditionalUpdate.select).toHaveBeenCalledWith('id');
     expect(supabaseMocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite remote body when grid_settings column is missing and A has stale gridBase (grid_only)', async () => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const staleBase = rowToSession(fullRow({ title: 'QA C', code: 'setcps(0.5)' }));
+    const remoteByB = fullRow({ title: 'B Updated', code: 'setcps(0.7)', updated_at: '2026-08-30T10:15:00.000Z' });
+    const failedLookup = queryBuilder({
+      data: null,
+      error: { code: '42703', message: 'column sessions.grid_settings does not exist' },
+    });
+    const legacyLookup = queryBuilder({ data: remoteByB, error: null });
+    supabaseMocks.from
+      .mockReturnValueOnce(failedLookup)
+      .mockReturnValueOnce(legacyLookup);
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: staleBase.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...staleBase,
+        gridSettings: { source: 'a'.repeat(64), n: 7, d: 8 },
+        gridVersion: 1,
+        gridBase: gridStamp(staleBase),
+        updatedAt: staleBase.updatedAt + 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(409);
+    expect(supabaseMocks.from).toHaveBeenCalledTimes(2);
+    expect(supabaseMocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it('performs zero DB writes on missing-column grid_only PUT when gridBase matches', async () => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const prior = fullRow({ title: 'QA C', code: 'setcps(0.5)' });
+    const remote = rowToSession(prior);
+    supabaseMocks.from
+      .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
+      .mockReturnValueOnce(queryBuilder({ data: prior, error: null }));
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: prior.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...remote,
+        gridSettings: { source: 'a'.repeat(64), n: 7, d: 8 },
+        gridVersion: 1,
+        gridBase: gridStamp(remote),
+        updatedAt: remote.updatedAt + 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ok: true, gridDegraded: 'column' });
+    expect(supabaseMocks.from).toHaveBeenCalledTimes(2);
+  });
+
+  it('inserts a brand-new session without grid_settings when column is missing and maps 23505 to 409', async () => {
+    const insert = vi.fn()
+      .mockResolvedValueOnce({ error: null })
+      .mockResolvedValueOnce({ error: { code: '23505', message: 'duplicate key' } });
+    const { default: handler } = await import('../../api/sessions.js');
+
+    for (const expectedStatus of [200, 409]) {
+      supabaseMocks.from
+        .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
+        .mockReturnValueOnce(queryBuilder({ data: null, error: null }))
+        .mockReturnValueOnce({ insert });
+      const res = makeResponse();
+      await handler({
+        method: 'PUT',
+        query: { id: rowId(1) },
+        headers: { authorization: 'Bearer token-123' },
+        body: {
+          id: rowId(1),
+          title: 'Brand New',
+          code: 's("bd")',
+          messages: [],
+          gridSettings: { source: 'a'.repeat(64), n: 5, d: 4 },
+          gridVersion: 1,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      } as never, res as never);
+      expect(res.statusCode).toBe(expectedStatus);
+    }
+    expect(insert.mock.calls[0][0]).not.toHaveProperty('grid_settings');
   });
 
   it('falls back on PUT insert when PostgREST schema cache rejects grid_settings column', async () => {
@@ -933,16 +1044,16 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
   it.each([
     { code: 'PGRST202', message: 'Could not find the function public.save_session_grid(desired, expected, grid_only) in the schema cache' },
     { code: '42883', message: 'function public.save_session_grid(expected => jsonb, desired => jsonb, grid_only => boolean) does not exist' },
-  ])('falls back on PUT when save_session_grid RPC is missing ($code) without throwing 500 or PT409', async (missingRpcError) => {
+  ])('falls back on PUT body edit when save_session_grid RPC is missing ($code) using conditional update', async (missingRpcError) => {
     const { rowToSession } = await import('../../server/session-utils.js');
     const { gridStamp } = await import('../../shared/session-grid.js');
     const row = fullRow({ code: 'setcps(0.5)', grid_settings: null });
     const remote = rowToSession(row);
     const lookup = queryBuilder({ data: row, error: null });
-    const upsert = vi.fn().mockResolvedValue({ error: null });
+    const conditionalUpdate = queryBuilder({ data: { id: row.id }, error: null });
     supabaseMocks.from
       .mockReturnValueOnce(lookup)
-      .mockReturnValueOnce({ upsert });
+      .mockReturnValueOnce(conditionalUpdate);
     supabaseMocks.rpc.mockResolvedValueOnce({ data: null, error: missingRpcError });
 
     const { default: handler } = await import('../../api/sessions.js');
@@ -958,17 +1069,89 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
         gridSettings: { source: 'a'.repeat(64), n: 6, d: 8 },
         gridVersion: 1,
         gridBase: gridStamp(remote),
-        updatedAt: remote.updatedAt + 1,
+        updatedAt: 1,
       },
     } as never, res as never);
 
     expect(res.statusCode).toBe(200);
     expect(res.body).toEqual({ ok: true, gridDegraded: 'rpc' });
-    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
-      id: row.id,
-      code: 'setcps(0.6)',
-    }), { onConflict: 'id' });
-    expect(upsert.mock.calls[0][0]).not.toHaveProperty('grid_settings');
+    const updatePayload = conditionalUpdate.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(updatePayload).toMatchObject({ code: 'setcps(0.6)' });
+    expect(updatePayload).not.toHaveProperty('grid_settings');
+    expect(new Date(updatePayload.updated_at as string).getTime()).toBeGreaterThan(new Date(row.updated_at).getTime());
+    expect(conditionalUpdate.eq).toHaveBeenCalledWith('updated_at', row.updated_at);
+  });
+
+  it('performs zero DB writes on missing-RPC grid_only PUT so concurrent B edits cannot be overwritten', async () => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const prior = fullRow({
+      title: 'new',
+      code: 'setcps(0.4)',
+      grid_settings: { value: { source: 'a'.repeat(64), n: 6, d: 8 }, version: 5 },
+    });
+    const remote = rowToSession(prior);
+    supabaseMocks.from.mockReturnValueOnce(queryBuilder({ data: prior, error: null }));
+    supabaseMocks.rpc.mockResolvedValueOnce({
+      data: null,
+      error: { code: '42883', message: 'function public.save_session_grid(expected => jsonb, desired => jsonb, grid_only => boolean) does not exist' },
+    });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: prior.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...remote,
+        gridSettings: { source: 'a'.repeat(64), n: 7, d: 8 },
+        gridVersion: 6,
+        gridBase: gridStamp(remote),
+        updatedAt: 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ok: true, gridDegraded: 'rpc' });
+    // Only the initial preflight select touched `from('sessions')`; no update/upsert was issued.
+    expect(supabaseMocks.from).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 409 when a concurrent writer updates the row before a degraded conditional update runs', async () => {
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const prior = fullRow({ code: 'setcps(0.4)', grid_settings: null });
+    const remote = rowToSession(prior);
+    const missedUpdate = queryBuilder({ data: null, error: null });
+    supabaseMocks.from
+      .mockReturnValueOnce(queryBuilder({ data: prior, error: null }))
+      .mockReturnValueOnce(missedUpdate);
+    supabaseMocks.rpc.mockResolvedValueOnce({
+      data: null,
+      error: { code: '42883', message: 'function public.save_session_grid(expected => jsonb, desired => jsonb, grid_only => boolean) does not exist' },
+    });
+
+    const { default: handler } = await import('../../api/sessions.js');
+    const res = makeResponse();
+
+    await handler({
+      method: 'PUT',
+      query: { id: prior.id },
+      headers: { authorization: 'Bearer token-123' },
+      body: {
+        ...remote,
+        code: 'setcps(0.6)',
+        gridSettings: { source: 'a'.repeat(64), n: 7, d: 8 },
+        gridVersion: 1,
+        gridBase: gridStamp(remote),
+        updatedAt: remote.updatedAt + 1,
+      },
+    } as never, res as never);
+
+    expect(res.statusCode).toBe(409);
+    expect(missedUpdate.eq).toHaveBeenCalledWith('updated_at', prior.updated_at);
   });
 
   it('immediately resumes full grid_settings read and write once migrations are applied (no stale cache)', async () => {
@@ -977,13 +1160,13 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
     const { gridStamp } = await import('../../shared/session-grid.js');
     const grid = { source: 'a'.repeat(64), n: 6, d: 8 };
 
-    // 1. Before migration: GET falls back, PUT falls back.
+    // 1. Before migration: GET falls back, grid-only PUT falls back with zero writes.
     const unmigratedRow = fullRow({ code: 's("bd")' });
     supabaseMocks.from
       .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
       .mockReturnValueOnce(queryBuilder({ data: unmigratedRow, error: null }))
       .mockReturnValueOnce(queryBuilder({ data: null, error: { code: '42703', message: 'column sessions.grid_settings does not exist' } }))
-      .mockReturnValueOnce({ upsert: vi.fn().mockResolvedValue({ error: null }) });
+      .mockReturnValueOnce(queryBuilder({ data: unmigratedRow, error: null }));
 
     const getBefore = makeResponse();
     await handler({ method: 'GET', query: { id: rowId(1) }, headers: { authorization: 'Bearer token-123' } } as never, getBefore as never);
@@ -1043,6 +1226,14 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
   it.each([
     { label: 'permission / RLS error', error: { code: '42501', message: 'permission denied for table sessions' } },
     { label: 'unrelated missing column', error: { code: '42703', message: 'column sessions.title does not exist' } },
+    {
+      label: 'unrelated missing column whose details mention grid_settings',
+      error: { code: '42703', message: 'column sessions.title does not exist', details: 'select list included grid_settings' },
+    },
+    {
+      label: 'unrelated PGRST204 whose details mention grid_settings',
+      error: { code: 'PGRST204', message: "Could not find the 'title' column of 'sessions' in the schema cache", details: 'grid_settings' },
+    },
     { label: 'generic DB failure', error: { code: '57014', message: 'canceling statement due to statement timeout' } },
   ])('does not swallow $label on GET detail', async ({ error }) => {
     supabaseMocks.from.mockReturnValueOnce(queryBuilder({ data: null, error }));
@@ -1065,6 +1256,16 @@ describe('sessions API graceful degradation for unmigrated grid_settings schema'
     { label: 'PT409 stale version conflict', error: { code: 'PT409', message: 'Stale grid version' }, expectedStatus: 409 },
     { label: 'permission / RLS error', error: { code: '42501', message: 'permission denied for function save_session_grid' }, expectedStatus: 500 },
     { label: 'unrelated missing RPC', error: { code: 'PGRST202', message: 'Could not find the function public.other_rpc() in the schema cache' }, expectedStatus: 500 },
+    {
+      label: 'unrelated 42883 whose details mention save_session_grid',
+      error: { code: '42883', message: 'function public.other_rpc() does not exist', details: 'invoked from save_session_grid' },
+      expectedStatus: 500,
+    },
+    {
+      label: 'unrelated PGRST202 whose details mention save_session_grid',
+      error: { code: 'PGRST202', message: 'Could not find the function public.other_rpc() in the schema cache', details: 'save_session_grid' },
+      expectedStatus: 500,
+    },
     { label: 'generic DB failure', error: { code: '08006', message: 'connection failure' }, expectedStatus: 500 },
   ])('does not swallow $label from save_session_grid on PUT', async ({ error, expectedStatus }) => {
     const { rowToSession } = await import('../../server/session-utils.js');

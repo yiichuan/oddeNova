@@ -513,4 +513,38 @@ describe('createSessionCloudSync', () => {
     );
     expect(statuses.get(initial.id)).toBe('synced');
   });
+
+  it('reconciles a cold-hydrated baseline to cloud truth while ignoring stale reads after a confirmed save', async () => {
+    const { sessionStamp } = await import('../session-transfer');
+    const { repository, statuses, sync } = setup();
+    const sevenEight = { source: 'a'.repeat(64), n: 7, d: 8 };
+    const cloudTruth = session('setcps(120/60/4)', 10);
+    const hydratedLocal: Session = { ...cloudTruth, gridSettings: sevenEight, gridVersion: 1, updatedAt: 11 };
+
+    // Cold open from IndexedDB with no pending sync marker.
+    sync.hydrate([hydratedLocal], new Set(), new Set(), new Set([hydratedLocal.id]));
+    expect(sync.needsHydratedCloudBase(hydratedLocal.id)).toBe(true);
+    expect(sync.reconcileHydratedCloudBase(cloudTruth)).toBe(true);
+    expect(sync.needsHydratedCloudBase(hydratedLocal.id)).toBe(false);
+    expect(sync.gridBase(hydratedLocal)).toBe(sessionStamp(cloudTruth));
+
+    // Next edit after migrations complete uses the real cloud baseline and succeeds.
+    const edited: Session = { ...hydratedLocal, code: 'setcps(96/60/4)', updatedAt: 12 };
+    sync.debounce(edited);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'setcps(96/60/4)',
+        gridSettings: sevenEight,
+        gridVersion: 1,
+        gridBase: sessionStamp(cloudTruth),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(hydratedLocal.id)).toBe('synced');
+
+    // A stale cloud read arriving after a real non-degraded save must not downgrade confirmed.
+    expect(sync.reconcileHydratedCloudBase(cloudTruth)).toBe(false);
+    expect(sync.gridBase(edited)).toBe(sessionStamp(edited));
+  });
 });

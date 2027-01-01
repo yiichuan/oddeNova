@@ -912,10 +912,13 @@ export default function App() {
     mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
     strudel.setCode(accepted.code);
   }, [auth.user, readCloudSession, sessions, strudel]);
+  const { needsCloudGridRebase } = sessions;
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
-    if (!summary || summary.updatedAt <= current.updatedAt) return;
+    if (!summary) return;
+    const needsGridRebase = current.gridVersion !== undefined && needsCloudGridRebase(current.id);
+    if (summary.updatedAt <= current.updatedAt && !needsGridRebase) return;
     const version = `${summary.id}:${summary.updatedAt}`;
     if (revalidatedVersionRef.current === version) return;
     revalidatedVersionRef.current = version;
@@ -923,7 +926,7 @@ export default function App() {
       if (error instanceof Error && error.name === 'AbortError') return;
       console.warn('[sessions] open conversation revalidation failed.', error);
     });
-  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, refreshWorkingCopy]);
+  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, needsCloudGridRebase, refreshWorkingCopy]);
 
   const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',

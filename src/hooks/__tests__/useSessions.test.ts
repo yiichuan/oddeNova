@@ -879,8 +879,12 @@ describe('useSessions', () => {
     expect(getHook().currentSession?.gridVersion).toBe(1);
 
     // Once DB migrations complete, the next edit uses a gridBase matching the unmigrated cloud row.
-    await act(async () => { await getHook().setManualCode('setcps(0.5)'); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+    let edit!: Promise<void>;
+    act(() => { edit = getHook().setManualCode('setcps(0.5)'); });
+    await act(async () => {
+      await edit;
+      await vi.advanceTimersByTimeAsync(2100);
+    });
     expect(cloud.saveSession).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({
@@ -893,6 +897,89 @@ describe('useSessions', () => {
     );
     expect(getHook().currentSyncStatus).toBe('synced');
     vi.useRealTimers();
+  });
+
+  it('syncs a single-client BPM edit after cold reopen post-migration without false 409, while preserving real conflicts', async () => {
+    vi.useFakeTimers();
+    try {
+      const { sessionStamp } = await import('../../lib/session-transfer');
+      const id = '00000000-0000-4000-8000-000000000023';
+      const sevenEight = { source: 'a'.repeat(64), n: 7, d: 8 };
+      const cloudBefore = makeSession({ id, code: 'setcps(120/60/4)', updatedAt: 100 });
+      const persistedLocal: Session = { ...cloudBefore, gridSettings: sevenEight, gridVersion: 1, updatedAt: 101 };
+
+      // Simulate cold reopen from IndexedDB (queue empty) after 118+119 migrations completed.
+      storageMocks.getAllSessions.mockResolvedValueOnce([persistedLocal]);
+      storageMocks.getCurrentSessionId.mockResolvedValueOnce(id);
+      const cloud = {
+        saveSession: vi.fn(async () => undefined),
+        deleteSession: vi.fn(async () => undefined),
+      };
+      const { root, getHook } = await renderUseSessions({ ownerKey: 'user:u-1', syncEnabled: true, cloud });
+      roots.push(root);
+      expect(getHook().needsCloudGridRebase(id)).toBe(true);
+
+      // Selecting/revalidating the session switches to the local working copy and
+      // reads the real migrated cloud row (grid_settings NULL).
+      await act(async () => { getHook().switchTo(id); });
+      await act(async () => { await getHook().acceptCloudDetail(cloudBefore, { activate: false }); });
+      expect(getHook().currentSession?.gridSettings).toEqual(sevenEight);
+      expect(getHook().currentSession?.gridVersion).toBe(1);
+      expect(getHook().needsCloudGridRebase(id)).toBe(false);
+
+      // Single-client BPM edit sends gridBase matching the real cloud row (not local unpersisted 7/8 v1).
+      let firstWrite!: Promise<void>;
+      act(() => { firstWrite = getHook().setManualCode('setcps(96/60/4)'); });
+      await act(async () => {
+        await firstWrite;
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(cloud.saveSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'setcps(96/60/4)',
+          gridSettings: sevenEight,
+          gridVersion: 1,
+          gridBase: sessionStamp(cloudBefore),
+        }),
+        'u-1',
+      );
+      expect(getHook().currentSyncStatus).toBe('synced');
+
+      // Real multi-device divergence on cold reopen must NOT silently rebase onto B's newer body.
+      const conflictId = '00000000-0000-4000-8000-000000000024';
+      const localStale: Session = {
+        ...makeSession({ id: conflictId, code: 'setcps(120/60/4)', updatedAt: 100 }),
+        gridSettings: sevenEight,
+        gridVersion: 1,
+        updatedAt: 101,
+      };
+      const cloudByB = makeSession({ id: conflictId, title: 'B Edited', code: 'setcps(140/60/4)', updatedAt: 200 });
+      storageMocks.getAllSessions.mockResolvedValueOnce([localStale]);
+      storageMocks.getCurrentSessionId.mockResolvedValueOnce(conflictId);
+      const conflictCloud = {
+        saveSession: vi.fn(async () => { throw Object.assign(new Error('Session changed on another device'), { status: 409 }); }),
+        deleteSession: vi.fn(async () => undefined),
+      };
+      const second = await renderUseSessions({ ownerKey: 'user:u-1', syncEnabled: true, cloud: conflictCloud });
+      roots.push(second.root);
+      await act(async () => { second.getHook().switchTo(conflictId); });
+      await act(async () => { await second.getHook().acceptCloudDetail(cloudByB, { activate: false }); });
+      let secondWrite!: Promise<void>;
+      act(() => { secondWrite = second.getHook().setManualCode('setcps(96/60/4)'); });
+      await act(async () => {
+        await secondWrite;
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(conflictCloud.saveSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          gridBase: sessionStamp(localStale),
+        }),
+        'u-1',
+      );
+      expect(second.getHook().currentSyncStatus).toBe('conflict');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('isolates equal works and retries the newest grid with the newest code only', async () => {
