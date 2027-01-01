@@ -479,8 +479,6 @@ const S: Record<string, readonly [string, string]> = {
   exportPreparing: ['准备中…', 'Preparing…'],
   exportPackingZip: ['正在打包…', 'Packing ZIP…'],
   exportDownloadedRow: ['已下载 · {file}', 'Downloaded · {file}'],
-  exportViewFiles: ['查看文件', 'View files'],
-  exportHideFiles: ['收起', 'Hide'],
   exportCloseDialog: ['关闭下载', 'Close download'],
   setUpLater:      ['稍后设置', 'Set up later'],
 

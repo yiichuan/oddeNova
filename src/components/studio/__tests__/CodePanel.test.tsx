@@ -1410,6 +1410,48 @@ describe('CodePanel editor focus reporting', () => {
     expect(popover?.textContent).toContain(t('exportDownloadSong'));
   });
 
+  it('matches playback progress bar whole-second total duration in the export popover without decimals while exporting exact fractional endMs', async () => {
+    installMatchMedia(false);
+    const fractionalCode = `setcpm(16.25)
+stack(
+  /* @layer RH */
+  note("c4 d4 e4 f4").slow(15).s("piano"),
+  /* @layer LH */
+  note("c3 g2 a2 f2").slow(15).s("piano")
+)`;
+    const onExport = vi.fn().mockResolvedValue(true);
+    const { container, root } = renderCodePanel({ code: fractionalCode, onExport });
+    roots.push(root);
+
+    // Playback progress bar shows 00:55
+    expect(container.textContent).toContain('00:55');
+
+    const exportButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('download')}"]`)!;
+    act(() => exportButton.click());
+
+    const duration = document.querySelector('[data-testid="export-duration"]');
+    expect(duration?.textContent).toBe('55s');
+    expect(duration?.textContent).not.toContain('.');
+
+    // Stems ZIP download sends exact 55385ms and renders clean receipt with no manifest toggle/list
+    act(() => { document.querySelector<HTMLButtonElement>('[data-testid="export-stems-toggle"]')?.click(); });
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-testid="export-primary-btn"]')?.click(); });
+
+    expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+      code: fractionalCode,
+      startMs: 0,
+      endMs: 55385,
+      stems: [
+        { name: 'RH', tracks: ['RH'], filename: '01_RH' },
+        { name: 'LH', tracks: ['LH'], filename: '02_LH' },
+      ],
+    }));
+    const receipt = document.querySelector('[data-testid="export-receipt"]');
+    expect(receipt?.textContent).toContain('Test session.zip');
+    expect(document.querySelector('[data-testid="export-manifest-toggle"]')).toBeNull();
+    expect(document.querySelector('[data-testid="export-manifest-list"]')).toBeNull();
+  });
+
   it('disables autocompletion on mobile', () => {
     installMatchMedia(true);
 

@@ -717,10 +717,15 @@ export function projectPlaybackCycle(absoluteNow: number, loopCycles: number, is
   };
 }
 
-export function formatPlaybackTime(seconds: number): string {
+export function getPlaybackWholeSeconds(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
   // A position projected through a fractional duration can be a few ULPs
   // below its whole second. Compensate only for floating-point noise.
-  const wholeSeconds = Math.max(0, Math.floor(seconds + seconds * Number.EPSILON * 4));
+  return Math.max(0, Math.floor(seconds + seconds * Number.EPSILON * 4));
+}
+
+export function formatPlaybackTime(seconds: number): string {
+  const wholeSeconds = getPlaybackWholeSeconds(seconds);
   const minutes = Math.floor(wholeSeconds / 60);
   const remainder = wholeSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;

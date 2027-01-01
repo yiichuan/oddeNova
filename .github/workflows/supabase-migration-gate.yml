@@ -1,0 +1,47 @@
+name: Supabase Migration Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migration-gate:
+    name: migration-gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Ensure psql is available when migrations changed
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+        run: |
+          CHANGED="$(git diff --name-status --no-renames "$BASE_REF...HEAD" -- supabase/migrations)"
+          if [ -z "$CHANGED" ]; then
+            echo "No migration changes detected; skipping psql check."
+            exit 0
+          fi
+          if command -v psql >/dev/null 2>&1; then
+            echo "psql is already available: $(psql --version)"
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Verify Supabase migrations
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+          SUPABASE_MIGRATION_CHECK_DB_URL: ${{ secrets.SUPABASE_MIGRATION_CHECK_DB_URL }}
+        run: node scripts/check-supabase-migrations.mjs
