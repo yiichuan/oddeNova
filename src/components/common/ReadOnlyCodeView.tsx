@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useEffect, useRef, useState } from 'react';
 import type { EditorView } from '@codemirror/view';
 import { useScrollActivity } from '../../hooks/useScrollActivity';
 import {
@@ -19,6 +19,7 @@ interface ReadOnlyCodeViewProps {
    */
   active?: boolean;
   className?: string;
+  preserveScroll?: boolean;
 }
 
 /**
@@ -29,6 +30,7 @@ export default function ReadOnlyCodeView({
   code,
   active = true,
   className = '',
+  preserveScroll = false,
 }: ReadOnlyCodeViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -67,9 +69,35 @@ export default function ReadOnlyCodeView({
     viewRef.current = null;
   }, []);
 
-  useEffect(() => {
-    if (viewRef.current) setReadOnlyCode(viewRef.current, code);
-  }, [code, built]);
+  const lastTop = useRef(0);
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (preserveScroll && !code) {
+      setReadOnlyCode(view, code);
+      return;
+    }
+    const top = lastTop.current;
+    setReadOnlyCode(view, code);
+    if (preserveScroll) {
+      // A full replacement remeasures the virtual document. Restoring only
+      // before that measure clamps the scroll to the empty loading document.
+      let cancelled = false;
+      const save = () => { lastTop.current = view.scrollDOM.scrollTop; };
+      view.requestMeasure({
+        read: () => top,
+        write: position => {
+          if (cancelled) return;
+          view.scrollDOM.scrollTop = position;
+          view.scrollDOM.addEventListener('scroll', save);
+        },
+      });
+      return () => {
+        cancelled = true;
+        view.scrollDOM.removeEventListener('scroll', save);
+      };
+    }
+  }, [code, built, preserveScroll]);
 
   /* The window is opened by a transition from `visibility: hidden`, so the box
      this measured itself against on the way in may not have been the box it ends

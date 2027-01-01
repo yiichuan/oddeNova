@@ -27,11 +27,8 @@ function setup(initial: Partial<ArrangeViewOptions>) {
   let latest: Hook | undefined;
   let props: ArrangeViewOptions = {
     sessionId: 's1', trackCode: 'complex', editorCode: 'complex', engineReady: true, busy: false, zh: true,
-    isPlaying: true, setEditorCode: vi.fn(), update: vi.fn(async () => true), chat: vi.fn(async () => '{}'), ...initial,
+    chat: vi.fn(async () => '{}'), ...initial,
   };
-  // The editor follows setEditorCode, as the real one does.
-  const setEditorCode = vi.fn((code: string) => { props = { ...props, editorCode: code }; render(); });
-  props.setEditorCode = setEditorCode;
   const report = (hook: Hook) => { latest = hook; };
   const Harness = ({ options, onRender }: { options: ArrangeViewOptions; onRender: (hook: Hook) => void }) => {
     onRender(useArrangeView(options));
@@ -42,8 +39,6 @@ function setup(initial: Partial<ArrangeViewOptions>) {
   act(render);
   return {
     get hook() { return latest!; },
-    setEditorCode,
-    update: props.update as ReturnType<typeof vi.fn>,
     set: (next: Partial<ArrangeViewOptions>) => { props = { ...props, ...next }; act(render); },
     commit: (next: Partial<ArrangeViewOptions>) => { props = { ...props, ...next }; flushSync(render); },
     root,
@@ -64,17 +59,13 @@ describe('useArrangeView', () => {
     act(() => view.root.unmount());
   });
 
-  it('swaps the arrange version into the editor, hot-swaps playback, then names its sections', async () => {
+  it('publishes a named projection without an editor or transport handle', async () => {
     const view = setup({});
     await act(async () => { await view.hook.select('arrange'); });
-    expect(view.setEditorCode).toHaveBeenCalledWith('arranged(complex)');
-    expect(view.setEditorCode).toHaveBeenLastCalledWith('named(complex)');
-    expect(view.update).toHaveBeenCalledTimes(2);
     expect(view.hook.active?.trackCode).toBe('complex');
     expect(view.hook.active?.code).toBe('named(complex)');
 
     await act(async () => { await view.hook.select('tracks'); });
-    expect(view.setEditorCode).toHaveBeenLastCalledWith('complex');
     expect(view.hook.active).toBeNull();
     act(() => view.root.unmount());
   });
@@ -92,7 +83,6 @@ describe('useArrangeView', () => {
     expect(view.hook.active).not.toBeNull();
     view.set({ busy: true });
     expect(view.hook.active).toBeNull();
-    expect(view.setEditorCode).toHaveBeenLastCalledWith('complex 2');
     act(() => view.root.unmount());
   });
 
@@ -117,8 +107,6 @@ describe('useArrangeView', () => {
       await pendingCall;
     });
 
-    expect(view.setEditorCode).not.toHaveBeenCalled();
-    expect(view.update).not.toHaveBeenCalled();
     expect(view.hook.active).toBeNull();
     expect(view.hook.pending).toBe(false);
     act(() => view.root.unmount());
@@ -145,8 +133,6 @@ describe('useArrangeView', () => {
       await pendingCall;
     });
 
-    expect(view.setEditorCode).not.toHaveBeenCalled();
-    expect(view.update).not.toHaveBeenCalled();
     expect(view.hook.active).toBeNull();
     act(() => view.root.unmount());
   });
@@ -171,8 +157,6 @@ describe('useArrangeView', () => {
       await pendingCall;
     });
 
-    expect(view.setEditorCode).not.toHaveBeenCalled();
-    expect(view.update).not.toHaveBeenCalled();
     expect(view.hook.active).toBeNull();
     expect(view.hook.pending).toBe(false);
     act(() => view.root.unmount());
@@ -191,8 +175,6 @@ describe('useArrangeView', () => {
       await Promise.resolve();
     });
     expect(view.hook.active?.code).toBe('arranged(complex commit race 2)');
-    view.setEditorCode.mockClear();
-    view.update.mockClear();
 
     // Commit the session switch synchronously and resolve labels before act flushes passive effects.
     await act(async () => {
@@ -201,9 +183,31 @@ describe('useArrangeView', () => {
       await pendingCall;
     });
 
-    expect(view.setEditorCode).not.toHaveBeenCalled();
-    expect(view.update).not.toHaveBeenCalled();
     expect(view.hook.active).toBeNull();
     act(() => view.root.unmount());
   });
+});
+
+it('retains the reading through edits, hides stale text and retries only the latest conversion', async () => {
+  const view = setup({ trackCode: 'complex original', editorCode: 'complex original', chat: undefined });
+  await act(async () => { await view.hook.select('arrange'); });
+  vi.mocked(buildArrangeView).mockRejectedValueOnce(new Error('conversion failed'));
+  await act(async () => view.set({ trackCode: 'renamed', editorCode: 'renamed', editRevision: 1 }));
+  expect(view.hook.active).toMatchObject({ failed: true, refreshing: true, code: '' });
+  await act(async () => { await view.hook.retry(); });
+  expect(view.hook.active?.code).toBe('arranged(renamed)');
+  act(() => view.root.unmount());
+});
+
+it('discards an earlier edit that finishes after the final reorder', async () => {
+  const view = setup({ trackCode: 'complex race', editorCode: 'complex race', chat: undefined });
+  await act(async () => { await view.hook.select('arrange'); });
+  let release!: (value: { code: string; sections: [] }) => void;
+  vi.mocked(buildArrangeView).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await act(async () => view.set({ trackCode: 'edit1', editorCode: 'edit1', editRevision: 1 }));
+  expect(view.hook.active?.code).toBe('');
+  await act(async () => view.set({ trackCode: 'edit2', editorCode: 'edit2', editRevision: 2 }));
+  await act(async () => release({ code: 'stale', sections: [] }));
+  expect(view.hook.active?.code).toBe('arranged(edit2)');
+  act(() => view.root.unmount());
 });

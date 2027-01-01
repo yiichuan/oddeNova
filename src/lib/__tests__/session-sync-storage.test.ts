@@ -53,12 +53,13 @@ describe('session sync storage', () => {
       readPendingSessionOperations,
     } = await import('../session-sync-storage');
 
-    await markPendingSessionSync('user:a', 'shared/id');
+    await markPendingSessionSync('user:a', 'shared/id', true);
     await markPendingSessionDelete('user:a', 'delete/me');
     await markPendingSessionSync('user:b', 'shared/id');
 
     expect(await readPendingSessionOperations('user:a')).toEqual({
       syncIds: new Set(['shared/id']),
+      conflictIds: new Set(['shared/id']),
       deleteIds: new Set(['delete/me']),
     });
     expect(await readPendingSessionOperations('user:b')).toEqual({

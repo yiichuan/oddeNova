@@ -72,6 +72,34 @@ describe('persona-storage cache behavior', () => {
     expect(getActivePersonaSync()).toEqual({ id: BUILTIN_PERSONA_ID, name: 'oddeNova' });
   });
 
+  it('uses defaults after a stalled read and ignores late data after the user selects a new persona', async () => {
+    const db = makeMockDb({ activePersonaId: 'old' });
+    const delayed = deferred<unknown[]>();
+    db.getAll.mockReturnValueOnce(delayed.promise);
+    const persona = await importWithMockDb(db);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      const ready = vi.fn();
+      const init = persona.initPersonaCache().then(ready);
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(ready).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await init;
+      expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ phase: 'personas' }));
+      expect(persona.getActivePersonaSync().id).toBe(persona.BUILTIN_PERSONA_ID);
+      await persona.putPersona({ id: 'new', name: 'New', prompt: '', createdAt: 1, updatedAt: 1 });
+      await persona.setActivePersonaId('new');
+      delayed.resolve([{ id: 'old', name: 'Old', prompt: '' }]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(persona.getActivePersonaSync().id).toBe('new');
+      expect((await persona.getAllPersonas()).map(p => p.id)).toEqual(['new']);
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+    }
+  });
+
   it('creates and selects a custom persona in the synchronous cache', async () => {
     const {
       getActivePersonaSync,

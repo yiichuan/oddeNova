@@ -49,8 +49,15 @@ describe('local prompt editor API', () => {
   const original = 'export const SEARCH_PROMPT = "Original instruction.";\n';
   let root = '';
   let handler: ReturnType<typeof createPromptEditor>;
+  let savedGitEnv: [string, string | undefined][] = [];
 
   beforeEach(async () => {
+    // Isolate nested git commands from hook-injected GIT_* variables (such as
+    // GIT_INDEX_FILE during pre-commit) so they operate only on the temp repo.
+    savedGitEnv = Object.keys(process.env)
+      .filter(key => key.startsWith('GIT_'))
+      .map(key => [key, process.env[key]]);
+    for (const [key] of savedGitEnv) delete process.env[key];
     root = await mkdtemp(join(tmpdir(), 'prompt-editor-test-'));
     await Promise.all(['src/prompts/modules', 'src/prompts/versions', 'src/services'].map(path => mkdir(join(root, path), { recursive: true })));
     await writeFile(join(root, 'src/prompts/active.ts'), "import * as version from './versions/v35';");
@@ -58,7 +65,14 @@ describe('local prompt editor API', () => {
     handler = createPromptEditor(root);
   });
 
-  afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+  afterEach(async () => {
+    for (const [key, value] of savedGitEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    savedGitEnv = [];
+    await rm(root, { recursive: true, force: true });
+  });
 
   async function call(path: string, body?: unknown, origin = 'http://localhost:5173') {
     const stream = Readable.from(body === undefined ? [] : [JSON.stringify(body)]);

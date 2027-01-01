@@ -1,5 +1,5 @@
-import { type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { type CSSProperties, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal, flushSync } from 'react-dom';
 import {
   DownloadIcon,
   MaximizeIcon,
@@ -15,13 +15,15 @@ import {
 } from '../icons';
 import { t } from '../../lib/i18n';
 import { strudelService, type PlaybackMode } from '../../services/strudel';
+import { useTransportRevision } from '../../hooks/useStrudel';
 import { isDemoMode } from '../../demo/demo-config';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useScrollActivity } from '../../hooks/useScrollActivity';
 import {
+  type PlaybackTimeline,
   formatPlaybackTime,
-  getStrudelLoopCycles,
-  getStrudelLoopDurationSeconds,
+  getPlaybackTimeline,
+  projectPlaybackCycle,
 } from '../../lib/strudel-timing';
 import {
   ExportPopover,
@@ -38,6 +40,7 @@ import ControlBarParticles from './ControlBarParticles';
 import SessionSyncStatus from './SessionSyncStatus';
 import type { SessionSyncStatus as SyncStatus } from '../../lib/session-cloud-sync';
 import type { LiveCodeDraft } from '../../agent/progress';
+import ReadOnlyCodeView from '../common/ReadOnlyCodeView';
 import LiveCodePreview from './LiveCodePreview';
 import { CodeViewToggle, type CodeView } from './CodeViewToggle';
 
@@ -46,14 +49,16 @@ export interface CodeViewControl {
   available: boolean;
   view: CodeView;
   pending: boolean;
+  projection?: { code: string; failed: boolean; refreshing: boolean } | null;
+  retry?: () => void;
+  history?: (redo: boolean, probe?: boolean) => boolean;
   onSelect: (view: CodeView) => void;
 }
 
 interface CodePanelProps {
   code: string;
   /**
-   * The track / arrange() switch. While the arrange view is on, `code` is the
-   * arrange version: it is what the editor shows and the transport plays.
+   * The section projection never replaces the live editor document.
    */
   codeView?: CodeViewControl;
   codeDraft?: LiveCodeDraft;
@@ -84,6 +89,10 @@ interface CodePanelProps {
   onMount: (el: HTMLDivElement) => void;
   onPlay: () => void;
   onPause: () => void;
+  /** Reads the transport cycle used by both the progress bar and track view. */
+  getPlaybackPosition: (frameTime?: number) => number;
+  /** Accepts a normalized seek and returns whether the service applied it. */
+  seekPlayback: (progress: number, loopCycles: number) => boolean;
   playbackMode: PlaybackMode;
   onTogglePlaybackMode: () => void;
   /**
@@ -100,17 +109,22 @@ interface CodePanelProps {
    */
   activeCode?: string;
   /**
+   * The shared timeline the playback bar and the track view both read: the
+   * code the transport measures, its estimated loop length, duration and
+   * tempo. App derives it once from `code`/`activeCode`/`isPlaying`/`isPaused`
+   * so both displays can never disagree about where the piece ends.
+   */
+  playbackTimeline?: PlaybackTimeline;
+  /**
    * Re-evaluates the edited code into the running transport, without stopping
    * it. Only reachable while that swap would change something.
    */
   onUpdate: () => void;
   onEditorFocusChange?: (focused: boolean) => void;
-  /**
-   * Whether the studio shows a visualizer pane at all — Settings → Appearance
-   * can switch it off. Off, there is nothing to collapse or stand in for: the
-   * toggle leaves the control bar and the particle field stays still.
-   */
+  /** Whether a collapsible visualizer pane is available. */
   vizEnabled?: boolean;
+  /** Decorative particles follow the appearance setting independently of tracks. */
+  vizAnimationEnabled?: boolean;
   /** Whether the visualizer pane below this panel is currently collapsed. */
   vizCollapsed?: boolean;
   /** Collapses/expands that pane; the footer then sits at the page bottom. */
@@ -188,6 +202,8 @@ const ORGANIC_LIGHT_GROUPS: readonly MetaballGroup[] = [
 const METABALL_LINEAR_SCALE = Math.sqrt(3);
 const METABALL_DURATION_SCALE = 2;
 const COMPOSITE_LIGHT_GROUP_ORDER = [0, 3, 1, 4, 2, 5] as const;
+/** Net height of the desktop controls row in CodePanel's flex column. */
+const DESKTOP_CONTROLS_ONLY_HEIGHT = 47;
 
 
 
@@ -388,18 +404,22 @@ function foldSaving(step: number, timeWidth: number): number {
 }
 
 function PlaybackProgress({
-  code,
+  timeline,
   isPlaying,
   isPaused,
   accentColor,
+  getPlaybackPosition,
+  seekPlayback,
   locked = false,
   compact = false,
   hideTime = false,
 }: {
-  code: string;
+  timeline: PlaybackTimeline;
   isPlaying: boolean;
   isPaused: boolean;
   accentColor?: string | null;
+  getPlaybackPosition: (frameTime?: number) => number;
+  seekPlayback: (progress: number, loopCycles: number) => boolean;
   /** Shown but not seekable. */
   locked?: boolean;
   /** Narrow bar: the gap after the time closes up. */
@@ -407,81 +427,69 @@ function PlaybackProgress({
   /** Narrower still: the readout goes; the slider still announces the time. */
   hideTime?: boolean;
 }) {
-  const totalSeconds = useMemo(() => getStrudelLoopDurationSeconds(code), [code]);
-  const displayCycles = useMemo(() => code.trim() ? getStrudelLoopCycles(code) : 0, [code]);
+  const { code, loopCycles, durationSeconds: totalSeconds } = timeline;
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
-  const elapsedRef = useRef(0);
   const seekInputRef = useRef<HTMLInputElement>(null);
   const pointerFocusedRef = useRef(false);
-  const playbackOriginRef = useRef({ elapsedSeconds: 0, startedAt: 0 });
-  const wasPlayingRef = useRef(false);
 
-  const updateElapsedSeconds = useCallback((seconds: number) => {
-    elapsedRef.current = seconds;
-    setElapsedSeconds(seconds);
-  }, []);
+  const elapsedFromCycle = useCallback((cycle: number): number => {
+    if (totalSeconds <= 0 || loopCycles <= 0 || !Number.isFinite(cycle)) return 0;
+    // The same projection the track view runs: a playing transport wraps each
+    // pass back onto [0, L); a stopped/paused seek to the exact loop end is
+    // an intentional endpoint and keeps 100%.
+    return (projectPlaybackCycle(cycle, loopCycles, isPlaying).displayNow / loopCycles) * totalSeconds;
+  }, [isPlaying, loopCycles, totalSeconds]);
 
-  // Stopping (unlike pausing) rewinds the playhead, and so does losing a
-  // playable duration. Adjusted on the transition during render rather than in
-  // an effect, which would cost a cascading render.
-  const isRewound = (!isPlaying || totalSeconds <= 0) && !isPaused;
-  const [wasRewound, setWasRewound] = useState(isRewound);
-  if (isRewound !== wasRewound) {
-    setWasRewound(isRewound);
-    if (isRewound) setElapsedSeconds(0);
-  }
+  const sampleElapsed = useCallback((frameTime?: number) => {
+    setElapsedSeconds(elapsedFromCycle(getPlaybackPosition(frameTime)));
+  }, [elapsedFromCycle, getPlaybackPosition]);
 
-  useEffect(() => {
-    if (!isPlaying || totalSeconds <= 0) {
-      // Rewinding the resume origin belongs here: refs cannot be written during render.
-      if (!isPaused) elapsedRef.current = 0;
-      wasPlayingRef.current = false;
-      return;
-    }
+  // Every discrete transport event — an accepted seek from either entry
+  // point, a pause, a stop, a code rewind, the pending seek a play applied —
+  // carries the authoritative cycle. Resampling on its revision keeps this
+  // bar on the same clock as the track view; there is no local time origin
+  // that could drift away from the transport.
+  const transportRevision = useTransportRevision();
 
-    wasPlayingRef.current = true;
-    playbackOriginRef.current = {
-      elapsedSeconds: elapsedRef.current,
-      startedAt: performance.now(),
-    };
-    let frame = 0;
-    const update = (now: number) => {
-      const origin = playbackOriginRef.current;
-      updateElapsedSeconds((origin.elapsedSeconds + (now - origin.startedAt) / 1000) % totalSeconds);
+  useLayoutEffect(() => {
+    // Match TrackPanel's pre-paint sample. A seek can itself arrive inside
+    // RAF, so deferring this read would paint the previous position against
+    // the new playhead or even the next piece's duration. This external
+    // scheduler sample must commit before paint, not in the next frame.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    sampleElapsed();
+    if (!isPlaying || totalSeconds <= 0 || loopCycles <= 0) return;
+
+    const update = (frameTime: number) => {
+      // Register before flushing so a synchronous stop can cancel this frame.
       frame = window.requestAnimationFrame(update);
+      flushSync(() => sampleElapsed(frameTime));
     };
-    frame = window.requestAnimationFrame(update);
+    let frame = window.requestAnimationFrame(update);
     return () => window.cancelAnimationFrame(frame);
-  }, [code, isPaused, isPlaying, totalSeconds, updateElapsedSeconds]);
+  }, [code, isPaused, isPlaying, loopCycles, sampleElapsed, totalSeconds, transportRevision]);
 
-  // A seek from elsewhere (a time key in a reply) moves the scheduler, not this
-  // clock, so the bar is told and follows.
+  // A seek from elsewhere (a time key in a reply) moves the scheduler and
+  // notifies onSeek in addition to transportRevision; re-sampling here keeps
+  // any caller or test driving onSeek directly synchronized as well.
   useEffect(() => strudelService.onSeek((cycle) => {
-    if (totalSeconds <= 0 || displayCycles <= 0) return;
-    const seconds = ((cycle % displayCycles) / displayCycles) * totalSeconds;
-    updateElapsedSeconds(seconds);
-    playbackOriginRef.current = { elapsedSeconds: seconds, startedAt: performance.now() };
-  }), [displayCycles, totalSeconds, updateElapsedSeconds]);
+    setElapsedSeconds(elapsedFromCycle(cycle));
+  }), [elapsedFromCycle]);
 
-  // Clamped because a code swap can shorten the loop under a playhead that is
-  // already past the new end: the next frame's modulo brings it back, this
-  // keeps the one render in between from overrunning the track.
-  const progress = totalSeconds > 0 ? Math.min(1, elapsedSeconds / totalSeconds) : 0;
+  const progress = totalSeconds > 0 ? Math.min(1, Math.max(0, elapsedSeconds / totalSeconds)) : 0;
   const elapsedLabel = formatPlaybackTime(elapsedSeconds);
   const totalLabel = formatPlaybackTime(totalSeconds);
-  const seekDisabled = locked || totalSeconds <= 0 || displayCycles <= 0;
+  const seekDisabled = locked || totalSeconds <= 0 || loopCycles <= 0;
 
   const handleSeek = (nextProgress: number) => {
     if (seekDisabled) return;
     const normalizedProgress = Math.min(1, Math.max(0, nextProgress));
-    const nextElapsedSeconds = normalizedProgress * totalSeconds;
-    updateElapsedSeconds(nextElapsedSeconds);
-    playbackOriginRef.current = {
-      elapsedSeconds: nextElapsedSeconds,
-      startedAt: performance.now(),
-    };
-    strudelService.seekPlayback(normalizedProgress, displayCycles);
+    // The service owns the position: it applies the seek and notifies, and
+    // the notification re-samples from the authoritative cycle. A rejected
+    // seek must not paint an optimistic position, so re-read it either way.
+    seekPlayback(normalizedProgress, loopCycles);
+    sampleElapsed();
   };
 
   return (
@@ -584,11 +592,15 @@ export default function CodePanel({
   activeCode = '',
   onPlay,
   onPause,
+  getPlaybackPosition,
+  seekPlayback,
   playbackMode,
   onTogglePlaybackMode,
   onUpdate,
   onEditorFocusChange,
+  playbackTimeline,
   vizEnabled = true,
+  vizAnimationEnabled = true,
   vizCollapsed = false,
   onToggleViz,
   syncStatus,
@@ -612,6 +624,7 @@ export default function CodePanel({
   const draft = previewing ? undefined : codeDraft ?? retainedEdit;
   // The arrange() version is offered only for a complex enough arrangement,
   // and never over a live edit or an older take.
+  const projection = !draft && !previewing ? codeView?.projection : null;
   const showToggle = Boolean(codeView?.available) && !draft && !previewing;
   const panelRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -634,6 +647,7 @@ export default function CodePanel({
 
   const isMobile = useIsMobile();
   const prefersReducedMotion = usePrefersReducedMotion();
+  const [controlsOnly, setControlsOnly] = useState(false);
 
   const { exportOpen, setExportOpen, handleExport, cancelExport } = useExportPopoverController(
     onExport,
@@ -688,6 +702,28 @@ export default function CodePanel({
     strudelService.setAutocompletionEnabled(!isMobile);
     // Wrap instead of scrolling sideways in the narrow mobile drawer.
     strudelService.setLineWrappingEnabled(isMobile);
+  }, [isMobile]);
+
+  // The desktop resize limit leaves only this footer mounted. The code layer's
+  // own border would otherwise remain as a stray line above the controls even
+  // though its editor content has flexed to zero; restore it as soon as the
+  // pane grows again.
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel || isMobile || typeof ResizeObserver === 'undefined') {
+      setControlsOnly(false);
+      return;
+    }
+
+    const updateControlsOnly = () => {
+      const height = panel.getBoundingClientRect().height;
+      setControlsOnly(height > 0 && height <= DESKTOP_CONTROLS_ONLY_HEIGHT);
+    };
+
+    updateControlsOnly();
+    const resizeObserver = new ResizeObserver(updateControlsOnly);
+    resizeObserver.observe(panel);
+    return () => resizeObserver.disconnect();
   }, [isMobile]);
 
   /* Mobile: the editor's bar shows itself while the code is moving and then
@@ -873,13 +909,14 @@ export default function CodePanel({
   const actionDisabled = !engineReady || !hasPlayableCode || exportState.status === 'exporting';
   // Only a playing piece with an unheard edit has anything to update into.
   const canUpdate = isPlaying && isDirty;
-  // What the transport is on, which is what the progress bar measures. While a
-  // piece sounds that is the last evaluated code, not the editor buffer: typing
-  // must not restretch the duration or move the playhead of a pattern that is
-  // still playing the old bars. With nothing sounding there is no transport to
-  // describe, so the buffer is the piece — its duration is a preview of what
-  // pressing play would start.
-  const timelineCode = (isPlaying || isPaused) && activeCode ? activeCode : code;
+  // What the transport measures is the shared timeline's business (activeCode
+  // while a piece sounds, the buffer otherwise). App derives it once so the
+  // progress bar and the track view cannot disagree; a caller that does not
+  // supply it (or the component on its own) falls back to the same rule.
+  const timeline = useMemo(
+    () => playbackTimeline ?? getPlaybackTimeline(code, activeCode, isPlaying, isPaused),
+    [playbackTimeline, code, activeCode, isPlaying, isPaused],
+  );
 
   const volumeFolded = foldStage >= 1;
   const modeFolded = foldStage >= 2;
@@ -940,7 +977,7 @@ export default function CodePanel({
         // the first. On desktop the panel is inlaid in the page and the line is
         // the only thing saying where it starts.
         className={`relative isolate flex flex-1 min-h-0 flex-col overflow-hidden rounded-t-region bg-conversation-surface${
-          isMobile ? '' : ' border border-border'
+          isMobile ? '' : controlsOnly ? ' border-0' : ' border border-border'
         }`}
       >
         {previewing && (
@@ -982,11 +1019,26 @@ export default function CodePanel({
             ref={containerRef}
             data-testid="code-panel-editor-root"
             data-onboarding-target="code"
-            inert={Boolean(draft)}
+            inert={Boolean(draft || projection)}
+            style={projection ? { visibility: 'hidden' } : undefined}
             className={`code-editor-fade-top flex-1 min-h-0 flex flex-col justify-stretch items-stretch overflow-hidden *:h-full${
               isMobile ? ' code-scroll-autohide' : ''
             }`}
           />
+          {projection && <div className="absolute inset-0" data-testid="section-projection">
+            <div className="absolute left-3 top-2 z-10 flex gap-2 text-xs">
+              <button type="button" className="disabled:opacity-40" disabled={!codeView?.history?.(false, true)} onClick={() => codeView?.history?.(false)}>{t('trackUndo')}</button>
+              <button type="button" className="disabled:opacity-40" disabled={!codeView?.history?.(true, true)} onClick={() => codeView?.history?.(true)}>{t('trackRedo')}</button>
+            </div>
+            <div className="h-full pt-10" hidden={!projection.code} inert={!projection.code}>
+              <ReadOnlyCodeView code={projection.code} preserveScroll active={Boolean(projection.code)} />
+            </div>
+            {!projection.code &&
+              <div role="status" className="flex h-full items-center justify-center gap-2 px-4 text-sm">
+                {projection.failed ? <>{t(projection.refreshing ? 'sectionRefreshFailed' : 'sectionBuildFailed')}
+                  <button type="button" className="underline" onClick={codeView?.retry}>{t('retry')}</button></> : t('codeViewGenerating')}
+              </div>}
+          </div>}
           {draft && <LiveCodePreview key={sessionId} draft={draft} editorRoot={containerRef}
             onSettled={retainedEdit ? releaseEdit : undefined} />}
           {showToggle && codeView && <CodeViewToggle view={codeView.view} pending={codeView.pending} onChange={codeView.onSelect} />}
@@ -1055,7 +1107,7 @@ export default function CodePanel({
               Draws nothing under the ASCII animation, whose characters belong
               to its own pane rather than across the transport. */}
           <ControlBarParticles
-            active={vizEnabled && vizCollapsed}
+            active={vizEnabled && vizAnimationEnabled && vizCollapsed}
             isPlaying={isPlaying}
             bpm={bpm}
             sampleSpectrum={strudelService.sampleAudioSpectrum}
@@ -1067,6 +1119,7 @@ export default function CodePanel({
             data-testid="code-panel-controls-light-border"
             className="code-panel-controls-light-border"
             aria-hidden="true"
+            style={{ borderTopColor: controlsOnly ? 'transparent' : undefined }}
           />
 
           {/* Playback position is anchored to the controls boundary, not CodeMirror's gutter. */}
@@ -1132,10 +1185,12 @@ export default function CodePanel({
               The rewind cases — stop, and an edit that resets a paused piece —
               come through `isPlaying`/`isPaused` instead. */}
           <PlaybackProgress
-            code={timelineCode}
+            timeline={timeline}
             isPlaying={isPlaying}
             isPaused={isPaused}
             accentColor={accentColor}
+            getPlaybackPosition={getPlaybackPosition}
+            seekPlayback={seekPlayback}
             compact={foldStage >= 3}
             hideTime={foldStage >= 4}
           />
@@ -1381,10 +1436,12 @@ export default function CodePanel({
           </div>
 
           <PlaybackProgress
-            code={timelineCode}
+            timeline={timeline}
             isPlaying={isPlaying}
             isPaused={isPaused}
             accentColor={accentColor}
+            getPlaybackPosition={getPlaybackPosition}
+            seekPlayback={seekPlayback}
             locked={Boolean(guidePlay)}
           />
 

@@ -1,3 +1,5 @@
+import { gridStamp, sameGrid, validGrid, validSessionGrid, type GridSettings, type SessionGrid } from '../../shared/session-grid';
+import { gridRecoveryId, sessionForTransfer, sessionStamp } from '../lib/session-transfer';
 import { analyticsContext, rememberAnalyticsMessage } from '../lib/analytics-context';
 import type { ImageAttachment } from '../lib/image-attachments';
 import type { TurnRef } from '../agent/router';
@@ -11,6 +13,7 @@ import {
   getAllSessions,
   getCurrentSessionId,
   putSession as dbPutSession,
+  storeGridRecovery,
   putCurrentSessionId as dbPutCurrentSessionId,
   putImportedSession as dbPutImportedSession,
   putImportedSessionBranch as dbPutImportedSessionBranch,
@@ -165,7 +168,7 @@ export interface AgentRevisionCommit {
   suggestions: string[];
 }
 
-export interface Session {
+export interface Session extends SessionGrid {
   id: string;
   title: string;
   messages: ChatMessage[];
@@ -194,8 +197,13 @@ export interface Session {
   updatedAt: number;
 }
 
+export interface CloudSessionSaveResult {
+  gridDegraded?: 'column' | 'rpc';
+}
+
 export interface CloudSessionRepository {
-  saveSession: (session: Session, expectedUserId?: string) => Promise<void>;
+  getSession?: (id: string, expectedUserId?: string) => Promise<Session>;
+  saveSession: (session: Session, expectedUserId?: string) => Promise<CloudSessionSaveResult | void>;
   deleteSession: (id: string, expectedUserId?: string) => Promise<void>;
 }
 
@@ -334,7 +342,7 @@ function bridgeSourceMatchesSnapshot(
 }
 
 export type SessionImportPayload = Pick<Session, 'title' | 'code' | 'messages'> &
-  Partial<Pick<Session, 'id' | 'inputMode' | 'revisions' | 'suggestions' | 'externalSource' | 'favoritedAt' | 'createdAt' | 'updatedAt'>>;
+  Partial<Pick<Session, 'id' | 'inputMode' | 'revisions' | 'suggestions' | 'gridSettings' | 'gridVersion' | 'externalSource' | 'favoritedAt' | 'createdAt' | 'updatedAt'>>;
 
 /**
  * Exported so the few callers that hand a ready-made message to
@@ -939,7 +947,7 @@ export function useSessions(options: UseSessionsOptions = {}) {
         // There is intentionally no remote-id set here. The account's local
         // rows are working copies only; a cloud summary/detail request is the
         // sole authority for what is online.
-        sessionCloudSync?.hydrate(loaded, pending.syncIds, pending.deleteIds);
+        sessionCloudSync?.hydrate(loaded, pending.syncIds, pending.deleteIds, undefined, pending.conflictIds);
       }
 
       const shouldStartNewSession = startNewSessionToken > consumedStartNewSessionTokenRef.current;
@@ -1057,22 +1065,44 @@ export function useSessions(options: UseSessionsOptions = {}) {
     activeBarriers.current = writeBarriers;
     return () => { activeBarriers.current = new Map(); };
   }, [writeBarriers]);
-  const localWrites = useMemo(
-    () => createSessionWriteThrottle<{
+  const [failedWrites, setFailedWrites] = useState<ReadonlySet<string>>(new Set());
+  const localWrites = useMemo(() => {
+    // A superseded completion must not clear or resurrect a newer warning.
+    const latest = new Map<string, symbol>();
+    const failedIds = new Set<string>();
+    return createSessionWriteThrottle<{
       id: string;
       session: Session;
       telemetry: NonNullable<Parameters<typeof dbPutSession>[2]>;
     }>(
       async ({ session, telemetry }) => {
+        const ticket = Symbol();
+        latest.set(session.id, ticket);
         const barrier = writeBarriers.get(session.id);
         if (barrier) await barrier;
         if (superseded.has(session.id) && superseded.get(session.id) === session.localTurnId) return;
-        await dbPutSession(session, ownerKey, telemetry);
+        if (latest.get(session.id) !== ticket) return;
+        let failed = false;
+        try {
+          await dbPutSession(session, ownerKey, { ...telemetry, onFailure: () => { failed = true; } });
+        } catch { failed = true; }
+        if (latest.get(session.id) !== ticket || activeBarriers.current !== writeBarriers) return;
+        latest.delete(session.id);
+        if (failed === failedIds.has(session.id)) return;
+        if (failed) failedIds.add(session.id);
+        else failedIds.delete(session.id);
+        const key = JSON.stringify([ownerKey, session.id]);
+        setFailedWrites(previous => {
+          if (previous.has(key) === failed) return previous;
+          const next = new Set(previous);
+          if (failed) next.add(key);
+          else next.delete(key);
+          return next;
+        });
       },
       LOCAL_WRITE_THROTTLE_MS,
-    ),
-    [ownerKey, writeBarriers, superseded],
-  );
+    );
+  }, [ownerKey, writeBarriers, superseded]);
 
   const flushLocalWrites = useCallback(async (sessionId?: string): Promise<void> => {
     await localWrites.flush(sessionId);
@@ -1283,7 +1313,16 @@ export function useSessions(options: UseSessionsOptions = {}) {
     // must not put a working copy back into a superseded generation.
     const adoptedSession = workingCopy?.localTurnId ? { ...restored, localTurnId: workingCopy.localTurnId } : restored;
     const workingCopyIsAhead = workingCopy !== undefined
-      && workingCopy.updatedAt > session.updatedAt;
+      && ((workingCopy.gridVersion ?? 0) > (session.gridVersion ?? 0) ||
+        (workingCopy.gridVersion === session.gridVersion && workingCopy.updatedAt > session.updatedAt));
+    if (
+      workingCopyIsAhead
+      && workingCopy !== undefined
+      && (workingCopy.gridVersion ?? 0) > (session.gridVersion ?? 0)
+      && gridStamp(sessionForTransfer(workingCopy), true) === gridStamp(sessionForTransfer(session), true)
+    ) {
+      sessionCloudSync?.reconcileHydratedCloudBase(session);
+    }
     const adopted = !workingCopyIsAhead
       && (sessionCloudSync?.acceptCloudSession(session) ?? true);
     if (adopted) {
@@ -1366,13 +1405,13 @@ export function useSessions(options: UseSessionsOptions = {}) {
           if (s.id !== sessionId) return s;
           const mutated = mut(s);
           if (mutated === s) return s;
-          const updated = { ...mutated, updatedAt: Date.now() };
+          const updated = { ...mutated, updatedAt: sessionCloudSync && mutated.gridVersion !== s.gridVersion ? s.updatedAt + 1 : Date.now() };
           persistSession(updated, intent);
           return updated;
         })
       );
     },
-    [persistSession]
+    [persistSession, sessionCloudSync]
   );
 
   // Pick the mutator for a given session: a specific one by id, or the current
@@ -1857,6 +1896,17 @@ export function useSessions(options: UseSessionsOptions = {}) {
     [getApply]
   );
 
+  const setSessionGrid = useCallback((id: string, gridSettings: GridSettings | null) => {
+    if (!ownerLoaded || ownerKeyRef.current !== ownerKey || id !== currentIdRef.current ||
+        (gridSettings !== null && !validGrid(gridSettings))) return;
+    updateSession(id, session => {
+      if (sameGrid(session.gridSettings, gridSettings)) return session;
+      if (sessionCloudSync) manualSyncPresentation.markPending(id);
+      return { ...session, gridSettings, gridVersion: (session.gridVersion ?? 0) + 1,
+        gridBase: sessionCloudSync?.gridBase(session) };
+    }, 'debounced');
+  }, [ownerLoaded, ownerKey, updateSession, sessionCloudSync, manualSyncPresentation]);
+
   const setManualCode = useCallback(
     (code: string, sessionId?: string): Promise<void> =>
       new Promise((resolve) => {
@@ -1872,7 +1922,9 @@ export function useSessions(options: UseSessionsOptions = {}) {
               resolve();
               return session;
             }
-            const updated = { ...session, code, updatedAt: Date.now() };
+            const updated = { ...session, code,
+              updatedAt: sessionCloudSync && session.gridVersion ? session.updatedAt + 1 : Date.now(),
+              ...(session.gridSettings !== undefined && sessionCloudSync ? { gridBase: sessionCloudSync.gridBase(session) } : {}) };
             if (sessionCloudSync) manualSyncPresentation.markPending(id);
             persistSession(updated, 'debounced');
             resolve();
@@ -2121,6 +2173,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
         inputMode: payload.inputMode ?? inputModeReferencedBy(cleanMessages),
         revisions: importedRevisions(cleanMessages, payload.revisions),
         suggestions: payload.suggestions,
+        ...(payload.gridSettings !== undefined && validSessionGrid(payload)
+          ? { gridSettings: payload.gridSettings, gridVersion: payload.gridVersion } : {}),
         externalSource: payload.externalSource,
         favoritedAt: payload.favoritedAt,
         createdAt: payload.createdAt ?? now,
@@ -2146,6 +2200,56 @@ export function useSessions(options: UseSessionsOptions = {}) {
     },
     [localWrites, noteCreatedSession, ownerKey, sessionCloudSync],
   );
+
+  const recoveringDrafts = useRef(new Set<Session>());
+  const recoverGrid = useCallback(async (draft: Session) => {
+    const valid = () => ownerKeyRef.current === ownerKey && currentIdRef.current === draft.id &&
+      sessionsRef.current.find(item => item.id === draft.id) === draft &&
+      sessionCloudSync?.getStatus(draft.id) === 'conflict';
+    // Only grid-bearing PUTs have create-only semantics without a base.
+    if (!cloud?.getSession || !sessionCloudSync || !valid() || draft.gridSettings === undefined ||
+        recoveringDrafts.current.has(draft)) return;
+    recoveringDrafts.current.add(draft);
+    try {
+      const now = Date.now();
+      const proposed: Session = {
+        ...draft, id: gridRecoveryId(ownerKey, draft), title: titleWithSuffix(draft.title, t('gridCopySuffix'), t('newSessionTitle')),
+        createdAt: now, updatedAt: now, gridBase: undefined, externalSource: undefined, favoritedAt: undefined,
+      };
+      const existing = () => sessionsRef.current.find(item => item.id === proposed.id);
+      const unchanged = () => {
+        const prior = existing();
+        return valid() && (!prior || sessionStamp(prior) === sessionStamp(proposed));
+      };
+      await localWrites.flush(draft.id);
+      if (!valid()) return;
+      if (!unchanged()) throw Object.assign(new Error('Copy changed'), { status: 409 });
+      await cloud.saveSession(proposed, cloudOwnerId);
+      if (!valid()) return;
+      const remote = await cloud.getSession(draft.id, cloudOwnerId);
+      if (!valid() || remote.id !== draft.id) return;
+
+      // An idempotent PUT may refer to a copy created on a prior attempt.
+      // Keep local attachments, but use that first commit's actual timestamps.
+      const saved = await cloud.getSession(proposed.id, cloudOwnerId);
+      if (!valid()) return;
+      if (sessionStamp(saved) !== sessionStamp(proposed)) throw Object.assign(new Error('Copy changed'), { status: 409 });
+      const copy = { ...proposed, createdAt: saved.createdAt, updatedAt: saved.updatedAt, favoritedAt: saved.favoritedAt };
+      if (!await sessionCloudSync.releaseConflict(draft, () => storeGridRecovery(ownerKey, draft, remote, copy, unchanged))) return;
+      sessionCloudSync.acceptCloudSession(remote);
+      if (!existing()) sessionCloudSync.acceptCloudSession(copy);
+      persistedSessionIdsRef.current.add(copy.id);
+      const replace = (list: Session[]) => {
+        const restored = list.map(item => item === draft ? remote : item);
+        return restored.some(item => item.id === copy.id) ? restored : [copy, ...restored];
+      };
+      sessionsRef.current = replace(sessionsRef.current);
+      setSessions(replace);
+      return { remote, copy };
+    } finally {
+      recoveringDrafts.current.delete(draft);
+    }
+  }, [cloud, cloudOwnerId, localWrites, ownerKey, sessionCloudSync]);
 
   const importOddeNovaSession = useCallback(async (
     payload: OddeNovaImportPayload,
@@ -2654,6 +2758,11 @@ export function useSessions(options: UseSessionsOptions = {}) {
       : { ...session, suggestions: undefined });
   }, [getApply]);
 
+  const needsCloudGridRebase = useCallback(
+    (sessionId: string): boolean => sessionCloudSync?.needsHydratedCloudBase(sessionId) ?? false,
+    [sessionCloudSync],
+  );
+
   return {
     sessions: sessionsForOwner,
     currentSession,
@@ -2671,6 +2780,8 @@ export function useSessions(options: UseSessionsOptions = {}) {
             : undefined
         ) ?? sessionCloudSync?.getStatus(currentSession.id)
       : undefined,
+    retryLocalSave: currentSession && failedWrites.has(JSON.stringify([ownerKey, currentSession.id]))
+      ? () => persistLocalSession(currentSession) : undefined,
     currentManualSyncStatus: currentSession && manualSyncState.ownerKey === ownerKey
       ? manualSyncState.statuses[currentSession.id]
       : undefined,
@@ -2703,9 +2814,12 @@ export function useSessions(options: UseSessionsOptions = {}) {
     finalizeAgentAttempt,
     finalizeLastAssistantMessage,
     setCurrentCode,
+    setSessionGrid,
+    recoverGrid,
     setManualCode,
     checkpointSession,
     acceptCloudDetail,
+    needsCloudGridRebase,
     holdsSnapshot,
     beginRollback,
     rollback,

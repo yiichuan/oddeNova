@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 
-import { act } from 'react';
+import { act, useEffect } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { useLayout, type UseLayoutReturn } from '../useLayout';
 
 const VIZ_RATIO_DEFAULT = 1 / (1 + 1.55);
+const VIZ_DIVIDER_HEIGHT = 6;
+const CODE_PANEL_CONTROLS_HEIGHT = 47;
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -99,6 +101,76 @@ describe('useLayout vertical drag', () => {
     act(() => get().vDragHandlers.onPointerMove(pointerEvent(100)));
     expect(get().vizCollapsed).toBe(false);
     expect(get().vizHeight).toBeCloseTo(startHeight - 100);
+  });
+
+  it('maximizes the track pane while preserving the playback controls row', () => {
+    const { get } = mount();
+    const startHeight = get().vizHeight;
+    const maxHeight = window.innerHeight - VIZ_DIVIDER_HEIGHT - CODE_PANEL_CONTROLS_HEIGHT;
+
+    act(() => get().vDragHandlers.onPointerDown(pointerEvent(0)));
+    act(() => get().vDragHandlers.onPointerMove(pointerEvent(-(maxHeight - startHeight + 1))));
+
+    expect(get().vizHeight).toBeCloseTo(maxHeight);
+  });
+
+  it('reopens the code pane when dragging back down from the maximized track height', () => {
+    const { get } = mount();
+    const startHeight = get().vizHeight;
+    const maxHeight = window.innerHeight - VIZ_DIVIDER_HEIGHT - CODE_PANEL_CONTROLS_HEIGHT;
+
+    act(() => get().vDragHandlers.onPointerDown(pointerEvent(0)));
+    act(() => get().vDragHandlers.onPointerMove(pointerEvent(-(maxHeight - startHeight + 1))));
+    act(() => get().vDragHandlers.onPointerUp(pointerEvent(-(maxHeight - startHeight + 1))));
+
+    act(() => get().vDragHandlers.onPointerDown(pointerEvent(0)));
+    act(() => get().vDragHandlers.onPointerMove(pointerEvent(96)));
+
+    expect(get().vizHeight).toBeCloseTo(maxHeight - 96);
+  });
+
+  it('clamps a maximized track pane to the new available height after resize', () => {
+    const originalHeight = window.innerHeight;
+    const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    let mainHeight = 900;
+    const setViewportHeight = (height: number) => {
+      mainHeight = height;
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+    };
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() { return this.tagName === 'MAIN' ? mainHeight : 0; },
+    });
+
+    function MainProbe({ onValue }: { onValue: (value: UseLayoutReturn) => void }) {
+      const layout = useLayout();
+      const { mainRef } = layout;
+      useEffect(() => { onValue(layout); });
+      return <main ref={mainRef} />;
+    }
+
+    try {
+      setViewportHeight(900);
+      let latest!: UseLayoutReturn;
+      const root = createRoot(document.createElement('div'));
+      roots.push(root);
+      act(() => root.render(<MainProbe onValue={(value) => { latest = value; }} />));
+      const startHeight = latest.vizHeight;
+      const maxHeight = mainHeight - VIZ_DIVIDER_HEIGHT - CODE_PANEL_CONTROLS_HEIGHT;
+
+      act(() => latest.vDragHandlers.onPointerDown(pointerEvent(0)));
+      act(() => latest.vDragHandlers.onPointerMove(pointerEvent(-(maxHeight - startHeight + 1))));
+
+      setViewportHeight(500);
+      act(() => window.dispatchEvent(new Event('resize')));
+
+      expect(latest.vizHeight).toBeCloseTo(
+        mainHeight - VIZ_DIVIDER_HEIGHT - CODE_PANEL_CONTROLS_HEIGHT,
+      );
+    } finally {
+      setViewportHeight(originalHeight);
+      if (originalOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
+    }
   });
 });
 

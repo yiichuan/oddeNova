@@ -1,7 +1,8 @@
 import { DEFAULT_PAGE_LIMIT, type CursorPage, type SessionSummary } from '../../shared/session-api';
 import type { Session } from '../hooks/useSessions';
 import { getAccessToken } from './auth-service';
-import { projectChatMessageForTransfer } from '../lib/humming-transfer';
+import { sessionForTransfer } from '../lib/session-transfer';
+export { sessionForTransfer } from '../lib/session-transfer';
 import { sanitizeLegacyMessages } from '../lib/legacy-reply-language';
 
 const CLOUD_REQUEST_TIMEOUT_MS = 15_000;
@@ -12,6 +13,10 @@ export interface CloudSessionListOptions {
   limit?: number;
   expectedUserId?: string;
   signal?: AbortSignal;
+}
+
+export interface SaveCloudSessionResult {
+  gridDegraded?: 'column' | 'rpc';
 }
 
 export class SessionApiError extends Error {
@@ -128,28 +133,27 @@ export async function getCloudSession(
   return messages === body.session.messages ? body.session : { ...body.session, messages };
 }
 
-export async function saveCloudSession(session: Session, expectedUserId?: string): Promise<void> {
-  const transferSession = {
-    id: session.id,
-    title: session.title,
-    messages: session.messages.map(projectChatMessageForTransfer),
-    code: session.code,
-    ...(session.inputMode !== undefined ? { inputMode: session.inputMode } : {}),
-    ...(session.externalSource !== undefined ? { externalSource: session.externalSource } : {}),
-    ...(session.revisions !== undefined ? { revisions: session.revisions } : {}),
-    ...(session.suggestions !== undefined ? { suggestions: session.suggestions } : {}),
-    ...(session.favoritedAt !== undefined ? { favoritedAt: session.favoritedAt } : {}),
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-  };
-  await requestNoContent(
-    `/api/sessions/${encodeURIComponent(session.id)}`,
-    {
+export async function saveCloudSession(
+  session: Session,
+  expectedUserId?: string,
+): Promise<SaveCloudSessionResult | void> {
+  return withRequestTimeout(undefined, async (signal) => {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, {
       method: 'PUT',
-      body: JSON.stringify(transferSession),
-    },
-    expectedUserId,
-  );
+      body: JSON.stringify(sessionForTransfer(session)),
+      signal,
+      headers: await authHeaders(true, expectedUserId),
+    });
+    if (!res.ok) throw await parseError(res);
+    try {
+      const body = await res.json() as { gridDegraded?: unknown };
+      if (body.gridDegraded === 'column' || body.gridDegraded === 'rpc') {
+        return { gridDegraded: body.gridDegraded };
+      }
+    } catch {
+      // Ignore empty or non-JSON success responses.
+    }
+  });
 }
 
 export async function deleteCloudSession(id: string, expectedUserId?: string): Promise<void> {

@@ -26,6 +26,7 @@ type StoredSetting = {
   value: string;
 };
 
+const PERSONA_READ_TIMEOUT_MS = 3_000;
 const ACTIVE_PERSONA_SETTING_KEY = 'activePersonaId';
 const BUILTIN_PERSONA: ActivePersona = { id: BUILTIN_PERSONA_ID, name: 'oddeNova' };
 
@@ -68,6 +69,7 @@ async function persistActivePersonaId(): Promise<void> {
 }
 
 async function hydratePersonaCache(): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     if (!getStorageDb()) {
       await openDB();
@@ -79,11 +81,24 @@ async function hydratePersonaCache(): Promise<void> {
       return;
     }
 
-    const [personas, setting] = await Promise.all([
-      db.getAll(PERSONA_STORE_NAME) as Promise<CustomPersona[]>,
-      db.get(SETTINGS_STORE_NAME, ACTIVE_PERSONA_SETTING_KEY) as Promise<StoredSetting | undefined>,
+    // Start the clock only once the database (including migration) is ready.
+    // A late read must not overwrite changes made after using the defaults.
+    const started = performance.now();
+    const result = await Promise.race([
+      Promise.all([
+        db.getAll(PERSONA_STORE_NAME) as Promise<CustomPersona[]>,
+        db.get(SETTINGS_STORE_NAME, ACTIVE_PERSONA_SETTING_KEY) as Promise<StoredSetting | undefined>,
+      ]),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), PERSONA_READ_TIMEOUT_MS); }),
     ]);
-
+    if (!result) {
+      console.warn('[persona-storage] Timed out reading personas, using defaults', {
+        phase: 'personas', elapsedMs: Math.round(performance.now() - started), targetVersion: db.version,
+      });
+      markInitialized();
+      return;
+    }
+    const [personas, setting] = result;
     personaCache = new Map(personas.filter(isCustomPersona).map((persona) => [persona.id, persona]));
     activePersonaId = resolveActivePersonaId(setting?.value ?? BUILTIN_PERSONA_ID);
     markInitialized();
@@ -92,6 +107,8 @@ async function hydratePersonaCache(): Promise<void> {
     personaCache = new Map();
     activePersonaId = BUILTIN_PERSONA_ID;
     markInitialized();
+  } finally {
+    clearTimeout(timer);
   }
 }
 

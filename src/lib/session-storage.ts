@@ -1,7 +1,9 @@
+import { sessionStamp } from './session-transfer';
+import { sameGrid, validSessionGrid } from '../../shared/session-grid';
 import { analyticsContext, analyticsError, type AnalyticsContext } from './analytics-context';
 import { emitTelemetry } from './telemetry';
 import { recordSave } from './save-telemetry';
-import { openDB as idbOpenDB, type IDBPDatabase } from 'idb';
+import { openDB as idbOpenDB, type IDBPDatabase, type IDBPTransaction } from 'idb';
 import type { Session } from '../hooks/useSessions';
 import { isStepwiseChoice } from '../services/suggestions';
 import {
@@ -37,6 +39,12 @@ const LS_CURRENT_KEY = 'vibe-sessions-current-v1';
 let db: IDBPDatabase | null = null;
 let memoryFallback = false;
 let openPromise: Promise<void> | null = null;
+const OPEN_TIMEOUT_MS = 8_000;
+const BLOCKED_GRACE_MS = 2_000;
+export type StorageOpenIssue = 'blocked' | 'timeout' | 'upgrading' | 'migrating' | 'unavailable';
+let openIssue: StorageOpenIssue | null = null;
+let chooseTemporary: (() => void) | null = null;
+const openListeners = new Set<() => void>();
 const guestNormalizationInFlight = new Map<string, Promise<Session>>();
 
 type StoredSession = Session & { ownerKey?: string; mode?: unknown; tokenStats?: unknown };
@@ -137,6 +145,11 @@ export function normalizeSession(session: StoredSession): Session {
     tokenStats: _ignoredTokenStats,
     ...normalized
   } = session;
+  if (!validSessionGrid(normalized)) {
+    delete normalized.gridSettings;
+    delete normalized.gridVersion;
+    delete normalized.gridBase;
+  }
   /* Titles written before the shared limit existed are held to it here, on the
      way out of storage, rather than by a pass over the database: a name is only
      ever read through this function, so one place is enough, and nothing about
@@ -205,93 +218,207 @@ export function isSessionStoragePersistent(): boolean {
   return !memoryFallback && db !== null;
 }
 
+export function getStorageOpenIssue() {
+  return openIssue;
+}
+
+async function requestPersistence(): Promise<void> {
+  // Eviction protection is optional. Even a permission prompt left unanswered
+  // must not hold up the connection, persona cache or first render.
+  try {
+    await globalThis.navigator?.storage?.persist?.();
+  } catch (err) {
+    console.warn('[session-storage] storage.persist() request failed', err);
+  }
+}
+
+export function subscribeStorageOpen(listener: () => void): () => void {
+  openListeners.add(listener);
+  if (openIssue) listener();
+  return () => { openListeners.delete(listener); };
+}
+
+function setOpenIssue(issue: StorageOpenIssue | null) {
+  if (openIssue === issue) return;
+  openIssue = issue;
+  for (const notify of openListeners) notify();
+}
+
+export function enterTemporaryMode(): void {
+  if (openIssue) chooseTemporary?.();
+}
+
 export async function openDB(): Promise<void> {
-  if (db || memoryFallback) return;
+  if (memoryFallback) return;
   if (openPromise) return openPromise;
-
-  openPromise = (async () => {
-    // Ask the browser not to evict this data under storage pressure. Without
-    // this, IndexedDB is "best-effort" and can be cleared without warning even
-    // though the object stores get silently recreated empty on next open,
-    // making data loss look like the site just "forgot everything". This is
-    // best-effort itself: a missing `navigator` (SSR/tests) or a rejected
-    // persist() request (unsupported/denied) must not prevent the actual
-    // IndexedDB connection below from being attempted.
-    try {
-      if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
-        await navigator.storage.persist();
-      }
-    } catch (err) {
-      console.warn('[session-storage] storage.persist() request failed', err);
-    }
-
-    try {
-      db = await idbOpenDB(DB_NAME, DB_VERSION, {
-        upgrade(database, oldVersion, _newVersion, transaction) {
-          if (!database.objectStoreNames.contains(SESSION_STORE_NAME)) {
-            database.createObjectStore(SESSION_STORE_NAME, { keyPath: ['ownerKey', 'id'] });
-          }
-          if (!database.objectStoreNames.contains(PERSONA_STORE_NAME)) {
-            database.createObjectStore(PERSONA_STORE_NAME, { keyPath: 'id' });
-          }
-          if (!database.objectStoreNames.contains(SETTINGS_STORE_NAME)) {
-            database.createObjectStore(SETTINGS_STORE_NAME, { keyPath: 'key' });
-          }
-          if (!database.objectStoreNames.contains(BRIDGE_OUTBOX_STORE_NAME)) {
-            database.createObjectStore(BRIDGE_OUTBOX_STORE_NAME, { keyPath: ['ownerKey', 'projectKey', 'bindingId', 'changeId'] });
-          }
-          if (!database.objectStoreNames.contains(BRIDGE_CHECKPOINT_STORE_NAME)) {
-            database.createObjectStore(BRIDGE_CHECKPOINT_STORE_NAME, { keyPath: ['ownerKey', 'projectKey', 'bindingId'] });
-          }
-          if (!database.objectStoreNames.contains(HUMMING_ASSET_STORE_NAME)) {
-            database.createObjectStore(
-              HUMMING_ASSET_STORE_NAME,
-              { keyPath: ['ownerKey', 'id'] },
-            );
-          }
-          const hummingAssets = transaction.objectStore(HUMMING_ASSET_STORE_NAME);
-          if (!hummingAssets.indexNames.contains('by-owner-session')) {
-            hummingAssets.createIndex('by-owner-session', ['ownerKey', 'sessionId']);
-          }
-          if (!database.objectStoreNames.contains(HUMMING_DRAFT_STORE_NAME)) {
-            database.createObjectStore(HUMMING_DRAFT_STORE_NAME, { keyPath: ['ownerKey', 'sessionId'] });
-          }
-          // Favorites used to be stored as duplicated snapshots. They now live
-          // on the session row, so discard the obsolete store when upgrading a
-          // database that still has it. No legacy snapshot is imported: the
-          // feature was not released with durable local favorites.
-          if (database.objectStoreNames.contains(LEGACY_FAVORITE_STORE_NAME)) {
-            database.deleteObjectStore(LEGACY_FAVORITE_STORE_NAME);
-          }
-
-          // Both parent branches shipped a v2 database: the account branch used
-          // sessions_by_owner, while NOVA-90 used sessions. Migrate the latter
-          // into the guest namespace only once; the legacy store remains after
-          // migration and must not repopulate guest history on later upgrades.
-          if (oldVersion < 3 && database.objectStoreNames.contains(LEGACY_SESSION_STORE_NAME)) {
-            const legacyStore = transaction.objectStore(LEGACY_SESSION_STORE_NAME);
-            const nextStore = transaction.objectStore(SESSION_STORE_NAME);
-            void legacyStore.getAll().then((sessions) => Promise.all(
-              (sessions as StoredSession[]).map((session) =>
-                nextStore.put(withOwner(normalizeSession(session), session.ownerKey ?? GUEST_OWNER_KEY))
-              )
-            ));
-          }
-        },
-      });
-      memoryFallback = false;
-      await migrateFromLocalStorage();
-    } catch (err) {
-      console.warn('[session-storage] IndexedDB unavailable, falling back to memory mode.', err);
-      db = null;
-      memoryFallback = true;
-      emitTelemetry('storage_degraded', analyticsError(err), analyticsContext(null));
-    } finally {
-      openPromise = null;
-    }
-  })();
-
+  if (db) return;
+  openPromise = openStorage().finally(() => { openPromise = null; });
   return openPromise;
+}
+
+async function openStorage(): Promise<void> {
+  void requestPersistence();
+  const started = performance.now();
+  let connection: IDBPDatabase | undefined;
+  let released = false;
+  let phase: StorageOpenIssue = 'timeout';
+  let blockedSeen = false;
+  let upgradeStarted = false;
+  let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+  const diagnostics = () => ({
+    phase, blockedSeen, upgradeStarted,
+    elapsedMs: Math.round(performance.now() - started),
+    targetVersion: DB_VERSION,
+  });
+
+  // The deadline changes the UI only. A request behind a blocked upgrade
+  // receives no blocked event of its own and cannot be cancelled or overtaken.
+  const showWait = () => {
+    if (memoryFallback || openIssue === phase) return;
+    console.warn('[session-storage] Waiting for local storage', diagnostics());
+    setOpenIssue(phase);
+  };
+  const timeout = setTimeout(showWait, OPEN_TIMEOUT_MS);
+  const temporary = new Promise<void>(resolve => {
+    chooseTemporary = () => {
+      if (memoryFallback || db) return;
+      memoryFallback = true;
+      connection?.close();
+      resolve();
+    };
+  });
+
+  const release = () => {
+    released = true;
+    if (db === connection) db = null;
+  };
+
+  try {
+    const pending = idbOpenDB(DB_NAME, DB_VERSION, {
+      blocked() {
+        if (memoryFallback) return;
+        blockedSeen = true;
+        phase = 'blocked';
+        if (openIssue) showWait();
+        else blockedTimer = setTimeout(showWait, BLOCKED_GRACE_MS);
+      },
+      blocking() {
+        connection?.close();
+        release();
+      },
+      terminated: release,
+      upgrade(database, oldVersion, _newVersion, transaction) {
+        clearTimeout(blockedTimer);
+        upgradeStarted = true;
+        phase = 'upgrading';
+        if (openIssue) showWait();
+        // Even after opting out, a late upgrade must create the complete schema.
+        upgradeStorage(database, oldVersion, transaction);
+      },
+    }).then(async opened => {
+      if (memoryFallback) {
+        opened.close();
+        return;
+      }
+      connection = opened;
+      clearTimeout(blockedTimer);
+      phase = 'migrating';
+      if (openIssue) setOpenIssue(phase);
+      await migrateFromLocalStorage(opened);
+      if (released) throw new DOMException('Storage closed during startup', 'InvalidStateError');
+      if (!memoryFallback) db = opened;
+    });
+    await Promise.race([pending, temporary]);
+  } catch (err) {
+    connection?.close();
+    phase = 'unavailable';
+    console.warn('[session-storage] Local storage unavailable', { ...diagnostics(), ...analyticsError(err) });
+    emitTelemetry('storage_degraded', analyticsError(err), analyticsContext(null));
+    if (openListeners.size) {
+      setOpenIssue(phase);
+      await temporary;
+    } else {
+      // Non-entry consumers, including local tools, have no recovery UI.
+      memoryFallback = true;
+    }
+  } finally {
+    clearTimeout(timeout);
+    clearTimeout(blockedTimer);
+    chooseTemporary = null;
+    setOpenIssue(null);
+  }
+}
+
+function upgradeStorage(
+  database: IDBPDatabase,
+  oldVersion: number,
+  transaction: IDBPTransaction<unknown, string[], 'versionchange'>,
+) {
+  const hadOwnerStore = database.objectStoreNames.contains(SESSION_STORE_NAME);
+  if (!hadOwnerStore) {
+    database.createObjectStore(SESSION_STORE_NAME, { keyPath: ['ownerKey', 'id'] });
+  }
+  if (!database.objectStoreNames.contains(PERSONA_STORE_NAME)) {
+    database.createObjectStore(PERSONA_STORE_NAME, { keyPath: 'id' });
+  }
+  if (!database.objectStoreNames.contains(SETTINGS_STORE_NAME)) {
+    database.createObjectStore(SETTINGS_STORE_NAME, { keyPath: 'key' });
+  }
+  if (!database.objectStoreNames.contains(BRIDGE_OUTBOX_STORE_NAME)) {
+    database.createObjectStore(BRIDGE_OUTBOX_STORE_NAME, { keyPath: ['ownerKey', 'projectKey', 'bindingId', 'changeId'] });
+  }
+  if (!database.objectStoreNames.contains(BRIDGE_CHECKPOINT_STORE_NAME)) {
+    database.createObjectStore(BRIDGE_CHECKPOINT_STORE_NAME, { keyPath: ['ownerKey', 'projectKey', 'bindingId'] });
+  }
+  if (!database.objectStoreNames.contains(HUMMING_ASSET_STORE_NAME)) {
+    database.createObjectStore(
+      HUMMING_ASSET_STORE_NAME,
+      { keyPath: ['ownerKey', 'id'] },
+    );
+  }
+  const hummingAssets = transaction.objectStore(HUMMING_ASSET_STORE_NAME);
+  if (!hummingAssets.indexNames.contains('by-owner-session')) {
+    hummingAssets.createIndex('by-owner-session', ['ownerKey', 'sessionId']);
+  }
+  if (!database.objectStoreNames.contains(HUMMING_DRAFT_STORE_NAME)) {
+    database.createObjectStore(HUMMING_DRAFT_STORE_NAME, { keyPath: ['ownerKey', 'sessionId'] });
+  }
+  // Favorites used to be stored as duplicated snapshots. They now live
+  // on the session row, so discard the obsolete store when upgrading a
+  // database that still has it. No legacy snapshot is imported: the
+  // feature was not released with durable local favorites.
+  if (database.objectStoreNames.contains(LEGACY_FAVORITE_STORE_NAME)) {
+    database.deleteObjectStore(LEGACY_FAVORITE_STORE_NAME);
+  }
+
+  // The account variant of v2 already copied sessions and kept the old store.
+  // Replaying it would overwrite edits and resurrect deleted guest sessions.
+  if (hadOwnerStore || oldVersion >= 3 || !database.objectStoreNames.contains(LEGACY_SESSION_STORE_NAME)) return;
+  const legacy = transaction.objectStore(LEGACY_SESSION_STORE_NAME);
+  const target = transaction.objectStore(SESSION_STORE_NAME);
+  const copy = legacy.getAll().then(rows => {
+    const sessions = rows.flatMap((row: StoredSession) => {
+      try {
+        if (!row?.id || typeof row.id !== 'string' || !Array.isArray(row.messages)
+          || typeof row.code !== 'string' || (row.ownerKey != null && typeof row.ownerKey !== 'string')) return [];
+        return [withOwner(normalizeSession(row), row.ownerKey ?? GUEST_OWNER_KEY)];
+      } catch {
+        // Preserve the malformed original in the legacy store and keep copying.
+        return [];
+      }
+    });
+    if (sessions.length !== rows.length) {
+      console.warn('[session-storage] Skipped invalid legacy sessions', {
+        phase: 'upgrading', skipped: rows.length - sessions.length, targetVersion: DB_VERSION,
+      });
+    }
+    return Promise.all(sessions.map(async session => target.put(session)));
+  });
+  // idb does not await upgrade callbacks. Observe both promises and allow a
+  // failed write to roll back the upgrade rather than publishing a partial copy.
+  void Promise.all([copy, transaction.done]).catch(() => {
+    try { transaction.abort(); } catch { /* already aborted */ }
+  });
 }
 
 const BRIDGE_OUTBOX_GENERATION_GUARD_MESSAGE = 'Bridge checkpoint generation is missing; refusing to queue an outbox entry for a moved binding';
@@ -1046,11 +1173,11 @@ export async function rebindBridgeOutboxEntries(ownerKey: string, projectKey: st
   }
 }
 
-async function migrateFromLocalStorage(): Promise<void> {
-  if (typeof localStorage === 'undefined') return;
-  const raw = localStorage.getItem(LS_SESSIONS_KEY);
-  if (!raw || !db) return;
+async function migrateFromLocalStorage(connection: IDBPDatabase): Promise<void> {
   try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(LS_SESSIONS_KEY);
+    if (!raw) return;
     const parsed = JSON.parse(raw) as StoredSession[];
     if (!Array.isArray(parsed) || parsed.length === 0) {
       localStorage.removeItem(LS_SESSIONS_KEY);
@@ -1058,16 +1185,18 @@ async function migrateFromLocalStorage(): Promise<void> {
       return;
     }
     const sessions = parsed.map(normalizeSession);
-    const tx = db.transaction(SESSION_STORE_NAME, 'readwrite');
-    await Promise.all(sessions.map((session) =>
-      tx.store.put(withOwner(session, GUEST_OWNER_KEY))
-    ));
-    await tx.done;
+    const tx = connection.transaction(SESSION_STORE_NAME, 'readwrite');
+    await Promise.all([
+      tx.done,
+      ...sessions.map(async session => tx.store.put(withOwner(session, GUEST_OWNER_KEY))),
+    ]);
     // Only clear localStorage after successful write
     localStorage.removeItem(LS_SESSIONS_KEY);
     localStorage.removeItem(LS_CURRENT_KEY);
   } catch (err) {
-    console.warn('[session-storage] Migration from localStorage failed, will retry next launch.', err);
+    console.warn('[session-storage] Migration from localStorage failed, will retry next launch.', {
+      phase: 'migrating', targetVersion: DB_VERSION, ...analyticsError(err),
+    });
   }
 }
 
@@ -1157,24 +1286,61 @@ async function migrateLegacyAccountSessionIds(ownerKey: string): Promise<void> {
   await tx.done;
 }
 
+// Only the explicit keep-both action may replace a conflicting grid at the
+// same or lower revision. Clear its dirty marker in that same transaction.
+export async function storeGridRecovery(ownerKey: string, draft: Session, remote: Session, copy: Session, current: () => boolean) {
+  await openDB();
+  if (!db || memoryFallback) throw new Error('Persistent storage required');
+  const tx = db.transaction([SESSION_STORE_NAME, SETTINGS_STORE_NAME], 'readwrite');
+  const rows = tx.objectStore(SESSION_STORE_NAME);
+  const local = await rows.get([ownerKey, draft.id]) as StoredSession | undefined;
+  const prior = await rows.get([ownerKey, copy.id]) as StoredSession | undefined;
+  if (prior && sessionStamp(prior) !== sessionStamp(copy)) throw Object.assign(new Error('Copy changed'), { status: 409 });
+  if (!current() || remote.id !== draft.id || copy.id === draft.id || !local ||
+      local.updatedAt !== draft.updatedAt || sessionStamp(local) !== sessionStamp(draft)) throw new Error('Stale recovery');
+  await Promise.all([
+    rows.put(withOwner(remote, ownerKey)),
+    prior ? undefined : rows.add(withOwner(copy, ownerKey)),
+    tx.objectStore(SETTINGS_STORE_NAME).delete(pendingSessionMarkerKey('sync', ownerKey, draft.id)),
+    tx.done,
+  ]);
+}
+
 export async function putSession(
   session: Session,
   ownerKey = GUEST_OWNER_KEY,
-  telemetry?: { context: AnalyticsContext; streaming?: boolean },
+  telemetry?: { context: AnalyticsContext; streaming?: boolean; onFailure?: () => void },
 ): Promise<void> {
   const context = telemetry?.context ?? analyticsContext(session.id, ownerKey, session.code);
   const started = performance.now();
   await openDB();
   if (memoryFallback || !db) {
+    telemetry?.onFailure?.();
     recordSave('local', context, started, 'memory_only');
     return;
   }
   try {
-    await db.put(SESSION_STORE_NAME, withOwner(session, ownerKey));
+    // Compare and write in the same transaction across tabs. A late retry
+    // must not replace a newer grid or bring back a cleared override.
+    const tx = db.transaction(SESSION_STORE_NAME, 'readwrite');
+    const stored = await tx.store.get([ownerKey, session.id]) as StoredSession | undefined;
+    const row = withOwner(session, ownerKey);
+    if (stored?.gridVersion !== undefined && validSessionGrid(stored)) {
+      if (row.gridSettings === undefined) {
+        row.gridSettings = stored.gridSettings;
+        row.gridVersion = stored.gridVersion;
+      } else if (stored.gridVersion > (row.gridVersion ?? 0) ||
+          (stored.gridVersion === row.gridVersion && !sameGrid(stored.gridSettings, row.gridSettings))) {
+        await tx.done;
+        throw new Error('Stale grid version');
+      }
+    }
+    await Promise.all([tx.store.put(row), tx.done]);
     recordSave('local', context, started, 'success', {
       streamingKey: telemetry?.streaming ? JSON.stringify([ownerKey, session.id]) : undefined,
     });
   } catch (err) {
+    telemetry?.onFailure?.();
     recordSave('local', context, started, 'failed', { error: err });
     console.warn('[session-storage] putSession failed', err);
   }

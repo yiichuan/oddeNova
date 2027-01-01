@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Session } from '../../hooks/useSessions';
+import type { CloudSessionSaveResult, Session } from '../../hooks/useSessions';
 import { createSessionCloudSync } from '../session-cloud-sync';
 
 const markerMocks = vi.hoisted(() => ({
@@ -38,7 +38,7 @@ function setup(options: { online?: boolean } = {}) {
   let online = options.online ?? true;
   const repository = {
     listSessions: vi.fn<(_expectedUserId?: string) => Promise<Session[]>>(async () => []),
-    saveSession: vi.fn<(_session: Session, _expectedUserId?: string) => Promise<void>>(async () => undefined),
+    saveSession: vi.fn<(_session: Session, _expectedUserId?: string) => Promise<CloudSessionSaveResult | void>>(async () => undefined),
     deleteSession: vi.fn<(_id: string, _expectedUserId?: string) => Promise<void>>(async () => undefined),
   };
   const statuses = new Map<string, string | undefined>();
@@ -70,6 +70,46 @@ describe('createSessionCloudSync', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('stops retrying a conflicting grid snapshot even on reconnect and subsequent edits', async () => {
+    const { repository, statuses, sync } = setup();
+    repository.saveSession.mockRejectedValue(Object.assign(new Error('changed'), { status: 409 }));
+    const draft = { ...session('tempo120'), gridVersion: 2, gridSettings: null };
+    sync.debounce(draft);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(draft.id)).toBe('conflict');
+    sync.notifyOnline();
+    sync.debounce({ ...draft, code: 'tempo96' });
+    await vi.advanceTimersByTimeAsync(30000);
+    await expect(sync.flush(draft.id)).rejects.toThrow();
+    expect(repository.saveSession).toHaveBeenCalledTimes(1);
+    expect(sync.acceptCloudSession(session('other'))).toBe(false);
+    expect(markerMocks.clearPendingSessionSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps a cold conflict until the exact draft is safely copied, then saves from the remote base', async () => {
+    const { sync, repository } = setup();
+    const draft = { ...session('120'), gridVersion: 2, gridSettings: null };
+    const ids = new Set([draft.id]);
+    sync.hydrate([draft], ids, new Set(), ids, ids);
+    sync.notifyOnline();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(repository.saveSession).not.toHaveBeenCalled();
+    const persist = vi.fn(async () => undefined);
+    expect(await sync.releaseConflict({ ...draft }, persist)).toBe(false);
+    expect(persist).not.toHaveBeenCalled();
+    await expect(sync.releaseConflict(draft, async () => { throw new Error('storage'); })).rejects.toThrow('storage');
+    expect(sync.getStatus(draft.id)).toBe('conflict');
+    expect(await sync.releaseConflict(draft, persist)).toBe(true);
+    const remote = { ...draft, code: '96', gridVersion: 3 };
+    expect(sync.acceptCloudSession(remote)).toBe(true);
+    const base = sync.gridBase(remote);
+    expect(base).toMatch(/^[a-f0-9]{64}$/);
+    sync.debounce({ ...remote, gridVersion: 4, gridBase: '0'.repeat(64) });
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession.mock.calls[0][0]).toMatchObject({ code: '96', gridBase: base });
+    expect(sync.getStatus(draft.id)).toBe('synced');
   });
 
   it('keeps streamed local snapshots dirty without saving them to the cloud', async () => {
@@ -414,5 +454,97 @@ describe('createSessionCloudSync', () => {
       expect.objectContaining({ title: 'Renamed' }),
       'user-1',
     );
+  });
+
+  it('tracks cloud baseline accurately across degraded grid saves so post-migration writes avoid 409', async () => {
+    const { sessionStamp } = await import('../session-transfer');
+    const { repository, statuses, sync } = setup();
+    const initial = session('setcps(0.5)', 10);
+    sync.acceptCloudSession(initial);
+
+    const sixEight = { source: 'a'.repeat(64), n: 6, d: 8 };
+    const sevenEight = { source: 'a'.repeat(64), n: 7, d: 8 };
+
+    // 1. Missing column: cloud persists body only without gridSettings.
+    repository.saveSession.mockResolvedValueOnce({ gridDegraded: 'column' });
+    const afterMeter: Session = { ...initial, gridSettings: sixEight, gridVersion: 1, updatedAt: 11 };
+    sync.debounce(afterMeter);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 2. Migration completes: next save sends gridBase matching the cloud row (no gridSettings).
+    repository.saveSession.mockResolvedValueOnce(undefined);
+    const afterCodeEdit: Session = { ...afterMeter, code: 'setcps(0.6)', updatedAt: 12 };
+    sync.debounce(afterCodeEdit);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        code: 'setcps(0.6)',
+        gridSettings: sixEight,
+        gridVersion: 1,
+        gridBase: sessionStamp({ ...afterMeter, gridSettings: undefined, gridVersion: undefined, gridBase: undefined }),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 3. Missing RPC after column already persisted v1: next edit degrades body-only while keeping v1 as cloud grid baseline.
+    repository.saveSession.mockResolvedValueOnce({ gridDegraded: 'rpc' });
+    const afterSecondMeter: Session = { ...afterCodeEdit, gridSettings: sevenEight, gridVersion: 2, updatedAt: 13 };
+    sync.debounce(afterSecondMeter);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(initial.id)).toBe('synced');
+
+    // 4. RPC migration completes: next edit's gridBase matches the body + previously persisted v1 grid.
+    repository.saveSession.mockResolvedValueOnce(undefined);
+    const afterFinalEdit: Session = { ...afterSecondMeter, title: 'Final', updatedAt: 14 };
+    sync.debounce(afterFinalEdit);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenNthCalledWith(
+      4,
+      expect.objectContaining({
+        title: 'Final',
+        gridSettings: sevenEight,
+        gridVersion: 2,
+        gridBase: sessionStamp({ ...afterSecondMeter, gridSettings: sixEight, gridVersion: 1, gridBase: undefined }),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(initial.id)).toBe('synced');
+  });
+
+  it('reconciles a cold-hydrated baseline to cloud truth while ignoring stale reads after a confirmed save', async () => {
+    const { sessionStamp } = await import('../session-transfer');
+    const { repository, statuses, sync } = setup();
+    const sevenEight = { source: 'a'.repeat(64), n: 7, d: 8 };
+    const cloudTruth = session('setcps(120/60/4)', 10);
+    const hydratedLocal: Session = { ...cloudTruth, gridSettings: sevenEight, gridVersion: 1, updatedAt: 11 };
+
+    // Cold open from IndexedDB with no pending sync marker.
+    sync.hydrate([hydratedLocal], new Set(), new Set(), new Set([hydratedLocal.id]));
+    expect(sync.needsHydratedCloudBase(hydratedLocal.id)).toBe(true);
+    expect(sync.reconcileHydratedCloudBase(cloudTruth)).toBe(true);
+    expect(sync.needsHydratedCloudBase(hydratedLocal.id)).toBe(false);
+    expect(sync.gridBase(hydratedLocal)).toBe(sessionStamp(cloudTruth));
+
+    // Next edit after migrations complete uses the real cloud baseline and succeeds.
+    const edited: Session = { ...hydratedLocal, code: 'setcps(96/60/4)', updatedAt: 12 };
+    sync.debounce(edited);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'setcps(96/60/4)',
+        gridSettings: sevenEight,
+        gridVersion: 1,
+        gridBase: sessionStamp(cloudTruth),
+      }),
+      'user-1',
+    );
+    expect(statuses.get(hydratedLocal.id)).toBe('synced');
+
+    // A stale cloud read arriving after a real non-degraded save must not downgrade confirmed.
+    expect(sync.reconcileHydratedCloudBase(cloudTruth)).toBe(false);
+    expect(sync.gridBase(edited)).toBe(sessionStamp(edited));
   });
 });

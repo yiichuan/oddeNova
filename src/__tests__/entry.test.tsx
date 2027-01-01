@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import * as fakeIDB from 'fake-indexeddb';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 /**
@@ -54,7 +55,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 async function importEntry(): Promise<void> {
   vi.resetModules();
-  await import('../main');
+  const { act } = await import('react');
+  await act(async () => { await import('../main'); });
   // Let the dynamic import chain settle inside act.
   await actFlush();
 }
@@ -83,7 +85,10 @@ describe('entry bootstrap', () => {
 
   afterEach(() => {
     document.body.innerHTML = '';
+    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.removeItem('vibe_lang');
   });
 
   it('restores preferences before doing anything else, then mounts the app for the studio path', async () => {
@@ -114,6 +119,85 @@ describe('entry bootstrap', () => {
     expect(document.querySelector('[data-testid="mock-app"]')).not.toBeNull();
     expect(document.querySelector('[data-entry-error]')).toBeNull();
     errorSpy.mockRestore();
+  });
+
+  it.each(['blocked', 'queued', 'temporary'] as const)('handles a %s startup without reloading', async scenario => {
+    vi.resetModules();
+    for (const [name, value] of Object.entries(fakeIDB)) {
+      if (name.startsWith('IDB')) vi.stubGlobal(name, value);
+    }
+    vi.stubGlobal('indexedDB', new fakeIDB.IDBFactory());
+    localStorage.setItem('vibe_lang', scenario === 'temporary' ? 'en' : 'zh');
+    const { act } = await import('react');
+    const { openDB } = await import('idb');
+    const storage = await import('../lib/session-storage');
+    const recovery = vi.spyOn(await import('../lib/entry-view'), 'storageRecoveryView');
+    const persona = await vi.importActual<typeof import('../lib/persona-storage')>('../lib/persona-storage');
+    const old = await openDB('oddenova-db', 7, {
+      upgrade(db) {
+        void db.createObjectStore('personas', { keyPath: 'id' }).put({ id: 'p', name: 'Studio', prompt: '' });
+        void db.createObjectStore('settings', { keyPath: 'key' }).put({ key: 'activePersonaId', value: 'p' });
+      },
+    });
+    try {
+      if (scenario === 'queued') {
+        const head = indexedDB.open('oddenova-db', 9);
+        await new Promise<void>(resolve => { head.onblocked = () => resolve(); });
+        head.onsuccess = () => head.result.close();
+      }
+      const open = vi.spyOn(indexedDB, 'open');
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let blocked: Promise<void> | undefined;
+      mocks.initPersonaCache.mockImplementation(() => {
+        const startup = persona.initPersonaCache();
+        const request = open.mock.results[0].value as IDBOpenDBRequest;
+        blocked = new Promise<void>(resolve => request.addEventListener('blocked', () => resolve()));
+        return startup;
+      });
+      await act(async () => { await import('../main'); });
+      if (scenario !== 'queued') await blocked;
+      await act(async () => { await vi.advanceTimersByTimeAsync(scenario === 'queued' ? 8_000 : 2_000); });
+      expect(document.querySelector('[data-entry-reload]')).not.toBeNull();
+      expect(mocks.App).not.toHaveBeenCalled();
+      expect(document.body.textContent).toMatch(/不会保存在此设备|save new work on this device/);
+      vi.useRealTimers();
+      if (scenario === 'temporary') {
+        expect(document.body.textContent).toContain('continue automatically without reloading');
+        await act(async () => document.querySelector<HTMLButtonElement>('[data-entry-temporary]')!.click());
+        await actFlush();
+        expect(mocks.App).toHaveBeenCalledOnce();
+        const request = open.mock.results[0].value as IDBOpenDBRequest;
+        const late = new Promise<void>(resolve => request.addEventListener('success', () => resolve()));
+        old.close();
+        await late;
+        expect(() => request.result.transaction('settings')).toThrow();
+        expect(storage.isSessionStoragePersistent()).toBe(false);
+      } else {
+        expect(document.body.textContent).toContain(scenario === 'blocked'
+          ? '同一网站较早打开的标签页正在占用' : '可能是同一网站较早打开的标签页');
+        expect(document.body.textContent).toContain('本页会自动继续，无需刷新');
+        await act(async () => { old.close(); await persona.initPersonaCache(); });
+        await actFlush();
+        if (scenario === 'blocked') {
+          const index = recovery.mock.calls.findIndex(([issue]) => issue === 'upgrading');
+          expect(index).toBeGreaterThan(0);
+          const { renderToStaticMarkup } = await import('react-dom/server');
+          const upgrading = renderToStaticMarkup(recovery.mock.results[index].value);
+          expect(upgrading).toContain('正在升级本地数据');
+          expect(upgrading).not.toContain('正在占用');
+        }
+        expect(persona.getActivePersonaSync().id).toBe('p');
+        expect(storage.isSessionStoragePersistent()).toBe(true);
+      }
+      expect(open).toHaveBeenCalledOnce();
+      expect(mocks.App).toHaveBeenCalledOnce();
+      expect(document.querySelector('[data-entry-error]')).toBeNull();
+      expect(document.querySelector('[data-testid="mock-app"]')).not.toBeNull();
+    } finally {
+      old.close();
+      storage.getStorageDb()?.close();
+    }
   });
 
   it('shows the entry error view when the App chunk fails to load', async () => {

@@ -12,6 +12,7 @@ import { isAbortError, mapTurnSubmissionErrorKey, TurnSubmissionError } from './
 import { DRAFT_SEGMENT_ID, codeBeforeMessage } from './lib/draft-diff';
 import CodePanel from './components/studio/CodePanel';
 import Sidebar from './components/conversation/Sidebar';
+import StudioVisualizer from './components/studio/StudioVisualizer';
 import VizPlaceholder from './components/studio/VizPlaceholder';
 import { useStrudel } from './hooks/useStrudel';
 import { useArrangeView } from './hooks/useArrangeView';
@@ -42,7 +43,7 @@ import { isLoopbackHost } from './lib/routes';
 import { chatOnce } from './services/llm-loader';
 import { retryableLazy } from './components/async/retryable-lazy';
 import { FeatureLoadBoundary } from './components/async/FeatureLoadBoundary';
-import { DownloadIcon, EllipsisIcon, SquareTerminalIcon, XIcon } from './components/icons';
+import { DownloadIcon, EllipsisIcon, ListIcon, SquareTerminalIcon, XIcon } from './components/icons';
 import { parseScore } from './agent/parser';
 import { useImportShare } from './hooks/useImportShare';
 import { useOddeNovaImport } from './hooks/useOddeNovaImport';
@@ -52,6 +53,8 @@ import { useAgentRunner } from './hooks/useAgentRunner';
 import { useHummingInput } from './hooks/useHummingInput';
 import { useVideoDemo } from './hooks/useVideoDemo';
 import { useLayout, VIZ_DIVIDER_HEIGHT } from './hooks/useLayout';
+import type { TrackRevealTiming } from './components/studio/StudioVisualizer';
+import { getPlaybackTimeline } from './lib/strudel-timing';
 import ConversationView from './components/conversation/ConversationView';
 import ChatInput, { type PendingDrafts } from './components/conversation/ChatInput';
 import { ExportPopover, ShareButton } from './components/studio/TopActionBar';
@@ -107,6 +110,7 @@ import { useAuth } from './hooks/useAuth';
 import { accountInitials } from './lib/account-identity';
 import {
   deleteCloudSession,
+  getCloudSession,
   saveCloudSession,
 } from './services/cloud-session-repository';
 import { useCloudSessionLibrary } from './hooks/useCloudSessionLibrary';
@@ -221,10 +225,12 @@ export default function App() {
   const { language } = useLanguage();
   const zh = language === 'zh';
   const strudel = useStrudel();
+  const [mobileStudioView, setMobileStudioView] = useState<'code' | 'tracks'>('code');
   const auth = useAuth();
   useAccountActivity(auth.user?.id ?? null, auth.loading);
   const cloudRepository = useMemo(() => ({
     saveSession: saveCloudSession,
+    getSession: getCloudSession,
     deleteSession: deleteCloudSession,
   }), []);
   const ownerKey = auth.user ? `user:${auth.user.id}` : 'guest';
@@ -416,6 +422,7 @@ export default function App() {
     vizHeight,
     vizCollapsed,
     toggleVizCollapsed,
+    ensureEditorVisible,
     isDragging,
     mainRef,
     hDragHandlers,
@@ -657,7 +664,7 @@ export default function App() {
 
   /* What both "Later" and the second failure do: stop treating the remaining
      guest sessions as something the app is blocked on.
-     
+
      This does not lose anything. Every item that reaches this point already
      wrote its way into the *account's* local session list — importSession
      writes that row before it ever touches the cloud — so what remains
@@ -730,7 +737,7 @@ export default function App() {
   const previewDraftRef = useRef<string | null>(null);
 
   /**
-   * The arrange() version of the draft, shown and played in the editor on
+   * The arrange() version of the draft, shown separately on
    * request (see useArrangeView). Like `preview`, it is read, never saved:
    * `draftCode` is what the session, the agent and every save see.
    */
@@ -741,19 +748,11 @@ export default function App() {
     engineReady: strudel.engineReady,
     busy: (!!current?.id && loadingSessions.has(current.id)) || isReplaying || isVideoMode || preview !== null,
     zh,
-    isPlaying: strudel.isPlaying,
-    setEditorCode: strudel.setCode,
-    update: strudel.update,
+    editRevision: strudel.trackEditRevision,
     chat: isDemoMode() ? undefined : (system, user) => chatOnce(system, user, { thinking: 'disabled', maxTokens: 400 }),
   });
-  const draftCode = arrangeView.active ? arrangeView.active.trackCode : strudel.code;
+  const draftCode = strudel.code;
   const { available: arrangeAvailable, active: arrangeActive, pending: arrangePending, select: selectArrangeView, exit: exitArrangeView } = arrangeView;
-  const codeViewControl = useMemo(() => ({
-    available: arrangeAvailable,
-    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
-    pending: arrangePending,
-    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
-  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView]);
   // The bridge resolver is intentionally stable. It reads these refs so a
   // long-poll/read barrier never closes over the session that happened to be
   // first in an older render.
@@ -776,7 +775,70 @@ export default function App() {
   // Fall back to live editor code so manually-pasted code is visible to the agent.
   const currentCode = draftCode || (current?.code ?? '');
   const currentBpm = parseScore(currentCode).bpm ?? 120;
+  // The one timeline the playback bar and the track view share: it names the
+  // code the transport measures (activeCode while a piece sounds), its loop
+  // length and tempo. Without a setter the scheduler retains its last rate.
+  const { getTrackClock } = strudel;
+  const playbackTimeline = useMemo(
+    () => getPlaybackTimeline(
+      strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused,
+      strudel.engineReady ? getTrackClock().cps : undefined,
+    ),
+    [strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused, strudel.engineReady, getTrackClock],
+  );
+  const trackSeekEnabled = strudel.engineReady && strudel.exportState.status !== 'exporting';
+  const revealTrackInEditor = useCallback((): TrackRevealTiming => {
+    if (isMobile) {
+      // The code pane is hidden right now: swap panes first, and let the
+      // visualizer's deferred reveal wait for the layout.
+      setMobileStudioView('code');
+      setCodeSheetOpen(true);
+      return 'deferred';
+    }
+    ensureEditorVisible();
+    return 'immediate';
+  }, [ensureEditorVisible, isMobile, setCodeSheetOpen]);
   const isLoading = !!current?.id && loadingSessions.has(current.id);
+  // Renaming writes through the live editor into the current session, so it
+  // needs the same conditions the manual code sync already requires — plus an
+  // engine that is not busy compiling, exporting or recovering playback.
+  const trackRenameEnabled = trackSeekEnabled
+    && !isLoading
+    && !isReplaying
+    && !isVideoMode
+    && preview === null
+    && Boolean(sessions.currentSession?.id);
+  const { trackHistory, bindGrid } = strudel;
+  const { setSessionGrid } = sessions;
+  const gridSessionId = current?.id;
+  useLayoutEffect(() => {
+    if (!gridSessionId || !bindGrid) return;
+    return bindGrid({ id: gridSessionId, save: settings => setSessionGrid(gridSessionId, settings) });
+  }, [bindGrid, gridSessionId, ownerKey, setSessionGrid]);
+  const codeViewControl = useMemo(() => ({
+    available: arrangeAvailable,
+    view: arrangeActive ? 'arrange' as const : 'tracks' as const,
+    pending: arrangePending,
+    projection: arrangeActive,
+    history: trackRenameEnabled ? trackHistory : undefined,
+    retry: arrangeView.retry,
+    onSelect: (view: 'tracks' | 'arrange') => { void selectArrangeView(view); },
+  }), [arrangeActive, arrangeAvailable, arrangePending, selectArrangeView, arrangeView.retry, trackHistory, trackRenameEnabled]);
+  useEffect(() => {
+    if (!trackRenameEnabled) return;
+    const history = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest('input, textarea, [contenteditable=true]')) return;
+      if (!target.closest('.track-panel, [data-testid="section-projection"], [data-testid="code-panel-view-toggle"]')
+        && !(arrangeActive && target === document.body)) return;
+      if (trackHistory(key === 'y' || event.shiftKey)) event.preventDefault();
+    };
+    window.addEventListener('keydown', history);
+    return () => window.removeEventListener('keydown', history);
+  }, [trackRenameEnabled, arrangeActive, trackHistory]);
   const historyItems: readonly (Session | SessionSummary)[] = auth.user
     ? displayedHistoryItems
     : sessions.sessions.filter((session) => session.favoritedAt === undefined);
@@ -841,18 +903,22 @@ export default function App() {
      being answered here, which is the one thing the cloud cannot know about. */
   const revalidatedVersionRef = useRef<string | null>(null);
   const refreshWorkingCopy = useCallback(async (summary: SessionSummary, base: Session, navigation: number) => {
-    const detail = await readCloudSession(summary);
+    const detail = base.gridVersion && auth.user
+      ? await getCloudSession(base.id, auth.user.id) : await readCloudSession(summary);
     if (mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(base)) return;
     const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
-    if (!isMobile || !accepted || accepted === base || currentIdRef.current !== base.id
+    if (!accepted || accepted.code === base.code || currentIdRef.current !== base.id
       || mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(accepted)) return;
     mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
     strudel.setCode(accepted.code);
-  }, [isMobile, readCloudSession, sessions, strudel]);
+  }, [auth.user, readCloudSession, sessions, strudel]);
+  const { needsCloudGridRebase } = sessions;
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
-    if (!summary || summary.updatedAt <= current.updatedAt) return;
+    if (!summary) return;
+    const needsGridRebase = current.gridVersion !== undefined && needsCloudGridRebase(current.id);
+    if (summary.updatedAt <= current.updatedAt && !needsGridRebase) return;
     const version = `${summary.id}:${summary.updatedAt}`;
     if (revalidatedVersionRef.current === version) return;
     revalidatedVersionRef.current = version;
@@ -860,7 +926,7 @@ export default function App() {
       if (error instanceof Error && error.name === 'AbortError') return;
       console.warn('[sessions] open conversation revalidation failed.', error);
     });
-  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, refreshWorkingCopy]);
+  }, [auth.user, cloudHistoryItems, cloudLibraryEnabled, current, isLoading, needsCloudGridRebase, refreshWorkingCopy]);
 
   const { suggestions, startersOnly } = useSuggestions({
     key: current?.id ?? '',
@@ -983,6 +1049,25 @@ export default function App() {
     strudel.stop();
     strudel.setCode(code);
   }, [isMobile, strudel]);
+  const [recoveringGrid, setRecoveringGrid] = useState(false);
+  const [gridRecoveryError, setGridRecoveryError] = useState<{ draft: Session; changed: boolean }>();
+  const recoverGrid = async () => {
+    if (!current || recoveringGrid) return;
+    setRecoveringGrid(true);
+    setGridRecoveryError(undefined);
+    try {
+      const recovered = await sessions.recoverGrid(current);
+      if (!recovered || currentIdRef.current !== current.id || !sessions.holdsSnapshot(recovered.remote)) return;
+      const { remote, copy } = recovered;
+      upsertCloudHistorySummary({ id: copy.id, title: copy.title, updatedAt: copy.updatedAt }, 0);
+      applyImportedCode(remote.id, remote.code);
+    } catch (error) {
+      setGridRecoveryError({ draft: current, changed: cloudErrorStatus(error) === 409 });
+    } finally {
+      setRecoveringGrid(false);
+    }
+  };
+
   const importLegacyOddeNovaPayload = useCallback(async (
     payload: OddeNovaImportPayload,
   ) => {
@@ -1123,8 +1208,8 @@ export default function App() {
   }, [preview, current?.code]);
 
   useEffect(() => {
-    strudel.setReadOnly(preview !== null || arrangeView.active !== null);
-  }, [preview, arrangeView.active, strudel]);
+    strudel.setReadOnly(preview !== null);
+  }, [preview, strudel]);
 
   // When the session switches, restore its code into the editor and stop audio
   useEffect(() => {
@@ -1147,10 +1232,10 @@ export default function App() {
     // moves from the editor through this mirror, so while the editor is showing
     // somebody else's version, the mirror is off and the draft is frozen
     // exactly where the typist left it.
-    if (!current?.id || isLoading || isReplaying || isVideoMode || preview || arrangeView.active) return;
+    if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
-    if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
+    if (mobileCodeRestoreRef.current?.id === current.id) {
       if (strudel.code !== mobileCodeRestoreRef.current.code) return;
       mobileCodeRestoreRef.current = null;
     }
@@ -1167,7 +1252,6 @@ export default function App() {
     isReplaying,
     isVideoMode,
     preview,
-    arrangeView.active,
     setManualCode,
     strudel.code,
     isMobile,
@@ -2150,7 +2234,7 @@ export default function App() {
        and the cloud's idea of it is the past. */
     if (workingCopy) {
       sessions.switchTo(id);
-      const cloudIsAhead = summary !== undefined && summary.updatedAt > workingCopy.updatedAt;
+      const cloudIsAhead = summary !== undefined && (summary.updatedAt > workingCopy.updatedAt || workingCopy.gridVersion !== undefined);
       if (cloudIsAhead && !loadingSessions.has(id)) {
         // Revalidation may update this copy, but cannot activate an old row.
         revalidatedVersionRef.current = `${summary.id}:${summary.updatedAt}`;
@@ -3063,6 +3147,16 @@ export default function App() {
               <div className="flex items-center gap-1" onClick={(event) => event.stopPropagation()}>
                 <button
                   type="button"
+                  onClick={() => setMobileStudioView((view) => view === 'code' ? 'tracks' : 'code')}
+                  className="code-window-action flex h-9 w-9 items-center justify-center"
+                  aria-label={t('tracksView')}
+                  aria-pressed={mobileStudioView === 'tracks'}
+                  title={t('tracksView')}
+                >
+                  <ListIcon size={19} />
+                </button>
+                <button
+                  type="button"
                   onClick={() => mobileExport.setExportOpen((open) => !open)}
                   disabled={!strudel.engineReady || !strudel.code.trim() || strudel.exportState.status === 'exporting'}
                   className="code-window-action flex h-9 w-9 items-center justify-center"
@@ -3113,7 +3207,11 @@ export default function App() {
                 panel's own scroller is inside it: without it the editor's
                 content sets the flex base and pushes the animation off the
                 bottom of the window instead of yielding to it. */}
-            <div className="min-h-0 flex-1">
+            <div
+              data-testid="mobile-code-pane"
+              hidden={mobileStudioView !== 'code'}
+              className="min-h-0 flex-1"
+            >
               <CodePanel
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
@@ -3136,16 +3234,37 @@ export default function App() {
                 onMount={strudel.setRoot}
                 onPlay={handlePlay}
                 onPause={strudel.pause}
+                getPlaybackPosition={strudel.getPlaybackPosition}
+                seekPlayback={strudel.seekPlayback}
                 playbackMode={strudel.playbackMode}
                 onTogglePlaybackMode={strudel.togglePlaybackMode}
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
+                playbackTimeline={playbackTimeline}
                 onUpdate={() => { void handleUpdate(); }}
                 vizEnabled={studioAnimationVisible}
                 vizCollapsed={vizCollapsed}
                 onToggleViz={toggleVizCollapsed}
                 syncStatus={visibleSyncStatus}
                 showSyncStatus={showSessionSyncStatus}
+              />
+            </div>
+            <div data-testid="mobile-track-pane" hidden={mobileStudioView !== 'tracks'} className="flex-1 min-h-0">
+              <StudioVisualizer
+                isPlaying={strudel.isPlaying}
+                isPaused={strudel.isPaused}
+                visible={codeSheetOpen && mobileStudioView === 'tracks'}
+                animationEnabled={false}
+                scopeKey={sessions.currentSession?.id ?? ''}
+                scoreVersions={current?.messages}
+                gridSettings={current?.gridSettings}
+                hasCode={Boolean(strudel.code.trim())}
+                engineReady={strudel.engineReady}
+                seekEnabled={trackSeekEnabled}
+                playbackTimeline={playbackTimeline}
+                onTrackReveal={revealTrackInEditor}
+                sectionView={Boolean(arrangeActive)}
+                renameEnabled={trackRenameEnabled}
               />
             </div>
 
@@ -3422,7 +3541,7 @@ export default function App() {
               tear that binding down — including under a featured audition,
               which plays through this very editor. */}
           <div className={primaryNavItem === 'home' ? 'flex h-full min-h-0 flex-col' : 'hidden'}>
-            <div className="flex-1 min-h-0">
+            <div className="h-0 flex-1 min-h-0 overflow-hidden">
               <CodePanel
                 previewing={preview !== null}
                 onExitPreview={exitPreview}
@@ -3445,12 +3564,16 @@ export default function App() {
                 onMount={strudel.setRoot}
                 onPlay={handlePlay}
                 onPause={strudel.pause}
+                getPlaybackPosition={strudel.getPlaybackPosition}
+                seekPlayback={strudel.seekPlayback}
                 playbackMode={strudel.playbackMode}
                 onTogglePlaybackMode={strudel.togglePlaybackMode}
                 isDirty={strudel.isDirty}
                 activeCode={strudel.activeCode}
+                playbackTimeline={playbackTimeline}
                 onUpdate={() => { void handleUpdate(); }}
-                vizEnabled={studioAnimationVisible}
+                vizEnabled
+                vizAnimationEnabled={studioAnimationVisible}
                 vizCollapsed={vizCollapsed}
                 onToggleViz={toggleVizCollapsed}
                 syncStatus={visibleSyncStatus}
@@ -3466,34 +3589,44 @@ export default function App() {
                 The transition is dropped mid-drag: there, every pointer move
                 sets a new height, and easing would trail the cursor.
 
-                Unmounted outright — not collapsed — when Settings → Appearance
-                turns the studio animation off: collapsing keeps the iframe
-                alive to preserve the one galaxy it generated, and that is only
-                worth paying for while the pane is something you can reopen. */}
-            {studioAnimationVisible && (
+                Tracks remain available when the decorative animation is off. */}
+            <div
+              data-testid="viz-pane"
+              className={`flex shrink-0 flex-col overflow-hidden ${
+                isDragging === 'v'
+                  ? ''
+                  : 'transition-[height] duration-[320ms] ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none'
+              }`}
+              style={{ height: vizCollapsed ? 0 : vizHeight + VIZ_DIVIDER_HEIGHT }}
+            >
               <div
-                data-testid="viz-pane"
-                className={`flex shrink-0 flex-col overflow-hidden ${
-                  isDragging === 'v'
-                    ? ''
-                    : 'transition-[height] duration-[320ms] ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none'
-                }`}
-                style={{ height: vizCollapsed ? 0 : vizHeight + VIZ_DIVIDER_HEIGHT }}
-              >
-                <div
-                  {...vDragHandlers}
-                  data-resize-handle="vertical"
-                  className="h-divider shrink-0"
-                  style={{ cursor: 'row-resize' }}
-                />
+                {...vDragHandlers}
+                data-resize-handle="vertical"
+                className="h-divider shrink-0"
+                style={{ cursor: 'row-resize' }}
+              />
 
-                {/* Always mounted, even collapsed: remounting rebuilds the
-                    galaxy from scratch, so it would come back a different one. */}
-                <div className="min-h-0 flex-1">
-                  <VizPlaceholder isPlaying={strudel.isPlaying} />
-                </div>
+              {/* Always mounted, even collapsed: remounting rebuilds the
+                  galaxy from scratch, so it would come back a different one. */}
+              <div className="min-h-0 flex-1">
+                <StudioVisualizer
+                  isPlaying={strudel.isPlaying}
+                  isPaused={strudel.isPaused}
+                  visible={!vizCollapsed && primaryNavItem === 'home'}
+                  animationEnabled={studioAnimationVisible}
+                  scopeKey={sessions.currentSession?.id ?? ''}
+                  scoreVersions={current?.messages}
+                  gridSettings={current?.gridSettings}
+                  hasCode={Boolean(strudel.code.trim())}
+                  engineReady={strudel.engineReady}
+                  seekEnabled={trackSeekEnabled}
+                  playbackTimeline={playbackTimeline}
+                  onTrackReveal={revealTrackInEditor}
+                  sectionView={Boolean(arrangeActive)}
+                  renameEnabled={trackRenameEnabled}
+                />
               </div>
-            )}
+            </div>
           </div>
           <div className={onFeaturedPage ? 'flex h-full min-h-0' : 'hidden'}>
             {featuredPage}
@@ -3547,6 +3680,15 @@ export default function App() {
       <OddeNovaImportNotice result={oddeNovaImportResult} />
       <OddeNovaBridgeNotice status={oddeNovaBridgeStatus} />
       {responsiveLayout}
+      {current && sessions.currentSyncStatus === 'conflict' && <div role="alert" data-grid-conflict
+        className="fixed inset-x-3 top-4 z-[110] mx-auto w-fit rounded-lg border border-warning bg-popover-surface px-3 py-2 text-sm shadow-lg">
+        {t('gridConflict')} {gridRecoveryError?.draft === current && t(gridRecoveryError.changed ? 'gridCopyChanged' : 'gridRecoveryError')}
+        <button type="button" className="underline" disabled={recoveringGrid || !trackRenameEnabled || !!sessions.retryLocalSave || strudel.code !== current.code}
+          onClick={recoverGrid}>{t('gridKeepBoth')}</button>
+      </div>}
+      {sessions.retryLocalSave && <div role="alert" className="fixed inset-x-2 bottom-4 z-[110] mx-auto w-fit rounded-lg border border-error bg-popover-surface px-3 py-2 text-sm shadow-lg">
+        {t('trackSaveFailed')} <button type="button" className="underline" onClick={sessions.retryLocalSave}>{t('retry')}</button>
+      </div>}
       {/* Outside both layouts: it is about a conversation rather than about a
           page, and it blurs whichever one you were on when you moved it. */}
       {favoriteNotice && (

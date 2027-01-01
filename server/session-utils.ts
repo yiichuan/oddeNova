@@ -2,7 +2,9 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { AuthClient, createClient, isAuthRetryableFetchError, type User } from '@supabase/supabase-js';
 import { normalizeSessionTitle } from '../shared/session-title.js';
 
-export interface ApiSession {
+import { validSessionGrid, type SessionGrid } from '../shared/session-grid.js';
+
+export interface ApiSession extends SessionGrid {
   id: string;
   title: string;
   messages: unknown[];
@@ -25,6 +27,7 @@ export interface SessionRow {
   title: string;
   messages: unknown[];
   code: string;
+  grid_settings?: { value: SessionGrid['gridSettings']; version: number } | null;
   input_mode: unknown;
   revisions: unknown[] | null;
   suggestions: unknown;
@@ -122,6 +125,8 @@ export async function requireUser(req: VercelRequest, res: VercelResponse): Prom
 }
 
 export function rowToSession(row: SessionRow): ApiSession {
+  const grid = row.grid_settings
+    ? { gridSettings: row.grid_settings.value, gridVersion: row.grid_settings.version } : {};
   const inputMode = row.input_mode === 'normal' || row.input_mode === 'choice'
     ? row.input_mode
     : undefined;
@@ -130,6 +135,7 @@ export function rowToSession(row: SessionRow): ApiSession {
     title: normalizeSessionTitle(row.title, 'New Session'),
     messages: row.messages || [],
     code: row.code || '',
+    ...(validSessionGrid(grid) ? grid : {}),
     ...(inputMode ? { inputMode } : {}),
     revisions: Array.isArray(row.revisions) ? row.revisions : undefined,
     suggestions: row.suggestions ?? undefined,
@@ -147,6 +153,11 @@ export function sessionToRow(session: ApiSession, userId: string): Omit<SessionR
     title: normalizeSessionTitle(session.title, 'New Session'),
     messages: Array.isArray(session.messages) ? session.messages : [],
     code: session.code || '',
+    // PostgREST's single-object upsert only updates supplied columns.
+    // A versioned null is a tombstone, so an older retry cannot revive a grid.
+    ...(session.gridSettings !== undefined ? {
+      grid_settings: { value: session.gridSettings, version: session.gridVersion ?? 1 },
+    } : {}),
     input_mode: session.inputMode ?? null,
     revisions: Array.isArray(session.revisions) ? session.revisions : null,
     suggestions: session.suggestions ?? null,
@@ -163,4 +174,39 @@ export function toEpochMillis(value: string | number): number {
 export function getStringQuery(req: VercelRequest, key: string): string | null {
   const value = req.query[key];
   return typeof value === 'string' ? value : null;
+}
+
+interface SchemaErrorLike {
+  code?: unknown;
+  message?: unknown;
+}
+
+const PG_MISSING_GRID_COLUMN_MESSAGE = /^(?:column\s+(?:(?:"?public"?\.)?"?sessions"?\.)?"?grid_settings"?(?:\s+of\s+relation\s+(?:"?public"?\.)?"?sessions"?)?\s+does not exist|record\s+"[^"]+"\s+has no field\s+"grid_settings")$/i;
+const PGRST_MISSING_GRID_COLUMN_MESSAGE = /^Could not find the 'grid_settings' column of 'sessions' in the schema cache\.?$/i;
+const PG_MISSING_GRID_RPC_MESSAGE = /^function\s+(?:"?public"?\.)?"?save_session_grid"?\([^)]*\)\s+does not exist$/i;
+const PGRST_MISSING_GRID_RPC_MESSAGE = /^Could not find the function (?:"?public"?\.)?"?save_session_grid"?(?:\([^)]*\)|\s+without parameters)\s+in the schema cache\.?$/i;
+
+export function isMissingGridColumnError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { code, message } = error as SchemaErrorLike;
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (code === '42703') return PG_MISSING_GRID_COLUMN_MESSAGE.test(trimmed);
+  if (code === 'PGRST204') return PGRST_MISSING_GRID_COLUMN_MESSAGE.test(trimmed);
+  return false;
+}
+
+export function isMissingGridRpcError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { code, message } = error as SchemaErrorLike;
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (code === '42883') return PG_MISSING_GRID_RPC_MESSAGE.test(trimmed);
+  if (code === 'PGRST202') return PGRST_MISSING_GRID_RPC_MESSAGE.test(trimmed);
+  return false;
+}
+
+export function withoutGridSettings<T extends { grid_settings?: unknown }>(row: T): Omit<T, 'grid_settings'> {
+  const { grid_settings: _ignored, ...legacyRow } = row;
+  return legacyRow;
 }

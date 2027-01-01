@@ -76,6 +76,9 @@ const mocks = vi.hoisted(() => {
       isDirty: false,
       playbackMode: 'loop' as const,
       togglePlaybackMode: vi.fn(),
+      getPlaybackPosition: vi.fn(() => 0),
+      getTrackClock: vi.fn(() => ({ absoluteCycle: 0, cps: 0.5 })),
+      seekPlayback: vi.fn(() => true),
       engineReady: true,
       engineStatus: 'ready' as const,
       accentColor: '#D9542B',
@@ -301,6 +304,7 @@ vi.mock('../hooks/useCloudSessionLibrary', () => ({
 vi.mock('../services/cloud-session-repository', () => ({
   deleteCloudSession: vi.fn(),
   saveCloudSession: vi.fn(),
+  getCloudSession: vi.fn(),
 }));
 
 vi.mock('../hooks/useSuggestions', () => ({ useSuggestions: () => ({ suggestions: [], startersOnly: false }) }));
@@ -321,6 +325,7 @@ vi.mock('../hooks/useLayout', () => ({
     vizHeight: 160,
     vizCollapsed: false,
     toggleVizCollapsed: vi.fn(),
+    ensureEditorVisible: vi.fn(),
     isDragging: false,
     mainRef: { current: null },
     hDragHandlers: {},
@@ -358,6 +363,7 @@ vi.mock('../components/studio/CodePanel', () => ({
     </div>
   ),
 }));
+vi.mock('../components/studio/StudioVisualizer', () => ({ default: () => null }));
 vi.mock('../components/studio/VizPlaceholder', () => ({ default: () => null }));
 vi.mock('../components/settings/SettingsSidebar', () => ({ default: () => null }));
 vi.mock('../components/settings/AppearanceSettingsPanel', () => ({ default: () => null }));

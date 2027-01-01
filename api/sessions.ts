@@ -1,13 +1,18 @@
+import { gridStamp, validSessionGrid } from '../shared/session-grid.js';
 import { randomUUID } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { isSafeChatMessageTransfer } from '../src/lib/humming-transfer.js';
 import {
   getStringQuery,
+  isMissingGridColumnError,
+  isMissingGridRpcError,
   isUuid,
   requireUser,
   rowToSession,
   sessionToRow,
+  toEpochMillis,
+  withoutGridSettings,
   type ApiSession,
   type SessionRow,
 } from '../server/session-utils.js';
@@ -22,7 +27,8 @@ import {
 import { normalizeSessionTitle } from '../shared/session-title.js';
 import { titleSearchPattern } from '../server/session-search.js';
 
-const FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at';
+const LEGACY_FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at';
+const FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,grid_settings,external_source,favorited_at,created_at,updated_at';
 const SESSION_SUMMARY_COLUMNS = 'id,title,updated_at';
 const FAVORITE_SUMMARY_COLUMNS = 'id,title,updated_at,favorited_at';
 
@@ -157,12 +163,22 @@ async function getSession(req: VercelRequest, res: VercelResponse, id: string) {
     const auth = await requireUser(req, res);
     if (!auth) return;
 
-    const { data, error } = await auth.supabase
+    let { data, error } = await auth.supabase
       .from('sessions')
       .select(FULL_SESSION_COLUMNS)
       .eq('id', id)
       .eq('user_id', auth.user.id)
       .maybeSingle();
+
+    if (isMissingGridColumnError(error)) {
+      console.warn('[sessions] grid_settings column missing; falling back to legacy session read');
+      ({ data, error } = await auth.supabase
+        .from('sessions')
+        .select(LEGACY_FULL_SESSION_COLUMNS)
+        .eq('id', id)
+        .eq('user_id', auth.user.id)
+        .maybeSingle());
+    }
 
     if (error) return void res.status(500).json({ error: error.message });
     if (!data) return void res.status(404).json({ error: 'Session not found' });
@@ -177,44 +193,90 @@ async function continueFavorite(req: VercelRequest, res: VercelResponse, id: str
     const auth = await requireUser(req, res);
     if (!auth) return;
 
-    const { data: source, error: sourceError } = await auth.supabase
-      .from('sessions')
-      .select(FULL_SESSION_COLUMNS)
-      .eq('id', id)
-      .eq('user_id', auth.user.id)
-      .not('favorited_at', 'is', null)
-      .maybeSingle();
+    let useLegacyColumns = false;
+    let sourceRow: SessionRow | null = null;
+    let sourceError: { message: string } | null = null;
+    {
+      const result = await auth.supabase
+        .from('sessions')
+        .select(FULL_SESSION_COLUMNS)
+        .eq('id', id)
+        .eq('user_id', auth.user.id)
+        .not('favorited_at', 'is', null)
+        .maybeSingle();
+      sourceRow = result.data as SessionRow | null;
+      sourceError = result.error;
+    }
+
+    if (isMissingGridColumnError(sourceError)) {
+      console.warn('[sessions] grid_settings column missing; falling back to legacy favorite continue');
+      useLegacyColumns = true;
+      const result = await auth.supabase
+        .from('sessions')
+        .select(LEGACY_FULL_SESSION_COLUMNS)
+        .eq('id', id)
+        .eq('user_id', auth.user.id)
+        .not('favorited_at', 'is', null)
+        .maybeSingle();
+      sourceRow = result.data as SessionRow | null;
+      sourceError = result.error;
+    }
 
     if (sourceError) return void res.status(500).json({ error: sourceError.message });
-    if (!source) return void res.status(404).json({ error: 'Favorited session not found' });
+    if (!sourceRow) return void res.status(404).json({ error: 'Favorited session not found' });
 
     const requestedCode = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
       ? (req.body as { code?: unknown }).code
       : undefined;
-    const code = typeof requestedCode === 'string' ? requestedCode : source.code;
+    const code = typeof requestedCode === 'string' ? requestedCode : sourceRow.code;
     const now = new Date().toISOString();
-    const { data: created, error: insertError } = await auth.supabase
-      .from('sessions')
-      .insert({
-        id: randomUUID(),
-        user_id: auth.user.id,
-        title: normalizeSessionTitle(source.title, 'New Session'),
-        code,
-        messages: Array.isArray(source.messages) ? source.messages : [],
-        input_mode: source.input_mode,
-        revisions: Array.isArray(source.revisions) ? source.revisions : null,
-        suggestions: source.suggestions ?? null,
-        external_source: null,
-        favorited_at: null,
-        created_at: now,
-        updated_at: now,
-      })
-      .select(FULL_SESSION_COLUMNS)
-      .single();
+    const newRow = {
+      id: randomUUID(),
+      user_id: auth.user.id,
+      title: normalizeSessionTitle(sourceRow.title, 'New Session'),
+      code,
+      messages: Array.isArray(sourceRow.messages) ? sourceRow.messages : [],
+      input_mode: sourceRow.input_mode,
+      revisions: Array.isArray(sourceRow.revisions) ? sourceRow.revisions : null,
+      suggestions: sourceRow.suggestions ?? null,
+      external_source: null,
+      favorited_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    let createdRow: SessionRow | null = null;
+    let insertError: { message: string } | null = null;
+    if (useLegacyColumns) {
+      const result = await auth.supabase
+        .from('sessions')
+        .insert(newRow)
+        .select(LEGACY_FULL_SESSION_COLUMNS)
+        .single();
+      createdRow = result.data as SessionRow | null;
+      insertError = result.error;
+    } else {
+      const result = await auth.supabase
+        .from('sessions')
+        .insert(newRow)
+        .select(FULL_SESSION_COLUMNS)
+        .single();
+      createdRow = result.data as SessionRow | null;
+      insertError = result.error;
+      if (isMissingGridColumnError(insertError)) {
+        console.warn('[sessions] grid_settings column missing; falling back to legacy favorite continue insert');
+        const fallback = await auth.supabase
+          .from('sessions')
+          .insert(newRow)
+          .select(LEGACY_FULL_SESSION_COLUMNS)
+          .single();
+        createdRow = fallback.data as SessionRow | null;
+        insertError = fallback.error;
+      }
+    }
 
     if (insertError) return void res.status(500).json({ error: insertError.message });
-    if (!created) return void res.status(500).json({ error: 'Failed to continue session' });
-    return void res.status(201).json({ session: rowToSession(created as SessionRow) });
+    if (!createdRow) return void res.status(500).json({ error: 'Failed to continue session' });
+    return void res.status(201).json({ session: rowToSession(createdRow) });
   } catch (error) {
     return void res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
   }
@@ -291,6 +353,30 @@ async function readSessionSummary(supabase: SupabaseClient, id: string, userId: 
   };
 }
 
+function nextMonotonicUpdatedAt(priorUpdatedAt: string | number, desiredUpdatedAt: number): string {
+  const priorMs = toEpochMillis(priorUpdatedAt);
+  const safeDesired = Number.isFinite(desiredUpdatedAt) ? desiredUpdatedAt : 0;
+  const nextMs = Math.max(Date.now(), safeDesired, Number.isFinite(priorMs) ? priorMs + 1 : 0);
+  return new Date(nextMs).toISOString();
+}
+
+function legacyUpdateFields(
+  desired: ReturnType<typeof sessionToRow>,
+  priorUpdatedAt: string | number,
+  desiredUpdatedAt: number,
+) {
+  return {
+    title: desired.title,
+    code: desired.code,
+    messages: desired.messages,
+    input_mode: desired.input_mode,
+    revisions: desired.revisions,
+    suggestions: desired.suggestions,
+    external_source: desired.external_source,
+    updated_at: nextMonotonicUpdatedAt(priorUpdatedAt, desiredUpdatedAt),
+  };
+}
+
 async function upsertSession(req: VercelRequest, res: VercelResponse, id: string) {
   try {
     const auth = await requireUser(req, res);
@@ -300,13 +386,113 @@ async function upsertSession(req: VercelRequest, res: VercelResponse, id: string
     if (!session || session.id !== id || !session.title || !Array.isArray(session.messages)) {
       return void res.status(400).json({ error: 'Invalid session payload' });
     }
+    if (!validSessionGrid(session)) {
+      return void res.status(400).json({ error: 'Invalid grid settings' });
+    }
     if (!session.messages.every(isSafeChatMessageTransfer)) {
       return void res.status(400).json({ error: 'Invalid session messages or device-local audio data included' });
     }
 
+    const desired = sessionToRow(session, auth.user.id);
+    if (session.gridSettings !== undefined) {
+      const conflict = () => res.status(409).json({ error: 'Session changed on another device' });
+      const applyConditionalLegacyUpdate = async (
+        prior: SessionRow,
+        gridOnly: boolean,
+        gridDegraded: 'column' | 'rpc',
+      ) => {
+        // When only the meter changed and the cloud cannot store grid_settings,
+        // never write back the client's body or timestamp over concurrent work.
+        if (gridOnly) {
+          return void res.status(200).json({ ok: true, gridDegraded });
+        }
+        const updated = await auth.supabase
+          .from('sessions')
+          .update(legacyUpdateFields(desired, prior.updated_at, session.updatedAt))
+          .eq('id', id)
+          .eq('user_id', auth.user.id)
+          .eq('updated_at', prior.updated_at)
+          .select('id')
+          .maybeSingle();
+        if (updated.error?.code === 'PT409') return void res.status(409).json({ error: 'Stale grid version' });
+        if (updated.error) return void res.status(500).json({ error: updated.error.message || 'Internal server error' });
+        if (!updated.data) return void conflict();
+        return void res.status(200).json({ ok: true, gridDegraded });
+      };
+
+      const current = await auth.supabase.from('sessions').select(FULL_SESSION_COLUMNS)
+        .eq('id', id).eq('user_id', auth.user.id).maybeSingle();
+      if (isMissingGridColumnError(current.error)) {
+        console.warn('[sessions] grid_settings column missing; falling back to legacy session write');
+        const legacyCurrent = await auth.supabase
+          .from('sessions')
+          .select(LEGACY_FULL_SESSION_COLUMNS)
+          .eq('id', id)
+          .eq('user_id', auth.user.id)
+          .maybeSingle();
+        if (legacyCurrent.error) {
+          return void res.status(500).json({ error: legacyCurrent.error.message || 'Internal server error' });
+        }
+        if (!legacyCurrent.data) {
+          if (session.gridBase) return void conflict();
+          const { error } = await auth.supabase.from('sessions').insert(withoutGridSettings(desired));
+          if (error?.code === '23505') return void conflict();
+          if (error) return void res.status(500).json({ error: error.message || 'Internal server error' });
+          return void res.status(200).json({ ok: true, gridDegraded: 'column' });
+        }
+        const prior = legacyCurrent.data as SessionRow;
+        const remote = rowToSession(prior);
+        const gridOnly = gridStamp(remote, true) === gridStamp(session, true);
+        if (!session.gridBase && gridOnly) {
+          return void res.status(200).json({ ok: true, gridDegraded: 'column' });
+        }
+        if (session.gridBase !== gridStamp(remote)) return void conflict();
+        return applyConditionalLegacyUpdate(prior, gridOnly, 'column');
+      }
+      if (current.error) return void res.status(500).json({ error: current.error.message || 'Internal server error' });
+      if (!current.data) {
+        // A missing base denotes creation only. A deleted work cannot be
+        // recreated by a delayed edit and a concurrent insert cannot upsert.
+        if (session.gridBase) return void conflict();
+        const { error } = await auth.supabase.from('sessions').insert(desired);
+        if (isMissingGridColumnError(error)) {
+          console.warn('[sessions] grid_settings column missing; falling back to legacy session insert');
+          const retry = await auth.supabase.from('sessions').insert(withoutGridSettings(desired));
+          if (retry.error?.code === '23505') return void conflict();
+          if (retry.error) return void res.status(500).json({ error: retry.error.message || 'Internal server error' });
+          return void res.status(200).json({ ok: true, gridDegraded: 'column' });
+        }
+        if (error?.code === '23505') return void conflict();
+        if (error) return void res.status(500).json({ error: error.message || 'Internal server error' });
+      } else {
+        const prior = current.data as SessionRow;
+        const remote = rowToSession(prior);
+        const stamp = gridStamp(remote);
+        if (stamp === gridStamp(session)) return void res.status(200).json({ ok: true });
+        if (session.gridBase !== stamp) return void conflict();
+        const gridOnly = gridStamp(remote, true) === gridStamp(session, true);
+        const result = await auth.supabase.rpc('save_session_grid', {
+          expected: current.data, desired, grid_only: gridOnly,
+        });
+        if (isMissingGridRpcError(result.error)) {
+          console.warn('[sessions] save_session_grid RPC missing; falling back to legacy session write');
+          return applyConditionalLegacyUpdate(prior, gridOnly, 'rpc');
+        }
+        if (isMissingGridColumnError(result.error)) {
+          console.warn('[sessions] grid_settings column missing; falling back to legacy session write');
+          return applyConditionalLegacyUpdate(prior, gridOnly, 'column');
+        }
+        if (result.error?.code === 'PT409' || (!result.error && !result.data)) return void conflict();
+        if (result.error) return void res.status(500).json({ error: result.error.message || 'Internal server error' });
+      }
+      return void res.status(200).json({ ok: true });
+    }
+
     const { error } = await auth.supabase
       .from('sessions')
-      .upsert(sessionToRow(session, auth.user.id), { onConflict: 'id' });
+      .upsert(desired, { onConflict: 'id' });
+
+    if (error?.code === 'PT409') return void res.status(409).json({ error: 'Stale grid version' });
 
     if (error) return void res.status(500).json({ error: error.message });
     return void res.status(200).json({ ok: true });

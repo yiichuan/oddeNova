@@ -1,6 +1,6 @@
 import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
 import type { AnalyticsContext } from '../lib/analytics-context';
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { getEngineUnavailableMessage } from '../lib/engine-status';
 import { isAbortError } from '../lib/errors';
 import { t } from '../lib/i18n';
@@ -8,9 +8,27 @@ import {
   strudelService,
   type AudioExportErrorCode,
   type StrudelState,
+  type TransportEvent,
 } from '../services/strudel';
 import type { ExportParams } from './useExportPopoverController';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
+
+// Both views read the singleton scheduler. It can advance between two RAF
+// callbacks in the same paint, especially on short loops. Share just that
+// sample, never a seek, pause, or other non-frame read.
+let frameSample: { time: number; revision: number; clock: ReturnType<typeof strudelService.getTrackClock> } | undefined;
+function readTrackClock(time?: number) {
+  if (time === undefined) return strudelService.getTrackClock();
+  const revision = strudelService.transportSnapshot.revision;
+  if (frameSample?.time !== time || frameSample.revision !== revision) {
+    frameSample = { time, revision, clock: strudelService.getTrackClock() };
+  }
+  return frameSample.clock;
+}
+
+function readPlaybackPosition(time?: number) {
+  return time === undefined ? strudelService.getPlaybackPosition() : readTrackClock(time).absoluteCycle;
+}
 
 const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
   engine_unavailable: 'engineStarting',
@@ -34,6 +52,7 @@ function mapExportErrorMessage(error: unknown): string {
 }
 
 const MAX_HISTORY = 50;
+const subscribeToStrudelState = (listener: () => void) => strudelService.onStateChange(listener);
 const unavailablePlayback = new PlaybackTelemetry();
 
 export function useStrudel() {
@@ -208,6 +227,9 @@ export function useStrudel() {
   return {
     code: state.code,
     currentCode: state.code,
+    trackEditRevision: strudelService.trackEditRevision,
+    trackHistory: strudelService.trackHistory,
+    bindGrid: strudelService.bindGrid,
     activeCode: state.activeCode,
     isPlaying: state.isPlaying,
     playbackMode: state.playbackMode,
@@ -225,6 +247,9 @@ export function useStrudel() {
     pause,
     update,
     stop,
+    getPlaybackPosition: readPlaybackPosition,
+    getTrackClock: strudelService.getTrackClock,
+    seekPlayback: strudelService.seekPlayback,
     setCode,
     getDisplayedCode,
     setReadOnly,
@@ -251,5 +276,71 @@ export function useStrudel() {
     triggerFadeIn: () => strudelService.triggerFadeIn(),
     // [video] Allow App.tsx's postMessage handler to inject Remotion frame time into the Strudel scheduler, driving the highlight box
     setVideoTime: (t: number) => strudelService.setVideoTime(t),
+  };
+}
+
+/**
+ * The latest discrete transport event, re-read only when the service publishes
+ * a new one. Frame-level positions never come through here — consumers sample
+ * `getPlaybackPosition` locally for those; these notifications are for the
+ * one redraw a seek, pause, stop or code rewind needs.
+ */
+export function useTransportEvent(): TransportEvent {
+  return useSyncExternalStore(
+    strudelService.onTransportChange,
+    () => strudelService.transportSnapshot,
+  );
+}
+
+/** Just the transport notification revision, for consumers that only redraw. */
+export function useTransportRevision(): number {
+  return useSyncExternalStore(
+    strudelService.onTransportChange,
+    () => strudelService.transportSnapshot.revision,
+  );
+}
+
+/** Keeps animation-frame data out of App's shared playback state. */
+export function useStrudelTracks(scopeKey: string) {  const preview = strudelService.trackPreview;
+  const snapshot = useSyncExternalStore(preview.subscribe, () => preview.snapshot);
+  const fullScene = useSyncExternalStore(preview.subscribeFullScene, () => preview.fullSceneSnapshot);
+  const publishedCode = useSyncExternalStore(subscribeToStrudelState, () => strudelService.code);
+  const previousScope = useRef(scopeKey);
+  useEffect(() => {
+    if (previousScope.current !== scopeKey) preview.reset();
+    previousScope.current = scopeKey;
+  }, [preview, scopeKey]);
+  return {
+    ...snapshot,
+    /**
+     * The clock-only read is stable across re-renders. TrackPanel samples it
+     * from its own RAF without subscribing App to frame-level transport state.
+    */
+    getClock: readTrackClock,
+    fullScene,
+    ensureFullScene: strudelService.ensureFullScene,
+    prewarmFullScene: strudelService.prewarmFullScene,
+    previewGeneration: preview.previewGeneration,
+    mappingCode: preview.mappingCode,
+    mappingEpoch: preview.mappingEpoch,
+    publishedCode,
+    acceptsTrackRate: strudelService.acceptsTrackRate,
+    changeTrackTempo: strudelService.changeTrackTempo,
+    changeGrid: strudelService.changeGrid,
+    history: strudelService.trackHistory,
+    prepareTrackPreview: strudelService.prepareTrackPreview,
+    toggleSolo: preview.toggleSolo,
+    toggleMute: preview.toggleMute,
+    /** Restores the full mix (drops solo and mutes) when leaving audition. */
+    clearMix: preview.clearSolo,
+    /** Absolute-cycle seek from the track timeline; returns false when refused. */
+    seekToCycle: strudelService.seekToCycle,
+    /** Scrolls the editor to a track's source slot, or reports why it cannot. */
+    revealTrackSource: strudelService.revealTrackSource,
+    /** Renames a track by splicing its @layer marker; returns an explicit result. */
+    renameTrack: strudelService.renameTrack,
+    /** Reorders the top-level stack without evaluating or moving the transport. */
+    reorderTrack: strudelService.reorderTrack,
+    trackReorderAvailability: strudelService.getTrackReorderAvailability(publishedCode),
   };
 }

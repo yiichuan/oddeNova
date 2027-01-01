@@ -1,3 +1,8 @@
+import { gridEdit, gridTransaction, installGridHistory, type GridBinding } from '../lib/code-editor-grid';
+import type { GridSettings } from '../../shared/session-grid';
+import { tempoPatch, type MusicMap } from '../lib/track-music';
+import { undo, redo } from '@codemirror/commands';
+import type { EditorView } from '@codemirror/view';
 import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
 import { analyticsContext, analyticsError, analyticsId } from '../lib/analytics-context';
 import { emitTelemetry, markTelemetryError } from '../lib/telemetry';
@@ -38,6 +43,21 @@ import { installCodeEditorScrollMargins } from '../lib/code-editor-scroll-margin
 import { installCodeEditorReadOnly, setCodeEditorReadOnly } from '../lib/code-editor-read-only';
 import { installCodeEditorDataFolding } from '../lib/code-editor-data-folding';
 import { installCodeEditorTooltipBounds } from '../lib/code-editor-tooltip-bounds';
+import {
+  disposeTrackNavigation,
+  installCodeEditorTrackNavigation,
+  revealTrackCode,
+  type TrackCodeRange,
+  type TrackRevealStatus,
+} from '../lib/code-editor-track-navigation';
+import {
+  TrackRenameLedger,
+  dispatchTrackRename,
+  type RenameVersion,
+  type TrackRenameView,
+} from '../lib/code-editor-track-rename';
+import { buildTrackRename, validateTrackName } from '../lib/track-rename';
+import { buildTrackReorder } from '../lib/track-reorder';
 import type { AudioSpectrum } from '../lib/audio-intensity';
 import { applySeekCycle, seekTargetCycle } from './scheduler-seek';
 import { parseScore } from '../agent/parser';
@@ -45,7 +65,54 @@ import { analyzeScore, trackExpressions } from '../agent/score-model';
 import { TRACK_MARK } from './printing/receipt-tracks';
 import type { SoundingLayers } from '../agent/groove';
 import { claimTransport } from './transport';
+import { TrackPreview, type PreviewHap, type PreviewPattern, type PreviewTrack, type TrackFullSceneRequest, type TrackSceneQueryResult } from './track-preview';
+import type { TrackSceneBatch, TrackSceneRequest } from '../lib/track-preview-scene';
+import type { TrackClockSample } from '../lib/track-timeline';
 import { preferPlaybackAudioSession } from './audio-session';
+
+/**
+ * Where an explicit seek came from. The playback progress bar and the track
+ * timeline are the two entry points; the viewport and follow logic read this
+ * to decide whether a seek re-centres the browsing window or keeps it.
+ */
+export type SeekSource = 'timeline' | 'progress';
+
+/**
+ * Outcome of a track rename. Every failure is explicit — the UI must never
+ * optimistically rename and roll back, and `busy` exists so a compile, a
+ * playback recovery or an export in flight can refuse the edit cleanly.
+ */
+export type TrackRenameResult =
+  | { status: 'renamed'; name: string }
+  | { status: 'unchanged'; name: string }
+  | { status: 'invalid-name'; reason: 'empty' | 'too-long' | 'invalid-character' }
+  | { status: 'stale-code' | 'unknown-track' | 'unavailable' | 'busy' };
+
+export type TrackReorderResult =
+  | { status: 'reordered' }
+  | { status: 'unchanged' }
+  | { status: 'stale-code' | 'unknown-track' | 'unavailable' | 'busy' };
+
+export type TrackReorderAvailability = 'ready' | 'stale-code' | 'unavailable';
+
+/**
+ * Why a discrete transport notification went out. These are the moments a
+ * position display must redraw without running a frame loop: an accepted
+ * seek, a pause, a stop (position back to 0), a code change that rewound a
+ * paused piece, and the pending seek a play actually applied.
+ */
+export type TransportReason = 'seek' | 'pause' | 'stop' | 'code-change' | 'apply';
+
+export interface TransportEvent {
+  revision: number;
+  /** The authoritative absolute cycle at the moment of this event. */
+  cycle: number;
+  /** Present only when this event is an accepted seek, with its entry point. */
+  seek: { cycle: number; source: SeekSource } | null;
+  reason: TransportReason;
+}
+
+type TransportCallback = (event: TransportEvent) => void;
 
 type SafariAudioContextState = AudioContextState | 'interrupted';
 
@@ -80,14 +147,10 @@ interface StrudelMirrorType {
    */
   dispose?: () => void;
   editor?: {
-    dispatch: (transaction: { effects: unknown }) => void;
+    dispatch: (transaction: { effects?: unknown }) => void;
     /** CodeMirror's own teardown — the EditorView is a live DOM+state object. */
     destroy?: () => void;
-    state?: {
-      doc?: {
-        toString: () => string;
-      };
-    };
+    state: { doc: { toString(): string } };
   };
   /** The frame loop behind the highlight boxes and the painters. */
   drawer?: { stop?: () => void };
@@ -105,6 +168,8 @@ interface StrudelMirrorType {
     stop: () => void;
     scheduler?: {
       started?: boolean;
+      cps?: number;
+      setCps?: (cps: number) => void;
       now?: () => number;
       pause?: () => void;
       stop?: () => void;
@@ -116,6 +181,7 @@ interface StrudelMirrorType {
       num_ticks_since_cps_change?: number;
       seconds_at_cps_change?: number;
     };
+    state?: { evalError?: unknown; activeCode?: string; isDirty?: boolean };
     [key: string]: unknown;
   };
   setCode: (code: string) => void;
@@ -228,6 +294,11 @@ type PageAudioRecoveryOptions = {
 type PageAudioRecovery = {
   clearResumeIntent: () => void;
   dispose: () => void;
+};
+
+type PlaybackRecovery = {
+  generation: number;
+  targetCycle: number;
 };
 
 function isOfflineAudioContext(ctx: BaseAudioContext): boolean {
@@ -372,6 +443,442 @@ export function installPageAudioRecovery(options: PageAudioRecoveryOptions): Pag
 export class StrudelService {
   private static _instance: StrudelService | null = null;
 
+  readonly trackPreview = new TrackPreview();
+
+  // Cyclist.now() extrapolates backwards over the already scheduled lookahead
+  // with the *new* cps. Bridge that short interval to the first unscheduled
+  // cycle, without seeking or replaying any events.
+  private rateBridge: { scheduler: object; start: number; raw: number; end: number } | null = null;
+
+  private positionAtRateChange(): number | undefined {
+    const scheduler = this.editorInstance?.repl.scheduler;
+    const raw = scheduler?.now?.();
+    const bridge = this.rateBridge;
+    if (!bridge || raw === undefined) return raw;
+    if (bridge.scheduler !== scheduler || raw >= bridge.end) {
+      this.rateBridge = null;
+      return raw;
+    }
+    return bridge.start + Math.max(0, raw - bridge.raw) * (bridge.end - bridge.start) / (bridge.end - bridge.raw);
+  }
+
+  getPlaybackPosition = (): number => {
+    const recovery = this.playbackRecovery;
+    if (recovery) return recovery.targetCycle;
+
+    const pending = this.pendingSeekCycle;
+    if (!this._state.isPlaying) {
+      if (Number.isFinite(pending)) return pending as number;
+      return this._state.isPaused ? this.lastPlaybackCycle : 0;
+    }
+
+    const cycle = this.positionAtRateChange();
+    if (Number.isFinite(cycle)) {
+      const accepted = this.acceptedSeekCycle;
+      if (accepted !== null) {
+        // A scheduler whose seek is queued for its next tick still reports the
+        // pre-seek cycle here. Hold the accepted target until the scheduler
+        // has caught up with it, so the playhead does not jump to the target
+        // for one frame and snap back to the old position the next.
+        if ((cycle as number) >= accepted - 1e-6) this.acceptedSeekCycle = null;
+        else return accepted;
+      }
+      this.lastPlaybackCycle = cycle as number;
+      return cycle as number;
+    }
+    return this.lastPlaybackCycle;
+  };
+
+  /**
+   * The only high-frequency read exposed to the track view. It samples the
+   * transport clock and tempo, but never touches a Pattern or React state.
+   */
+  getTrackClock = (): TrackClockSample => ({
+    absoluteCycle: this.getPlaybackPosition(),
+    cps: this.editorInstance?.repl.scheduler?.cps ?? 0.5,
+  });
+
+  /** Start one frozen, cancellable scene query on the preview service. */
+  queryTrackScene = (
+    request: TrackSceneRequest,
+    signal?: AbortSignal,
+    onProgress?: (batch: TrackSceneBatch) => void,
+  ): Promise<TrackSceneQueryResult> =>
+    this.trackPreview.queryTrackScene(request, signal, onProgress);
+
+  ensureFullScene = (request: TrackFullSceneRequest): void => {
+    this.trackPreview.ensureFullScene(request);
+  };
+
+  prewarmFullScene = (request: TrackFullSceneRequest): void => {
+    this.trackPreview.prewarmFullScene(request);
+  };
+
+  /**
+   * Scroll the editor to a track's compiled source slot and highlight it
+   * briefly. The track's range is only trusted while the editor document is
+   * byte-for-byte the code that compile ran on — anything else (an unheard
+   * edit, an unknown track, a missing view) is reported back so the UI can
+   * refuse to scroll to a stale position instead of guessing one.
+   */
+  revealTrackSource = (trackId: string): TrackRevealStatus => {
+    const view = this.editorInstance?.editor;
+    if (!view) return 'unavailable';
+    const source = this.trackPreview.trackSource(trackId);
+    if (!source) return 'unknown-track';
+    const doc = view.state.doc.toString();
+    if (doc !== source.sourceCode) return 'stale-code';
+    const range: TrackCodeRange = source.range;
+    if (range.from < 0 || range.to > doc.length || range.from >= range.to) return 'unknown-track';
+    revealTrackCode(view, range);
+    return 'revealed';
+  };
+
+  /** Whether any compile, playback operation or export owns the engine right now. */
+  private isRenameBusy(): boolean {
+    return this.playPromise !== null
+      || this.activePlayGeneration !== null
+      || this.playbackRecovery !== null
+      || this.trackPreviewPreparation !== null
+      || this.compileBusy
+      || this.isInitializing
+      || !this.isAudioInitialized;
+  }
+
+  /** Reordering can happen during playback, but not while another edit or compile is in flight. */
+  private isTrackReorderBusy(): boolean {
+    return this.playPromise !== null
+      || this.activePlayGeneration !== null
+      || this.playbackRecovery !== null
+      || this.trackPreviewPreparation !== null
+      || this.compileBusy
+      || this.isInitializing
+      || !this.isAudioInitialized;
+  }
+
+  getTrackReorderAvailability = (publishedCode: string): TrackReorderAvailability => {
+    const view = this.editorInstance?.editor;
+    const context = this.trackPreview.renameContext();
+    if (!view || !context || !this.isReady) return 'unavailable';
+    const editorCode = view.state.doc.toString();
+    return editorCode === context.code && publishedCode === context.code ? 'ready' : 'stale-code';
+  };
+
+  // Only a confirmed editor transaction advances this revision.
+  private editRevision = 0;
+  get trackEditRevision(): number { return this.editRevision; }
+
+  private gridOwner?: GridBinding;
+  bindGrid = (owner: GridBinding) => {
+    this.gridOwner = owner;
+    return () => { if (this.gridOwner === owner) this.gridOwner = undefined; };
+  };
+
+  changeGrid = (id: string, source: string, generation: number, before: GridSettings | null, after: GridSettings | null) => {
+    const view = this.editorInstance?.editor as EditorView | undefined;
+    const owner = this.gridOwner;
+    if (!owner || owner.id !== id || !view || this.trackPreview.mappingEpoch !== generation ||
+        this.trackPreview.mappingCode !== source || this.code !== source || view.state.doc.toString() !== source) return;
+    view.dispatch(gridTransaction({ owner, before, after }));
+  };
+
+  // Use the live editor history even while its document is hidden. Never
+  // dispatch a neighbouring ordinary edit or a different piece's transaction.
+  trackHistory = (forward: boolean, probe = false): boolean => {
+    const view = this.editorInstance?.editor as EditorView | undefined;
+    const source = this.trackPreview.mappingCode;
+    if (!view || !source || this.isRenameBusy() || view.state.doc.toString() !== source) return false;
+    let applied = false;
+    (forward ? redo : undo)({
+      state: view.state,
+      dispatch: transaction => {
+        const grid = gridEdit(transaction);
+        if (grid) {
+          if (grid.owner !== this.gridOwner) return;
+          if (!probe) view.dispatch(transaction);
+          applied = true;
+          return;
+        }
+        const next = transaction.newDoc.toString();
+        const version = this.renameLedger.match(source, next, this.trackPreview.mappingEpoch);
+        if (!version) return;
+        if (probe) { applied = true; return; }
+        const scheduler = this.editorInstance?.repl.scheduler;
+        const previous = scheduler?.cps;
+        try {
+          if (version.tempoCps !== undefined && !this.setTrackRate(version.tempoCps)) return;
+          view.dispatch(transaction);
+          applied = view.state.doc.toString() === next;
+        } catch {
+          applied = view.state.doc.toString() === next;
+        } finally {
+          if (!applied && version.tempoCps !== undefined && previous) this.setTrackRate(previous);
+        }
+      },
+    });
+    return applied;
+  };
+
+  // Cyclist changes rate at the next unqueried arc. No pattern replacement,
+  // seek, playback restart or sample playbackRate change is involved.
+  private setTrackRate(cps: number): boolean {
+    const scheduler = this.editorInstance?.repl.scheduler;
+    if (!scheduler?.setCps) return false;
+    if (scheduler.cps === cps) return true;
+    try {
+      const end = scheduler.lastEnd;
+      const start = this._state.isPlaying ? this.positionAtRateChange() : undefined;
+      scheduler.setCps(cps);
+      if (scheduler.cps !== cps) return false;
+      const raw = start === undefined ? undefined : scheduler.now?.();
+      this.rateBridge = start !== undefined && raw !== undefined && end !== undefined && end > raw && end > start
+        ? { scheduler, start, raw, end } : null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  acceptsTrackRate = (cps: number): boolean => {
+    const repl = this.editorInstance?.repl;
+    const scheduler = repl?.scheduler;
+    if (!scheduler?.setCps || !scheduler.cps) return false;
+    // A layout switch can mount a fresh, idle REPL with a placeholder rate.
+    return Math.abs(scheduler.cps - cps) <= 1e-8 ||
+      (repl?.state?.activeCode === REPL_PLACEHOLDER_CODE
+        && !this._state.isPlaying && !this._state.isPaused && !scheduler.started);
+  };
+
+  changeTrackTempo = (source: string, generation: number, map: MusicMap, bpm: number): boolean => {
+    const editor = this.editorInstance;
+    const view = editor?.editor as TrackRenameView | undefined;
+    const context = this.trackPreview.renameContext();
+    const scheduler = editor?.repl.scheduler;
+    if (!editor || !view || !this.isReady || this.isRenameBusy() || !context ||
+        generation !== this.trackPreview.mappingEpoch || context.code !== source ||
+        this._state.code !== source || view.state.doc.toString() !== source ||
+        !scheduler?.cps || !this.acceptsTrackRate(map.cps)) return false;
+    const previousRate = scheduler.cps;
+    const patch = tempoPatch(source, map, bpm);
+    if (!patch || patch.to > context.stackRange.from) return false;
+    const delta = patch.insert.length - patch.to;
+    const shift = ({ from, to }: { from: number; to: number }) => ({ from: from + delta, to: to + delta });
+    const before = { ...context, tempoCps: map.cps };
+    const after = {
+      code: patch.next, tempoCps: patch.cps, stackRange: shift(context.stackRange),
+      tracks: context.tracks.map(track => ({
+        ...track,
+        sourceRange: track.sourceRange && shift(track.sourceRange),
+        markerRange: track.markerRange && shift(track.markerRange),
+        nameRange: track.nameRange && shift(track.nameRange),
+      })),
+    };
+    const revision = this.sourceRevision;
+    const ownsEdit = () => this.editorInstance === editor && editor.editor === view &&
+      editor.repl.scheduler === scheduler && this.sourceRevision === revision &&
+      this.trackPreview.mappingEpoch === generation;
+    this.renameLedger.begin(editor, after, generation);
+    try {
+      if (!this.setTrackRate(patch.cps) || !ownsEdit()) return false;
+      try {
+        dispatchTrackRename(view, { from: patch.from, to: patch.to, insert: patch.insert });
+      } catch (error) {
+        // A listener can throw after CodeMirror has committed the transaction.
+        // Keep the diagnostic and verify the actual result without redispatch.
+        console.warn('[strudel] Tempo editor dispatch threw', error);
+      }
+      if (!ownsEdit() || view.state.doc.toString() !== patch.next || scheduler.cps !== patch.cps) return false;
+      if (this.renameLedger.consume(editor, patch.next, generation)) this.applyRenameVersion(after);
+      if (!ownsEdit() || this.trackPreview.mappingCode !== patch.next ||
+          this._state.code !== patch.next || this._state.activeCode !== patch.next ||
+          scheduler.cps !== patch.cps) return false;
+      this.renameLedger.record(before, after, generation);
+      return true;
+    } finally {
+      // Clear only our pending entry. Never roll a newer transaction or
+      // replacement piece back to the rate saved by this invocation.
+      this.renameLedger.consume(editor, patch.next, generation);
+      if (ownsEdit() && this.trackPreview.mappingCode === source) this.setTrackRate(previousRate);
+    }
+  };
+
+  private applyRenameVersion(version: RenameVersion<PreviewTrack[]>): void {
+    if (version.tempoCps !== undefined) {
+      if (!this.setTrackRate(version.tempoCps)) return;
+      const repl = this.editorInstance?.repl.state;
+      if (repl) {
+        repl.activeCode = version.code;
+        repl.isDirty = false;
+      }
+      this._state = { ...this._state, activeCode: version.code };
+    }
+    this.editRevision++;
+    this.trackPreview.applyRename(version);
+    this._state = {
+      ...this._state,
+      code: version.code,
+      isDirty: version.code !== this._state.activeCode,
+    };
+    this.stateCallbacks.forEach(cb => cb(this._state));
+  }
+
+  /**
+   * Route a document change that the repl just reported: a track edit
+   * transaction's own callback, or an undo/redo that lands exactly on a
+   * registered version, syncs names and ranges without touching the
+   * transport. Anything else belongs to the ordinary editing path.
+   */
+  private consumeRenameSync(nextCode: string): boolean {
+    const editor = this.editorInstance;
+    if (!editor) return false;
+    const generation = this.trackPreview.mappingEpoch;
+    const pending = this.renameLedger.consume(editor, nextCode, generation);
+    if (pending) {
+      this.applyRenameVersion(pending);
+      return true;
+    }
+    const restored = this.renameLedger.match(this.trackPreview.mappingCode, nextCode, generation);
+    if (restored) {
+      this.applyRenameVersion(restored);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Rename one track by splicing exactly its `@layer` marker in the editor
+   * document. No re-evaluation, no transport change, no audition reset: the
+   * sounding pattern keeps coming from the compiled source while the preview
+   * metadata and the session's saved code move to the mapped version.
+   */
+  renameTrack = (trackId: string, rawName: string): TrackRenameResult => {
+    const editor = this.editorInstance;
+    const view = editor?.editor as TrackRenameView | undefined;
+    if (!editor || !view || !this.isReady) return { status: 'unavailable' };
+    if (this.isRenameBusy()) return { status: 'busy' };
+    const context = this.trackPreview.renameContext();
+    if (!context) return { status: 'unavailable' };
+
+    const doc = view.state.doc.toString();
+    // The rename is only trusted against the version the mapping was last
+    // confirmed on — never against a document carrying unheard edits.
+    if (doc !== context.code) return { status: 'stale-code' };
+    const track = context.tracks.find(t => t.id === trackId);
+    if (!track) return { status: 'unknown-track' };
+
+    if (rawName.trim() === track.name) return { status: 'unchanged', name: track.name };
+    const validated = validateTrackName(rawName);
+    if ('reason' in validated) return { status: 'invalid-name', reason: validated.reason };
+
+    const built = buildTrackRename(
+      { code: doc, tracks: context.tracks, stackRange: context.stackRange },
+      trackId,
+      validated.name,
+    );
+    if (built.status !== 'ok') {
+      return built.status === 'invalid-name' ? built : { status: built.status };
+    }
+
+    const beforeVersion: RenameVersion<PreviewTrack[]> = { code: doc, tracks: [...context.tracks], stackRange: context.stackRange };
+    const afterVersion: RenameVersion<PreviewTrack[]> = { code: built.nextCode, tracks: built.tracks, stackRange: built.stackRange };
+    this.renameLedger.begin(editor, afterVersion, this.trackPreview.mappingEpoch);
+    try {
+      dispatchTrackRename(view, built.patch);
+    } catch {
+      this.renameLedger.abort();
+      return { status: 'unavailable' };
+    }
+    if (view.state.doc.toString() !== built.nextCode) {
+      this.renameLedger.abort();
+      return { status: 'unavailable' };
+    }
+    // A wired editor already applied the version from inside its own update
+    // callback; editors without that wiring get the same treatment here.
+    if (this.renameLedger.pendingActive()) {
+      this.renameLedger.abort();
+      this.applyRenameVersion(afterVersion);
+    }
+    this.renameLedger.record(beforeVersion, afterVersion, this.trackPreview.mappingEpoch);
+    return { status: 'renamed', name: validated.name };
+  };
+
+  /**
+   * Reorder one track by moving the top-level stack argument in the editor.
+   * The edit does not evaluate the code or touch the transport; the next
+   * explicit play compiles the reordered source.
+   */
+  reorderTrack = (trackId: string, targetIndex: number): TrackReorderResult => {
+    const editor = this.editorInstance;
+    const view = editor?.editor as TrackRenameView | undefined;
+    if (!editor || !view || !this.isReady) return { status: 'unavailable' };
+    if (this.isTrackReorderBusy()) return { status: 'busy' };
+    const context = this.trackPreview.renameContext();
+    if (!context) return { status: 'unavailable' };
+
+    const doc = view.state.doc.toString();
+    if (doc !== context.code) return { status: 'stale-code' };
+    const built = buildTrackReorder(
+      { code: doc, tracks: context.tracks, stackRange: context.stackRange },
+      trackId,
+      targetIndex,
+    );
+    if (built.status !== 'ok') return built;
+
+    const beforeVersion: RenameVersion<PreviewTrack[]> = {
+      code: doc,
+      tracks: [...context.tracks],
+      stackRange: context.stackRange,
+    };
+    const afterVersion: RenameVersion<PreviewTrack[]> = {
+      code: built.nextCode,
+      tracks: built.tracks,
+      stackRange: built.stackRange,
+    };
+    this.renameLedger.begin(editor, afterVersion, this.trackPreview.mappingEpoch);
+    try {
+      dispatchTrackRename(view, built.patch);
+    } catch {
+      this.renameLedger.abort();
+      return { status: 'unavailable' };
+    }
+    if (view.state.doc.toString() !== built.nextCode) {
+      this.renameLedger.abort();
+      return { status: 'unavailable' };
+    }
+    if (this.renameLedger.pendingActive()) {
+      this.renameLedger.abort();
+      this.applyRenameVersion(afterVersion);
+    }
+    this.renameLedger.record(beforeVersion, afterVersion, this.trackPreview.mappingEpoch);
+    return { status: 'reordered' };
+  };
+
+  private transportCallbacks: TransportCallback[] = [];
+  private transportEvent: TransportEvent = { revision: 0, cycle: 0, seek: null, reason: 'apply' };
+  // A seek the running scheduler accepted. While the scheduler has not yet
+  // ticked up to it (a worker-based scheduler applies a seek on its next tick
+  // message), the public position reflects the accepted target instead of the
+  // stale read — otherwise the UI would show the target once and then flash
+  // back to the old cycle.
+  private acceptedSeekCycle: number | null = null;
+
+  onTransportChange = (cb: TransportCallback): (() => void) => {
+    this.transportCallbacks.push(cb);
+    cb(this.transportEvent);
+    return () => {
+      this.transportCallbacks = this.transportCallbacks.filter(c => c !== cb);
+    };
+  };
+
+  get transportSnapshot(): TransportEvent {
+    return this.transportEvent;
+  }
+
+  private publishTransport(reason: TransportReason, cycle: number, seek: TransportEvent['seek'] = null): void {
+    this.transportEvent = { revision: this.transportEvent.revision + 1, cycle, seek, reason };
+    this.transportCallbacks.forEach(cb => cb(this.transportEvent));
+  }
+
   private editorInstance: StrudelMirrorType | null = null;
   private containerElement: HTMLElement | null = null;
   private panelTheme: CodePanelTheme | null = null;
@@ -427,6 +934,27 @@ export class StrudelService {
   private cachedMixRender: CachedMixRender | null = null;
   private activeOfflineTask: Promise<void> = Promise.resolve();
   private pendingSeekCycle: number | null = null;
+  private lastPlaybackCycle = 0;
+  private playbackGeneration = 0;
+  private activePlayGeneration: number | null = null;
+  private playbackRecovery: PlaybackRecovery | null = null;
+  private playPromise: Promise<boolean> | null = null;
+  private queuedPlayPromise: Promise<boolean> | null = null;
+  private queuedPlayRequest: {
+    source: PlaybackSource;
+    context: ReturnType<typeof analyticsContext>;
+    signal?: AbortSignal;
+  } | null = null;
+  private stalePlayEditor: StrudelMirrorType | null = null;
+  private editorCallbackToken: object | null = null;
+  private sourceRevision = 0;
+  private trackPreviewPreparation: { code: string; promise: Promise<void> } | null = null;
+  // Set while a compile the rename path must wait out is running (live update,
+  // WAV export) — playback operations already have their own guards.
+  private compileBusy = false;
+  // Trusted rename conversions for the current compile generation: the
+  // transaction in flight plus the undo/redo history of confirmed renames.
+  private renameLedger = new TrackRenameLedger<PreviewTrack[]>();
   /* Set when the pending seek was asked for by name (`seekToCycle`), so the
      progress bar hears about it once it lands; a rewind or a resume does not. */
   private announcePendingSeek = false;
@@ -434,9 +962,6 @@ export class StrudelService {
   private singlePlaybackEnd: number | null = null;
   private singlePlaybackTimer: ReturnType<typeof setInterval> | undefined;
   private isOnboardingPlayback = false;
-  /* Bumped by every press of play and every stop, so a press still loading
-     its opening knows when it has been overtaken and must not start. */
-  private playToken = 0;
   private pageAudioRecovery: PageAudioRecovery | null = null;
   private _state: StrudelState = {
     playbackMode: readPlaybackMode(),
@@ -468,8 +993,10 @@ export class StrudelService {
         getVisibilityState: () => document.visibilityState,
         shouldInterruptOnHidden: isTouchDevice,
         onPlaybackInterrupted: () => {
+          this.invalidatePlaybackOperation();
           this.editorInstance?.repl.stop();
           this.pendingSeekCycle = null;
+          this.lastPlaybackCycle = 0;
           this.notify({ isPlaying: false, isPaused: false });
         },
         requestUserResume: () => this.notify({ error: t('clickToResume'), isPlaying: false, isPaused: false }),
@@ -677,6 +1204,7 @@ export class StrudelService {
       }
     }
 
+    if (instance.editor) disposeTrackNavigation(instance.editor);
     try { instance.editor?.destroy?.(); } catch { /* view already detached */ }
     instance.dispose?.();
   }
@@ -685,6 +1213,9 @@ export class StrudelService {
     if (this.containerElement === container && this.editorInstance) return;
     if (this.isInitializing) return;
 
+    this.editorCallbackToken = null;
+    // A new editor instance invalidates every registered rename transaction.
+    this.renameLedger.clear();
     if (this._state.engineStatus !== 'initializing' || this.engineAttempt.started === 0) {
       this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'initial' };
     }
@@ -764,6 +1295,9 @@ export class StrudelService {
       // cycles of trailing history, two of lookahead, centred — the window
       // strudel.cc's own painters scroll through.
       const drawTime: [number, number] = [-2, 2];
+      const editorCallbackToken = {};
+      this.editorCallbackToken = editorCallbackToken;
+      const isCurrentEditorCallback = () => this.editorCallbackToken === editorCallbackToken;
 
       // From here only the instance about to be built may write this service's
       // state; anything still holding an older number is talking about an
@@ -774,8 +1308,25 @@ export class StrudelService {
       const editor = new StrudelMirror({
         root: this.containerElement,
         initialCode: currentCode,
-        transpiler,
-        defaultOutput,
+        transpiler: (code: string, options: Parameters<typeof transpiler>[1]) => {
+          const result = transpiler(code, options);
+          if (!isCurrentEditorCallback()) return result;
+          return { ...this.trackPreview.prepare(code, result), sourceRevision: this.sourceRevision };
+        },
+        afterEval: ({ pattern, meta }: { pattern: PreviewPattern; meta?: Parameters<TrackPreview['commit']>[1] & { sourceRevision?: number } }) => {
+          if (!isCurrentEditorCallback()) return;
+          // setCode can replace a work while safeEval is still resolving.
+          if (meta?.sourceRevision !== undefined && meta.sourceRevision !== this.sourceRevision) return;
+          const previous = this.trackPreview.mappingEpoch;
+          this.trackPreview.commit(pattern, meta);
+          // A committed compile rebuilds the mapping from the new source:
+          // pending renames and old-generation history must not leak into it.
+          if (previous !== this.trackPreview.mappingEpoch) this.renameLedger.clear();
+        },
+        defaultOutput: (hap: PreviewHap, deadline: number, duration: number, cps: number, time: number) => {
+          if (!isCurrentEditorCallback()) return;
+          if (this.trackPreview.isAudible(hap)) return defaultOutput(hap, deadline, duration, cps, time);
+        },
         getTime: getTimeFn,
         drawTime,
         drawContext: this.panelCanvas.context, // scoped to the panel — see codepanel-canvas.ts
@@ -803,29 +1354,11 @@ export class StrudelService {
           this.panelAccent?.sample(haps as Parameters<CodePanelAccent['sample']>[0], time);
         },
         onUpdateState: (state: StrudelReplState) => {
-          if (generation !== this.editorGeneration) return;
-          const evalError = state.evalError;
-          const error = evalError ? getErrorMessage(evalError) : null;
-          const nextCode = state.code ?? this._state.code;
-          const didCodeChange = nextCode !== this._state.code;
-          if (didCodeChange) this.rewindOnCodeChange(state.started ?? false);
-          const replActiveCode = state.activeCode;
-          const nextActiveCode =
-            typeof replActiveCode !== 'string' || replActiveCode === REPL_PLACEHOLDER_CODE
-              ? this._state.activeCode
-              : replActiveCode;
-          this.notify({
-            code: nextCode,
-            activeCode: nextActiveCode,
-            isPlaying: state.started ?? false,
-            isStarting: !state.started && this._state.isStarting,
-            isPaused: didCodeChange || state.started ? false : this._state.isPaused,
-            isDirty: state.isDirty ?? false,
-            error,
-          });
+          if (generation !== this.editorGeneration || !isCurrentEditorCallback()) return;
+          this.handleReplUpdateState(state);
         },
         onError: (error: Error) => {
-          if (generation !== this.editorGeneration) return;
+          if (generation !== this.editorGeneration || !isCurrentEditorCallback()) return;
           markTelemetryError(error);
           this.notify({ error: error.message });
         },
@@ -852,6 +1385,10 @@ export class StrudelService {
         // Keeps the completion popup inside the editor instead of under the
         // control bar — see code-editor-tooltip-bounds.ts.
         installCodeEditorTooltipBounds(editor.editor);
+        // Track-name → code navigation: highlight + scrollIntoView, cleared on
+        // edit or after ~1.2s — see code-editor-track-navigation.ts.
+        installCodeEditorTrackNavigation(editor.editor);
+        installGridHistory(editor.editor, () => this.editorInstance === editor ? this.gridOwner : undefined);
       }
 
       // Sync REPL internal state with initial code
@@ -867,6 +1404,47 @@ export class StrudelService {
     }
     // engineReady is set by prebake() after all modules load
   };
+
+  /**
+   * The repl's own state callback, one level below the editor callback guard:
+   * the single place editor documents turn into service state. A stop or edit
+   * can invalidate an evaluate that is already in flight — its scheduler
+   * callback may still arrive after the caller has moved on, and must not
+   * resurrect playback or overwrite the current editor state.
+   */
+  private handleReplUpdateState(state: StrudelReplState): void {
+    if (this.stalePlayEditor === this.editorInstance) {
+      if (state.started) {
+        const scheduler = this.editorInstance?.repl.scheduler;
+        if (typeof scheduler?.stop === 'function') scheduler.stop();
+        else this.editorInstance?.repl.stop();
+      }
+      return;
+    }
+    const evalError = state.evalError;
+    const error = evalError ? getErrorMessage(evalError) : null;
+    const nextCode = state.code ?? this._state.code;
+    const didCodeChange = nextCode !== this._state.code;
+    // A rename transaction (or its undo/redo) reports itself here with the
+    // exact registered text: sync names and keep the transport and pause
+    // state exactly as they are. Every other edit rewinds.
+    const trackEditApplied = didCodeChange ? this.consumeRenameSync(nextCode) : false;
+    if (didCodeChange && !trackEditApplied) this.rewindOnCodeChange(state.started ?? false);
+    const replActiveCode = trackEditApplied ? this._state.activeCode : state.activeCode;
+    const nextActiveCode =
+      typeof replActiveCode !== 'string' || replActiveCode === REPL_PLACEHOLDER_CODE
+        ? this._state.activeCode
+        : replActiveCode;
+    this.notify({
+      code: nextCode,
+      activeCode: nextActiveCode,
+      isPlaying: state.started ?? false,
+      isStarting: !state.started && this._state.isStarting,
+      isPaused: trackEditApplied ? this._state.isPaused : didCodeChange || state.started ? false : this._state.isPaused,
+      isDirty: trackEditApplied ? nextCode !== nextActiveCode : state.isDirty ?? false,
+      error,
+    });
+  }
 
   private setupMasterChain = async (): Promise<void> => {
     if (this.masterChainReady || this.masterChainSettingUp) return;
@@ -1254,22 +1832,70 @@ export class StrudelService {
 
   setCode = (code: string): void => {
     const didChange = code !== this._state.code;
+    let invalidatedPlay = false;
     if (didChange) {
+      if (this.activePlayGeneration !== null) {
+        this.invalidatePlaybackOperation();
+        invalidatedPlay = true;
+      }
+      this.sourceRevision++;
+      this.trackPreviewPreparation = null;
+      // A wholesale code replacement ends the current mapping generation:
+      // no pending rename and no old history may act on the new document.
+      this.renameLedger.clear();
+      if (this._state.isPlaying) this.trackPreview.clearSolo();
+      else this.trackPreview.reset();
       this.rewindOnCodeChange(this._state.isPlaying);
       // A different piece arrived; it does not inherit the last one's look.
       this.panelTheme?.reset();
       this.panelCanvas?.clear();
       this.panelAccent?.reset();
     }
-    this._state = { ...this._state, code, ...(didChange ? { isPaused: false } : {}) };
+    this._state = {
+      ...this._state,
+      code,
+      ...(didChange ? { isPaused: false } : {}),
+      ...(invalidatedPlay
+        ? { isPlaying: false, isPaused: false, isDirty: code !== this._state.activeCode }
+        : {}),
+    };
+    if (invalidatedPlay) this.stateCallbacks.forEach(cb => cb(this._state));
     if (this.editorInstance) {
       // Skip the full-document replace when content is unchanged — a redundant
       // setCode clears all CodeMirror decorations (miniLocation highlight boxes)
       // and shows up as a visible flash
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const cmView = (this.editorInstance as any)?.editor as { state: { doc: { toString(): string } } } | undefined;
-      if (cmView?.state.doc.toString() === code) return;
-      this.editorInstance.setCode(code);
+      if (cmView?.state.doc.toString() !== code) this.editorInstance.setCode(code);
+      if (invalidatedPlay) this.stopStalePlay(this.editorInstance);
+    }
+  };
+
+  /**
+   * Compile the current editor buffer for the track view without starting the
+   * scheduler. Strudel's `evaluate(false)` still runs the exact same
+   * transpiler/REPL path as playback, but leaves the transport stopped while
+   * `afterEval` supplies TrackPreview with the queryable pattern.
+   */
+  prepareTrackPreview = async (): Promise<void> => {
+    const code = this._state.code.trim();
+    const editor = this.editorInstance;
+    if (!code || !editor || this.trackPreview.snapshot.status !== 'idle') return;
+
+    if (this.trackPreviewPreparation?.code === code) {
+      await this.trackPreviewPreparation.promise;
+      return;
+    }
+
+    const revision = this.sourceRevision;
+    const promise = Promise.resolve().then(() => {
+      if (editor === this.editorInstance && revision === this.sourceRevision) return editor.evaluate(false);
+    });
+    this.trackPreviewPreparation = { code, promise };
+    try {
+      await promise;
+    } finally {
+      if (this.trackPreviewPreparation?.promise === promise) this.trackPreviewPreparation = null;
     }
   };
 
@@ -1287,7 +1913,7 @@ export class StrudelService {
     this.notify({ playbackMode });
   };
 
-  private syncSinglePlayback(cycle = this.pendingSeekCycle ?? this.getPlaybackCycle() ?? 0): void {
+  private syncSinglePlayback(cycle = this.pendingSeekCycle ?? this.getPlaybackCycle() ?? this.lastPlaybackCycle): void {
     const code = this._state.activeCode || this._state.code;
     if (!this._state.isPlaying || this._state.playbackMode === 'loop' || this.isOnboardingPlayback || !code.trim()) {
       this.singlePlaybackEnd = null;
@@ -1306,18 +1932,81 @@ export class StrudelService {
     }, 25);
   }
 
-  seekPlayback = (progress: number, loopCycles: number): boolean => {
-    const targetCycle = seekTargetCycle(progress, loopCycles);
-    if (targetCycle === null) return false;
+  /**
+   * Put the playhead on an absolute cycle, however far into the piece that is.
+   * The playback progress bar normalizes its own progress against the
+   * estimated loop first (`seekPlayback` below); the track timeline and time
+   * keys in replies submit targets in the same absolute domain — a seek in a
+   * later pass must not be folded back into the first one, and a target of L
+   * (the piece's own end boundary) reaches the service as L and reads back per
+   * the projection rules.
+   *
+   * Publishing the accepted position and refreshing the preview happen only
+   * on success — a rejected seek must not announce itself as located.
+   */
+  seekToCycle = (cycle: number, source: SeekSource = 'progress'): boolean => {
+    if (!Number.isFinite(cycle) || cycle < 0) return false;
+    this.rateBridge = null;
 
-    if (!this._state.isPlaying) {
-      this.pendingSeekCycle = targetCycle;
-      this.announcePendingSeek = false;
+    if (this.playbackRecovery) {
+      // The user can scrub while evaluate() is still starting. Keep the latest
+      // target in the pending slot so the post-evaluate application cannot put
+      // the paused position back over it.
+      this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
+      this.playbackRecovery.targetCycle = cycle;
+      this.lastPlaybackCycle = cycle;
+      if (applySeekCycle(this.editorInstance?.repl.scheduler, cycle)) {
+        this.pendingSeekCycle = null;
+        this.announcePendingSeek = false;
+        this.syncSinglePlayback(cycle);
+        this.announceSeek(cycle);
+      }
+      this.publishTransport('seek', cycle, { cycle, source });
+      this.trackPreview.refresh();
       return true;
     }
 
-    const seeked = applySeekCycle(this.editorInstance?.repl.scheduler, targetCycle);
-    if (seeked && this.singlePlaybackEnd !== null) this.singlePlaybackEnd = loopCycles;
+    if (!this._state.isPlaying) {
+      this.pendingSeekCycle = cycle;
+      this.announcePendingSeek = true;
+      this.lastPlaybackCycle = cycle;
+      this.publishTransport('seek', cycle, { cycle, source });
+      this.trackPreview.refresh();
+      return true;
+    }
+
+    const applied = applySeekCycle(this.editorInstance?.repl.scheduler, cycle);
+    if (applied) {
+      this.acceptedSeekCycle = cycle;
+      this.lastPlaybackCycle = cycle;
+      this.syncSinglePlayback(cycle);
+      this.announceSeek(cycle);
+      this.publishTransport('seek', cycle, { cycle, source });
+      this.trackPreview.refresh();
+    }
+    return applied;
+  };
+
+  onSeek = (listener: (cycle: number) => void): (() => void) => {
+    this.seekListeners.add(listener);
+    return () => { this.seekListeners.delete(listener); };
+  };
+
+  private announceSeek(cycle: number): void {
+    for (const listener of this.seekListeners) listener(cycle);
+  }
+
+  seekPlayback = (progress: number, loopCycles: number): boolean => {
+    const targetCycle = seekTargetCycle(progress, loopCycles);
+    if (targetCycle === null) return false;
+    const seeked = this.seekToCycle(targetCycle, 'progress');
+    if (seeked && !this._state.isPlaying) {
+      this.announcePendingSeek = false;
+    }
+    if (seeked && this._state.isPlaying && this.singlePlaybackEnd !== null) {
+      this.singlePlaybackEnd = loopCycles;
+    }
     return seeked;
   };
 
@@ -1338,49 +2027,81 @@ export class StrudelService {
   private rewindOnCodeChange(isStarted: boolean): void {
     this.pendingSeekCycle = isStarted ? null : 0;
     this.announcePendingSeek = false;
+    if (!isStarted) {
+      this.lastPlaybackCycle = 0;
+      this.acceptedSeekCycle = null;
+      this.publishTransport('code-change', 0);
+    }
   }
 
-  /**
-   * Move the playhead to `cycle` from outside the progress bar — a time key in
-   * a reply. Playing: jumps now. Not playing: the next `play()` starts there
-   * (call it after `setCode`, which would otherwise rewind it to 0). Either
-   * way `onSeek` listeners hear the cycle once the scheduler has taken it, so
-   * the bar, which keeps its own clock, can follow.
-   */
-  seekToCycle = (cycle: number): boolean => {
-    if (!Number.isFinite(cycle) || cycle < 0) return false;
-    if (!this._state.isPlaying) {
-      this.pendingSeekCycle = cycle;
-      this.announcePendingSeek = true;
-      return true;
-    }
-    const applied = applySeekCycle(this.editorInstance?.repl.scheduler, cycle);
-    if (applied) {
-      this.syncSinglePlayback(cycle);
-      this.announceSeek(cycle);
-    }
-    return applied;
-  };
-
-  onSeek = (listener: (cycle: number) => void): (() => void) => {
-    this.seekListeners.add(listener);
-    return () => { this.seekListeners.delete(listener); };
-  };
-
-  private announceSeek(cycle: number): void {
-    for (const listener of this.seekListeners) listener(cycle);
+  private applyPendingSeek(): boolean {
+    const targetCycle = this.pendingSeekCycle;
+    if (targetCycle === null) return true;
+    if (!applySeekCycle(this.editorInstance?.repl.scheduler, targetCycle)) return false;
+    this.pendingSeekCycle = null;
+    this.lastPlaybackCycle = targetCycle;
+    this.syncSinglePlayback(targetCycle);
+    const announce = this.announcePendingSeek;
+    this.announcePendingSeek = false;
+    if (announce) queueMicrotask(() => this.announceSeek(targetCycle));
+    this.publishTransport('apply', targetCycle);
+    return true;
   }
 
-  private applyPendingSeek(): void {
-    if (this.pendingSeekCycle === null) return;
-    const cycle = this.pendingSeekCycle;
-    if (applySeekCycle(this.editorInstance?.repl.scheduler, cycle)) {
+  private preparePendingSeekForPlayback(editor: StrudelMirrorType): void {
+    const targetCycle = this.pendingSeekCycle;
+    if (targetCycle === null) return;
+    if (applySeekCycle(editor.repl.scheduler, targetCycle, { resetClock: true })) {
       this.pendingSeekCycle = null;
-      this.syncSinglePlayback(cycle);
+      this.lastPlaybackCycle = targetCycle;
       const announce = this.announcePendingSeek;
       this.announcePendingSeek = false;
-      if (announce) queueMicrotask(() => this.announceSeek(cycle));
+      if (announce) queueMicrotask(() => this.announceSeek(targetCycle));
     }
+  }
+
+  private isCurrentPlay(generation: number, editor: StrudelMirrorType): boolean {
+    return this.playbackGeneration === generation
+      && this.activePlayGeneration === generation
+      && this.editorInstance === editor;
+  }
+
+  private invalidatePlaybackOperation(): void {
+    this.rateBridge = null;
+    this.playbackGeneration += 1;
+    if (this._state.isStarting) this.notify({ isStarting: false });
+    this.queuedPlayRequest = null;
+    if (this.activePlayGeneration !== null) {
+      this.stalePlayEditor = this.editorInstance;
+      this.activePlayGeneration = null;
+    }
+    this.playbackRecovery = null;
+  }
+
+  private finishPlayOperation(generation: number, promise: Promise<boolean>): void {
+    if (this.playPromise === promise) this.playPromise = null;
+    if (this.activePlayGeneration === generation) this.activePlayGeneration = null;
+    if (this.playbackRecovery?.generation === generation) this.playbackRecovery = null;
+    if (!this.playPromise) this.stalePlayEditor = null;
+  }
+
+  private stopStalePlay(editor: StrudelMirrorType): void {
+    if (this.editorInstance !== editor || this.stalePlayEditor !== editor) return;
+    if (typeof editor.repl.scheduler?.stop === 'function') editor.repl.scheduler.stop();
+    else editor.repl.stop();
+  }
+
+  private evaluationFailed(editor: StrudelMirrorType): boolean {
+    return Boolean(editor.repl.state?.evalError || this._state.error);
+  }
+
+  private preserveRecoveryTarget(): void {
+    const targetCycle = this.playbackRecovery?.targetCycle;
+    if (Number.isFinite(targetCycle)) {
+      this.pendingSeekCycle = targetCycle as number;
+      this.lastPlaybackCycle = targetCycle as number;
+    }
+    this.playbackRecovery = null;
   }
 
   /**
@@ -1391,7 +2112,7 @@ export class StrudelService {
   getPlaybackCycle = (): number | null => {
     const scheduler = this.editorInstance?.repl.scheduler;
     if (!scheduler || !this._state.isPlaying) return null;
-    const cycle = scheduler.now?.();
+    const cycle = this.positionAtRateChange();
     return Number.isFinite(cycle) ? Math.max(0, cycle as number) : null;
   };
 
@@ -1400,13 +2121,18 @@ export class StrudelService {
     if (!scheduler || !this._state.isPlaying) return false;
     this.playbackTelemetry.finish('paused');
 
-    const currentCycle = scheduler.now?.();
-    if (Number.isFinite(currentCycle)) this.pendingSeekCycle = currentCycle as number;
+    const currentCycle = this.getPlaybackPosition();
+    if (Number.isFinite(currentCycle)) {
+      this.pendingSeekCycle = currentCycle;
+      this.lastPlaybackCycle = currentCycle;
+    }
     this.announcePendingSeek = false;
+    this.invalidatePlaybackOperation();
 
-    // The scheduler reports a stop synchronously. Publish the pause intent
-    // first so observers never rewind between playing and paused.
+    // The scheduler synchronously reports started=false. Publish the pause
+    // intent first so consumers never observe an intermediate stopped state.
     this.notify({ isPlaying: false, isPaused: true });
+    this.publishTransport('pause', Number.isFinite(currentCycle) ? currentCycle : 0);
     if (typeof scheduler.pause === 'function') scheduler.pause();
     else if (typeof scheduler.stop === 'function') scheduler.stop();
     else this.editorInstance?.repl.stop();
@@ -1422,29 +2148,17 @@ export class StrudelService {
     // The accent is a playback-only read: paused is not playing, so it steps
     // back to the studio's own orange until `play()` resumes and re-latches.
     this.panelAccent?.reset();
+
     return true;
   };
 
   /**
    * Read the transport back off the scheduler and make the state agree.
-   *
-   * `isPlaying` otherwise has exactly one source: the Cyclist's `onToggle`,
-   * which fires only when the scheduler actually crosses between stopped and
-   * started. `setPattern(pattern, autostart)` starts it only `if (autostart &&
-   * !this.started)` — so evaluating into an already-running scheduler toggles
-   * nothing, and a state that had gone out of step with the transport could
-   * never come back: every later press of play re-evaluated, said nothing, and
-   * left the button reading the same wrong thing.
-   *
-   * So a successful evaluate ends by asserting what the scheduler says, the
-   * way the Featured transport already does (`featured-player.play`). This is
-   * the self-healing half of the fix; `teardownEditor` is the half that keeps
-   * the divergence from happening in the first place.
+   * A successful evaluate may not trigger Cyclist's onToggle when its
+   * scheduler was already running, so explicitly reconcile the public state.
    */
   private syncTransportState(): void {
     const started = this.editorInstance?.repl.scheduler?.started;
-    // A fake or a future scheduler that does not expose the flag: an evaluate
-    // that resolved without throwing started the transport, so take that.
     const playing = typeof started === 'boolean' ? started : true;
     if (playing === this._state.isPlaying && !(playing && this._state.isPaused)) return;
     this.notify({
@@ -1454,18 +2168,71 @@ export class StrudelService {
     });
   }
 
-  play = async (
+  private startPlayOperation = (
+    source: PlaybackSource,
+    context: ReturnType<typeof analyticsContext>,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    const generation = ++this.playbackGeneration;
+    const promise = this.runPlay(generation, source, context, signal);
+    this.playPromise = promise;
+    void promise.then(
+      () => this.finishPlayOperation(generation, promise),
+      () => this.finishPlayOperation(generation, promise),
+    );
+    return promise;
+  };
+
+  private continueQueuedPlay = (): Promise<boolean> => {
+    this.queuedPlayPromise = null;
+    const next = this.queuedPlayRequest;
+    if (!next) return Promise.resolve(false);
+    this.queuedPlayRequest = null;
+    if (next.signal?.aborted) return Promise.resolve(false);
+    return this.startPlayOperation(next.source, next.context, next.signal);
+  };
+
+  play = (
     source: PlaybackSource = 'manual',
     context = analyticsContext(undefined, undefined, this.code),
     signal?: AbortSignal,
   ): Promise<boolean> => {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (!this.playPromise) return this.startPlayOperation(source, context, signal);
+    if (this.activePlayGeneration !== null) return this.playPromise;
+
+    // Stop/code-change invalidation leaves the old evaluate promise alive until
+    // its own cleanup finishes. Queue a new request behind it so the two
+    // operations never share scheduler callbacks or stale stop handling.
+    this.queuedPlayRequest = { source, context, signal };
+    if (!this.queuedPlayPromise) {
+      const previous = this.playPromise;
+      this.queuedPlayPromise = previous.then(
+        this.continueQueuedPlay,
+        this.continueQueuedPlay,
+      );
+    }
+    return this.queuedPlayPromise;
+  };
+
+  private async runPlay(
+    generation: number,
+    source: PlaybackSource,
+    context: ReturnType<typeof analyticsContext>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (signal?.aborted) return false;
     const playback = this.playbackTelemetry.request(source, context);
-    if (!this.editorInstance) {
+    const editor = this.editorInstance;
+    if (!editor) {
       this.playbackTelemetry.finish('startup_failed', playback, undefined, 'engine_unavailable');
       throw new Error('Engine not initialized');
     }
-    const token = ++this.playToken;
+    this.activePlayGeneration = generation;
+    this.playbackRecovery = {
+      generation,
+      targetCycle: this.pendingSeekCycle ?? 0,
+    };
     const wasOnboardingPlayback = this.isOnboardingPlayback;
     this.isOnboardingPlayback = source === 'onboarding';
     if (this.isOnboardingPlayback !== wasOnboardingPlayback) this.syncSinglePlayback();
@@ -1484,21 +2251,42 @@ export class StrudelService {
     // frame this evaluate() produces, rather than carrying over a colour a
     // piece that changed since the last play() may no longer set.
     this.panelAccent?.reset();
-    const isCurrent = () => token === this.playToken && !signal?.aborted;
+    const isCurrent = () => this.isCurrentPlay(generation, editor) && !signal?.aborted;
     const abort = () => {
-      if (token === this.playToken) this.stop();
+      if (this.playbackGeneration === generation) this.stop();
     };
     signal?.addEventListener('abort', abort, { once: true });
     this.notify({ error: null, isStarting: !this._state.isPlaying });
     try {
       await this.ensurePlayableAudioGraph();
-      if (!isCurrent()) return false;
+      if (!isCurrent()) {
+        this.stopStalePlay(editor);
+        return false;
+      }
       await this.loadOpening();
       // Stopped, or pressed again, while the opening loaded.
-      if (!isCurrent() || !this.editorInstance) return false;
-      await this.editorInstance.evaluate();
-      if (!isCurrent()) return false;
+      if (!isCurrent()) {
+        this.stopStalePlay(editor);
+        return false;
+      }
+      // A paused Cyclist retains Zyklus's phase. Rebase it before evaluate()
+      // starts the scheduler so a long pause cannot be replayed as overdue
+      // ticks. A successfully applied target is consumed here; a seek received
+      // during this await creates a new pending target for the post-evaluate
+      // pass, so the latest user action still wins.
+      this.preparePendingSeekForPlayback(editor);
+      await editor.evaluate();
+      if (!isCurrent()) {
+        this.stopStalePlay(editor);
+        return false;
+      }
+      if (this.evaluationFailed(editor)) {
+        this.preserveRecoveryTarget();
+        this.playbackTelemetry.finish('startup_failed', playback);
+        return false;
+      }
       this.applyPendingSeek();
+      this.playbackRecovery = null;
       this.syncTransportState();
       if (this._state.isPlaying) this.playbackTelemetry.start(playback);
       else this.playbackTelemetry.finish('startup_failed', playback);
@@ -1506,14 +2294,30 @@ export class StrudelService {
       void this.setupMasterChain();
       return this._state.isPlaying;
     } catch (error) {
-      if (!isCurrent()) return false;
+      if (!isCurrent()) {
+        this.stopStalePlay(editor);
+        return false;
+      }
       if (this.isLikelyAudioGraphError(error)) {
         try {
           await this.resetLiveAudioGraph();
-          if (!isCurrent()) return false;
-          await this.editorInstance.evaluate();
-          if (!isCurrent()) return false;
+          if (!isCurrent()) {
+            this.stopStalePlay(editor);
+            return false;
+          }
+          this.preparePendingSeekForPlayback(editor);
+          await editor.evaluate();
+          if (!isCurrent()) {
+            this.stopStalePlay(editor);
+            return false;
+          }
+          if (this.evaluationFailed(editor)) {
+            this.preserveRecoveryTarget();
+            this.playbackTelemetry.finish('startup_failed', playback);
+            return false;
+          }
           this.applyPendingSeek();
+          this.playbackRecovery = null;
           this.syncTransportState();
           if (this._state.isPlaying) this.playbackTelemetry.start(playback);
           else this.playbackTelemetry.finish('startup_failed', playback);
@@ -1521,22 +2325,29 @@ export class StrudelService {
           void this.setupMasterChain();
           return this._state.isPlaying;
         } catch (retryError) {
-          if (!isCurrent()) return false;
+          if (!isCurrent()) {
+            this.stopStalePlay(editor);
+            return false;
+          }
+          this.preserveRecoveryTarget();
           const message = getErrorMessage(retryError);
           this.notify({ error: message });
           this.playbackTelemetry.finish('startup_failed', playback, retryError);
           throw retryError;
         }
       }
+      this.preserveRecoveryTarget();
       const message = getErrorMessage(error);
       this.notify({ error: message });
       this.playbackTelemetry.finish('startup_failed', playback, error);
       throw error;
     } finally {
       signal?.removeEventListener('abort', abort);
-      if (token === this.playToken && this._state.isStarting) this.notify({ isStarting: false });
+      if (this.playbackGeneration === generation && this._state.isStarting) {
+        this.notify({ isStarting: false });
+      }
     }
-  };
+  }
 
   /**
    * Load the sounds a piece opens with before its transport starts.
@@ -1624,7 +2435,7 @@ export class StrudelService {
    * is `play()`'s job.
    */
   update = async (): Promise<void> => {
-    if (!this.editorInstance || !this._state.isPlaying) return;
+    if (!this.editorInstance || !this._state.isPlaying || this.playPromise) return;
     // Same reasoning as play(): the code about to run decides the look from
     // scratch, so a `.theme()` or `.color()` the user just edited out stops
     // applying. Both re-latch on the next painted frame, and the Drawer never
@@ -1640,15 +2451,24 @@ export class StrudelService {
     // Eval failures surface through onUpdateState's `evalError`, which is why
     // this doesn't try to catch them: the pattern that is already playing
     // keeps playing, and the error lands in the panel's error banner.
-    await this.editorInstance.evaluate();
+    this.compileBusy = true;
+    try {
+      await this.editorInstance.evaluate();
+    } finally {
+      this.compileBusy = false;
+    }
   };
 
   stop = (): void => {
     this.playbackTelemetry.finish('stopped');
-    this.playToken += 1;
+    this.invalidatePlaybackOperation();
+    this.trackPreview.clearSolo();
     if (this._state.isStarting) this.notify({ isStarting: false });
     this.pageAudioRecovery?.clearResumeIntent();
     this.pendingSeekCycle = null;
+    this.announcePendingSeek = false;
+    this.lastPlaybackCycle = 0;
+    this.acceptedSeekCycle = null;
     // The Drawer stops with the transport, so the painter cannot undo its own
     // work.
     this.panelTheme?.reset();
@@ -1656,6 +2476,10 @@ export class StrudelService {
     this.panelAccent?.reset();
     this.editorInstance?.repl.stop();
     this.notify({ isPlaying: false, isPaused: false });
+    // Stopping and seeking back to a cycle are independent events: the
+    // notification carries the rewind to 0 without touching the pending-seek
+    // slot, so a seek that arrives after stop survives it.
+    this.publishTransport('stop', 0);
   };
 
   scrollCodeToBottom = (): void => {
@@ -1884,24 +2708,29 @@ export class StrudelService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let pattern: any;
     let cps: number;
-    if (useCustomCode) {
-      const compiled = await compileCodeForExport(code);
-      signal?.throwIfAborted();
-      pattern = compiled.pattern;
-      cps = compiled.cps;
-    } else {
-      // evaluate() defaults to autostart=true which kicks the scheduler back on
-      // (the user sees playback resume the moment they click Export). We just
-      // need the pattern compiled, not played — pass false.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (this.editorInstance as any).evaluate(false);
-      signal?.throwIfAborted();
+    this.compileBusy = true;
+    try {
+      if (useCustomCode) {
+        const compiled = await compileCodeForExport(code);
+        signal?.throwIfAborted();
+        pattern = compiled.pattern;
+        cps = compiled.cps;
+      } else {
+        // evaluate() defaults to autostart=true which kicks the scheduler back on
+        // (the user sees playback resume the moment they click Export). We just
+        // need the pattern compiled, not played — pass false.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await (this.editorInstance as any).evaluate(false);
+        signal?.throwIfAborted();
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const replAny = this.editorInstance.repl as any;
-      pattern = replAny.scheduler?.pattern;
-      cps = replAny.scheduler?.cps ?? 0.5;
-      if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const replAny = this.editorInstance.repl as any;
+        pattern = replAny.scheduler?.pattern;
+        cps = replAny.scheduler?.cps ?? 0.5;
+        if (!pattern) throw new AudioExportError('parse_failed', 'Code failed to parse — cannot export');
+      }
+    } finally {
+      this.compileBusy = false;
     }
 
     const startFrame = useMsRange ? Math.round((startMs * sampleRate) / 1000) : 0;
@@ -2386,6 +3215,9 @@ export class StrudelService {
     this.cachedMixRender = null;
     this.engineAttempt = { started: performance.now(), context: analyticsContext(null), source: 'reinitialize' };
     if (!this.containerElement) return;
+    this.invalidatePlaybackOperation();
+    this.editorCallbackToken = null;
+    this.renameLedger.clear();
     this.isAudioInitialized = false;
     this.isInitializing = false;
     if (this.editorInstance) {
