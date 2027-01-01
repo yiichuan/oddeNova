@@ -1494,7 +1494,7 @@ export default function TrackPanel({
       if (scale) {
         for (const [cycle, label] of labelRefs.current) {
           const x = (cycle - begin) / span * measuredWidth;
-          const size = (label.textContent?.length ?? 0) * 8;
+          const size = (label.textContent?.length ?? 0) * 8 + (cycle === loopCycles ? 0 : 5);
           const left = cycle === loopCycles ? x - size : x;
           const hidden = left < -0.01 || left + size > measuredWidth + 0.01;
           if (label.hidden !== hidden) label.hidden = hidden;

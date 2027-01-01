@@ -4192,6 +4192,7 @@ html[data-theme='light'] .studio-visualizer {
   --track-header: #131316;
   --track-rule: #1B1B20;
   --track-grid: #232329;
+  --track-ruler-bar: #3A3A44;
   --track-grid-minor: #191921;
   --track-control-border: #1D1D23;
   --track-note-sep: var(--track-canvas);
@@ -4287,6 +4288,7 @@ html[data-theme='light'] .track-panel {
   --track-header: #F0F0F4;
   --track-rule: #EAEAF0;
   --track-grid: #E1E1E9;
+  --track-ruler-bar: #C8C8D4;
   --track-grid-minor: #EBEBF2;
   --track-control-border: #E0E0E8;
   --track-note-sep: var(--track-canvas);
@@ -4630,7 +4632,7 @@ html[data-theme='light'] .track-panel {
 /* The ruler's faint in-between marks: short lines hanging from its bottom
    edge, quiet enough to read as structure rather than as labels. */
 .track-ruler-minor {
-  height: 5px;
+  height: 4px;
   width: 1px;
   background: var(--track-grid);
   z-index: 1;
@@ -4744,6 +4746,11 @@ html[data-theme='light'] .track-panel {
 .track-ruler-tick,
 .track-ruler-prefetch-tick {
   z-index: 2;
+}
+
+.track-ruler-tick:not([data-ruler-end-tick]),
+.track-ruler-prefetch-tick {
+  padding-left: 5px;
 }
 
 .track-playhead-overlay {
@@ -5393,8 +5400,8 @@ html[data-theme='light'] .viz-frame {
 }
 [data-tempo-edit] .track-tool-button { border: 0; background: transparent; }
 [data-tempo-edit]:has([aria-invalid=true]) { color: var(--color-error); }
-.track-ruler-minor[data-beat=bar] { height: 11px; background: currentColor; }
-.track-ruler-minor[data-beat=group] { height: 8px; background: currentColor; opacity: .65; }
+.track-ruler-minor[data-beat=bar] { height: 9px; background: var(--track-ruler-bar); }
+.track-ruler-minor[data-beat=group] { height: 7px; background: var(--track-ruler-bar); opacity: .65; }
 @media (max-width: 740px) {
   .music-fly { min-width: 158px; }
   .music-fly button { min-height: 42px; }
