@@ -4693,37 +4693,52 @@ html[data-theme='light'] .track-panel {
   overflow: visible;
 }
 
-/* Ticks and the drag hint clip exactly as the whole ruler used to, but in
-   their own layers, so the playhead decorations can sit outside them and
-   draw whole at the edges. All three are transparent, paint in the ruler's
-   isolated context, and pass every click through to the ruler itself. The
-   minor marks live in their own layer *below* the ruler line so the line
-   keeps its full width and colour where it crosses them; digits stay above
-   the line for readability. */
-.track-ruler-minor-clip,
-.track-ruler-ticks-clip,
-.track-ruler-hint-clip {
+/* The probe sits above the scroll container so its label can use the
+   toolbar space above the finger without covering the playhead. */
+.track-inspection {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 21;
+}
+
+.track-inspection:has([hidden]) {
+  display: none;
+}
+
+.track-inspection::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  left: var(--probe-x);
+  border-left: 1px dashed var(--color-text-secondary);
+}
+
+.track-time-hint {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  left: clamp(0px, var(--probe-x) - 44px, 100% - 88px);
+  width: 88px;
+  text-align: center;
+  padding-block: 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+  background: var(--track-header);
+  border: 1px solid var(--track-control-border);
+  border-radius: 5px;
+}
+
+.track-ruler-ticks-clip {
   position: absolute;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
-}
-
-.track-ruler-minor-clip {
-  z-index: 0;
-}
-
-.track-playhead-ruler-position {
-  /* The translated wrapper forms a stacking context above minor ticks. */
-  z-index: 1;
-}
-
-.track-ruler-ticks-clip {
   z-index: 2;
 }
 
-.track-ruler-hint-clip {
-  z-index: 4;
+.track-playhead-ruler-position {
+  z-index: 1;
 }
 
 .track-ruler-tick,

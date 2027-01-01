@@ -622,9 +622,7 @@ export function getStrudelLoopDurationSeconds(code: string): number {
 
 /**
  * The code's own setcps tempo, or null when the tempo is not statically
- * known — position hints only convert to seconds when the piece itself fixed
- * its tempo, so a plain division by the current default never masquerades as
- * an exact historical time.
+ * known. The playback timeline separately accounts for inherited tempo.
  */
 export function getStrudelCps(code: string): number | null {
   if (!code.trim()) return null;
@@ -660,6 +658,7 @@ export function getPlaybackTimeline(
   activeCode: string,
   isPlaying: boolean,
   isPaused: boolean,
+  inheritedCps = DEFAULT_CPS,
 ): PlaybackTimeline {
   const selected = (isPlaying || isPaused) && activeCode ? activeCode : code;
   const timeline: PlaybackTimeline = {
@@ -671,16 +670,20 @@ export function getPlaybackTimeline(
   if (!selected.trim()) return timeline;
   const loopCycles = getStrudelLoopCycles(selected);
   if (!Number.isFinite(loopCycles) || loopCycles <= 0) return timeline;
+  const fallback = Number.isFinite(inheritedCps) && inheritedCps > 0 ? inheritedCps : DEFAULT_CPS;
   return {
     ...timeline,
     loopCycles,
-    durationSeconds: getStrudelLoopDurationSeconds(selected),
+    durationSeconds: loopCycles / (timeline.estimatedCps ?? fallback),
   };
 }
 
 /** Non-negative modulo: a wrapped playhead never lands left of the origin. */
 export function positiveModulo(value: number, divisor: number): number {
-  return ((value % divisor) + divisor) % divisor;
+  // Adding a full loop to an already positive remainder can lose enough
+  // precision to display the previous second (2.4 cycles of a 32-cycle loop).
+  const remainder = value % divisor;
+  return remainder < 0 ? remainder + divisor : remainder || 0;
 }
 
 /** Where an absolute cycle sits on the finite [0, L] timeline. */
@@ -715,7 +718,9 @@ export function projectPlaybackCycle(absoluteNow: number, loopCycles: number, is
 }
 
 export function formatPlaybackTime(seconds: number): string {
-  const wholeSeconds = Math.max(0, Math.floor(seconds));
+  // A position projected through a fractional duration can be a few ULPs
+  // below its whole second. Compensate only for floating-point noise.
+  const wholeSeconds = Math.max(0, Math.floor(seconds + seconds * Number.EPSILON * 4));
   const minutes = Math.floor(wholeSeconds / 60);
   const remainder = wholeSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;

@@ -783,11 +783,14 @@ export default function App() {
   const currentBpm = parseScore(currentCode).bpm ?? 120;
   // The one timeline the playback bar and the track view share: it names the
   // code the transport measures (activeCode while a piece sounds), its loop
-  // length and its own setcps. Without a setcps the hover time hint stays in
-  // cycles.
+  // length and tempo. Without a setter the scheduler retains its last rate.
+  const { getTrackClock } = strudel;
   const playbackTimeline = useMemo(
-    () => getPlaybackTimeline(strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused),
-    [strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused],
+    () => getPlaybackTimeline(
+      strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused,
+      strudel.engineReady ? getTrackClock().cps : undefined,
+    ),
+    [strudel.code, strudel.activeCode, strudel.isPlaying, strudel.isPaused, strudel.engineReady, getTrackClock],
   );
   const trackSeekEnabled = strudel.engineReady && strudel.exportState.status !== 'exporting';
   const revealTrackInEditor = useCallback((): TrackRevealTiming => {

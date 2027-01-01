@@ -111,6 +111,8 @@ const S: Record<string, readonly [string, string]> = {
   visualizerView: ['可视化视图', 'Visualizer view'],
   trackTimelineSeek: ['音轨时间定位，点击或拖动标尺跳到对应位置；左右键移动 1/4 cycle，Shift 加速，Home 回到开头，PageUp 和 PageDown 前后浏览半屏', 'Track time scrubber: click or drag the ruler to jump; arrow keys move by 1/4 cycle, Shift by 1, Home returns to 0, and PageUp or PageDown browses half a screen'],
   trackSeekHint: ['定位提示', 'Scrub position'],
+  trackTimeUnavailable: ['当前作品暂时无法按时间定位（单位 cycle）', 'Time seeking is unavailable for this piece (cycles)'],
+  trackBrowseTime: ['正在查看 {begin}–{end}', 'Viewing {begin}–{end}'],
   trackBrowseRange: ['正在查看第 {begin}–{end} cycle', 'Viewing cycles {begin}–{end}'],
   trackReturnToPlayback: ['恢复跟随', 'Return to follow'],
   trackTools: ['音轨缩放与跟随', 'Track zoom and follow'],

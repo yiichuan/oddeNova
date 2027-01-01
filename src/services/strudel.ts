@@ -599,9 +599,9 @@ export class StrudelService {
     const track = context.tracks.find(t => t.id === trackId);
     if (!track) return { status: 'unknown-track' };
 
+    if (rawName.trim() === track.name) return { status: 'unchanged', name: track.name };
     const validated = validateTrackName(rawName);
     if ('reason' in validated) return { status: 'invalid-name', reason: validated.reason };
-    if (validated.name === track.name) return { status: 'unchanged', name: validated.name };
 
     const built = buildTrackRename(
       { code: doc, tracks: context.tracks, stackRange: context.stackRange },

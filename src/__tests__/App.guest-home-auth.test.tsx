@@ -77,6 +77,7 @@ const mocks = vi.hoisted(() => {
       playbackMode: 'loop' as const,
       togglePlaybackMode: vi.fn(),
       getPlaybackPosition: vi.fn(() => 0),
+      getTrackClock: vi.fn(() => ({ absoluteCycle: 0, cps: 0.5 })),
       seekPlayback: vi.fn(() => true),
       engineReady: true,
       engineStatus: 'ready' as const,

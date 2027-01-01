@@ -7,6 +7,9 @@ import { TrackPreview, type PreviewHap, type PreviewTrack } from '../track-previ
 import type { TrackSceneRequest } from '../../lib/track-preview-scene';
 import { buildTrackRename } from '../../lib/track-rename';
 import { buildTrackReorder } from '../../lib/track-reorder';
+import { parseScore } from '../../agent/parser';
+import { inspectExportTracks } from '../../lib/export-tracks';
+import { AFTER_HOURS_CODE_ZH } from '../../lib/featured-after-hours-code';
 
 type TestPattern = { queryArc: (begin: number, end: number) => (PreviewHap & { value: Record<string, unknown>; context: Record<string, unknown> })[] };
 
@@ -256,11 +259,102 @@ stack(instrumental, noise_bed, vocals, glass, sizzle)
     expect(tracks).toHaveLength(5);
     expect(new Set(tracks.map(track => track.id)).size).toBe(5);
     const slots = ['instrumental', 'noise_bed', 'vocals', 'glass', 'sizzle'];
+    expect(tracks.map(track => track.name)).toEqual(slots);
     for (const [index, slot] of slots.entries()) {
       const from = code.lastIndexOf(slot);
       expect(tracks[index].id).toBeTruthy();
       expect(tracks[index].sourceRange).toEqual({ from, to: from + slot.length });
     }
+  });
+
+  it('statically resolves the unchanged local After Hours sample to its five outer variable names', () => {
+    const preview = new TrackPreview();
+    const prepared = preview.prepare(AFTER_HOURS_CODE_ZH, transpiler(AFTER_HOURS_CODE_ZH));
+    const tracks: PreviewTrack[] = prepared.oddenovaTracks?.tracks ?? [];
+    const expected = ['instrumental', 'noise_bed', 'vocals', 'glass', 'sizzle'];
+    expect(tracks.map(track => track.name)).toEqual(expected);
+    expect(tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2', '1:3', '1:4']);
+    expect(tracks.every(track => !track.markerRange && !track.nameRange)).toBe(true);
+    for (const [index, slot] of expected.entries()) {
+      expect(AFTER_HOURS_CODE_ZH.slice(tracks[index].sourceRange!.from, tracks[index].sourceRange!.to)).toBe(slot);
+    }
+    const stackRange = prepared.oddenovaTracks!.stackRange!;
+    expect(parseScore(AFTER_HOURS_CODE_ZH.slice(stackRange.from, stackRange.to)).layers.map(layer => layer.name))
+      .toEqual(['layer_0', 'layer_1', 'layer_2', 'layer_3', 'layer_4']);
+  });
+
+  it('prioritises @layer, then direct variable names, then original positional layer_N without polluting IDs or export', async () => {
+    const preview = new TrackPreview();
+    const dummy = `const click_a = s("bd"), Click_B = s("hh"), pulse_2 = s("cp");
+stack(
+  /* @layer Master_Click */ click_a,
+  Click_B,
+  s("rim"),
+  pulse_2,
+  click_a.gain(0.5)
+)`;
+    const exportBefore = inspectExportTracks(dummy).tracks.map(track => track.name);
+    await compile(preview, dummy);
+    expect(preview.snapshot.tracks.map(track => track.name)).toEqual([
+      'Master_Click',
+      'Click_B',
+      'layer_1',
+      'pulse_2',
+      'layer_3',
+    ]);
+    expect(preview.snapshot.tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2', '1:3', '1:4']);
+    // parseScore and export analysis remain completely independent of TrackPreview display names.
+    expect(parseScore(dummy).layers.map(layer => layer.name)).toEqual([
+      'Master_Click',
+      'layer_0',
+      'layer_1',
+      'layer_2',
+      'layer_3',
+    ]);
+    expect(inspectExportTracks(dummy).tracks.map(track => track.name)).toEqual(exportBefore);
+  });
+
+  it('isolates duplicate variable names across mute, solo, rename, and restoration', async () => {
+    const preview = new TrackPreview();
+    const dummy = `const click_a = s("bd"), click_b = s("hh");
+stack(click_a, click_a, /* @layer click_a */ click_b)`;
+    const { pattern } = await compile(preview, dummy);
+    const tracks = preview.snapshot.tracks;
+    expect(tracks.map(track => track.name)).toEqual(['click_a', 'click_a', 'click_a']);
+    expect(tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2']);
+    expect(new Set(tracks.map(track => `${track.sourceRange!.from}:${track.sourceRange!.to}`)).size).toBe(3);
+
+    const haps = pattern.queryArc(0, 1);
+    const audibleTrackIds = () => haps.filter(preview.isAudible).map(hap => hap.context.oddenovaTrack);
+
+    // Solo only gates the targeted track ID, never colliding with same-named siblings.
+    preview.toggleSolo(tracks[1].id);
+    expect(audibleTrackIds()).toEqual([tracks[1].id]);
+    preview.toggleSolo(tracks[2].id);
+    expect(audibleTrackIds()).toEqual([tracks[2].id]);
+    preview.clearSolo();
+    expect(audibleTrackIds()).toHaveLength(3);
+
+    // Mute only silences the targeted track ID, and clearSolo restores full mix.
+    preview.toggleMute(tracks[0].id);
+    expect(audibleTrackIds()).toEqual([tracks[1].id, tracks[2].id]);
+    preview.clearSolo();
+    expect(audibleTrackIds()).toHaveLength(3);
+
+    // Renaming the second duplicate variable keeps the first duplicate variable and reuses preview content.
+    const renamed = buildTrackRename(preview.renameContext()!, tracks[1].id, 'click_a_alt');
+    expect(renamed.status).toBe('ok');
+    if (renamed.status !== 'ok') return;
+    expect(renamed.tracks.map(track => track.name)).toEqual(['click_a', 'click_a_alt', 'click_a']);
+    expect(renamed.tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2']);
+    preview.applyRename({ code: renamed.nextCode, tracks: renamed.tracks, stackRange: renamed.stackRange });
+    preview.toggleMute(tracks[1].id);
+
+    const next = await core.evaluate(renamed.nextCode, (source: string) => preview.prepare(source, transpiler(source)));
+    expect(next.meta.oddenovaTracks?.reusePreviewContent).toBe(true);
+    preview.commit(next.pattern, next.meta);
+    expect(preview.snapshot.tracks.map(track => track.name)).toEqual(['click_a', 'click_a_alt', 'click_a']);
+    expect(preview.snapshot.mutedIds).toEqual(new Set([tracks[1].id]));
   });
 
   it('keeps events in their outer track when nested helpers capture and shadow p', async () => {

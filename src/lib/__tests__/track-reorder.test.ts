@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseScore } from '../../agent/parser';
+import { resolveStackLayerNames } from '../track-layer-name';
 import { buildTrackReorder, type TrackReorderContext } from '../track-reorder';
 
 function contextFor(code: string): TrackReorderContext {
@@ -15,13 +16,15 @@ function contextFor(code: string): TrackReorderContext {
     }
   }
   const stackRange = { from: stackStart, to: stackTo };
-  const score = parseScore(code.slice(stackRange.from, stackRange.to));
+  const stackSlice = code.slice(stackRange.from, stackRange.to);
+  const score = parseScore(stackSlice);
+  const resolved = resolveStackLayerNames(stackSlice, score.layers);
   return {
     code,
     stackRange,
     tracks: score.layers.map((layer, index) => ({
       id: `4:${index}`,
-      name: layer.name,
+      name: resolved[index].name,
       colorKey: `color-${index}`,
       sourceRange: (() => {
         let from = stackRange.from + layer.rawStart;
@@ -77,6 +80,23 @@ describe('buildTrackReorder', () => {
     if (result.status !== 'ok') return;
     expect(result.nextCode).toContain('/* @layer lead */ note("c4"),\r\n  /* @layer layer_0 */ s("bd"),\r\n)');
     expect(result.tracks.map(track => track.name)).toEqual(['lead', 'layer_0']);
+  });
+
+  it('reorders direct-variable and anonymous layers without injecting redundant @layer comments on variables', () => {
+    const code = 'stack(\n  instrumental,\n  s("hh"),\n  noise_bed\n)';
+    const result = buildTrackReorder(contextFor(code), '4:2', 0);
+
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.nextCode).toBe('stack(\n  noise_bed,\n  instrumental,\n  /* @layer layer_1 */ s("hh")\n)');
+    expect(result.tracks.map(track => [track.id, track.name, track.colorKey])).toEqual([
+      ['4:2', 'noise_bed', 'color-2'],
+      ['4:0', 'instrumental', 'color-0'],
+      ['4:1', 'layer_1', 'color-1'],
+    ]);
+    expect(result.tracks[0].markerRange).toBeUndefined();
+    expect(result.tracks[1].markerRange).toBeUndefined();
+    expect(result.tracks[2].markerRange).toBeDefined();
   });
 
   it('rejects stale source mappings and unknown identities without changing code', () => {

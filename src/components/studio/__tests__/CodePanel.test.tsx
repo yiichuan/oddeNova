@@ -111,6 +111,7 @@ describe('CodePanel editor focus reporting', () => {
     document.body.innerHTML = '';
     localStorage.clear();
     seekState.cycle = 0;
+    strudelService.transportSnapshot.revision = 0;
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
@@ -883,6 +884,45 @@ describe('CodePanel editor focus reporting', () => {
 
     expect(container.querySelector('[data-testid="code-panel-playback-time"]')?.textContent).toBe('00:32/01:04');
     expect(container.querySelector<HTMLButtonElement>(`button[aria-label="${t('play')}"]`)).not.toBeNull();
+  });
+
+  it('commits pause, stop, replacement and drag revisions before another animation frame', () => {
+    installMatchMedia(false);
+    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const long = 'setcps(0.4)\ns("~").slow(32)';
+    const short = 'setcps(1/3)\ns("~").slow(5)';
+    const { container, root, rerender } = renderCodePanel({ code: long });
+    roots.push(root);
+    const check = (text: string, percent: number) => {
+      expect(container.querySelector('[data-testid="code-panel-playback-time"]')?.textContent).toBe(text);
+      const fill = container.querySelector<HTMLElement>('[data-testid="code-panel-playback-progress-fill"]')!;
+      expect(parseFloat(fill.style.width)).toBeCloseTo(percent, 10);
+      expect(container.querySelector('[data-testid="code-panel-playback-seek"]')?.getAttribute('aria-valuetext')).toBe(text);
+    };
+    for (let i = 0; i < 4; i++) {
+      rerender({ isPlaying: true });
+      seekState.cycle = 16;
+      rerender({ isPaused: true });
+      check('00:40/01:20', 50);
+      seekState.cycle = 0;
+      rerender({ code: short });
+      check('00:00/00:15', 0);
+      const code = 'setcps(32/70.735)\ns("~").slow(32)';
+      seekState.cycle = 32 * 0.91;
+      rerender({ code });
+      check('01:04/01:10', 91);
+      seekState.cycle = 32;
+      strudelService.transportSnapshot.revision++;
+      rerender({ code });
+      check('01:10/01:10', 100);
+      seekState.cycle = 31;
+      rerender({ isPlaying: true });
+      check('01:17/01:20', 96.875);
+      seekState.cycle = 0;
+      rerender({});
+      check('00:00/01:20', 0);
+    }
   });
 
   it('samples the service cycle instead of advancing from wall-clock time', () => {

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import StudioVisualizer from '../StudioVisualizer';
@@ -100,23 +100,23 @@ it('resets the track scale for a new session but keeps it across solos', () => {
   const render = (scopeKey: string) => act(() => root.render(
     <StudioVisualizer isPlaying={false} isPaused={false} visible animationEnabled={false} scopeKey={scopeKey} hasCode engineReady playbackTimeline={timeline} />,
   ));
-  const rulerTicks = () => [...container.querySelectorAll<HTMLElement>('.track-ruler-tick')].map(node => node.textContent);
+  const rulerTicks = () => [...container.querySelectorAll<HTMLElement>('.track-ruler-tick:not([hidden])')].map(node => node.textContent);
   const zoomOut = () => [...container.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')]
     .find(b => b.getAttribute('aria-label') === t('trackZoomOut'))!;
 
   render('a');
   commitBass();
-  expect(rulerTicks()).toEqual(['0', '1', '2', '3']);
+  expect(rulerTicks()).toEqual(['00:00', '00:01', '00:02', '00:03', '00:04', '00:05', '00:06', '00:07']);
   act(() => zoomOut().click());
-  expect(rulerTicks()).toEqual(['0', '2', '4', '6']);
+  expect(rulerTicks()).toEqual(['00:00', '00:02', '00:04', '00:06', '00:08', '00:10', '00:12', '00:14']);
   // A solo (and a mute or refresh) shares the session and keeps the scale.
   act(() => [...container.querySelectorAll<HTMLButtonElement>('button')]
     .find(b => b.getAttribute('aria-label') === `${t('trackSolo')} 贝斯`)!.click());
-  expect(rulerTicks()).toEqual(['0', '2', '4', '6']);
+  expect(rulerTicks()).toEqual(['00:00', '00:02', '00:04', '00:06', '00:08', '00:10', '00:12', '00:14']);
   // A new session starts from the default scale again.
   render('b');
   commitBass();
-  expect(rulerTicks()).toEqual(['0', '1', '2', '3']);
+  expect(rulerTicks()).toEqual(['00:00', '00:01', '00:02', '00:03', '00:04', '00:05', '00:06', '00:07']);
   act(() => root.unmount());
   strudelService.trackPreview.reset();
 });
@@ -246,5 +246,32 @@ it('calls onTrackReveal once after the single-click window and never on a double
   expect(onTrackReveal).toHaveBeenCalledTimes(1);
   expect(container.querySelector('[data-track-name-input]')).not.toBeNull();
   vi.useRealTimers();
+  act(() => root.unmount());
+});
+
+it('shares one scheduler reading per paint and resamples outside animation frames', async () => {
+  const { useStrudel, useStrudelTracks } = await import('../../../hooks/useStrudel');
+  const getClock = vi.spyOn(strudelService, 'getTrackClock')
+    .mockReturnValueOnce({ absoluteCycle: 1.99, cps: 1 })
+    .mockReturnValue({ absoluteCycle: 2.01, cps: 1 });
+  let bar!: ReturnType<typeof useStrudel>['getPlaybackPosition'];
+  let tracks!: ReturnType<typeof useStrudelTracks>['getClock'];
+  function Views() {
+    const { getPlaybackPosition } = useStrudel();
+    const { getClock } = useStrudelTracks('shared-clock');
+    useLayoutEffect(() => {
+      bar = getPlaybackPosition;
+      tracks = getClock;
+    }, [getPlaybackPosition, getClock]);
+    return null;
+  }
+  const root = createRoot(document.createElement('div'));
+  act(() => root.render(<Views />));
+  expect(bar(1234)).toBe(1.99);
+  expect(tracks(1234).absoluteCycle).toBe(1.99);
+  expect(getClock).toHaveBeenCalledTimes(1);
+  expect(tracks().absoluteCycle).toBe(2.01);
+  expect(bar(1235)).toBe(2.01);
+  expect(getClock).toHaveBeenCalledTimes(3);
   act(() => root.unmount());
 });

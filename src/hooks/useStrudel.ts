@@ -13,6 +13,23 @@ import {
 import type { ExportParams } from './useExportPopoverController';
 import type { SoundPreviewOptions } from '../lib/sample-preview';
 
+// Both views read the singleton scheduler. It can advance between two RAF
+// callbacks in the same paint, especially on short loops. Share just that
+// sample, never a seek, pause, or other non-frame read.
+let frameSample: { time: number; revision: number; clock: ReturnType<typeof strudelService.getTrackClock> } | undefined;
+function readTrackClock(time?: number) {
+  if (time === undefined) return strudelService.getTrackClock();
+  const revision = strudelService.transportSnapshot.revision;
+  if (frameSample?.time !== time || frameSample.revision !== revision) {
+    frameSample = { time, revision, clock: strudelService.getTrackClock() };
+  }
+  return frameSample.clock;
+}
+
+function readPlaybackPosition(time?: number) {
+  return time === undefined ? strudelService.getPlaybackPosition() : readTrackClock(time).absoluteCycle;
+}
+
 const EXPORT_ERROR_CODE_KEYS: Readonly<Record<AudioExportErrorCode, string>> = {
   engine_unavailable: 'engineStarting',
   invalid_cycle: 'cycleError',
@@ -227,7 +244,8 @@ export function useStrudel() {
     pause,
     update,
     stop,
-    getPlaybackPosition: strudelService.getPlaybackPosition,
+    getPlaybackPosition: readPlaybackPosition,
+    getTrackClock: strudelService.getTrackClock,
     seekPlayback: strudelService.seekPlayback,
     setCode,
     getDisplayedCode,
@@ -295,7 +313,7 @@ export function useStrudelTracks(scopeKey: string) {  const preview = strudelSer
      * The clock-only read is stable across re-renders. TrackPanel samples it
      * from its own RAF without subscribing App to frame-level transport state.
     */
-    getClock: strudelService.getTrackClock,
+    getClock: readTrackClock,
     fullScene,
     ensureFullScene: strudelService.ensureFullScene,
     prewarmFullScene: strudelService.prewarmFullScene,

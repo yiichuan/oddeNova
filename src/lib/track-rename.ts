@@ -2,6 +2,7 @@
 // re-parsed metadata for every track after the patch. No DOM, no services, no
 // React state — the caller owns applying the patch and publishing results.
 import { parseScore, type ParsedRange } from '../agent/parser';
+import { resolveStackLayerNames } from './track-layer-name';
 
 /** A half-open UTF-16 code-unit range in the full editor document. */
 export interface TrackRenameRange {
@@ -150,9 +151,17 @@ export function buildTrackRename(context: TrackRenameContext, trackId: string, r
   const delta = nextCode.length - context.code.length;
   const nextStackRange: TrackRenameRange = { from: context.stackRange.from, to: context.stackRange.to + delta };
 
-  const before = parseScore(context.code.slice(context.stackRange.from, context.stackRange.to));
-  const after = parseScore(nextCode.slice(nextStackRange.from, nextStackRange.to));
+  const beforeSlice = context.code.slice(context.stackRange.from, context.stackRange.to);
+  const afterSlice = nextCode.slice(nextStackRange.from, nextStackRange.to);
+  const before = parseScore(beforeSlice);
+  const after = parseScore(afterSlice);
   if (before.layers.length !== context.tracks.length || after.layers.length !== before.layers.length) {
+    return { status: 'stale-code' };
+  }
+
+  const beforeResolved = resolveStackLayerNames(beforeSlice, before.layers);
+  const afterResolved = resolveStackLayerNames(afterSlice, after.layers);
+  if (beforeResolved.some((resolved, i) => resolved.name !== context.tracks[i].name)) {
     return { status: 'stale-code' };
   }
 
@@ -161,21 +170,26 @@ export function buildTrackRename(context: TrackRenameContext, trackId: string, r
   // This catches lying ranges, shifted slot boundaries and any accidental
   // expression change, while tolerating the whitespace the marker match
   // itself consumes around a freshly inserted marker.
-  const beforeText = stripLayerMarkers(context.code.slice(context.stackRange.from, context.stackRange.to), before.layers, -1);
-  const afterText = stripLayerMarkers(nextCode.slice(nextStackRange.from, nextStackRange.to), after.layers, insertedMarker ? index : -1);
+  const beforeText = stripLayerMarkers(beforeSlice, before.layers, -1);
+  const afterText = stripLayerMarkers(afterSlice, after.layers, insertedMarker ? index : -1);
   if (beforeText !== afterText) return { status: 'stale-code' };
 
   for (let i = 0; i < after.layers.length; i++) {
-    // Explicitly named layers keep their names; only auto names may renumber.
-    if (i !== index && before.layers[i].markerRange && after.layers[i].name !== before.layers[i].name) {
+    // Explicitly named layers and direct-variable layers keep their names;
+    // only unmarked anonymous auto names may renumber.
+    if (
+      i !== index
+      && (before.layers[i].markerRange || beforeResolved[i].fromVariable)
+      && afterResolved[i].name !== beforeResolved[i].name
+    ) {
       return { status: 'stale-code' };
     }
   }
-  if (after.layers[index].name !== name) return { status: 'stale-code' };
+  if (after.layers[index].name !== name || afterResolved[index].name !== name) return { status: 'stale-code' };
 
   const tracks = after.layers.map((layer, i) => ({
     id: context.tracks[i].id,
-    name: layer.name,
+    name: afterResolved[i].name,
     colorKey: context.tracks[i].colorKey ?? context.tracks[i].name,
     sourceRange: trimRange(
       { from: nextStackRange.from + layer.rawStart, to: nextStackRange.from + layer.rawEnd },

@@ -1,5 +1,6 @@
 import { parser } from '@lezer/javascript';
 import { parseScore } from '../agent/parser';
+import { resolveStackLayerNames } from '../lib/track-layer-name';
 import {
   assembleSceneBatch,
   buildTrackSceneLods,
@@ -343,36 +344,41 @@ export class TrackPreview {
     const outputArgs = argumentsOf(outputStack);
     if (!sourceArgs.length || sourceArgs.some(n => n.name === 'Spread')
       || sourceArgs.length !== outputArgs.length) return result;
-    const score = parseScore(code.slice(sourceStack.from, sourceStack.to));
+    const stackCode = code.slice(sourceStack.from, sourceStack.to);
+    const score = parseScore(stackCode);
     if (score.layers.length !== sourceArgs.length) return result;
-    const parsedTracks = score.layers.map((layer, index) => ({
-      id: `${this.trackIdentityGeneration + 1}:${index}`,
-      name: layer.name,
-      // The colour follows the name the layer first appeared with; renames
-      // must not reshuffle the palette (see applyRename / colorKey).
-      colorKey: layer.name,
-      // The layer's slot in the FULL original document: parseScore's offsets
-      // are relative to the sliced stack expression, so the stack's own start
-      // is added back. Slot-edge whitespace is trimmed; the @layer marker and
-      // any comment stay inside the range.
-      sourceRange: trimmedRange(
-        sourceStack.from + layer.rawStart,
-        sourceStack.from + layer.rawEnd,
-        code,
-      ),
-      markerRange: layer.markerRange
-        ? {
-            from: sourceStack.from + layer.markerRange.from,
-            to: sourceStack.from + layer.markerRange.to,
-          }
-        : undefined,
-      nameRange: layer.nameRange
-        ? {
-            from: sourceStack.from + layer.nameRange.from,
-            to: sourceStack.from + layer.nameRange.to,
-          }
-        : undefined,
-    }));
+    const resolvedNames = resolveStackLayerNames(stackCode, score.layers);
+    const parsedTracks = score.layers.map((layer, index) => {
+      const displayName = resolvedNames[index].name;
+      return {
+        id: `${this.trackIdentityGeneration + 1}:${index}`,
+        name: displayName,
+        // The colour follows the name the layer first appeared with; renames
+        // must not reshuffle the palette (see applyRename / colorKey).
+        colorKey: displayName,
+        // The layer's slot in the FULL original document: parseScore's offsets
+        // are relative to the sliced stack expression, so the stack's own start
+        // is added back. Slot-edge whitespace is trimmed; the @layer marker and
+        // any comment stay inside the range.
+        sourceRange: trimmedRange(
+          sourceStack.from + layer.rawStart,
+          sourceStack.from + layer.rawEnd,
+          code,
+        ),
+        markerRange: layer.markerRange
+          ? {
+              from: sourceStack.from + layer.markerRange.from,
+              to: sourceStack.from + layer.markerRange.to,
+            }
+          : undefined,
+        nameRange: layer.nameRange
+          ? {
+              from: sourceStack.from + layer.nameRange.from,
+              to: sourceStack.from + layer.nameRange.to,
+            }
+          : undefined,
+      };
+    });
     // An explicit rename/reorder transaction updates both `mappedCode` and
     // the ID-bearing track array before the next user-triggered evaluation.
     // When this exact document parses back to those ordered source slots, it

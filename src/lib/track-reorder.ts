@@ -1,6 +1,7 @@
 // Pure track-reorder logic: reorder top-level stack arguments while keeping
 // each layer's source and its stable UI identity together.
 import { parseScore, type ParsedRange } from '../agent/parser';
+import { resolveStackLayerNames } from './track-layer-name';
 import type { TrackRenameContext, TrackRenameRange, TrackRenameTrack } from './track-rename';
 
 export type TrackReorderContext = TrackRenameContext;
@@ -75,6 +76,7 @@ export function buildTrackReorder(
     return { status: 'stale-code' };
   }
 
+  const resolved = resolveStackLayerNames(stackText, parsed.layers);
   const stackBase = context.stackRange.from;
   const segments: string[] = [];
   const sourceRanges: TrackRenameRange[] = [];
@@ -85,14 +87,14 @@ export function buildTrackReorder(
       from: stackBase + layer.rawStart,
       to: stackBase + layer.rawEnd,
     }, context.code);
-    if (track.name !== layer.name
+    if (track.name !== resolved[index].name
       || !sameRange(track.sourceRange, sourceRange)
       || !markerMatches(track, layer.markerRange, layer.name, stackBase)) {
       return { status: 'stale-code' };
     }
     sourceRanges.push(sourceRange);
     const raw = context.code.slice(sourceRange.from, sourceRange.to);
-    const segment = layer.markerRange ? raw : addLayerMarker(raw, track.name);
+    const segment = layer.markerRange || resolved[index].fromVariable ? raw : addLayerMarker(raw, track.name);
     if (segment === null) return { status: 'stale-code' };
     segments.push(segment);
   }
@@ -123,7 +125,13 @@ export function buildTrackReorder(
   const nextStackRange = { from: context.stackRange.from, to: context.stackRange.to + reorderedArgs.length - (argsTo - argsFrom) };
   const nextStackText = nextCode.slice(nextStackRange.from, nextStackRange.to);
   const reparsed = parseScore(nextStackText);
-  if (reparsed.layers.length !== count || reparsed.layers.some((layer, index) => layer.name !== orderedTracks[index].name || !layer.markerRange)) {
+  const reparsedResolved = resolveStackLayerNames(nextStackText, reparsed.layers);
+  if (
+    reparsed.layers.length !== count
+    || reparsed.layers.some((layer, index) =>
+      reparsedResolved[index].name !== orderedTracks[index].name
+      || (!layer.markerRange && !reparsedResolved[index].fromVariable))
+  ) {
     return { status: 'stale-code' };
   }
 

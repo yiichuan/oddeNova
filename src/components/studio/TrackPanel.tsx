@@ -31,6 +31,7 @@ import { assembleFullSceneBatch, sameTrackFullSceneIdentity, TrackHighlightCurso
 import { RASTER_DEFAULT_BUDGET_BYTES } from '../../lib/track-preview-canvas';
 import type { TrackRenameResult, TrackReorderAvailability, TrackReorderResult, TransportEvent } from '../../services/strudel';
 import type { PlaybackTimeline } from '../../lib/strudel-timing';
+import { preciseTime, secondsPerCycle, timeRulerTicks } from '../../lib/track-time-ruler';
 import { formatPlaybackTime } from '../../lib/strudel-timing';
 import { MutedVolumeIcon, VolumeIcon } from '../icons';
 import { useTrackViewport } from '../../hooks/useTrackViewport';
@@ -44,7 +45,7 @@ interface TrackPanelProps {
   toggleSolo: (id: string) => void;
   toggleMute: (id: string) => void;
   /** Clock-only high-frequency read used by the production panel. */
-  getClock?: () => TrackClockSample;
+  getClock?: (frameTime?: number) => TrackClockSample;
   /** Cancellable low-frequency scene query used by the production panel. */
   queryScene?: (
     request: TrackSceneRequest,
@@ -83,7 +84,7 @@ interface TrackPanelProps {
    * The shared playback timeline (the sounding code's loop length, duration
    * and tempo). Its loopCycles is the finite range every window, playhead and
    * seek target lives in; without it the timeline stays disabled rather than
-   * unbounded. Its estimatedCps converts time hints to seconds.
+   * unbounded.
    */
   timeline?: PlaybackTimeline | null;
   /** One identity per work session: a change resets the scale, an edit does not. */
@@ -150,10 +151,8 @@ function trackSlots(tracks: PreviewTrack[]): number[] {
   return tracks.map(track => slotsById.get(track.id) ?? 0);
 }
 
-function timeHint(cycle: number, estimatedCps: number | null): string {
-  const label = `cycle ${cycle.toFixed(1)}`;
-  if (!estimatedCps || estimatedCps <= 0) return label;
-  return `${formatPlaybackTime(cycle / estimatedCps)} · ${label}`;
+function timeHint(cycle: number, scale: number | null, digits = 3): string {
+  return scale ? preciseTime(cycle * scale, digits) : `cycle ${cycle.toFixed(1)}`;
 }
 
 /** The visible range label, always in cycles — never "bars" or "beats".
@@ -186,7 +185,11 @@ export default function TrackPanel({
   // The piece's finite range: every window, playhead and seek target lives in
   // [0, L]. Null (no usable code) disables the timeline instead of unbounding it.
   const loopCycles = validLoopCycles(timeline?.loopCycles) ? timeline!.loopCycles : null;
-  const estimatedCps = timeline?.estimatedCps ?? null;
+  const scale = useMemo(() => secondsPerCycle(timeline), [timeline]);
+  const syncRulerRef = useRef<(begin: number, span: number) => void>(() => {});
+  const hintRef = useRef<HTMLSpanElement>(null);
+  const hoverRef = useRef<number | null>(null);
+  const dragOverlayRef = useRef<HTMLSpanElement>(null);
   const fullSceneMode = Boolean(getClock && ensureFullScene);
   const liveMode = fullSceneMode || Boolean(getClock && queryScene);
   const viewport = useTrackViewport(loopCycles);
@@ -344,14 +347,14 @@ export default function TrackPanel({
     }, 150);
   }, []);
   const announce = useCallback((cycle: number) => {
-    scheduleAnnouncement(timeHint(clampCycle(cycle), estimatedCps));
-  }, [estimatedCps, scheduleAnnouncement]);
+    scheduleAnnouncement(timeHint(clampCycle(cycle), scale));
+  }, [scale, scheduleAnnouncement]);
   const announceWindow = useCallback((begin: number, end: number) => {
-    scheduleAnnouncement(tf('trackBrowseRange', {
-      begin: cycleTickLabel(begin),
-      end: cycleTickLabel(end),
+    scheduleAnnouncement(tf(scale ? 'trackBrowseTime' : 'trackBrowseRange', {
+      begin: scale ? preciseTime(begin * scale) : cycleTickLabel(begin),
+      end: scale ? preciseTime(end * scale) : cycleTickLabel(end),
     }));
-  }, [scheduleAnnouncement]);
+  }, [scale, scheduleAnnouncement]);
   useEffect(() => () => {
     if (announceTimerRef.current !== null) window.clearTimeout(announceTimerRef.current);
   }, []);
@@ -1017,12 +1020,13 @@ export default function TrackPanel({
       marker.style.transform = `translate3d(${x}, 0, 0)`;
       marker.style.visibility = visible ? '' : 'hidden';
     }
+    syncRulerRef.current(projection.begin, projection.span);
     syncSounding(projection.displayNow);
   }, [fullSceneMode, liveMode, loopCycles, syncSounding]);
 
-  const sampleLiveClock = useCallback((forceSounding = false) => {
+  const sampleLiveClock = useCallback((forceSounding = false, frameTime?: number) => {
     if (!liveMode || !getClock || loopCycles === null) return null;
-    const clock = getClock();
+    const clock = getClock(frameTime);
     const projection = resolveTrackViewportFrame(clock.absoluteCycle, requestRef.current);
     if (fullSceneMode && ensureFullScene && loopCycles !== null) {
       const identity: TrackFullSceneIdentity = Object.freeze({
@@ -1253,10 +1257,10 @@ export default function TrackPanel({
   useLayoutEffect(() => {
     if (!liveMode || !active || !tracks.length || !isPlaying) return;
     let request = 0;
-    const tick = () => {
+    const tick = (frameTime: number) => {
       request = requestAnimationFrame(tick);
       if (document.visibilityState === 'hidden') return;
-      sampleLiveClock();
+      sampleLiveClock(false, frameTime);
       refreshDrawWindowIfNeeded();
     };
     const onVisibility = () => {
@@ -1405,39 +1409,41 @@ export default function TrackPanel({
   // so an uncommitted render can never pollute the display history.
   const viewSpan = renderFrame.end - renderFrame.begin;
   const measuredWidth = contentWidth > 0 ? contentWidth : FALLBACK_CONTENT_WIDTH;
-  // The primary ruler labels describe the committed visible window. Extra
-  // visual-only labels cover its raster draw window below, while lane grid
-  // lines use the wider scene band.
-  const ticks = rulerTicks(renderFrame.begin, renderFrame.end, measuredWidth, tickHistoryRef.current ?? undefined);
+  // Keep the lane grid in musical cycles independent of the time ruler.
+  const grid = rulerTicks(renderFrame.begin, renderFrame.end, measuredWidth, tickHistoryRef.current ?? undefined);
   // The DOM ruler needs the same ahead/behind coverage as the raster blocks.
   // Its scene transform moves every RAF, while React updates only when the
   // draw window nears an edge; without these off-screen ticks, the old visible
   // labels slide away before the shared draw window needs to advance.
-  const rulerDrawSpan = drawWindow.end - drawWindow.begin;
-  const rulerDrawTicks = liveMode && viewSpan > 0 && rulerDrawSpan > 0
+  // During a zoom the previous raster may be narrower than the new view.
+  const drawBegin = Math.min(renderFrame.begin, drawWindow.begin);
+  const drawEnd = Math.max(renderFrame.end, drawWindow.end);
+  const rulerDrawSpan = drawEnd - drawBegin;
+  const rulerDrawTicks = scale && timeline
+    ? timeRulerTicks(drawBegin, drawEnd, viewSpan, measuredWidth, scale, timeline.durationSeconds)
+    : liveMode && viewSpan > 0 && rulerDrawSpan > 0
     ? rulerTicks(
-      drawWindow.begin,
-      drawWindow.end,
+      drawBegin,
+      drawEnd,
       measuredWidth * rulerDrawSpan / viewSpan,
       tickHistoryRef.current ?? undefined,
     )
-    : ticks;
-  const visibleMajorTicks = new Set(ticks.major);
-  const visibleMinorTicks = new Set(ticks.minor);
-  const prefetchedMajorTicks = rulerDrawTicks.major.filter(cycle => !visibleMajorTicks.has(cycle));
-  const prefetchedMinorTicks = rulerDrawTicks.minor.filter(cycle => !visibleMinorTicks.has(cycle));
+    : grid;
+  const inView = (cycle: number) => cycle >= renderFrame.begin - 1e-9 && cycle < renderFrame.end - 1e-9;
+  const tickLabel = (cycle: number) => scale ? preciseTime(cycle * scale) : cycleTickLabel(cycle);
   const sceneTicks = liveMode
     ? rulerTicks(sceneBand.begin, sceneBand.end, measuredWidth * sceneTransform.widthPercent / 100, tickHistoryRef.current ?? undefined)
-    : ticks;
+    : grid;
   // Record the level only after the frame that drew it commits; a discarded
   // render must never leave its level in the display history.
   useLayoutEffect(() => {
-    if (ticks.majorStep === 0) { tickHistoryRef.current = null; return; }
-    tickHistoryRef.current = { majorStep: ticks.majorStep, minorStep: ticks.minorStep };
+    if (grid.majorStep === 0) { tickHistoryRef.current = null; return; }
+    tickHistoryRef.current = { majorStep: grid.majorStep, minorStep: grid.minorStep };
   });
-  // The piece's real end is the only place a boundary tick is drawn: an
-  // ordinary mid-piece window must not imply a limit it does not have.
-  const endLabel = endTickLabel(renderFrame.end, loopCycles, ticks.majorStep);
+  // Prefetch the real endpoint, never a boundary for a mid-piece window.
+  const endLabel = scale && timeline
+    ? loopCycles && drawEnd >= loopCycles - 1e-9 ? formatPlaybackTime(timeline.durationSeconds) : null
+    : endTickLabel(renderFrame.end, loopCycles, grid.majorStep);
   const position = (cycle: number) => {
     const percent = (cycle - renderFrame.begin) / (renderFrame.end - renderFrame.begin) * 100;
     // Four decimals kill float noise (a centred playhead lands at 50.000…007)
@@ -1448,6 +1454,49 @@ export default function TrackPanel({
     const percent = (cycle - sceneBand.begin) / (sceneBand.end - sceneBand.begin) * 100;
     return Math.round(percent * 10000) / 10000;
   };
+  // Round only the readout, to roughly one screen pixel. Always expose
+  // the exact millisecond boundary when pointing at the end.
+  const hintDigits = scale ? Math.min(3, Math.max(1, Math.ceil(Math.log10(measuredWidth / (viewSpan * scale))))) : 1;
+  const pointerHint = (cycle: number) => timeHint(cycle, scale, loopCycles && Math.abs(cycle - loopCycles) < 1e-9 ? 3 : hintDigits);
+  const markPosition = liveMode ? scenePosition : position;
+  const labelRefs = useRef(new Map<number, HTMLSpanElement>());
+  // Follow can scroll without React rendering. Keep partial labels out of
+  // view and resample the stationary pointer against this same live frame.
+  useLayoutEffect(() => {
+    let previousBegin = NaN;
+    syncRulerRef.current = (begin, span) => {
+      if (span <= 0 || begin === previousBegin) return;
+      previousBegin = begin;
+      if (scale) {
+        for (const [cycle, label] of labelRefs.current) {
+          const x = (cycle - begin) / span * measuredWidth;
+          const size = (label.textContent?.length ?? 0) * 8;
+          const left = cycle === loopCycles ? x - size : x;
+          const hidden = left < -0.01 || left + size > measuredWidth + 0.01;
+          if (label.hidden !== hidden) label.hidden = hidden;
+        }
+      }
+      const hover = hoverRef.current;
+      if (hover !== null && hintRef.current) {
+        hintRef.current.textContent = pointerHint(begin + hover * span);
+      }
+    };
+    const frame = liveMode ? liveProjectionRef.current : renderFrame;
+    syncRulerRef.current(frame.begin, frame.end - frame.begin);
+  });
+  const marks = (
+    <>
+      {rulerDrawTicks.minor.map(cycle => <span key={`minor-${cycle}`} aria-hidden className="track-ruler-minor absolute bottom-0" style={{ left: `${markPosition(cycle)}%` }} />)}
+      {rulerDrawTicks.major.map(cycle => (
+        <span key={cycle} ref={el => { if (el) labelRefs.current.set(cycle, el); else labelRefs.current.delete(cycle); }}
+          aria-hidden={!inView(cycle)} className={`${inView(cycle) ? 'track-ruler-tick' : 'track-ruler-prefetch-tick'} absolute top-2`}
+          style={{ left: `${markPosition(cycle)}%` }}>{tickLabel(cycle)}</span>
+      ))}
+      {endLabel && loopCycles && <span data-ruler-end-tick className="track-ruler-tick absolute top-2 -translate-x-full"
+        ref={el => { if (el) labelRefs.current.set(loopCycles, el); else labelRefs.current.delete(loopCycles); }}
+        style={{ left: `${markPosition(loopCycles)}%` }}>{endLabel}</span>}
+    </>
+  );
   const playheadVisible = renderFrame.now >= renderFrame.begin && renderFrame.now <= renderFrame.end;
   // Only a guard or a failure occupies the state slot; a running query over a
   // complete scene is stale-while-revalidate and stays quiet. A first-load
@@ -1879,18 +1928,51 @@ export default function TrackPanel({
     syncSounding(liveProjectionRef.current.displayNow, true);
   }, [currentScene, isPaused, isPlaying, liveMode, mutedIds, refreshRevision, soloId, syncSounding]);
 
+  const placeHint = useCallback((overlay: HTMLElement, clientX: number) => {
+    const rect = rulerRef.current?.getBoundingClientRect();
+    const bounds = panelRef.current?.getBoundingClientRect();
+    if (!rect?.width || !bounds) return null;
+    const x = Math.max(rect.left, Math.min(rect.right, clientX));
+    overlay.style.setProperty('--probe-x', `${x - bounds.left}px`);
+    overlay.style.top = `${rect.top - bounds.top}px`;
+    return (x - rect.left) / rect.width;
+  }, []);
+  useLayoutEffect(() => {
+    if (dragHint && dragOverlayRef.current) placeHint(dragOverlayRef.current, dragHint.clientX);
+  }, [dragHint, placeHint, contentWidth]);
+  const clearHover = useCallback(() => {
+    hoverRef.current = null;
+    if (hintRef.current) hintRef.current.hidden = true;
+  }, []);
+  useLayoutEffect(clearHover, [clearHover, active, contentWidth, timeline?.code, tracks.length]);
+  useEffect(() => {
+    document.addEventListener('visibilitychange', clearHover);
+    return () => document.removeEventListener('visibilitychange', clearHover);
+  }, [clearHover]);
   if (!tracks.length) return <div className="flex h-full min-h-24 items-center justify-center px-6 text-center text-sm text-text-secondary">{t('tracksUnsupported')}</div>;
 
+  const inspect = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== 'mouse' || event.buttons || gestureActive() || !loopCycles) return;
+    const hint = hintRef.current;
+    if (!hint?.parentElement) return;
+    const ratio = placeHint(hint.parentElement, event.clientX);
+    if (ratio === null) return;
+    const frame = liveMode ? liveProjectionRef.current : renderFrame;
+    hoverRef.current = ratio;
+    hint.textContent = pointerHint(frame.begin + ratio * (frame.end - frame.begin));
+    hint.hidden = false;
+  };
+  const inspection = { onPointerMove: inspect, onPointerLeave: clearHover, onPointerDownCapture: clearHover };
   const rulerInteractions = canSeek ? {
     onPointerDown: beginSeekDrag,
-    onPointerMove: moveSeekDrag,
+    onPointerMove: (event: React.PointerEvent<HTMLDivElement>) => seekDragRef.current ? moveSeekDrag(event) : inspect(event),
     onPointerUp: (event: React.PointerEvent<HTMLDivElement>) => finishSeekDrag(event, false),
     onPointerCancel: (event: React.PointerEvent<HTMLDivElement>) => finishSeekDrag(event, true),
   } : undefined;
 
   const panInteractions = {
     onPointerDown: beginPan,
-    onPointerMove: movePan,
+    onPointerMove: (event: React.PointerEvent<HTMLDivElement>) => panDragRef.current ? movePan(event) : inspect(event),
     onPointerUp: finishPan,
     onPointerCancel: finishPan,
   };
@@ -1900,6 +1982,12 @@ export default function TrackPanel({
 
   return (
     <div ref={panelRef} className="track-panel relative flex h-full min-h-0 flex-col bg-[var(--track-canvas)]" aria-label={t('tracksView')}>
+      <span aria-hidden className="track-inspection">
+        <span ref={hintRef} hidden data-track-hover-hint className="track-time-hint" />
+      </span>
+      {dragHint && <span ref={dragOverlayRef} aria-hidden className="track-inspection">
+        <span data-track-seek-hint className="track-time-hint">{pointerHint(dragHint.cycle)}</span>
+      </span>}
       {/* The compact tool row sits above the scrolling area: manual follow and
           zoom share one row and never cover the ruler's click target. */}
       <div
@@ -1917,6 +2005,7 @@ export default function TrackPanel({
           )}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-1">
+          {loopCycles && !scale && <span role="status">{t('trackTimeUnavailable')}</span>}
           {previewNotice && (
             <span data-track-preview-state role="status" className="w-full px-1 text-right text-[10px] text-text-secondary sm:w-auto sm:text-left">{previewNotice}</span>
           )}
@@ -1932,7 +2021,7 @@ export default function TrackPanel({
             step={1}
             disabled={sliderDisabled}
             aria-label={t('trackZoomSlider')}
-            aria-valuetext={tf('trackZoomSliderValue', { span: spanLabel(viewport.effectiveSpan) })}
+            aria-valuetext={tf('trackZoomSliderValue', { span: scale ? preciseTime(viewport.effectiveSpan * scale) : spanLabel(viewport.effectiveSpan) })}
             value={sliderValue}
             onChange={handleSliderChange}
             onPointerDown={handleSliderPointerDown}
@@ -1956,6 +2045,7 @@ export default function TrackPanel({
             aria-label={t('trackTimelineSeek')}
             aria-disabled={!canSeek}
             className={`track-ruler-surface relative mr-2 min-w-0 text-[11px] tabular-nums text-text-secondary ${canSeek ? 'cursor-ew-resize touch-none' : ''}`}
+            {...inspection}
             {...rulerInteractions}
             onKeyDown={handleRulerKeyDown}
           >
@@ -1964,18 +2054,8 @@ export default function TrackPanel({
                 <span ref={el => { liveDomRef.current.rulerLine = el; }} data-playhead-ruler-line data-live-playhead aria-hidden className="track-playhead-position track-playhead-ruler-position">
                   <span className="track-playhead-ruler-line" />
                 </span>
-                <div className="track-ruler-minor-clip track-ruler-scene-clip">
-                  <div data-track-scene className="track-ruler-scene absolute inset-y-0 left-0">
-                    {ticks.minor.map(cycle => <span key={`minor-${cycle}`} aria-hidden className="track-ruler-minor absolute bottom-0" style={{ left: `${scenePosition(cycle)}%` }} />)}
-                    {prefetchedMinorTicks.map(cycle => <span key={`minor-prefetch-${cycle}`} aria-hidden className="track-ruler-minor absolute bottom-0" style={{ left: `${scenePosition(cycle)}%` }} />)}
-                  </div>
-                </div>
                 <div className="track-ruler-ticks-clip track-ruler-scene-clip">
-                  <div data-track-scene className="track-ruler-scene absolute inset-y-0 left-0">
-                    {ticks.major.map(cycle => <span key={`major-${cycle}`} className="track-ruler-tick absolute top-2" style={{ left: `${scenePosition(cycle)}%` }}>{cycleTickLabel(cycle)}</span>)}
-                    {prefetchedMajorTicks.map(cycle => <span key={`major-prefetch-${cycle}`} aria-hidden className="track-ruler-prefetch-tick absolute top-2" style={{ left: `${scenePosition(cycle)}%` }}>{cycleTickLabel(cycle)}</span>)}
-                    {endLabel && <span data-ruler-end-tick className="track-ruler-tick absolute top-2 -translate-x-full" style={{ left: `${scenePosition(renderFrame.end)}%` }}>{endLabel}</span>}
-                  </div>
+                  <div data-track-scene className="track-ruler-scene absolute inset-y-0 left-0">{marks}</div>
                 </div>
                 <span ref={el => { liveDomRef.current.caret = el; }} data-live-playhead aria-hidden className="track-playhead-position">
                   <span data-playhead-caret className="track-playhead-caret" />
@@ -1984,27 +2064,10 @@ export default function TrackPanel({
             ) : (
               <>
                 <span data-playhead-ruler-line aria-hidden className="track-playhead-ruler-line" style={{ left: `${position(renderFrame.now)}%`, visibility: playheadVisible ? undefined : 'hidden' }} />
-                <div className="track-ruler-minor-clip">
-                  {ticks.minor.map(cycle => <span key={`minor-${cycle}`} aria-hidden className="track-ruler-minor absolute bottom-0" style={{ left: `${position(cycle)}%` }} />)}
-                </div>
-                <div className="track-ruler-ticks-clip">
-                  {ticks.major.map(cycle => <span key={`major-${cycle}`} className="track-ruler-tick absolute top-2" style={{ left: `${position(cycle)}%` }}>{cycleTickLabel(cycle)}</span>)}
-                  {endLabel && <span data-ruler-end-tick className="track-ruler-tick absolute top-2 -translate-x-full" style={{ left: `${position(renderFrame.end)}%` }}>{endLabel}</span>}
-                </div>
+                <div className="track-ruler-ticks-clip">{marks}</div>
                 <span data-playhead-caret aria-hidden className="track-playhead-caret" style={{ left: `${position(renderFrame.now)}%`, visibility: playheadVisible ? undefined : 'hidden' }} />
               </>
             )}
-            <div className="track-ruler-hint-clip">
-              {dragHint && (
-                <span
-                  data-track-seek-hint
-                  className="pointer-events-none absolute top-0 z-[4] -translate-x-1/2 whitespace-nowrap rounded border border-[var(--track-control-border)] bg-[var(--track-header)] px-1.5 py-0.5 text-[10px] text-text-primary"
-                  style={{ left: dragHint.clientX - (rulerRef.current?.getBoundingClientRect().left ?? 0) }}
-                >
-                  {timeHint(dragHint.cycle, estimatedCps)}
-                </span>
-              )}
-            </div>
           </div>
         </div>
         <div ref={lanesRef} className="track-panel-lanes relative isolate flex min-h-[calc(100%_-_var(--track-scale))] flex-col">
@@ -2134,7 +2197,7 @@ export default function TrackPanel({
                 </button>
                 </div>
               </div>
-              <div {...panInteractions} data-notes-cell className={`relative mr-2 min-h-0 min-w-0 overflow-hidden ${canSeek ? 'cursor-grab touch-pan-y active:cursor-grabbing' : ''}`}>
+              <div {...inspection} {...panInteractions} data-notes-cell className={`relative mr-2 min-h-0 min-w-0 overflow-hidden ${canSeek ? 'cursor-grab touch-pan-y active:cursor-grabbing' : ''}`}>
                 <TrackLaneCanvas
                   ref={handle => registerLaneHandle(track.id, handle)}
                   trackId={track.id}

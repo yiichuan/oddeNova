@@ -10,6 +10,7 @@ import { history, redo, undo } from '@codemirror/commands';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StrudelService } from '../../services/strudel';
 import type { PreviewTrack } from '../../services/track-preview';
+import { installCodeEditorTrackNavigation, type TrackRevealView } from '../code-editor-track-navigation';
 
 const CODE = 'stack(\n  /* @layer 鼓组 */ s("bd*4"),\n  /* @layer 贝斯 */ note("c2")\n)';
 const MARKER_0 = '/* @layer 鼓组 */';
@@ -263,5 +264,115 @@ describe('track reorder editor integration', () => {
     expect(service.trackPreview.snapshot.soloId).toBe('1:1');
     expect(service.trackPreview.snapshot.mutedIds).toEqual(new Set(['1:0']));
     expect(mutable._state.isPlaying).toBe(false);
+  });
+});
+
+describe('variable-named track rename, reveal, mute/solo, and undo integration', () => {
+  const DUMMY_CODE = [
+    'const click_a = s("bd"), click_b = s("hh");',
+    'stack(',
+    '  /* @layer Kit_Top */ click_a,',
+    '  click_b,',
+    '  s("cp"),',
+    '  click_b',
+    ')',
+  ].join('\n');
+
+  function makePreparedHarness() {
+    const service = new StrudelService();
+    const mutable = service as unknown as {
+      _state: { code: string; activeCode: string; isPlaying: boolean; isPaused: boolean; isDirty: boolean };
+      isAudioInitialized: boolean;
+      editorInstance: unknown;
+      handleReplUpdateState: (state: { code?: string; activeCode?: string; started?: boolean; isDirty?: boolean }) => void;
+    };
+    mutable.isAudioInitialized = true;
+    mutable._state.code = DUMMY_CODE;
+
+    const repl = {
+      setCode: (next: string) => {
+        mutable.handleReplUpdateState({ code: next, started: mutable._state.isPlaying, isDirty: true });
+      },
+      stop: vi.fn(),
+      scheduler: { setCycle: vi.fn(), now: () => 0 },
+    };
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: DUMMY_CODE,
+        extensions: [
+          history(),
+          EditorView.updateListener.of((tr) => {
+            if (tr.docChanged) repl.setCode(view.state.doc.toString());
+          }),
+        ],
+      }),
+      parent: holder,
+    });
+    installCodeEditorTrackNavigation(view as unknown as TrackRevealView);
+    mutable.editorInstance = { editor: view, repl };
+
+    const prepared = service.trackPreview.prepare(DUMMY_CODE, {
+      output: DUMMY_CODE,
+      oddenovaTracks: { tracks: [] as PreviewTrack[], reusePreviewContent: false },
+    });
+    service.trackPreview.commit({ queryArc: () => [] }, prepared);
+    return { service, view, mutable };
+  }
+
+  it('reveals distinct duplicate variable slots, renames, preserves solo/mute, and restores on undo', () => {
+    const { service, view } = makePreparedHarness();
+    const tracks = service.trackPreview.snapshot.tracks;
+    expect(tracks.map(track => track.name)).toEqual(['Kit_Top', 'click_b', 'layer_1', 'click_b']);
+    expect(tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2', '1:3']);
+
+    // Distinct source reveal for duplicate variable slots.
+    const slot1 = service.trackPreview.trackSource('1:1')!;
+    const slot3 = service.trackPreview.trackSource('1:3')!;
+    expect(slot1.range).not.toEqual(slot3.range);
+    expect(DUMMY_CODE.slice(slot1.range.from, slot1.range.to)).toBe('click_b');
+    expect(DUMMY_CODE.slice(slot3.range.from, slot3.range.to)).toBe('click_b');
+    expect(service.revealTrackSource('1:3')).toBe('revealed');
+    expect(view.dom.querySelector('.code-editor-track-highlight')?.textContent).toBe('click_b');
+
+    // Submitting the current variable display name is a no-op and does not rewrite the source.
+    expect(service.renameTrack('1:1', 'click_b')).toEqual({ status: 'unchanged', name: 'click_b' });
+    expect(view.state.doc.toString()).toBe(DUMMY_CODE);
+
+    // Solo/mute stay attached to track IDs across rename and undo.
+    service.trackPreview.toggleMute('1:1');
+    service.trackPreview.toggleSolo('1:3');
+
+    expect(service.renameTrack('1:3', 'click_b_tail')).toEqual({ status: 'renamed', name: 'click_b_tail' });
+    const renamedDoc = view.state.doc.toString();
+    expect(renamedDoc).toContain('  click_b,\n  s("cp"),\n  /* @layer click_b_tail */ click_b');
+    expect(service.trackPreview.snapshot.tracks.map(track => track.name)).toEqual([
+      'Kit_Top', 'click_b', 'layer_1', 'click_b_tail',
+    ]);
+    expect(service.trackPreview.snapshot.mutedIds).toEqual(new Set(['1:1']));
+    expect(service.trackPreview.snapshot.soloId).toBe('1:3');
+    expect(service.revealTrackSource('1:3')).toBe('revealed');
+
+    // Undo restores the original code and restores the variable display name without breaking solo/mute.
+    expect(undo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(DUMMY_CODE);
+    expect(service.trackPreview.snapshot.tracks.map(track => track.name)).toEqual([
+      'Kit_Top', 'click_b', 'layer_1', 'click_b',
+    ]);
+    expect(service.trackPreview.snapshot.tracks[3].markerRange).toBeUndefined();
+    expect(service.trackPreview.snapshot.mutedIds).toEqual(new Set(['1:1']));
+    expect(service.trackPreview.snapshot.soloId).toBe('1:3');
+    expect(service.revealTrackSource('1:3')).toBe('revealed');
+
+    // Redo steps back to the renamed state cleanly.
+    expect(redo(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe(renamedDoc);
+    expect(service.trackPreview.snapshot.tracks.map(track => track.name)).toEqual([
+      'Kit_Top', 'click_b', 'layer_1', 'click_b_tail',
+    ]);
+
+    // Clearing solo/mute restores full mix cleanly.
+    service.trackPreview.clearSolo();
+    expect(service.trackPreview.snapshot.soloId).toBeNull();
+    expect(service.trackPreview.snapshot.mutedIds.size).toBe(0);
   });
 });

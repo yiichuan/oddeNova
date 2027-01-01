@@ -357,6 +357,13 @@ describe('getPlaybackTimeline', () => {
   const playingCode = 'setcps(0.5)\ns("bd sd").mask("<1 0>/16")';
   const editedCode = 'setcps(0.5)\ns("bd sd hh").mask("<1 0>/8")';
 
+  it('uses the inherited scheduler rate only without an explicit setter', () => {
+    expect(getPlaybackTimeline('s("~").slow(5)', '', false, false, 0.4).durationSeconds).toBe(12.5);
+    expect(getPlaybackTimeline(playingCode, '', false, false, 0.4).durationSeconds).toBe(64);
+    expect(formatPlaybackTime(58.999999999999986)).toBe('00:59');
+    expect(formatPlaybackTime(58.9999)).toBe('00:58');
+  });
+
   it('reads activeCode while a piece sounds or is paused mid-piece', () => {
     for (const isPlaying of [true, false]) {
       const timeline = getPlaybackTimeline(editedCode, playingCode, isPlaying, isPlaying ? false : true);
@@ -385,6 +392,11 @@ describe('getPlaybackTimeline', () => {
 });
 
 describe('projectPlaybackCycle', () => {
+  it('keeps the sixth second on the 80-second player boundary', () => {
+    const { displayNow } = projectPlaybackCycle(0.075 * 32, 32, false);
+    expect(formatPlaybackTime(displayNow / 32 * 80)).toBe('00:06');
+  });
+
   const L = 16;
 
   it('maps absolute positions onto the finite range per the contract table', () => {

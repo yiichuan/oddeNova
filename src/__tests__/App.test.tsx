@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
     playbackMode: 'loop',
     togglePlaybackMode: vi.fn(),
     engineReady: true,
+    getTrackClock: vi.fn(() => ({ absoluteCycle: 0, cps: 0.5 })),
     engineStatus: 'ready',
     error: '',
     exportState: { status: 'idle', progress: 0 },

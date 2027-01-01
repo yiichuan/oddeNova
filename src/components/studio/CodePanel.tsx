@@ -1,5 +1,5 @@
-import { type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { type CSSProperties, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal, flushSync } from 'react-dom';
 import {
   DownloadIcon,
   MaximizeIcon,
@@ -87,7 +87,7 @@ interface CodePanelProps {
   onPlay: () => void;
   onPause: () => void;
   /** Reads the transport cycle used by both the progress bar and track view. */
-  getPlaybackPosition: () => number;
+  getPlaybackPosition: (frameTime?: number) => number;
   /** Accepts a normalized seek and returns whether the service applied it. */
   seekPlayback: (progress: number, loopCycles: number) => boolean;
   playbackMode: PlaybackMode;
@@ -415,7 +415,7 @@ function PlaybackProgress({
   isPlaying: boolean;
   isPaused: boolean;
   accentColor?: string | null;
-  getPlaybackPosition: () => number;
+  getPlaybackPosition: (frameTime?: number) => number;
   seekPlayback: (progress: number, loopCycles: number) => boolean;
   /** Shown but not seekable. */
   locked?: boolean;
@@ -438,8 +438,8 @@ function PlaybackProgress({
     return (projectPlaybackCycle(cycle, loopCycles, isPlaying).displayNow / loopCycles) * totalSeconds;
   }, [isPlaying, loopCycles, totalSeconds]);
 
-  const sampleElapsed = useCallback(() => {
-    setElapsedSeconds(elapsedFromCycle(getPlaybackPosition()));
+  const sampleElapsed = useCallback((frameTime?: number) => {
+    setElapsedSeconds(elapsedFromCycle(getPlaybackPosition(frameTime)));
   }, [elapsedFromCycle, getPlaybackPosition]);
 
   // Every discrete transport event — an accepted seek from either entry
@@ -449,20 +449,21 @@ function PlaybackProgress({
   // that could drift away from the transport.
   const transportRevision = useTransportRevision();
 
-  useEffect(() => {
-    if (totalSeconds <= 0 || loopCycles <= 0) {
-      return;
-    }
+  useLayoutEffect(() => {
+    // Match TrackPanel's pre-paint sample. A seek can itself arrive inside
+    // RAF, so deferring this read would paint the previous position against
+    // the new playhead or even the next piece's duration. This external
+    // scheduler sample must commit before paint, not in the next frame.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    sampleElapsed();
+    if (!isPlaying || totalSeconds <= 0 || loopCycles <= 0) return;
 
-    let frame = 0;
-    const update = () => {
-      // A pause can happen between two RAF callbacks, so the service's saved
-      // cycle must win over the previous local frame. A stopped/paused panel
-      // gets this one sample and no continuing loop.
-      sampleElapsed();
-      if (isPlaying) frame = window.requestAnimationFrame(update);
+    const update = (frameTime: number) => {
+      // Register before flushing so a synchronous stop can cancel this frame.
+      frame = window.requestAnimationFrame(update);
+      flushSync(() => sampleElapsed(frameTime));
     };
-    frame = window.requestAnimationFrame(update);
+    let frame = window.requestAnimationFrame(update);
     return () => window.cancelAnimationFrame(frame);
   }, [code, isPaused, isPlaying, loopCycles, sampleElapsed, totalSeconds, transportRevision]);
 
@@ -473,9 +474,6 @@ function PlaybackProgress({
     setElapsedSeconds(elapsedFromCycle(cycle));
   }), [elapsedFromCycle]);
 
-  // Clamped because a code swap can shorten the loop under a playhead that is
-  // already past the new end: the next frame's modulo brings it back, this
-  // keeps the one render in between from overrunning the track.
   const progress = totalSeconds > 0 ? Math.min(1, Math.max(0, elapsedSeconds / totalSeconds)) : 0;
   const elapsedLabel = formatPlaybackTime(elapsedSeconds);
   const totalLabel = formatPlaybackTime(totalSeconds);

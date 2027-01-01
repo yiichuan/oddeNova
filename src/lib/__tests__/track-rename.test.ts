@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseScore } from '../../agent/parser';
+import { resolveStackLayerNames } from '../track-layer-name';
 import {
   MAX_TRACK_NAME_LENGTH,
   buildTrackRename,
@@ -21,10 +22,13 @@ function contextFor(code: string): TrackRenameContext {
       if (depth === 0) { stackTo = i + 1; break; }
     }
   }
-  const score = parseScore(code.slice(stackFrom, stackTo));
+  const stackSlice = code.slice(stackFrom, stackTo);
+  const score = parseScore(stackSlice);
+  const resolved = resolveStackLayerNames(stackSlice, score.layers);
   const tracks: TrackRenameTrack[] = score.layers.map((layer, i) => ({
     id: `1:${i}`,
-    name: layer.name,
+    name: resolved[i].name,
+    colorKey: resolved[i].name,
     sourceRange: {
       from: stackFrom + layer.rawStart,
       to: stackFrom + layer.rawEnd,
@@ -170,6 +174,36 @@ describe('buildTrackRename — 无标记层', () => {
       to: first.nextCode.indexOf('主鼓') + 2,
       insert: '主鼓组',
     });
+  });
+
+  it('preserves sibling direct-variable names when renaming one unmarked variable', () => {
+    const code = 'stack(\n  instrumental,\n  s("hh"),\n  noise_bed\n)';
+    const context = contextFor(code);
+    expect(context.tracks.map(track => track.name)).toEqual(['instrumental', 'layer_1', 'noise_bed']);
+
+    const result = buildTrackRename(context, '1:0', '主伴奏');
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.nextCode).toBe('stack(\n  /* @layer 主伴奏 */ instrumental,\n  s("hh"),\n  noise_bed\n)');
+    expect(result.tracks.map(track => track.name)).toEqual(['主伴奏', 'layer_0', 'noise_bed']);
+    expect(result.tracks.map(track => track.id)).toEqual(['1:0', '1:1', '1:2']);
+    expect(result.tracks.map(track => track.colorKey)).toEqual(['instrumental', 'layer_1', 'noise_bed']);
+  });
+
+  it('renames only the targeted slot when variable names duplicate each other or an explicit @layer', () => {
+    const dupVars = 'stack(click_a, click_a)';
+    const res1 = buildTrackRename(contextFor(dupVars), '1:1', 'click_alt');
+    expect(res1.status).toBe('ok');
+    if (res1.status !== 'ok') return;
+    expect(res1.nextCode).toBe('stack(click_a, /* @layer click_alt */ click_a)');
+    expect(res1.tracks.map(track => track.name)).toEqual(['click_a', 'click_alt']);
+
+    const mixedDup = 'stack(/* @layer click_a */ s("bd"), click_a)';
+    const res2 = buildTrackRename(contextFor(mixedDup), '1:1', 'click_var');
+    expect(res2.status).toBe('ok');
+    if (res2.status !== 'ok') return;
+    expect(res2.nextCode).toBe('stack(/* @layer click_a */ s("bd"), /* @layer click_var */ click_a)');
+    expect(res2.tracks.map(track => track.name)).toEqual(['click_a', 'click_var']);
   });
 });
 

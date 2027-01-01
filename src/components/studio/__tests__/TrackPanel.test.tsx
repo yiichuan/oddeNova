@@ -2396,3 +2396,101 @@ it('rebuilds the exact-note highlight cursor when the same full scene publishes 
       && typeof args[0] === 'number' && args[0] > 1300
   ))).toBe(true);
 });
+
+it('keeps list, timeline ARIA, mute/solo controls, navigation, and inline rename consistent for variable and duplicate names', async () => {
+  vi.useFakeTimers();
+  const mixedTracks = [
+    { id: '1:0', name: 'Main_Kit', colorKey: 'Main_Kit' },
+    { id: '1:1', name: 'noise_bed', colorKey: 'noise_bed' },
+    { id: '1:2', name: 'layer_2', colorKey: 'layer_2' },
+    { id: '1:3', name: 'noise_bed', colorKey: 'noise_bed' },
+  ];
+  const onNavigateToTrack = vi.fn();
+  const toggleMute = vi.fn();
+  const toggleSolo = vi.fn();
+  const renameTrack = vi.fn((_id: string, name: string) => ({ status: 'renamed' as const, name }));
+  const panel = await renderPanel({
+    tracks: mixedTracks,
+    onNavigateToTrack,
+    toggleMute,
+    toggleSolo,
+    canRename: true,
+    renameTrack,
+  });
+
+  // Every track's list label, tooltip, ARIA, mute/solo labels and timeline lane ARIA agree.
+  for (const track of mixedTracks) {
+    const row = laneRow(track.id);
+    const nameBtn = row.querySelector<HTMLButtonElement>('[data-track-name]')!;
+    const muteBtn = row.querySelector<HTMLButtonElement>(`button[aria-label="${t('trackMute')} ${track.name}"]`)!;
+    const soloBtn = row.querySelector<HTMLButtonElement>(`button[aria-label="${t('trackSolo')} ${track.name}"]`)!;
+    expect(nameBtn.textContent).toBe(track.name);
+    expect(nameBtn.getAttribute('title')).toContain(track.name);
+    expect(nameBtn.getAttribute('aria-label')).toContain(track.name);
+    expect(muteBtn).not.toBeNull();
+    expect(soloBtn).not.toBeNull();
+    expect(laneRepresentationBox(track.id)?.getAttribute('aria-label')).toContain(track.name);
+  }
+
+  // Duplicate variable names get distinct color slots and never cross-target on mute/solo/navigate/rename.
+  const color1 = laneRow('1:1').getAttribute('data-track-color');
+  const color3 = laneRow('1:3').getAttribute('data-track-color');
+  expect(color1).not.toBe(color3);
+
+  act(() => laneRow('1:3').querySelector<HTMLButtonElement>(`button[aria-label="${t('trackMute')} noise_bed"]`)!.click());
+  act(() => laneRow('1:3').querySelector<HTMLButtonElement>(`button[aria-label="${t('trackSolo')} noise_bed"]`)!.click());
+  expect(toggleMute).toHaveBeenCalledWith('1:3');
+  expect(toggleSolo).toHaveBeenCalledWith('1:3');
+
+  // Single click navigates to the second duplicate track ID only.
+  act(() => nameButtonFor('1:3').click());
+  act(() => vi.advanceTimersByTime(400));
+  expect(onNavigateToTrack).toHaveBeenCalledTimes(1);
+  expect(onNavigateToTrack).toHaveBeenCalledWith('1:3');
+
+  // F2 opens inline rename pre-filled with the variable display name and submits for '1:3' only.
+  act(() => keydown(nameButtonFor('1:3'), 'F2', { cancelable: true }));
+  const input = nameInput()!;
+  expect(input).not.toBeNull();
+  expect(input.value).toBe('noise_bed');
+  act(() => typeInto(input, 'noise_bed_2'));
+  act(() => keydown(input, 'Enter'));
+  expect(renameTrack).toHaveBeenCalledWith('1:3', 'noise_bed_2');
+
+  // After rename, all labels on '1:3' update consistently while its color slot stays pinned.
+  const updatedTracks = mixedTracks.map(track => (
+    track.id === '1:3' ? { ...track, name: 'noise_bed_2' } : track
+  ));
+  await panel.rerender({ tracks: updatedTracks });
+  expect(nameButtonFor('1:1').textContent).toBe('noise_bed');
+  expect(nameButtonFor('1:3').textContent).toBe('noise_bed_2');
+  expect(laneRow('1:3').querySelector(`button[aria-label="${t('trackMute')} noise_bed_2"]`)).not.toBeNull();
+  expect(laneRow('1:3').querySelector(`button[aria-label="${t('trackSolo')} noise_bed_2"]`)).not.toBeNull();
+  expect(laneRepresentationBox('1:3')?.getAttribute('aria-label')).toContain('noise_bed_2');
+  expect(laneRow('1:1').getAttribute('data-track-color')).toBe(color1);
+  expect(laneRow('1:3').getAttribute('data-track-color')).toBe(color3);
+});
+
+it('inspects time over notes without seeking and switches to explicit cycles for dynamic tempo', async () => {
+  const seekToCycle = vi.fn(() => true);
+  const timeline = { code: 'setcps(0.4)\ns("~").slow(32)', loopCycles: 32, durationSeconds: 80, estimatedCps: 0.4 };
+  const { rerender } = await renderPanel({ timeline, seekToCycle });
+  for (let i = 0; i < 3; i++) act(() => toolButton('trackZoomOut')!.click());
+  vi.spyOn(ruler(), 'getBoundingClientRect').mockReturnValue(dragRect);
+  const notes = container.querySelector<HTMLElement>('[data-notes-cell]')!;
+  const hint = container.querySelector<HTMLElement>('[data-track-hover-hint]')!;
+  act(() => notes.dispatchEvent(pointerEvent('pointermove', { pointerType: 'mouse', clientX: 130 })));
+  expect(hint.hidden).toBe(false);
+  expect(hint.textContent).toBe('00:06');
+  expect(seekToCycle).not.toHaveBeenCalled();
+  expect(tickLabels().at(-1)).toBe('01:20');
+  act(() => notes.dispatchEvent(pointerEvent('pointerout', { pointerType: 'mouse' })));
+  expect(hint.hidden).toBe(true);
+  act(() => ruler().dispatchEvent(pointerEvent('pointerdown', { pointerType: 'touch', clientX: 132.5 })));
+  expect(container.querySelector('[data-track-seek-hint]')?.textContent).toBe('00:06.5');
+  expect(seekToCycle).toHaveBeenLastCalledWith(2.6, 'timeline');
+  act(() => ruler().dispatchEvent(pointerEvent('pointerup', { pointerType: 'touch', clientX: 132.5 })));
+  await rerender({ timeline: { ...timeline, code: 's("~").cps("<1 2>")', estimatedCps: null } });
+  expect(container.textContent).toContain(t('trackTimeUnavailable'));
+  expect(tickLabels().join('')).not.toContain(':');
+});

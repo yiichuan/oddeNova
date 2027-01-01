@@ -256,7 +256,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
     const colors = resolvedColors(element, slot);
     const projection = laneProjection(bandBegin, bandEnd, size.width);
     const commands = planLaneBase({
-      lane: lane ?? { trackId: trackName, representation: 'density', rawEventCount: 0 },
+      lane: lane ?? { trackId, representation: 'density', rawEventCount: 0 },
       sounds,
       projection,
       cssHeight: size.height,
@@ -284,7 +284,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
       else reportFailure();
     }
     baseDrawnRef.current.epoch = epoch;
-  }, [bandBegin, bandEnd, contentEpoch, coverageEnd, lane, majorTicks, minorTicks, paintBlock, pendingRanges, plan, quiet, reportFailure, size, slot, sounds, trackName]);
+  }, [bandBegin, bandEnd, contentEpoch, coverageEnd, lane, majorTicks, minorTicks, paintBlock, pendingRanges, plan, quiet, reportFailure, size, slot, sounds, trackId]);
 
   // ── Overlay layer ──────────────────────────────────────────────────────────
   const drawOverlay = useCallback(() => {
@@ -293,7 +293,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
     const colors = resolvedColors(element, slot);
     const projection = laneProjection(bandBegin, bandEnd, size.width);
     const commands = planLaneOverlay({
-      lane: lane ?? { trackId: trackName, representation: 'density', rawEventCount: 0 },
+      lane: lane ?? { trackId, representation: 'density', rawEventCount: 0 },
       sounds,
       projection,
       cssHeight: size.height,
@@ -307,7 +307,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
       const canvas = overlayCanvasesRef.current.get(blockKey(block));
       if (canvas) paintBlock(canvas, block, commands);
     }
-  }, [bandBegin, bandEnd, lane, paintBlock, plan, quiet, size, slot, sounds, trackName]);
+  }, [bandBegin, bandEnd, lane, paintBlock, plan, quiet, size, slot, sounds, trackId]);
 
   useEffect(drawOverlay, [drawOverlay]);
 
