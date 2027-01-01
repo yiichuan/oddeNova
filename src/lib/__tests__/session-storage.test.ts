@@ -578,6 +578,39 @@ describe('session-storage owner namespaces', () => {
     });
   }
 
+  it('rebuilds the recovery ID after reload and never replaces a locally edited copy', async () => {
+    const { getSession, putSession, storeGridRecovery } = await import('../session-storage');
+    const { gridRecoveryId } = await import('../session-transfer');
+    const owner = 'user:one';
+    const draft = { ...fakeSession, id: 'work', gridVersion: 7, gridSettings: null, gridBase: 'a'.repeat(64) };
+    await putSession(draft, owner);
+    const id = gridRecoveryId(owner, draft);
+    const loaded = (await getSession(draft.id, owner))!;
+    expect(gridRecoveryId(owner, { ...loaded, updatedAt: 100 })).toBe(id);
+    expect(gridRecoveryId('user:two', draft)).not.toBe(id);
+    for (const change of [{ id: 'other' }, { code: 'new' }, { gridVersion: 8 }, { gridBase: 'b'.repeat(64) }]) {
+      expect(gridRecoveryId(owner, { ...draft, ...change })).not.toBe(id);
+    }
+    const copy = { ...draft, id, gridBase: undefined };
+    await putSession({ ...copy, code: 'edited' }, owner);
+    await expect(storeGridRecovery(owner, draft, { ...draft, code: 'remote' }, copy, () => true))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await getSession(id, owner))?.code).toBe('edited');
+    expect((await getSession(draft.id, owner))?.code).toBe(draft.code);
+  });
+
+  it('stores a reset by owner and refuses a delayed older grid snapshot', async () => {
+    const { getSession, putSession } = await import('../session-storage');
+    const first = { ...fakeSession, id: 'same-work', gridSettings: { source: 'b'.repeat(64), n: 6, d: 8 }, gridVersion: 10 };
+    await putSession(first, 'guest');
+    await putSession({ ...first, gridSettings: { ...first.gridSettings, n: 7 } }, 'user:two');
+    await putSession({ ...first, gridSettings: null, gridVersion: 11 }, 'guest');
+    await putSession(first, 'guest');
+    await putSession({ ...fakeSession, id: first.id }, 'guest');
+    expect(await getSession(first.id, 'guest')).toMatchObject({ gridSettings: null, gridVersion: 11 });
+    expect((await getSession(first.id, 'user:two'))?.gridSettings?.n).toBe(7);
+  });
+
   it('loads only sessions for the requested owner key', async () => {
     const { openDB, getAllSessions, putSession } = await import('../session-storage');
     await openDB();

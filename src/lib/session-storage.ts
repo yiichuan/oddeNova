@@ -1,3 +1,5 @@
+import { sessionStamp } from './session-transfer';
+import { sameGrid, validSessionGrid } from '../../shared/session-grid';
 import { analyticsContext, analyticsError, type AnalyticsContext } from './analytics-context';
 import { emitTelemetry } from './telemetry';
 import { recordSave } from './save-telemetry';
@@ -143,6 +145,11 @@ export function normalizeSession(session: StoredSession): Session {
     tokenStats: _ignoredTokenStats,
     ...normalized
   } = session;
+  if (!validSessionGrid(normalized)) {
+    delete normalized.gridSettings;
+    delete normalized.gridVersion;
+    delete normalized.gridBase;
+  }
   /* Titles written before the shared limit existed are held to it here, on the
      way out of storage, rather than by a pass over the database: a name is only
      ever read through this function, so one place is enough, and nothing about
@@ -1279,24 +1286,61 @@ async function migrateLegacyAccountSessionIds(ownerKey: string): Promise<void> {
   await tx.done;
 }
 
+// Only the explicit keep-both action may replace a conflicting grid at the
+// same or lower revision. Clear its dirty marker in that same transaction.
+export async function storeGridRecovery(ownerKey: string, draft: Session, remote: Session, copy: Session, current: () => boolean) {
+  await openDB();
+  if (!db || memoryFallback) throw new Error('Persistent storage required');
+  const tx = db.transaction([SESSION_STORE_NAME, SETTINGS_STORE_NAME], 'readwrite');
+  const rows = tx.objectStore(SESSION_STORE_NAME);
+  const local = await rows.get([ownerKey, draft.id]) as StoredSession | undefined;
+  const prior = await rows.get([ownerKey, copy.id]) as StoredSession | undefined;
+  if (prior && sessionStamp(prior) !== sessionStamp(copy)) throw Object.assign(new Error('Copy changed'), { status: 409 });
+  if (!current() || remote.id !== draft.id || copy.id === draft.id || !local ||
+      local.updatedAt !== draft.updatedAt || sessionStamp(local) !== sessionStamp(draft)) throw new Error('Stale recovery');
+  await Promise.all([
+    rows.put(withOwner(remote, ownerKey)),
+    prior ? undefined : rows.add(withOwner(copy, ownerKey)),
+    tx.objectStore(SETTINGS_STORE_NAME).delete(pendingSessionMarkerKey('sync', ownerKey, draft.id)),
+    tx.done,
+  ]);
+}
+
 export async function putSession(
   session: Session,
   ownerKey = GUEST_OWNER_KEY,
-  telemetry?: { context: AnalyticsContext; streaming?: boolean },
+  telemetry?: { context: AnalyticsContext; streaming?: boolean; onFailure?: () => void },
 ): Promise<void> {
   const context = telemetry?.context ?? analyticsContext(session.id, ownerKey, session.code);
   const started = performance.now();
   await openDB();
   if (memoryFallback || !db) {
+    telemetry?.onFailure?.();
     recordSave('local', context, started, 'memory_only');
     return;
   }
   try {
-    await db.put(SESSION_STORE_NAME, withOwner(session, ownerKey));
+    // Compare and write in the same transaction across tabs. A late retry
+    // must not replace a newer grid or bring back a cleared override.
+    const tx = db.transaction(SESSION_STORE_NAME, 'readwrite');
+    const stored = await tx.store.get([ownerKey, session.id]) as StoredSession | undefined;
+    const row = withOwner(session, ownerKey);
+    if (stored?.gridVersion !== undefined && validSessionGrid(stored)) {
+      if (row.gridSettings === undefined) {
+        row.gridSettings = stored.gridSettings;
+        row.gridVersion = stored.gridVersion;
+      } else if (stored.gridVersion > (row.gridVersion ?? 0) ||
+          (stored.gridVersion === row.gridVersion && !sameGrid(stored.gridSettings, row.gridSettings))) {
+        await tx.done;
+        throw new Error('Stale grid version');
+      }
+    }
+    await Promise.all([tx.store.put(row), tx.done]);
     recordSave('local', context, started, 'success', {
       streamingKey: telemetry?.streaming ? JSON.stringify([ownerKey, session.id]) : undefined,
     });
   } catch (err) {
+    telemetry?.onFailure?.();
     recordSave('local', context, started, 'failed', { error: err });
     console.warn('[session-storage] putSession failed', err);
   }

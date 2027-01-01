@@ -110,6 +110,7 @@ import { useAuth } from './hooks/useAuth';
 import { accountInitials } from './lib/account-identity';
 import {
   deleteCloudSession,
+  getCloudSession,
   saveCloudSession,
 } from './services/cloud-session-repository';
 import { useCloudSessionLibrary } from './hooks/useCloudSessionLibrary';
@@ -229,6 +230,7 @@ export default function App() {
   useAccountActivity(auth.user?.id ?? null, auth.loading);
   const cloudRepository = useMemo(() => ({
     saveSession: saveCloudSession,
+    getSession: getCloudSession,
     deleteSession: deleteCloudSession,
   }), []);
   const ownerKey = auth.user ? `user:${auth.user.id}` : 'guest';
@@ -806,7 +808,13 @@ export default function App() {
     && !isVideoMode
     && preview === null
     && Boolean(sessions.currentSession?.id);
-  const { trackHistory } = strudel;
+  const { trackHistory, bindGrid } = strudel;
+  const { setSessionGrid } = sessions;
+  const gridSessionId = current?.id;
+  useLayoutEffect(() => {
+    if (!gridSessionId || !bindGrid) return;
+    return bindGrid({ id: gridSessionId, save: settings => setSessionGrid(gridSessionId, settings) });
+  }, [bindGrid, gridSessionId, ownerKey, setSessionGrid]);
   const codeViewControl = useMemo(() => ({
     available: arrangeAvailable,
     view: arrangeActive ? 'arrange' as const : 'tracks' as const,
@@ -895,14 +903,15 @@ export default function App() {
      being answered here, which is the one thing the cloud cannot know about. */
   const revalidatedVersionRef = useRef<string | null>(null);
   const refreshWorkingCopy = useCallback(async (summary: SessionSummary, base: Session, navigation: number) => {
-    const detail = await readCloudSession(summary);
+    const detail = base.gridVersion && auth.user
+      ? await getCloudSession(base.id, auth.user.id) : await readCloudSession(summary);
     if (mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(base)) return;
     const accepted = await sessions.acceptCloudDetail(detail, { activate: false });
-    if (!isMobile || !accepted || accepted === base || currentIdRef.current !== base.id
+    if (!accepted || accepted.code === base.code || currentIdRef.current !== base.id
       || mobileNavigationRef.current !== navigation || !sessions.holdsSnapshot(accepted)) return;
     mobileCodeRestoreRef.current = { id: base.id, code: accepted.code };
     strudel.setCode(accepted.code);
-  }, [isMobile, readCloudSession, sessions, strudel]);
+  }, [auth.user, readCloudSession, sessions, strudel]);
   useEffect(() => {
     if (!auth.user || !cloudLibraryEnabled || !current || isLoading) return;
     const summary = cloudHistoryItems.find((candidate) => candidate.id === current.id);
@@ -1037,6 +1046,25 @@ export default function App() {
     strudel.stop();
     strudel.setCode(code);
   }, [isMobile, strudel]);
+  const [recoveringGrid, setRecoveringGrid] = useState(false);
+  const [gridRecoveryError, setGridRecoveryError] = useState<{ draft: Session; changed: boolean }>();
+  const recoverGrid = async () => {
+    if (!current || recoveringGrid) return;
+    setRecoveringGrid(true);
+    setGridRecoveryError(undefined);
+    try {
+      const recovered = await sessions.recoverGrid(current);
+      if (!recovered || currentIdRef.current !== current.id || !sessions.holdsSnapshot(recovered.remote)) return;
+      const { remote, copy } = recovered;
+      upsertCloudHistorySummary({ id: copy.id, title: copy.title, updatedAt: copy.updatedAt }, 0);
+      applyImportedCode(remote.id, remote.code);
+    } catch (error) {
+      setGridRecoveryError({ draft: current, changed: cloudErrorStatus(error) === 409 });
+    } finally {
+      setRecoveringGrid(false);
+    }
+  };
+
   const importLegacyOddeNovaPayload = useCallback(async (
     payload: OddeNovaImportPayload,
   ) => {
@@ -1204,7 +1232,7 @@ export default function App() {
     if (!current?.id || isLoading || isReplaying || isVideoMode || preview) return;
     // The REPL publishes code asynchronously. Until it acknowledges the
     // incoming session, its previous value still belongs to the outgoing one.
-    if (isMobile && mobileCodeRestoreRef.current?.id === current.id) {
+    if (mobileCodeRestoreRef.current?.id === current.id) {
       if (strudel.code !== mobileCodeRestoreRef.current.code) return;
       mobileCodeRestoreRef.current = null;
     }
@@ -2203,7 +2231,7 @@ export default function App() {
        and the cloud's idea of it is the past. */
     if (workingCopy) {
       sessions.switchTo(id);
-      const cloudIsAhead = summary !== undefined && summary.updatedAt > workingCopy.updatedAt;
+      const cloudIsAhead = summary !== undefined && (summary.updatedAt > workingCopy.updatedAt || workingCopy.gridVersion !== undefined);
       if (cloudIsAhead && !loadingSessions.has(id)) {
         // Revalidation may update this copy, but cannot activate an old row.
         revalidatedVersionRef.current = `${summary.id}:${summary.updatedAt}`;
@@ -3225,6 +3253,8 @@ export default function App() {
                 visible={codeSheetOpen && mobileStudioView === 'tracks'}
                 animationEnabled={false}
                 scopeKey={sessions.currentSession?.id ?? ''}
+                scoreVersions={current?.messages}
+                gridSettings={current?.gridSettings}
                 hasCode={Boolean(strudel.code.trim())}
                 engineReady={strudel.engineReady}
                 seekEnabled={trackSeekEnabled}
@@ -3582,6 +3612,8 @@ export default function App() {
                   visible={!vizCollapsed && primaryNavItem === 'home'}
                   animationEnabled={studioAnimationVisible}
                   scopeKey={sessions.currentSession?.id ?? ''}
+                  scoreVersions={current?.messages}
+                  gridSettings={current?.gridSettings}
                   hasCode={Boolean(strudel.code.trim())}
                   engineReady={strudel.engineReady}
                   seekEnabled={trackSeekEnabled}
@@ -3645,6 +3677,15 @@ export default function App() {
       <OddeNovaImportNotice result={oddeNovaImportResult} />
       <OddeNovaBridgeNotice status={oddeNovaBridgeStatus} />
       {responsiveLayout}
+      {current && sessions.currentSyncStatus === 'conflict' && <div role="alert" data-grid-conflict
+        className="fixed inset-x-3 top-4 z-[110] mx-auto w-fit rounded-lg border border-warning bg-popover-surface px-3 py-2 text-sm shadow-lg">
+        {t('gridConflict')} {gridRecoveryError?.draft === current && t(gridRecoveryError.changed ? 'gridCopyChanged' : 'gridRecoveryError')}
+        <button type="button" className="underline" disabled={recoveringGrid || !trackRenameEnabled || !!sessions.retryLocalSave || strudel.code !== current.code}
+          onClick={recoverGrid}>{t('gridKeepBoth')}</button>
+      </div>}
+      {sessions.retryLocalSave && <div role="alert" className="fixed inset-x-2 bottom-4 z-[110] mx-auto w-fit rounded-lg border border-error bg-popover-surface px-3 py-2 text-sm shadow-lg">
+        {t('trackSaveFailed')} <button type="button" className="underline" onClick={sessions.retryLocalSave}>{t('retry')}</button>
+      </div>}
       {/* Outside both layouts: it is about a conversation rather than about a
           page, and it blurs whichever one you were on when you moved it. */}
       {favoriteNotice && (

@@ -98,6 +98,14 @@ describe('cloud-session-repository', () => {
     await expect(listCloudSessionSummaries({ expectedUserId: 'user-1' })).rejects.toBe(networkError);
   });
 
+  it('sends grid edits and explicit resets, omitting the field on legacy snapshots', async () => {
+    const { sessionForTransfer } = await import('../cloud-session-repository');
+    expect(sessionForTransfer(makeSession())).not.toHaveProperty('gridSettings');
+    for (const gridSettings of [{ source: 'a'.repeat(64), n: 7, d: 8 }, null]) {
+      expect(sessionForTransfer(makeSession({ gridSettings, gridVersion: 7 }))).toMatchObject({ gridSettings, gridVersion: 7 });
+    }
+  });
+
   it('sends safe melody metadata in a cloud checkpoint', async () => {
     authMocks.getAccessToken.mockResolvedValue('token-123');
     global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse({ ok: true }));

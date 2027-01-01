@@ -5363,3 +5363,44 @@ html[data-theme='light'] .viz-frame {
     transition: none;
   }
 }
+
+.music-fly {
+  min-width: 142px;
+  max-width: min(264px, 90vw);
+  border-color: var(--color-border);
+  background: var(--color-bg-primary);
+  color: var(--color-text-primary);
+}
+.music-fly button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  min-height: 33px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+.music-fly button:hover, .music-fly button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--color-playback-accent) 12%, transparent);
+  color: var(--color-playback-accent);
+}
+.music-fly input, .music-fly select {
+  width: 50px;
+  height: 32px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  text-align: center;
+}
+[data-tempo-edit] .track-tool-button { border: 0; background: transparent; }
+[data-tempo-edit]:has([aria-invalid=true]) { color: var(--color-error); }
+.track-ruler-minor[data-beat=bar] { height: 11px; background: currentColor; }
+.track-ruler-minor[data-beat=group] { height: 8px; background: currentColor; opacity: .65; }
+@media (max-width: 740px) {
+  .music-fly { min-width: 158px; }
+  .music-fly button { min-height: 42px; }
+  .music-fly input, .music-fly select { font-size: 16px; }
+  [data-track-tools]:has([data-tempo-edit]) > div:last-child,
+  [data-track-tools]:has([data-music-tools]) .track-zoom-slider { display: none; }
+  [data-track-tools]:has([data-music-tools]) { padding-inline: 4px; column-gap: 3px; }
+  [data-music-tools] .track-tool-button { min-width: 30px; height: 40px; }
+}

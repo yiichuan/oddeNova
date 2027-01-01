@@ -72,6 +72,46 @@ describe('createSessionCloudSync', () => {
     vi.useRealTimers();
   });
 
+  it('stops retrying a conflicting grid snapshot even on reconnect and subsequent edits', async () => {
+    const { repository, statuses, sync } = setup();
+    repository.saveSession.mockRejectedValue(Object.assign(new Error('changed'), { status: 409 }));
+    const draft = { ...session('tempo120'), gridVersion: 2, gridSettings: null };
+    sync.debounce(draft);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(statuses.get(draft.id)).toBe('conflict');
+    sync.notifyOnline();
+    sync.debounce({ ...draft, code: 'tempo96' });
+    await vi.advanceTimersByTimeAsync(30000);
+    await expect(sync.flush(draft.id)).rejects.toThrow();
+    expect(repository.saveSession).toHaveBeenCalledTimes(1);
+    expect(sync.acceptCloudSession(session('other'))).toBe(false);
+    expect(markerMocks.clearPendingSessionSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps a cold conflict until the exact draft is safely copied, then saves from the remote base', async () => {
+    const { sync, repository } = setup();
+    const draft = { ...session('120'), gridVersion: 2, gridSettings: null };
+    const ids = new Set([draft.id]);
+    sync.hydrate([draft], ids, new Set(), ids, ids);
+    sync.notifyOnline();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(repository.saveSession).not.toHaveBeenCalled();
+    const persist = vi.fn(async () => undefined);
+    expect(await sync.releaseConflict({ ...draft }, persist)).toBe(false);
+    expect(persist).not.toHaveBeenCalled();
+    await expect(sync.releaseConflict(draft, async () => { throw new Error('storage'); })).rejects.toThrow('storage');
+    expect(sync.getStatus(draft.id)).toBe('conflict');
+    expect(await sync.releaseConflict(draft, persist)).toBe(true);
+    const remote = { ...draft, code: '96', gridVersion: 3 };
+    expect(sync.acceptCloudSession(remote)).toBe(true);
+    const base = sync.gridBase(remote);
+    expect(base).toMatch(/^[a-f0-9]{64}$/);
+    sync.debounce({ ...remote, gridVersion: 4, gridBase: '0'.repeat(64) });
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(repository.saveSession.mock.calls[0][0]).toMatchObject({ code: '96', gridBase: base });
+    expect(sync.getStatus(draft.id)).toBe('synced');
+  });
+
   it('keeps streamed local snapshots dirty without saving them to the cloud', async () => {
     const { repository, statuses, sync } = setup();
 

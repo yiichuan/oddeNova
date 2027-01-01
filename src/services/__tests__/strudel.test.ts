@@ -440,8 +440,9 @@ describe('StrudelService editor preferences', () => {
     await service.attach(document.createElement('div'));
 
     // Syntax highlight, scroll margins, read-only compartment, data folding,
-    // tooltip bounds, track navigation.
-    expect(dispatch).toHaveBeenCalledTimes(6);
+    // tooltip bounds, track navigation, reversible grid effects.
+    expect(dispatch).toHaveBeenCalledTimes(7);
+    expect(dispatch.mock.calls[6][0]).toHaveProperty('effects');
     expect(reconfigure).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith({ effects: themeEffect });
     expect(dispatch.mock.calls[1][0]).toHaveProperty('effects');

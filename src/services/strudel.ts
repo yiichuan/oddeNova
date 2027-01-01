@@ -1,3 +1,6 @@
+import { gridEdit, gridTransaction, installGridHistory, type GridBinding } from '../lib/code-editor-grid';
+import type { GridSettings } from '../../shared/session-grid';
+import { tempoPatch, type MusicMap } from '../lib/track-music';
 import { undo, redo } from '@codemirror/commands';
 import type { EditorView } from '@codemirror/view';
 import { PlaybackTelemetry, type PlaybackSource } from '../lib/playback-telemetry';
@@ -166,6 +169,7 @@ interface StrudelMirrorType {
     scheduler?: {
       started?: boolean;
       cps?: number;
+      setCps?: (cps: number) => void;
       now?: () => number;
       pause?: () => void;
       stop?: () => void;
@@ -177,7 +181,7 @@ interface StrudelMirrorType {
       num_ticks_since_cps_change?: number;
       seconds_at_cps_change?: number;
     };
-    state?: { evalError?: unknown };
+    state?: { evalError?: unknown; activeCode?: string; isDirty?: boolean };
     [key: string]: unknown;
   };
   setCode: (code: string) => void;
@@ -441,6 +445,23 @@ export class StrudelService {
 
   readonly trackPreview = new TrackPreview();
 
+  // Cyclist.now() extrapolates backwards over the already scheduled lookahead
+  // with the *new* cps. Bridge that short interval to the first unscheduled
+  // cycle, without seeking or replaying any events.
+  private rateBridge: { scheduler: object; start: number; raw: number; end: number } | null = null;
+
+  private positionAtRateChange(): number | undefined {
+    const scheduler = this.editorInstance?.repl.scheduler;
+    const raw = scheduler?.now?.();
+    const bridge = this.rateBridge;
+    if (!bridge || raw === undefined) return raw;
+    if (bridge.scheduler !== scheduler || raw >= bridge.end) {
+      this.rateBridge = null;
+      return raw;
+    }
+    return bridge.start + Math.max(0, raw - bridge.raw) * (bridge.end - bridge.start) / (bridge.end - bridge.raw);
+  }
+
   getPlaybackPosition = (): number => {
     const recovery = this.playbackRecovery;
     if (recovery) return recovery.targetCycle;
@@ -451,7 +472,7 @@ export class StrudelService {
       return this._state.isPaused ? this.lastPlaybackCycle : 0;
     }
 
-    const cycle = this.editorInstance?.repl.scheduler?.now?.();
+    const cycle = this.positionAtRateChange();
     if (Number.isFinite(cycle)) {
       const accepted = this.acceptedSeekCycle;
       if (accepted !== null) {
@@ -547,6 +568,20 @@ export class StrudelService {
   private editRevision = 0;
   get trackEditRevision(): number { return this.editRevision; }
 
+  private gridOwner?: GridBinding;
+  bindGrid = (owner: GridBinding) => {
+    this.gridOwner = owner;
+    return () => { if (this.gridOwner === owner) this.gridOwner = undefined; };
+  };
+
+  changeGrid = (id: string, source: string, generation: number, before: GridSettings | null, after: GridSettings | null) => {
+    const view = this.editorInstance?.editor as EditorView | undefined;
+    const owner = this.gridOwner;
+    if (!owner || owner.id !== id || !view || this.trackPreview.mappingEpoch !== generation ||
+        this.trackPreview.mappingCode !== source || this.code !== source || view.state.doc.toString() !== source) return;
+    view.dispatch(gridTransaction({ owner, before, after }));
+  };
+
   // Use the live editor history even while its document is hidden. Never
   // dispatch a neighbouring ordinary edit or a different piece's transaction.
   trackHistory = (forward: boolean, probe = false): boolean => {
@@ -557,17 +592,126 @@ export class StrudelService {
     (forward ? redo : undo)({
       state: view.state,
       dispatch: transaction => {
+        const grid = gridEdit(transaction);
+        if (grid) {
+          if (grid.owner !== this.gridOwner) return;
+          if (!probe) view.dispatch(transaction);
+          applied = true;
+          return;
+        }
         const next = transaction.newDoc.toString();
-        if (!this.renameLedger.match(source, next, this.trackPreview.mappingEpoch)) return;
+        const version = this.renameLedger.match(source, next, this.trackPreview.mappingEpoch);
+        if (!version) return;
         if (probe) { applied = true; return; }
-        view.dispatch(transaction);
-        applied = view.state.doc.toString() === next;
+        const scheduler = this.editorInstance?.repl.scheduler;
+        const previous = scheduler?.cps;
+        try {
+          if (version.tempoCps !== undefined && !this.setTrackRate(version.tempoCps)) return;
+          view.dispatch(transaction);
+          applied = view.state.doc.toString() === next;
+        } catch {
+          applied = view.state.doc.toString() === next;
+        } finally {
+          if (!applied && version.tempoCps !== undefined && previous) this.setTrackRate(previous);
+        }
       },
     });
     return applied;
   };
 
+  // Cyclist changes rate at the next unqueried arc. No pattern replacement,
+  // seek, playback restart or sample playbackRate change is involved.
+  private setTrackRate(cps: number): boolean {
+    const scheduler = this.editorInstance?.repl.scheduler;
+    if (!scheduler?.setCps) return false;
+    if (scheduler.cps === cps) return true;
+    try {
+      const end = scheduler.lastEnd;
+      const start = this._state.isPlaying ? this.positionAtRateChange() : undefined;
+      scheduler.setCps(cps);
+      if (scheduler.cps !== cps) return false;
+      const raw = start === undefined ? undefined : scheduler.now?.();
+      this.rateBridge = start !== undefined && raw !== undefined && end !== undefined && end > raw && end > start
+        ? { scheduler, start, raw, end } : null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  acceptsTrackRate = (cps: number): boolean => {
+    const repl = this.editorInstance?.repl;
+    const scheduler = repl?.scheduler;
+    if (!scheduler?.setCps || !scheduler.cps) return false;
+    // A layout switch can mount a fresh, idle REPL with a placeholder rate.
+    return Math.abs(scheduler.cps - cps) <= 1e-8 ||
+      (repl?.state?.activeCode === REPL_PLACEHOLDER_CODE
+        && !this._state.isPlaying && !this._state.isPaused && !scheduler.started);
+  };
+
+  changeTrackTempo = (source: string, generation: number, map: MusicMap, bpm: number): boolean => {
+    const editor = this.editorInstance;
+    const view = editor?.editor as TrackRenameView | undefined;
+    const context = this.trackPreview.renameContext();
+    const scheduler = editor?.repl.scheduler;
+    if (!editor || !view || !this.isReady || this.isRenameBusy() || !context ||
+        generation !== this.trackPreview.mappingEpoch || context.code !== source ||
+        this._state.code !== source || view.state.doc.toString() !== source ||
+        !scheduler?.cps || !this.acceptsTrackRate(map.cps)) return false;
+    const previousRate = scheduler.cps;
+    const patch = tempoPatch(source, map, bpm);
+    if (!patch || patch.to > context.stackRange.from) return false;
+    const delta = patch.insert.length - patch.to;
+    const shift = ({ from, to }: { from: number; to: number }) => ({ from: from + delta, to: to + delta });
+    const before = { ...context, tempoCps: map.cps };
+    const after = {
+      code: patch.next, tempoCps: patch.cps, stackRange: shift(context.stackRange),
+      tracks: context.tracks.map(track => ({
+        ...track,
+        sourceRange: track.sourceRange && shift(track.sourceRange),
+        markerRange: track.markerRange && shift(track.markerRange),
+        nameRange: track.nameRange && shift(track.nameRange),
+      })),
+    };
+    const revision = this.sourceRevision;
+    const ownsEdit = () => this.editorInstance === editor && editor.editor === view &&
+      editor.repl.scheduler === scheduler && this.sourceRevision === revision &&
+      this.trackPreview.mappingEpoch === generation;
+    this.renameLedger.begin(editor, after, generation);
+    try {
+      if (!this.setTrackRate(patch.cps) || !ownsEdit()) return false;
+      try {
+        dispatchTrackRename(view, { from: patch.from, to: patch.to, insert: patch.insert });
+      } catch (error) {
+        // A listener can throw after CodeMirror has committed the transaction.
+        // Keep the diagnostic and verify the actual result without redispatch.
+        console.warn('[strudel] Tempo editor dispatch threw', error);
+      }
+      if (!ownsEdit() || view.state.doc.toString() !== patch.next || scheduler.cps !== patch.cps) return false;
+      if (this.renameLedger.consume(editor, patch.next, generation)) this.applyRenameVersion(after);
+      if (!ownsEdit() || this.trackPreview.mappingCode !== patch.next ||
+          this._state.code !== patch.next || this._state.activeCode !== patch.next ||
+          scheduler.cps !== patch.cps) return false;
+      this.renameLedger.record(before, after, generation);
+      return true;
+    } finally {
+      // Clear only our pending entry. Never roll a newer transaction or
+      // replacement piece back to the rate saved by this invocation.
+      this.renameLedger.consume(editor, patch.next, generation);
+      if (ownsEdit() && this.trackPreview.mappingCode === source) this.setTrackRate(previousRate);
+    }
+  };
+
   private applyRenameVersion(version: RenameVersion<PreviewTrack[]>): void {
+    if (version.tempoCps !== undefined) {
+      if (!this.setTrackRate(version.tempoCps)) return;
+      const repl = this.editorInstance?.repl.state;
+      if (repl) {
+        repl.activeCode = version.code;
+        repl.isDirty = false;
+      }
+      this._state = { ...this._state, activeCode: version.code };
+    }
     this.editRevision++;
     this.trackPreview.applyRename(version);
     this._state = {
@@ -1244,6 +1388,7 @@ export class StrudelService {
         // Track-name → code navigation: highlight + scrollIntoView, cleared on
         // edit or after ~1.2s — see code-editor-track-navigation.ts.
         installCodeEditorTrackNavigation(editor.editor);
+        installGridHistory(editor.editor, () => this.editorInstance === editor ? this.gridOwner : undefined);
       }
 
       // Sync REPL internal state with initial code
@@ -1285,7 +1430,7 @@ export class StrudelService {
     // state exactly as they are. Every other edit rewinds.
     const trackEditApplied = didCodeChange ? this.consumeRenameSync(nextCode) : false;
     if (didCodeChange && !trackEditApplied) this.rewindOnCodeChange(state.started ?? false);
-    const replActiveCode = state.activeCode;
+    const replActiveCode = trackEditApplied ? this._state.activeCode : state.activeCode;
     const nextActiveCode =
       typeof replActiveCode !== 'string' || replActiveCode === REPL_PLACEHOLDER_CODE
         ? this._state.activeCode
@@ -1296,7 +1441,7 @@ export class StrudelService {
       isPlaying: state.started ?? false,
       isStarting: !state.started && this._state.isStarting,
       isPaused: trackEditApplied ? this._state.isPaused : didCodeChange || state.started ? false : this._state.isPaused,
-      isDirty: state.isDirty ?? false,
+      isDirty: trackEditApplied ? nextCode !== nextActiveCode : state.isDirty ?? false,
       error,
     });
   }
@@ -1801,6 +1946,7 @@ export class StrudelService {
    */
   seekToCycle = (cycle: number, source: SeekSource = 'progress'): boolean => {
     if (!Number.isFinite(cycle) || cycle < 0) return false;
+    this.rateBridge = null;
 
     if (this.playbackRecovery) {
       // The user can scrub while evaluate() is still starting. Keep the latest
@@ -1921,6 +2067,7 @@ export class StrudelService {
   }
 
   private invalidatePlaybackOperation(): void {
+    this.rateBridge = null;
     this.playbackGeneration += 1;
     if (this._state.isStarting) this.notify({ isStarting: false });
     this.queuedPlayRequest = null;
@@ -1965,7 +2112,7 @@ export class StrudelService {
   getPlaybackCycle = (): number | null => {
     const scheduler = this.editorInstance?.repl.scheduler;
     if (!scheduler || !this._state.isPlaying) return null;
-    const cycle = scheduler.now?.();
+    const cycle = this.positionAtRateChange();
     return Number.isFinite(cycle) ? Math.max(0, cycle as number) : null;
   };
 

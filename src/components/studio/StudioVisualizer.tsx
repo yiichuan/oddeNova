@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { validGrid, type GridSettings } from '../../../shared/session-grid';
+import { gridSource, musicMap, type SourceVersion } from '../../lib/track-music';
+import { useMemo, useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { ListIcon, SparkleIcon } from '../icons';
 import { useStrudelTracks, useTransportEvent } from '../../hooks/useStrudel';
 import { t } from '../../lib/i18n';
@@ -101,11 +103,13 @@ interface StudioVisualizerProps {
    */
   renameEnabled?: boolean;
   sectionView?: boolean;
+  scoreVersions?: readonly SourceVersion[];
+  gridSettings?: GridSettings | null;
 }
 
 export default function StudioVisualizer({
   isPlaying, isPaused, visible, animationEnabled, scopeKey, hasCode, engineReady,
-  seekEnabled = true, playbackTimeline, onTrackReveal, renameEnabled = true, sectionView = false,
+  seekEnabled = true, playbackTimeline, onTrackReveal, renameEnabled = true, sectionView = false, scoreVersions, gridSettings,
 }: StudioVisualizerProps) {
   const [view, setView] = useState<StudioView>('animation');
   const [codeHint, setCodeHint] = useState<string | null>(null);
@@ -130,7 +134,15 @@ export default function StudioVisualizer({
     renameTrack,
     reorderTrack,
     trackReorderAvailability,
+    mappingCode, mappingEpoch, publishedCode,
+    acceptsTrackRate, changeTrackTempo, changeGrid, history,
   } = useStrudelTracks(scopeKey);
+  const mapped = useMemo(() => mappingCode ? musicMap(mappingCode, scoreVersions) : null, [mappingCode, scoreVersions]);
+  const music = mapped && playbackTimeline?.estimatedCps === mapped.cps ? mapped : null;
+  const source = useMemo(() => music && gridSource(music), [music]);
+  const saved = validGrid(gridSettings) ? gridSettings : null;
+  const overridden = saved !== null && saved.source === source;
+  const meter = overridden ? saved : music?.meter;
   const transport = useTransportEvent();
   const showTracks = view === 'tracks' || !animationEnabled;
   const activeView: StudioView = showTracks ? 'tracks' : 'animation';
@@ -225,6 +237,18 @@ export default function StudioVisualizer({
             reorderBlockedReason={renameEnabled ? trackReorderAvailability : 'unavailable'}
             reorderTrack={reorderTrack}
             timeline={playbackTimeline}
+            musical={mappingCode ? {
+              music, meter, overridden, history: renameEnabled ? history : undefined,
+              select: renameEnabled && music && source && publishedCode === mappingCode ? next => {
+                const reset = next.n === music.meter.n && next.d === music.meter.d;
+                if (meter?.n === next.n && meter.d === next.d && !(reset && overridden)) return;
+                changeGrid(scopeKey, mappingCode, mappingEpoch, saved, reset ? null : { source, ...next });
+              } : undefined,
+              epoch: mappingEpoch,
+              draft: publishedCode !== mappingCode,
+              apply: renameEnabled && music && mappingCode === publishedCode && acceptsTrackRate(music.cps)
+                ? bpm => changeTrackTempo(mappingCode, mappingEpoch, music, bpm) : undefined,
+            } : undefined}
             sessionKey={scopeKey}
           />
         )}

@@ -211,6 +211,7 @@ export interface LaneBasePlan {
   /** Absolute cycle positions of the lane's grid lines. */
   minorTicks: readonly number[];
   majorTicks: readonly number[];
+  groupTicks?: readonly number[];
   /** Tiles before this cycle are complete; beyond it the lane is pending. */
   coverageEnd?: number;
   /** Non-contiguous pending/guarded ranges. */
@@ -241,6 +242,11 @@ export function planLaneBase(plan: LaneBasePlan): LaneDrawCommand[] {
     const x = snapX(cycleToX(projection, cycle), plan.pixelSnap);
     if (x < -0.5 || x > projection.cssWidth) continue;
     commands.push({ kind: 'rect', x, y: 0, width: 1, height: cssHeight, radius: [0, 0, 0, 0], alpha: 1, fill: plan.colors.gridMinor });
+  }
+  for (const cycle of plan.groupTicks ?? []) {
+    const x = snapX(cycleToX(projection, cycle), plan.pixelSnap);
+    if (x < -0.5 || x > projection.cssWidth) continue;
+    commands.push({ kind: 'rect', x, y: 0, width: 1, height: cssHeight, radius: [0, 0, 0, 0], alpha: 0.7, fill: plan.colors.grid });
   }
   for (const cycle of plan.majorTicks) {
     const x = snapX(cycleToX(projection, cycle), plan.pixelSnap);

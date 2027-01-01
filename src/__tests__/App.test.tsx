@@ -221,6 +221,7 @@ vi.mock('../hooks/useCloudSessionLibrary', () => ({
 vi.mock('../services/cloud-session-repository', () => ({
   deleteCloudSession: mocks.deleteCloudSession,
   saveCloudSession: vi.fn(),
+  getCloudSession: vi.fn(),
 }));
 
 vi.mock('../hooks/useSuggestions', () => ({ useSuggestions: () => ({ suggestions: [] }) }));

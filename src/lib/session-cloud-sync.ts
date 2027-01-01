@@ -1,3 +1,4 @@
+import { sessionStamp } from './session-transfer';
 import { analyticsContext, type AnalyticsContext } from './analytics-context';
 import { emitTelemetry } from './telemetry';
 import { recordSave } from './save-telemetry';
@@ -11,9 +12,11 @@ import {
   markPendingSessionSync,
 } from './session-sync-storage';
 
-export type SessionSyncStatus = 'synced' | 'dirty' | 'saving' | 'offline' | 'retrying';
+export type SessionSyncStatus = 'synced' | 'dirty' | 'saving' | 'offline' | 'retrying' | 'conflict';
 
 export interface SessionCloudSync {
+  gridBase: (session: Session) => string | undefined;
+  releaseConflict: (session: Session, persist: () => Promise<void>) => Promise<boolean>;
   noteLocal: (session: Session) => void;
   debounce: (session: Session) => void;
   checkpoint: (session: Session) => Promise<void>;
@@ -34,6 +37,7 @@ export interface SessionCloudSync {
     pendingSyncIds: Set<string>,
     pendingDeleteIds: Set<string>,
     cloudSessionIds?: Set<string>,
+    conflictIds?: Set<string>,
   ) => void;
   notifyOnline: () => void;
   getStatus: (sessionId: string) => SessionSyncStatus | undefined;
@@ -41,6 +45,7 @@ export interface SessionCloudSync {
 }
 
 interface SyncRecord {
+  confirmed?: Session;
   telemetryContext?: AnalyticsContext;
   statusSince?: number;
   troubleSince?: number;
@@ -178,6 +183,7 @@ export function createSessionCloudSync(options: {
         emitStatus(session.id, record, isOnline() ? 'retrying' : 'offline');
         scheduleMarkerRetry(session.id);
       });
+    if (record.status === 'conflict') return record;
     const status = isOnline() ? 'dirty' : 'offline';
     if (existing || status !== record.status) emitStatus(session.id, record, status);
     else onStatus(session.id, status);
@@ -190,7 +196,7 @@ export function createSessionCloudSync(options: {
   const scheduleSaveRetry = (id: string, immediate = false): void => {
     if (disposed) return;
     const record = records.get(id);
-    if (!record || !record.saveRequested || record.retryTimer !== undefined) return;
+    if (!record || record.status === 'conflict' || !record.saveRequested || record.retryTimer !== undefined) return;
     if (!isOnline()) {
       emitStatus(id, record, 'offline');
       return;
@@ -230,23 +236,34 @@ export function createSessionCloudSync(options: {
 
   const saveEnvelope = async (envelope: SaveEnvelope): Promise<void> => {
     const beforeSave = records.get(envelope.id);
-    if (beforeSave?.version === envelope.version) {
-      emitStatus(envelope.id, beforeSave, 'saving');
-    }
+    if (!beforeSave || beforeSave.status === 'conflict' || beforeSave.version !== envelope.version) return;
+    emitStatus(envelope.id, beforeSave, 'saving');
 
     const context = envelope.telemetryContext ?? analyticsContext(envelope.id, ownerKey, envelope.session.code);
     const started = performance.now();
     const retries = beforeSave?.retryIndex ?? 0;
     try {
-      await repository.saveSession(envelope.session, expectedUserId);
+      const snapshot = envelope.session;
+      const guarded = snapshot.gridSettings !== undefined && beforeSave.confirmed
+        ? { ...snapshot, gridBase: sessionStamp(beforeSave.confirmed) } : snapshot;
+      await repository.saveSession(guarded, expectedUserId);
+      beforeSave.confirmed = snapshot;
       recordSave('cloud', context, started, 'success', { retries });
     } catch (error) {
+      if (error && typeof error === 'object' && 'status' in error && error.status === 409 &&
+          records.get(envelope.id) === beforeSave && !disposed) {
+        clearRecordTimer(beforeSave, 'debounceTimer');
+        clearRecordTimer(beforeSave, 'retryTimer');
+        beforeSave.saveRequested = false;
+        emitStatus(envelope.id, beforeSave, 'conflict');
+        await markPendingSessionSync(ownerKey, envelope.id, true);
+      }
       recordSave('cloud', context, started, 'failed', { error, retries });
       throw error;
     }
 
     const record = records.get(envelope.id);
-    if (!record) return;
+    if (!record || record !== beforeSave || disposed) return;
     record.retryIndex = 0;
     record.markerRetryIndex = 0;
     record.hasCloudCopy = true;
@@ -274,7 +291,7 @@ export function createSessionCloudSync(options: {
 
   const queue = createLatestSaveQueue(saveEnvelope, (_error, envelope) => {
     const record = records.get(envelope.id);
-    if (!record) return;
+    if (!record || record.status === 'conflict' || record.version !== envelope.version) return;
     emitStatus(envelope.id, record, isOnline() ? 'retrying' : 'offline');
     if (record.saveRequested) scheduleSaveRetry(envelope.id);
   });
@@ -286,6 +303,7 @@ export function createSessionCloudSync(options: {
       return Promise.resolve();
     }
     if (!record || record.latest !== session) record = markDirty(session);
+    if (record.status === 'conflict') return Promise.resolve();
     record.saveRequested = true;
     clearRecordTimer(record, 'debounceTimer');
     clearRecordTimer(record, 'retryTimer');
@@ -302,6 +320,7 @@ export function createSessionCloudSync(options: {
     const promise = (async () => {
       try {
         await ensureDirtyMarker(session.id, record);
+        if (record.version !== version || records.get(session.id) !== record) return;
         await queue.enqueue({
           id: session.id,
           version,
@@ -309,6 +328,7 @@ export function createSessionCloudSync(options: {
           telemetryContext: record.telemetryContext,
         });
       } catch {
+        if (record.status === 'conflict' || records.get(session.id) !== record || record.version !== version) return;
         // Marker failures happen before the queue callback. Treat them like
         // save failures so a transient IndexedDB error cannot permanently
         // strand the session.
@@ -332,6 +352,7 @@ export function createSessionCloudSync(options: {
   const debounce = (session: Session): void => {
     if (disposed) return;
     const record = markDirty(session);
+    if (record.status === 'conflict') return;
     clearRecordTimer(record, 'debounceTimer');
     record.debounceTimer = setTimer(() => {
       delete record.debounceTimer;
@@ -348,6 +369,7 @@ export function createSessionCloudSync(options: {
     let record = records.get(id);
     if (!record) throw new Error('Session cloud sync has no pending save');
     if (record.status === 'synced') return;
+    if (record.status === 'conflict') throw new Error('Resolve the session conflict first');
     if (isEffectivelyEmpty(record.latest) && !record.hasCloudCopy && record.version === 0) return;
 
     const activeCheckpoint = checkpointRuns.get(id);
@@ -355,6 +377,7 @@ export function createSessionCloudSync(options: {
       await activeCheckpoint.promise;
       record = records.get(id);
       if (!record || record.status === 'synced') return;
+      if (record.status === 'conflict') throw new Error('Resolve the session conflict first');
     }
 
     clearRecordTimer(record, 'debounceTimer');
@@ -374,6 +397,7 @@ export function createSessionCloudSync(options: {
       await run;
       await queue.flush(id);
     } catch (error) {
+      if (records.get(id)?.status === 'conflict') throw error;
       emitStatus(id, record, isOnline() ? 'retrying' : 'offline');
       scheduleSaveRetry(id);
       throw error;
@@ -482,14 +506,16 @@ export function createSessionCloudSync(options: {
     pendingSyncIds: Set<string>,
     pendingDeleteIds: Set<string>,
     cloudSessionIds = new Set<string>(),
+    conflictIds = new Set<string>(),
   ): void => {
     if (disposed) return;
     for (const session of sessions) {
       const pending = pendingSyncIds.has(session.id);
       const record: SyncRecord = {
+        confirmed: pending ? undefined : session,
         version: pending ? 1 : 0,
         latest: session,
-        status: pending ? 'dirty' : 'synced',
+        status: conflictIds.has(session.id) ? 'conflict' : pending ? 'dirty' : 'synced',
         statusSince: performance.now(),
         telemetryContext: analyticsContext(session.id, ownerKey, session.code),
         markerWrite: pending ? Promise.resolve() : undefined,
@@ -499,6 +525,11 @@ export function createSessionCloudSync(options: {
         saveRequested: pending,
       };
       records.set(session.id, record);
+      if (record.status === 'conflict') {
+        record.saveRequested = false;
+        onStatus(session.id, 'conflict');
+        continue;
+      }
       if (pending && !isOnline()) emitStatus(session.id, record, 'offline');
       else onStatus(session.id, record.status);
       if (pending && record.status !== 'offline') scheduleSaveRetry(session.id, true);
@@ -522,6 +553,7 @@ export function createSessionCloudSync(options: {
     const existing = records.get(session.id);
     if (existing && (
       existing.saveRequested
+      || existing.status === 'conflict'
       || existing.status === 'dirty'
       || existing.status === 'saving'
       || existing.status === 'offline'
@@ -540,6 +572,7 @@ export function createSessionCloudSync(options: {
     const record: SyncRecord = {
       version: 0,
       latest: session,
+      confirmed: session,
       status: 'synced',
       retryIndex: 0,
       markerRetryIndex: 0,
@@ -573,6 +606,24 @@ export function createSessionCloudSync(options: {
   };
 
   return {
+    gridBase: session => {
+      const record = records.get(session.id);
+      return record?.confirmed ? sessionStamp(record.confirmed) : session.gridBase;
+    },
+    releaseConflict: async (session, persist) => {
+      const record = records.get(session.id);
+      const valid = () => !disposed && record?.status === 'conflict' && record.latest === session && records.get(session.id) === record;
+      if (!valid()) return false;
+      await queue.discard(session.id);
+      if (!valid()) return false;
+      await persist();
+      if (!valid()) {
+        if (!disposed && records.get(session.id) === record) await markPendingSessionSync(ownerKey, session.id, true);
+        return false;
+      }
+      records.delete(session.id);
+      return true;
+    },
     noteLocal,
     debounce,
     checkpoint,

@@ -1,3 +1,4 @@
+import { gridStamp, validSessionGrid } from '../shared/session-grid.js';
 import { randomUUID } from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -22,7 +23,7 @@ import {
 import { normalizeSessionTitle } from '../shared/session-title.js';
 import { titleSearchPattern } from '../server/session-search.js';
 
-const FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at';
+const FULL_SESSION_COLUMNS = 'id,title,code,messages,input_mode,revisions,suggestions,grid_settings,external_source,favorited_at,created_at,updated_at';
 const SESSION_SUMMARY_COLUMNS = 'id,title,updated_at';
 const FAVORITE_SUMMARY_COLUMNS = 'id,title,updated_at,favorited_at';
 
@@ -300,13 +301,45 @@ async function upsertSession(req: VercelRequest, res: VercelResponse, id: string
     if (!session || session.id !== id || !session.title || !Array.isArray(session.messages)) {
       return void res.status(400).json({ error: 'Invalid session payload' });
     }
+    if (!validSessionGrid(session)) {
+      return void res.status(400).json({ error: 'Invalid grid settings' });
+    }
     if (!session.messages.every(isSafeChatMessageTransfer)) {
       return void res.status(400).json({ error: 'Invalid session messages or device-local audio data included' });
     }
 
+    const desired = sessionToRow(session, auth.user.id);
+    if (session.gridSettings !== undefined) {
+      const conflict = () => res.status(409).json({ error: 'Session changed on another device' });
+      const current = await auth.supabase.from('sessions').select(FULL_SESSION_COLUMNS)
+        .eq('id', id).eq('user_id', auth.user.id).maybeSingle();
+      if (current.error) throw current.error;
+      if (!current.data) {
+        // A missing base denotes creation only. A deleted work cannot be
+        // recreated by a delayed edit and a concurrent insert cannot upsert.
+        if (session.gridBase) return void conflict();
+        const { error } = await auth.supabase.from('sessions').insert(desired);
+        if (error?.code === '23505') return void conflict();
+        if (error) throw error;
+      } else {
+        const remote = rowToSession(current.data as SessionRow);
+        const stamp = gridStamp(remote);
+        if (stamp === gridStamp(session)) return void res.status(200).json({ ok: true });
+        if (session.gridBase !== stamp) return void conflict();
+        const result = await auth.supabase.rpc('save_session_grid', {
+          expected: current.data, desired, grid_only: gridStamp(remote, true) === gridStamp(session, true),
+        });
+        if (result.error?.code === 'PT409' || (!result.error && !result.data)) return void conflict();
+        if (result.error) throw result.error;
+      }
+      return void res.status(200).json({ ok: true });
+    }
+
     const { error } = await auth.supabase
       .from('sessions')
-      .upsert(sessionToRow(session, auth.user.id), { onConflict: 'id' });
+      .upsert(desired, { onConflict: 'id' });
+
+    if (error?.code === 'PT409') return void res.status(409).json({ error: 'Stale grid version' });
 
     if (error) return void res.status(500).json({ error: error.message });
     return void res.status(200).json({ ok: true });

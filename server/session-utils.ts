@@ -2,7 +2,9 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { AuthClient, createClient, isAuthRetryableFetchError, type User } from '@supabase/supabase-js';
 import { normalizeSessionTitle } from '../shared/session-title.js';
 
-export interface ApiSession {
+import { validSessionGrid, type SessionGrid } from '../shared/session-grid.js';
+
+export interface ApiSession extends SessionGrid {
   id: string;
   title: string;
   messages: unknown[];
@@ -25,6 +27,7 @@ export interface SessionRow {
   title: string;
   messages: unknown[];
   code: string;
+  grid_settings?: { value: SessionGrid['gridSettings']; version: number } | null;
   input_mode: unknown;
   revisions: unknown[] | null;
   suggestions: unknown;
@@ -122,6 +125,8 @@ export async function requireUser(req: VercelRequest, res: VercelResponse): Prom
 }
 
 export function rowToSession(row: SessionRow): ApiSession {
+  const grid = row.grid_settings
+    ? { gridSettings: row.grid_settings.value, gridVersion: row.grid_settings.version } : {};
   const inputMode = row.input_mode === 'normal' || row.input_mode === 'choice'
     ? row.input_mode
     : undefined;
@@ -130,6 +135,7 @@ export function rowToSession(row: SessionRow): ApiSession {
     title: normalizeSessionTitle(row.title, 'New Session'),
     messages: row.messages || [],
     code: row.code || '',
+    ...(validSessionGrid(grid) ? grid : {}),
     ...(inputMode ? { inputMode } : {}),
     revisions: Array.isArray(row.revisions) ? row.revisions : undefined,
     suggestions: row.suggestions ?? undefined,
@@ -147,6 +153,11 @@ export function sessionToRow(session: ApiSession, userId: string): Omit<SessionR
     title: normalizeSessionTitle(session.title, 'New Session'),
     messages: Array.isArray(session.messages) ? session.messages : [],
     code: session.code || '',
+    // PostgREST's single-object upsert only updates supplied columns.
+    // A versioned null is a tombstone, so an older retry cannot revive a grid.
+    ...(session.gridSettings !== undefined ? {
+      grid_settings: { value: session.gridSettings, version: session.gridVersion ?? 1 },
+    } : {}),
     input_mode: session.inputMode ?? null,
     revisions: Array.isArray(session.revisions) ? session.revisions : null,
     suggestions: session.suggestions ?? null,

@@ -25,6 +25,7 @@ export function dispatchTrackRename(view: TrackRenameView, patch: { from: number
 export interface RenameVersion<TTracks> {
   code: string;
   tracks: TTracks;
+  tempoCps?: number;
   /** Source bounds may move when an edit inserts layer markers. */
   stackRange?: { from: number; to: number };
 }

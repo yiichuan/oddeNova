@@ -41,6 +41,7 @@ interface TrackLaneCanvasProps {
   drawBegin: number;
   drawEnd: number;
   minorTicks?: readonly number[];
+  groupTicks?: readonly number[];
   majorTicks?: readonly number[];
   /** Tiles before this cycle are complete; beyond it the lane shows pending. */
   coverageEnd?: number;
@@ -109,7 +110,7 @@ const EMPTY_TICKS: readonly number[] = [];
 
 const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasProps>(function TrackLaneCanvas({
   trackId, trackName, lane, sounds, slot, quiet, bandBegin, bandEnd, viewportBegin, viewportEnd,
-  drawBegin, drawEnd, minorTicks = EMPTY_TICKS, majorTicks = EMPTY_TICKS, coverageEnd, pendingRanges,
+  drawBegin, drawEnd, minorTicks = EMPTY_TICKS, groupTicks = EMPTY_TICKS, majorTicks = EMPTY_TICKS, coverageEnd, pendingRanges,
   devicePixelRatio, rasterBudgetBytes,
   onRasterFailure, onRasterCoverage, representationLabel, notesLabel, rawEventCount, colorEpoch = 0,
 }, forwardedRef) {
@@ -196,8 +197,8 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
   const contentEpoch = useMemo(
     () => `${trackName}|${slot}|${quiet ? 1 : 0}|${colorEpoch}|${coverageEnd ?? -1}`
       + `|${pendingRanges?.map(range => range.join(':')).join(',') ?? ''}`
-      + `|${minorTicks.join(',')}|${majorTicks.join(',')}|${visible ? 1 : 0}`,
-    [colorEpoch, coverageEnd, majorTicks, minorTicks, pendingRanges, quiet, slot, trackName, visible],
+      + `|${minorTicks.join(',')}|${groupTicks.join(',')}|${majorTicks.join(',')}|${visible ? 1 : 0}`,
+    [colorEpoch, coverageEnd, groupTicks, majorTicks, minorTicks, pendingRanges, quiet, slot, trackName, visible],
   );
 
   const reportFailure = useCallback(() => {
@@ -263,6 +264,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
       colors,
       quiet,
       minorTicks,
+      groupTicks,
       majorTicks,
       coverageEnd,
       pendingRanges,
@@ -284,7 +286,7 @@ const TrackLaneCanvas = memo(forwardRef<TrackLaneCanvasHandle, TrackLaneCanvasPr
       else reportFailure();
     }
     baseDrawnRef.current.epoch = epoch;
-  }, [bandBegin, bandEnd, contentEpoch, coverageEnd, lane, majorTicks, minorTicks, paintBlock, pendingRanges, plan, quiet, reportFailure, size, slot, sounds, trackId]);
+  }, [bandBegin, bandEnd, contentEpoch, coverageEnd, lane, groupTicks, majorTicks, minorTicks, paintBlock, pendingRanges, plan, quiet, reportFailure, size, slot, sounds, trackId]);
 
   // ── Overlay layer ──────────────────────────────────────────────────────────
   const drawOverlay = useCallback(() => {

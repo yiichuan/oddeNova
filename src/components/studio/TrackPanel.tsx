@@ -39,8 +39,11 @@ import { useTrackPinch } from '../../hooks/useTrackPinch';
 import { useTrackViewport } from '../../hooks/useTrackViewport';
 import { useDevicePixelRatio } from '../../hooks/useDevicePixelRatio';
 import TrackLaneCanvas, { type TrackLaneCanvasHandle } from './TrackLaneCanvas';
+import { musicTicks } from '../../lib/track-music';
+import MusicTools, { type MusicControl } from './MusicTools';
 
 interface TrackPanelProps {
+  musical?: MusicControl;
   tracks: PreviewTrack[];
   soloId: string | null;
   mutedIds: ReadonlySet<string>;
@@ -183,7 +186,7 @@ function renameErrorMessage(result: TrackRenameResult): string {
 export default function TrackPanel({
   tracks, soloId, mutedIds, toggleSolo, toggleMute, getClock, queryScene, fullScene, ensureFullScene, prewarmFullScene, previewGeneration = 0, isPlaying, isPaused, active,
   refreshRevision = 0, transportEvent, canSeek = true, seekToCycle, onNavigateToTrack, timeline,
-  sessionKey = '', sectionView = false, canRename = true, renameTrack,
+  musical, sessionKey = '', sectionView = false, canRename = true, renameTrack,
   canReorder = false, reorderBlockedReason = 'unavailable', reorderTrack,
 }: TrackPanelProps) {
   // The piece's finite range: every window, playhead and seek target lives in
@@ -1434,7 +1437,11 @@ export default function TrackPanel({
   const drawBegin = Math.min(renderFrame.begin, drawWindow.begin);
   const drawEnd = Math.max(renderFrame.end, drawWindow.end);
   const rulerDrawSpan = drawEnd - drawBegin;
-  const rulerDrawTicks = scale && timeline
+  const music = musical?.music;
+  const meter = musical?.meter;
+  const musicalGrid = music && meter && scale && timeline?.estimatedCps === music.cps
+    ? musicTicks(drawBegin, Math.min(drawEnd, loopCycles ?? drawEnd), viewSpan, measuredWidth, music.quarters, meter) : null;
+  const rulerDrawTicks = musicalGrid ?? (scale && timeline
     ? timeRulerTicks(drawBegin, drawEnd, viewSpan, measuredWidth, scale, timeline.durationSeconds)
     : liveMode && viewSpan > 0 && rulerDrawSpan > 0
     ? rulerTicks(
@@ -1443,10 +1450,12 @@ export default function TrackPanel({
       measuredWidth * rulerDrawSpan / viewSpan,
       tickHistoryRef.current ?? undefined,
     )
-    : grid;
+    : grid);
   const inView = (cycle: number) => cycle >= renderFrame.begin - 1e-9 && cycle < renderFrame.end - 1e-9;
-  const tickLabel = (cycle: number) => scale ? preciseTime(cycle * scale) : cycleTickLabel(cycle);
-  const sceneTicks = liveMode
+  const tickLabel = (cycle: number) => musicalGrid?.labels.get(cycle) ?? (scale ? preciseTime(cycle * scale) : cycleTickLabel(cycle));
+  const laneMusic = musicalGrid && music && meter
+    ? musicTicks(sceneBand.begin, sceneBand.end, viewSpan, measuredWidth, music.quarters, meter) : null;
+  const sceneTicks = laneMusic ? { major: laneMusic.bars, minor: laneMusic.minor } : liveMode
     ? rulerTicks(sceneBand.begin, sceneBand.end, measuredWidth * sceneTransform.widthPercent / 100, tickHistoryRef.current ?? undefined)
     : grid;
   // Record the level only after the frame that drew it commits; a discarded
@@ -1456,7 +1465,7 @@ export default function TrackPanel({
     tickHistoryRef.current = { majorStep: grid.majorStep, minorStep: grid.minorStep };
   });
   // Prefetch the real endpoint, never a boundary for a mid-piece window.
-  const endLabel = scale && timeline
+  const endLabel = musicalGrid ? null : scale && timeline
     ? loopCycles && drawEnd >= loopCycles - 1e-9 ? formatPlaybackTime(timeline.durationSeconds) : null
     : endTickLabel(renderFrame.end, loopCycles, grid.majorStep);
   const position = (cycle: number) => {
@@ -1501,6 +1510,10 @@ export default function TrackPanel({
   });
   const marks = (
     <>
+      {musicalGrid && [...musicalGrid.bars, ...musicalGrid.groups].map(cycle =>
+        <span key={'beat-' + cycle} aria-hidden className="track-ruler-minor absolute bottom-0"
+          data-beat={musicalGrid.groups.includes(cycle) ? 'group' : 'bar'}
+          style={{ left: `${markPosition(cycle)}%` }} />)}
       {rulerDrawTicks.minor.map(cycle => <span key={`minor-${cycle}`} aria-hidden className="track-ruler-minor absolute bottom-0" style={{ left: `${markPosition(cycle)}%` }} />)}
       {rulerDrawTicks.major.map(cycle => (
         <span key={cycle} ref={el => { if (el) labelRefs.current.set(cycle, el); else labelRefs.current.delete(cycle); }}
@@ -2030,6 +2043,7 @@ export default function TrackPanel({
         className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-[var(--track-rule)] bg-[var(--track-header)] px-2 py-1 text-[11px] text-text-secondary"
       >
         <div className="flex items-center gap-1">
+          {active && musical && <MusicTools key={JSON.stringify([sessionKey, musical.epoch, musical.draft])} control={musical} dynamic={!scale} />}
           {viewport.mode === 'manual' && (
             <button type="button" className="track-tool-button px-1.5" aria-label={t('trackReturnToPlayback')} title={t('trackReturnToPlayback')}
               onClick={() => viewport.returnToPlayback()}>◎</button>
@@ -2067,7 +2081,7 @@ export default function TrackPanel({
       </div>
       <div ref={trackScrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="track-panel-ruler track-panel-grid sticky top-0 z-20 border-b border-[var(--track-rule)] bg-[var(--track-canvas)]">
-          <div aria-hidden="true" className="flex min-w-0 items-center bg-[var(--track-header)] pl-3 pr-2 text-[11px] text-text-secondary" />
+          <div aria-hidden="true" className="flex min-w-0 items-center bg-[var(--track-header)] pl-3 pr-2 text-[11px] text-text-secondary">{musicalGrid && t('trackBars')}</div>
           <div
             ref={rulerRef}
             data-track-timeline
@@ -2255,6 +2269,7 @@ export default function TrackPanel({
                   onRasterFailure={notifyRasterFailure}
                   onRasterCoverage={reportRasterCoverage}
                   minorTicks={sceneTicks.minor}
+                  groupTicks={laneMusic?.groups}
                   majorTicks={sceneTicks.major}
                   coverageEnd={displayScene?.coverageEnd}
                   pendingRanges={displayScene?.pendingRanges}

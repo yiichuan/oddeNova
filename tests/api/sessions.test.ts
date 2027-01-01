@@ -6,6 +6,7 @@ const supabaseMocks = vi.hoisted(() => ({
   createClient: vi.fn(),
   getUser: vi.fn(),
   from: vi.fn(),
+  rpc: vi.fn(),
 }));
 
 vi.mock('@supabase/supabase-js', async (importOriginal) => ({
@@ -13,6 +14,7 @@ vi.mock('@supabase/supabase-js', async (importOriginal) => ({
   createClient: supabaseMocks.createClient.mockImplementation(() => ({
     auth: { getUser: supabaseMocks.getUser },
     from: supabaseMocks.from,
+    rpc: supabaseMocks.rpc,
   })),
 }));
 
@@ -383,7 +385,7 @@ describe('sessions API auth and collection reads', () => {
     } as never, res as never);
 
     expect(query.select).toHaveBeenCalledWith(
-      'id,title,code,messages,input_mode,revisions,suggestions,external_source,favorited_at,created_at,updated_at',
+      'id,title,code,messages,input_mode,revisions,suggestions,grid_settings,external_source,favorited_at,created_at,updated_at',
     );
     expect(query.eq).toHaveBeenCalledWith('id', rowId(1));
     expect(query.eq).toHaveBeenCalledWith('user_id', 'u-1');
@@ -624,7 +626,82 @@ describe('sessions API auth and collection reads', () => {
       user_id: 'u-1',
     }), { onConflict: 'id' });
     expect(upsertRow).not.toHaveProperty('favorited_at');
+    expect(upsertRow).not.toHaveProperty('grid_settings');
     expect(res.statusCode).toBe(200);
+  });
+
+  it('validates the optional session grid and distinguishes clear from omission', async () => {
+    supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: 'u-1' } }, error: null });
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    const lookup = queryBuilder({ data: null });
+    supabaseMocks.from.mockReturnValue({ ...lookup, insert });
+    const { default: handler } = await import('../../api/sessions.js');
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const put = async (gridSettings: unknown, gridVersion = 10) => {
+      const res = makeResponse();
+      await handler({
+        method: 'PUT', query: { id: rowId(1) }, headers: { authorization: 'Bearer token-123' },
+        body: { id: rowId(1), title: 'Song', messages: [], createdAt: 1, updatedAt: 2, gridSettings, gridVersion },
+      } as never, res as never);
+      return res.statusCode;
+    };
+    const grid = { source: 'a'.repeat(64), n: 7, d: 8 };
+    for (const bad of [{ n: 0 }, { n: 1.5 }, { d: 3 }, { source: 'stale' }, { extra: true }]) {
+      expect(await put({ ...grid, ...bad })).toBe(400);
+    }
+    expect(await put(grid, -1)).toBe(400);
+    expect(insert).not.toHaveBeenCalled();
+    for (const settings of [grid, null]) {
+      expect(await put(settings)).toBe(200);
+      expect(rowToSession(insert.mock.calls.at(-1)![0])).toMatchObject({ gridSettings: settings, gridVersion: 10 });
+    }
+    insert.mockResolvedValueOnce({ error: { code: '23505' } });
+    expect(await put(grid)).toBe(409);
+  });
+
+  it('acknowledges a repeated recovery PUT without overwriting a changed copy', async () => {
+    supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: 'u-1' } }, error: null });
+    const { default: handler } = await import('../../api/sessions.js');
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const row = fullRow({ code: 'draft', grid_settings: { value: null, version: 7 } });
+    const copy = rowToSession(row);
+    for (const code of ['draft', 'edited']) {
+      supabaseMocks.from.mockReturnValue(queryBuilder({ data: { ...row, code } }));
+      const res = makeResponse();
+      await handler({ method: 'PUT', query: { id: row.id }, headers: { authorization: 'Bearer token-123' },
+        body: { ...copy, updatedAt: 9 },
+      } as never, res as never);
+      expect(res.statusCode).toBe(code === 'draft' ? 200 : 409);
+    }
+    expect(supabaseMocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale speed and reset replays and compares the checked row again under lock', async () => {
+    supabaseMocks.getUser.mockResolvedValue({ data: { user: { id: 'u-1' } }, error: null });
+    const { default: handler } = await import('../../api/sessions.js');
+    const { rowToSession } = await import('../../server/session-utils.js');
+    const { gridStamp } = await import('../../shared/session-grid.js');
+    const grid = { source: 'a'.repeat(64), n: 7, d: 8 };
+    const row = fullRow({ code: '96', grid_settings: { value: grid, version: 4 } });
+    const remote = rowToSession(row);
+    const lookup = queryBuilder({ data: row });
+    supabaseMocks.from.mockReturnValue(lookup);
+    const send = async (base: typeof remote, version = 5) => {
+      const res = makeResponse();
+      await handler({ method: 'PUT', query: { id: row.id }, headers: { authorization: 'Bearer token-123' },
+        body: { ...base, gridSettings: null, gridVersion: version, gridBase: gridStamp(base), updatedAt: 1 },
+      } as never, res as never);
+      return res.statusCode;
+    };
+    expect(await send({ ...remote, code: '120' })).toBe(409);
+    expect(await send({ ...remote, gridVersion: 3 }, 999999999)).toBe(409);
+    expect(supabaseMocks.rpc).not.toHaveBeenCalled();
+    supabaseMocks.rpc.mockResolvedValueOnce({ data: false }).mockResolvedValueOnce({ data: true });
+    expect(await send(remote)).toBe(409);
+    expect(await send(remote)).toBe(200);
+    expect(supabaseMocks.rpc).toHaveBeenLastCalledWith('save_session_grid', expect.objectContaining({
+      expected: row, grid_only: true, desired: expect.objectContaining({ grid_settings: { value: null, version: 5 } }),
+    }));
   });
 
   it.each([false, true])('validates derived melody metadata and rejects raw audio (unsafe=%s)', async (unsafe) => {
