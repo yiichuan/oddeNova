@@ -23,7 +23,6 @@ import {
   DEFAULT_EXPORT_FORMAT,
   DEFAULT_EXPORT_SAMPLE_RATE,
   evaluateExportState,
-  formatCompactDuration,
   formatDrawerDuration,
   resolveInitialExportFilename,
   resolvePieceExportTiming,
@@ -185,7 +184,6 @@ export function ExportPopover({
     trackAnalysis.available.map((track) => track.id),
   );
   const [receipt, setReceipt] = useState<ExportPlan | null>(null);
-  const [manifestOpen, setManifestOpen] = useState(false);
   const [pendingKind, setPendingKind] = useState<null | 'mix' | 'stems'>(null);
   const [nameFocused, setNameFocused] = useState(false);
   const [computedPos, setComputedPos] = useState<ComputedPosition | null>(null);
@@ -229,7 +227,6 @@ export function ExportPopover({
       setSelectedTrackIds(trackAnalysis.available.map((track) => track.id));
       setPrevTrackSignature(availableKey);
       setReceipt(null);
-      setManifestOpen(false);
       setPendingKind(null);
       setNameFocused(false);
       setDragOffsetY(0);
@@ -317,7 +314,6 @@ export function ExportPopover({
 
   const clearFeedback = useCallback(() => {
     setReceipt(null);
-    setManifestOpen(false);
     if (exportState.status === 'error') onResetState();
   }, [exportState.status, onResetState]);
 
@@ -410,7 +406,7 @@ export function ExportPopover({
   useLayoutEffect(() => {
     if (!open) return;
     reposition();
-  }, [open, reposition, settingsOpen, advancedOpen, effectiveStemsOpen, receipt, manifestOpen, showNameHint, statusNoticeText]);
+  }, [open, reposition, settingsOpen, advancedOpen, effectiveStemsOpen, receipt, showNameHint, statusNoticeText]);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') return;
@@ -533,7 +529,6 @@ export function ExportPopover({
       });
       if (ok) {
         setReceipt(activePlan);
-        setManifestOpen(false);
       }
     } finally {
       setPendingKind(null);
@@ -659,7 +654,7 @@ export function ExportPopover({
   const availableCount = evaluation.available.length;
   const selectedCount = evaluation.selected.length;
   const allSelected = availableCount > 0 && selectedCount === availableCount;
-  const durationText = formatDrawerDuration(timing.totalMs, lang);
+  const durationText = formatDrawerDuration(timing.totalSeconds * 1000, lang);
   const formatUpper = format.toUpperCase();
 
   const primaryLabel = isExporting
@@ -688,7 +683,6 @@ export function ExportPopover({
 
   // ── Mobile Bottom Sheet Drawer ─────────────────────────────────────────────
   if (isMobile) {
-    const mobileDurationText = formatDrawerDuration(timing.totalMs, lang);
     const mobileSheetStyle: CSSProperties = {
       transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined,
       transition: isDraggingSheet ? 'none' : 'transform 200ms ease-out',
@@ -832,7 +826,7 @@ export function ExportPopover({
                   className="inline-flex items-center gap-[6px] whitespace-nowrap text-[14px] tabular-nums text-text-muted"
                 >
                   <Clock size={15} className="shrink-0" aria-hidden="true" />
-                  <span>{mobileDurationText}</span>
+                  <span>{durationText}</span>
                 </span>
 
                 <button
@@ -1055,7 +1049,7 @@ export function ExportPopover({
               </div>
             )}
 
-            {/* Download receipt & ZIP manifest */}
+            {/* Download receipt */}
             {receipt && (
               <section
                 role="status"
@@ -1068,32 +1062,7 @@ export function ExportPopover({
                   <div className="min-w-0 flex-1 break-words">
                     {t('exportDownloadedRow').replace('{file}', receipt.downloadName)}
                   </div>
-                  {receipt.zip && (
-                    <button
-                      type="button"
-                      data-testid="export-manifest-toggle"
-                      onClick={() => setManifestOpen((openState) => !openState)}
-                      className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center font-medium text-brand-accent active:opacity-65"
-                    >
-                      {manifestOpen ? t('exportHideFiles') : t('exportViewFiles')}
-                    </button>
-                  )}
                 </div>
-                {receipt.zip && manifestOpen && (
-                  <div
-                    data-testid="export-manifest-list"
-                    className="pb-[8px] text-[12.5px] leading-[2] text-text-muted"
-                  >
-                    {receipt.files.map((file) => (
-                      <div key={file.id} className="flex items-center justify-between gap-[8px]">
-                        <span className="min-w-0 break-all font-mono">{file.name}</span>
-                        <span className="shrink-0 whitespace-nowrap tabular-nums">
-                          {formatCompactDuration(file.durationMs, lang)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </section>
             )}
           </div>
@@ -1493,7 +1462,7 @@ export function ExportPopover({
             </div>
           )}
 
-          {/* Download receipt & ZIP manifest */}
+          {/* Download receipt */}
           {receipt && (
             <section
               role="status"
@@ -1506,32 +1475,7 @@ export function ExportPopover({
                 <div className="min-w-0 flex-1 break-words">
                   {t('exportDownloadedRow').replace('{file}', receipt.downloadName)}
                 </div>
-                {receipt.zip && (
-                  <button
-                    type="button"
-                    data-testid="export-manifest-toggle"
-                    onClick={() => setManifestOpen((openState) => !openState)}
-                    className="shrink-0 cursor-pointer font-medium hover:underline"
-                  >
-                    {manifestOpen ? t('exportHideFiles') : t('exportViewFiles')}
-                  </button>
-                )}
               </div>
-              {receipt.zip && manifestOpen && (
-                <div
-                  data-testid="export-manifest-list"
-                  className="mt-[7px] ml-[21px] border-t border-[var(--color-export-receipt-border)] pt-[6px] text-[11.5px] leading-[1.75]"
-                >
-                  {receipt.files.map((file) => (
-                    <div key={file.id} className="flex items-center justify-between gap-[8px]">
-                      <span className="min-w-0 break-all font-mono">{file.name}</span>
-                      <span className="shrink-0 whitespace-nowrap tabular-nums">
-                        {formatCompactDuration(file.durationMs, lang)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
             </section>
           )}
         </div>

@@ -7,6 +7,7 @@ import type { ChatMessage } from '../../../hooks/useChat';
 import type { Session } from '../../../hooks/useSessions';
 import { t } from '../../../lib/i18n';
 import { setLanguagePreference } from '../../../lib/language-preferences';
+import { formatPlaybackTime, getStrudelLoopDurationSeconds } from '../../../lib/strudel-timing';
 import TopActionBar, { ExportPopover, ShareButton } from '../TopActionBar';
 import '../../overlays/ShareDialog';
 
@@ -655,7 +656,7 @@ stack(
     expect(getTestId<HTMLButtonElement>('export-primary-btn').textContent).toContain('Download ZIP');
     expect(checkboxes().every((box) => box.checked)).toBe(true);
 
-    // Multi-stem ZIP export with receipt & expandable manifest
+    // Multi-stem ZIP export shows concise downloaded receipt with NO View files toggle or file list
     await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
     expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
       filename: 'Rainy Pages',
@@ -667,11 +668,13 @@ stack(
         { name: 'HATS', tracks: ['HATS'], filename: '04_HATS' },
       ],
     }));
-    expect(getTestId('export-receipt').textContent).toContain('Rainy Pages.zip');
-    click(getTestId<HTMLButtonElement>('export-manifest-toggle'));
-    const manifest = getTestId('export-manifest-list').textContent ?? '';
-    expect(manifest).toContain('01_BASS.wav');
-    expect(manifest).toContain('04_HATS.wav');
+    const zipReceiptText = getTestId('export-receipt').textContent ?? '';
+    expect(zipReceiptText).toContain('Downloaded · Rainy Pages.zip');
+    expect(zipReceiptText).not.toContain('View files');
+    expect(zipReceiptText).not.toContain('Hide');
+    expect(zipReceiptText).not.toContain('01_BASS.wav');
+    expect(document.body.querySelector('[data-testid="export-manifest-toggle"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-manifest-list"]')).toBeNull();
 
     // Deselect all -> primary disabled & prompts to select tracks
     click(getTestId<HTMLButtonElement>('export-toggle-all-tracks'));
@@ -1101,6 +1104,108 @@ stack(
         changeInput(input, renamedTitle);
         click(getTestId<HTMLButtonElement>('export-reset-name'));
         expect(input.value).toBe(originalTitle);
+
+        act(() => root.unmount());
+        document.body.innerHTML = '';
+      }
+    } finally {
+      act(() => { setLanguagePreference('en'); });
+    }
+  });
+
+  it('displays whole-second durations matching playback progress bar without decimals while passing exact fractional endMs across desktop/mobile and zh/en', async () => {
+    const PIECE_55_385S = `setcpm(16.25)
+stack(
+  /* @layer RH */
+  note("c4 d4 e4 f4").slow(15).s("piano"),
+  /* @layer LH */
+  note("c3 g2 a2 f2").slow(15).s("piano")
+)`;
+    // 80.769...s: playback bar shows 01:20 (Math.floor), export popover must show 1 分 20 秒 / 1m 20s (not 1 分 21 秒!)
+    const PIECE_80_769S = `setcpm(15.6)
+stack(
+  /* @layer RH */
+  note("c4 d4 e4 f4").slow(21).s("piano"),
+  /* @layer LH */
+  note("c3 g2 a2 f2").slow(21).s("piano")
+)`;
+
+    expect(formatPlaybackTime(getStrudelLoopDurationSeconds(PIECE_55_385S))).toBe('00:55');
+    expect(formatPlaybackTime(getStrudelLoopDurationSeconds(PIECE_80_769S))).toBe('01:20');
+
+    const scenarios: Array<{ mobile: boolean; lang: 'zh' | 'en'; expected55: string; expected80: string }> = [
+      { mobile: false, lang: 'zh', expected55: '55 秒', expected80: '1 分 20 秒' },
+      { mobile: false, lang: 'en', expected55: '55s', expected80: '1m 20s' },
+      { mobile: true, lang: 'zh', expected55: '55 秒', expected80: '1 分 20 秒' },
+      { mobile: true, lang: 'en', expected55: '55s', expected80: '1m 20s' },
+    ];
+
+    try {
+      for (const scenario of scenarios) {
+        viewport.mobile = scenario.mobile;
+        act(() => { setLanguagePreference(scenario.lang); });
+        const onExport = vi.fn().mockResolvedValue(true);
+
+        const r55 = renderPopover(PIECE_55_385S, { onExport, sessionTitle: 'Late Rain' });
+        const dur55 = getTestId('export-duration').textContent ?? '';
+        expect(dur55).toBe(scenario.expected55);
+        expect(dur55).not.toContain('.');
+        await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+        expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+          startMs: 0,
+          endMs: 55385,
+        }));
+        act(() => r55.root.unmount());
+        document.body.innerHTML = '';
+
+        const r80 = renderPopover(PIECE_80_769S, { onExport, sessionTitle: 'Long Rain' });
+        const dur80 = getTestId('export-duration').textContent ?? '';
+        expect(dur80).toBe(scenario.expected80);
+        expect(dur80).not.toContain('.');
+        await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+        expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({
+          startMs: 0,
+          endMs: 80769,
+        }));
+        act(() => r80.root.unmount());
+        document.body.innerHTML = '';
+      }
+    } finally {
+      act(() => { setLanguagePreference('en'); });
+    }
+  });
+
+  it('shows only a clean ZIP download receipt without View files button or file manifest across desktop/mobile and zh/en', async () => {
+    const scenarios: Array<{ mobile: boolean; lang: 'zh' | 'en'; expectedReceipt: string }> = [
+      { mobile: false, lang: 'zh', expectedReceipt: '已下载 · 雨间翻页.zip' },
+      { mobile: false, lang: 'en', expectedReceipt: 'Downloaded · Rainy Pages.zip' },
+      { mobile: true, lang: 'zh', expectedReceipt: '已下载 · 雨间翻页.zip' },
+      { mobile: true, lang: 'en', expectedReceipt: 'Downloaded · Rainy Pages.zip' },
+    ];
+
+    try {
+      for (const scenario of scenarios) {
+        viewport.mobile = scenario.mobile;
+        act(() => { setLanguagePreference(scenario.lang); });
+        const onExport = vi.fn().mockResolvedValue(true);
+        const title = scenario.lang === 'zh' ? '雨间翻页' : 'Rainy Pages';
+        const { root } = renderPopover(KIT_CODE, { onExport, sessionTitle: title });
+
+        click(getTestId<HTMLButtonElement>('export-stems-toggle'));
+        await act(async () => { getTestId<HTMLButtonElement>('export-primary-btn').click(); });
+
+        const receipt = getTestId('export-receipt');
+        const text = receipt.textContent ?? '';
+        expect(text).toContain(scenario.expectedReceipt);
+        expect(text).not.toContain('查看文件');
+        expect(text).not.toContain('收起');
+        expect(text).not.toContain('View files');
+        expect(text).not.toContain('Hide');
+        expect(text).not.toContain('01_BASS');
+        expect(text).not.toContain('04_HATS');
+        expect(receipt.querySelector('button')).toBeNull();
+        expect(document.body.querySelector('[data-testid="export-manifest-toggle"]')).toBeNull();
+        expect(document.body.querySelector('[data-testid="export-manifest-list"]')).toBeNull();
 
         act(() => root.unmount());
         document.body.innerHTML = '';

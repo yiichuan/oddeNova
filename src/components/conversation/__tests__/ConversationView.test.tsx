@@ -3044,6 +3044,9 @@ stack(
         { name: 'LH', tracks: ['LH'], filename: '02_LH' },
       ],
     }));
+    expect(document.body.querySelector('[data-testid="export-receipt"]')?.textContent).toContain('First Rain.zip');
+    expect(document.body.querySelector('[data-testid="export-manifest-toggle"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-manifest-list"]')).toBeNull();
 
     // 2. Turn 2 card (single-track, score title "Pulse Study") -> hides Stems toggle and exports codeV2
     const v2Btn = container.querySelector<HTMLButtonElement>('[data-code-diff-download="turn-2"]')!;
